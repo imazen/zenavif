@@ -1,22 +1,29 @@
-# zenavif-serialize [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenavif-serialize/ci.yml?branch=main&style=flat-square)](https://github.com/imazen/zenavif-serialize/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenavif-serialize?style=flat-square)](https://crates.io/crates/zenavif-serialize) [![lib.rs](https://img.shields.io/badge/lib.rs-zenavif--serialize-blue?style=flat-square)](https://lib.rs/crates/zenavif-serialize) [![docs.rs](https://img.shields.io/docsrs/zenavif-serialize?style=flat-square)](https://docs.rs/zenavif-serialize) [![license](https://img.shields.io/crates/l/zenavif-serialize?style=flat-square)](https://github.com/imazen/zenavif-serialize#license)
+# zenavif-serialize [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenavif-serialize/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/zenavif-serialize/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenavif-serialize?style=flat-square)](https://crates.io/crates/zenavif-serialize) [![lib.rs](https://img.shields.io/crates/v/zenavif-serialize?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenavif-serialize) [![docs.rs](https://img.shields.io/docsrs/zenavif-serialize?style=flat-square)](https://docs.rs/zenavif-serialize) [![MSRV](https://img.shields.io/badge/MSRV-1.93-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field) [![license](https://img.shields.io/crates/l/zenavif-serialize?style=flat-square)](#license)
 
-AVIF container serializer (muxer) in pure Rust. Creates MPEG/HEIF/MIAF/ISO-BMFF boxes for still images, animations, and grid layouts. Only dependency is `arrayvec`.
+AVIF container serializer (muxer) in pure Rust. It wraps already-compressed AV1 bitstreams into MPEG/HEIF/MIAF/ISO-BMFF boxes for still images, animations, and grid layouts — it does **not** encode pixels itself. `#![forbid(unsafe_code)]`, `no_std`-compatible (with `alloc`), and depends only on `arrayvec` and `whereat`.
 
-Together with [zenrav1e](https://lib.rs/zenrav1e), it enables pure-Rust AVIF encoding.
+Pair it with an AV1 encoder such as [zenrav1e](https://lib.rs/zenrav1e) for a pure-Rust AVIF encoding path.
 
-## Fork of avif-serialize
+## Quick start
 
-Forked from [avif-serialize](https://lib.rs/avif-serialize) v0.8.8 by Kornel Lesinski. Rebased on upstream as of 2026-02-14.
+```toml
+[dependencies]
+zenavif-serialize = "0.1.4"
+```
 
-Changes from upstream (+2,188 lines, -55 lines):
+Compress your pixels with an AV1 encoder first, then wrap the single-keyframe bitstream in one call:
 
-- **Animation** — `AnimatedImage` builder with per-frame durations, keyframe control, alpha track (`animated.rs`, 795 lines)
-- **Grid/tiled images** — `GridImage` builder for tile-based encoding up to 256x256 (`grid.rs`, 695 lines)
-- **Transforms** — rotation (irot), mirror (imir), clean aperture crop (clap), pixel aspect ratio (pasp)
-- **Metadata** — ICC profile, EXIF, and XMP embedding as separate items with item references
-- **Builder API** — `Aviffy` builder with `#[non_exhaustive]` types for forward compatibility
+```rust
+// `color_av1` is a raw AV1 OBU bitstream for ONE keyframe, sequence header in-band.
+let avif_bytes = zenavif_serialize::serialize_to_vec(
+    &color_av1,       // AV1 bitstream
+    None,             // alpha plane (optional; separately-encoded monochrome AV1)
+    width, height, 8, // dimensions and bit depth (8, 10, or 12)
+);
+```
 
-Original still-image serialization code is largely unchanged.
+That's the whole job for a plain still image. The sections below add color
+signaling, transforms, metadata, animation, and grids.
 
 ## Features
 
@@ -30,36 +37,15 @@ Original still-image serialization code is largely unchanged.
 - **8/10/12-bit** depth
 - **`no_std` compatible** (with `alloc`)
 
-## Usage
-
-Add to `Cargo.toml`:
-
-```toml
-[dependencies]
-zenavif-serialize = "0.1"
-```
-
-### Still image (minimal)
-
-Compress your pixels with an AV1 encoder first, then wrap the bitstream:
+## Configuring color, transforms & metadata
 
 ```rust
-let avif_bytes = zenavif_serialize::serialize_to_vec(
-    &color_av1_data,  // AV1 bitstream
-    None,             // alpha (optional)
-    width, height, 8, // dimensions and bit depth
-);
-```
-
-### Still image (configured)
-
-```rust
-use zenavif_serialize::{Aviffy, ColorPrimaries, TransferCharacteristics};
+use zenavif_serialize::{Aviffy, constants::{ColorPrimaries, TransferCharacteristics}};
 
 let avif_bytes = Aviffy::new()
     .set_color_primaries(ColorPrimaries::Bt2020)
     .set_transfer_characteristics(TransferCharacteristics::Smpte2084)
-    .set_content_light_level(1000, 400)
+    .set_content_light_level(1000, 400) // MaxCLL, MaxFALL in cd/m² (nits)
     .set_rotation(1) // 90 degrees CCW
     .to_vec(&color_av1, alpha_av1.as_deref(), width, height, 10);
 ```
@@ -67,15 +53,18 @@ let avif_bytes = Aviffy::new()
 > **Server note:** `to_vec` and `serialize_to_vec` return a `Vec<u8>` directly
 > and **panic** if box construction fails — most easily when `depth_bits` is not
 > `8`, `10`, or `12`. On a request path that handles untrusted dimensions/depth,
-> prefer `Aviffy::write`, which returns `io::Result<()>` and surfaces the failure
-> (e.g. `io::ErrorKind::InvalidInput`) instead of panicking:
+> prefer `Aviffy::write`, which returns the crate's
+> `Result<(), whereat::At<SerializeError>>` and surfaces the failure
+> (e.g. `SerializeError::InvalidInput`) — with a `file:line` source location for
+> structured logs — instead of panicking:
 >
 > ```rust
 > let mut out = Vec::new();
 > Aviffy::new().write(&mut out, &color_av1, None, width, height, depth_bits)?;
+> // On error: `e.error()` -> &SerializeError, `e.location()` -> the file:line.
 > ```
 
-### AV1 input contract
+## AV1 input contract
 
 For a muxer the byte-level input contract is the whole job, so it's worth stating
 exactly what `color_av1_data` must be. These are traced from the source, not
@@ -107,13 +96,13 @@ header separately (`AnimatedImage::serialize(..., color_seq_header, ...)`,
 `set_color_config`) rather than in-band, which is why only the still path expects
 it inside the payload.
 
-#### Color signaling
+### Color signaling
 
 When neither an ICC profile nor any CICP color field is set, the `colr` box is
 **omitted entirely** (`src/lib.rs`: `colr` is written only when
 `self.colr != ColrBox::default()`) and decoders fall back to the in-band sequence
 header's signaling. Setting any of `set_color_primaries` /
-`set_transfer_characteristics` / `set_matrix_coefficients` / `set_full_range`
+`set_transfer_characteristics` / `set_matrix_coefficients` / `set_full_color_range`
 writes an nclx `colr`; `set_icc_profile` writes a `prof` `colr` and takes
 precedence over nclx (the two are mutually exclusive per spec).
 
@@ -124,7 +113,7 @@ integers (`src/lib.rs:343`).
 ### Signature reference
 
 ```rust
-// Free function — infallible Vec path:
+// Free function — infallible Vec path (panics if box construction fails):
 pub fn serialize_to_vec(
     color_av1_data: &[u8],
     alpha_av1_data: Option<&[u8]>,
@@ -141,37 +130,50 @@ Aviffy::new()/* ...setters... */.to_vec(
     height: u32,
     depth_bits: u8,
 ) -> Vec<u8>;
+
+// Fallible streaming path — same parameters, writes into any io::Write:
+pub fn serialize<W: std::io::Write>(
+    into_output: W,
+    color_av1_data: &[u8],
+    alpha_av1_data: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    depth_bits: u8,
+) -> zenavif_serialize::Result<()>; // = Result<(), whereat::At<SerializeError>>
+// `Aviffy::write` has the identical signature after configuration.
 ```
 
-Both `to_vec` and `serialize_to_vec` panic if box construction fails; on a request
-path with untrusted dimensions/depth, use `Aviffy::write` (see the server note
-above), which returns a `Result` instead.
+The `Vec` paths (`serialize_to_vec`, `Aviffy::to_vec`) panic if box construction
+fails. On a request path with untrusted dimensions/depth, use the fallible
+`serialize` / `Aviffy::write`, which return a `SerializeError`
+(`InvalidInput` / `Io` / `Oom`) carrying a `file:line` location instead.
 
 ### Animation
 
 ```rust
-use zenavif_serialize::{AnimatedImage, AnimFrame};
+use zenavif_serialize::{Av1CBox, animated::{AnimatedImage, AnimFrame}};
 
 let mut anim = AnimatedImage::new();
-anim.set_timescale(1000); // milliseconds
-anim.set_color_config(av1c);
+anim.set_timescale(1000);       // ticks per second; durations below are in ticks
+anim.set_color_config(av1c);    // av1c: Av1CBox describing the color track
 
 let frames = vec![
-    AnimFrame::new(&frame0_av1, 33).with_sync(true),
+    AnimFrame::new(&frame0_av1, 33).with_sync(true), // sync = keyframe
     AnimFrame::new(&frame1_av1, 33),
     AnimFrame::new(&frame2_av1, 33),
 ];
 
+// seq_header: &[u8] — the AV1 sequence header OBU, passed separately here.
 let avif_bytes = anim.serialize(width, height, &frames, &seq_header, None);
 ```
 
 ### Grid (tiled)
 
 ```rust
-use zenavif_serialize::GridImage;
+use zenavif_serialize::{Av1CBox, grid::GridImage};
 
 let mut grid = GridImage::new();
-grid.set_color_config(av1c);
+grid.set_color_config(av1c);    // av1c: Av1CBox describing the tiles
 
 let avif_bytes = grid.serialize(
     2, 2,           // rows x columns
@@ -179,47 +181,54 @@ let avif_bytes = grid.serialize(
     1024, 1024,     // tile dimensions
     &[&tile0, &tile1, &tile2, &tile3],
     None,           // alpha tiles (optional)
-)?;
+)?;                 // GridImage::serialize returns io::Result<Vec<u8>>
 ```
 
 ## Compatibility
 
 Output is tested against three independent AVIF parsers: [avif-parse](https://lib.rs/avif-parse), [zenavif-parse](https://lib.rs/zenavif-parse), and [mp4parse](https://lib.rs/mp4parse) (Mozilla). Browser compatibility has not been independently verified.
 
-## Image tech I maintain
+## Fork of avif-serialize
 
-| | |
-|:--|:--|
-| State of the art codecs* | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] ([rav1d-safe] · [zenrav1e] · [zenavif-parse] · **zenavif-serialize**) · [zenjxl] ([jxl-encoder] · [zenjxl-decoder]) · [zentiff] · [zenbitmaps] · [heic] · [zenraw] · [zenpdf] · [ultrahdr] · [mozjpeg-rs] · [webpx] |
-| Compression | [zenflate] · [zenzop] |
-| Processing | [zenresize] · [zenfilters] · [zenquant] · [zenblend] |
-| Metrics | [zensim] · [fast-ssim2] · [butteraugli] · [resamplescope-rs] · [codec-eval] · [codec-corpus] |
-| Pixel types & color | [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] |
-| Pipeline | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] |
-| ImageResizer | [ImageResizer] (C#) — 24M+ NuGet downloads across all packages |
-| [Imageflow][] | Image optimization engine (Rust) — [.NET][imageflow-dotnet] · [node][imageflow-node] · [go][imageflow-go] — 9M+ NuGet downloads across all packages |
-| [Imageflow Server][] | [The fast, safe image server](https://www.imazen.io/) (Rust+C#) — 552K+ NuGet downloads, deployed by Fortune 500s and major brands |
+Forked from [avif-serialize](https://lib.rs/avif-serialize) v0.8.8 by Kornel Lesiński, rebased on upstream as of 2026-02-14.
 
-<sub>* as of 2026</sub>
+Changes from upstream:
 
-### General Rust awesomeness
+- **Animation** — `AnimatedImage` builder with per-frame durations, keyframe control, alpha track (`animated.rs`)
+- **Grid/tiled images** — `GridImage` builder for tile-based encoding up to 256x256 (`grid.rs`)
+- **Transforms** — rotation (irot), mirror (imir), clean aperture crop (clap), pixel aspect ratio (pasp)
+- **Metadata** — ICC profile, EXIF, and XMP embedding as separate items with item references
+- **Builder API** — `Aviffy` builder with `#[non_exhaustive]` types for forward compatibility
 
-[archmage] · [magetypes] · [enough] · [whereat] · [zenbench] · [cargo-copter]
-
-[And other projects](https://www.imazen.io/open-source) · [GitHub @imazen](https://github.com/imazen) · [GitHub @lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith) · [NuGet](https://www.nuget.org/profiles/imazen) (over 30 million downloads / 87 packages)
+Original still-image serialization code is largely unchanged.
 
 ## License
 
 BSD-3-Clause. Original code copyright Cloudflare, Inc. Fork additions copyright Imazen LLC.
 
+This is a fork of [kornelski/avif-serialize](https://github.com/kornelski/avif-serialize) (BSD-3-Clause). We're happy to release these improvements under the original BSD-3-Clause license if upstream wants to take over their maintenance — we'd rather contribute back than maintain a parallel codebase. Open an issue or reach out.
 
+## Image tech I maintain
 
-### Upstream Contribution
+| | |
+|:--|:--|
+| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · [zenjxl] · [zenbitmaps] · [heic] · [zentiff] · [zenpdf] · [zensvg] · [zenjp2] · [zenraw] · [ultrahdr] |
+| Codec internals | [zenjxl-decoder] · [jxl-encoder] · [zenrav1e] · [rav1d-safe] · [zenavif-parse] · **zenavif-serialize** |
+| Compression | [zenflate] · [zenzop] · [zenzstd] |
+| Processing | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] |
+| Pixels & color | [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] |
+| Pipeline & framework | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zentract] |
+| Metrics | [zensim] · [fast-ssim2] · [butteraugli] · [zenmetrics] · [resamplescope-rs] |
+| Pickers & ML | [zenanalyze] · [zenpredict] · [zenpicker] |
+| Products | [Imageflow] image engine ([.NET][imageflow-dotnet] · [Node][imageflow-node] · [Go][imageflow-go]) · [Imageflow Server] · [ImageResizer] (C#) |
 
-This is a fork of [kornelski/avif-serialize](https://github.com/kornelski/avif-serialize) (BSD-3-Clause).
-We are willing to release our improvements under the original BSD-3-Clause
-license if upstream takes over maintenance of those improvements. We'd rather
-contribute back than maintain a parallel codebase. Open an issue or reach out.
+<sub>¹ pure-Rust, `#![forbid(unsafe_code)]` codecs, as of 2026</sub>
+
+### General Rust awesomeness
+
+[zenbench] · [archmage] · [magetypes] · [enough] · [whereat] · [cargo-copter]
+
+[Open source](https://www.imazen.io/open-source) · [@imazen](https://github.com/imazen) · [@lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith)
 
 [zenjpeg]: https://github.com/imazen/zenjpeg
 [zenpng]: https://github.com/imazen/zenpng
@@ -227,28 +236,28 @@ contribute back than maintain a parallel codebase. Open an issue or reach out.
 [zengif]: https://github.com/imazen/zengif
 [zenavif]: https://github.com/imazen/zenavif
 [zenjxl]: https://github.com/imazen/zenjxl
-[zentiff]: https://github.com/imazen/zentiff
 [zenbitmaps]: https://github.com/imazen/zenbitmaps
-[heic]: https://github.com/imazen/heic-decoder-rs
-[zenraw]: https://github.com/imazen/zenraw
+[heic]: https://github.com/imazen/heic
+[zentiff]: https://github.com/imazen/zentiff
 [zenpdf]: https://github.com/imazen/zenpdf
+[zensvg]: https://github.com/imazen/zenextras
+[zenjp2]: https://github.com/imazen/zenextras
+[zenraw]: https://github.com/imazen/zenraw
 [ultrahdr]: https://github.com/imazen/ultrahdr
-[jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenjxl-decoder]: https://github.com/imazen/zenjxl-decoder
-[rav1d-safe]: https://github.com/imazen/rav1d-safe
+[jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenrav1e]: https://github.com/imazen/zenrav1e
-[mozjpeg-rs]: https://github.com/imazen/mozjpeg-rs
+[rav1d-safe]: https://github.com/imazen/rav1d-safe
 [zenavif-parse]: https://github.com/imazen/zenavif-parse
-[webpx]: https://github.com/imazen/webpx
 [zenflate]: https://github.com/imazen/zenflate
 [zenzop]: https://github.com/imazen/zenzop
+[zenzstd]: https://github.com/imazen/zenzstd
 [zenresize]: https://github.com/imazen/zenresize
-[zenfilters]: https://github.com/imazen/zenfilters
 [zenquant]: https://github.com/imazen/zenquant
 [zenblend]: https://github.com/imazen/zenblend
-[zensim]: https://github.com/imazen/zensim
-[fast-ssim2]: https://github.com/imazen/fast-ssim2
-[butteraugli]: https://github.com/imazen/butteraugli
+[zenfilters]: https://github.com/imazen/zenfilters
+[zensally]: https://github.com/imazen/zensally
+[zentone]: https://github.com/imazen/zentone
 [zenpixels]: https://github.com/imazen/zenpixels
 [zenpixels-convert]: https://github.com/imazen/zenpixels
 [linear-srgb]: https://github.com/imazen/linear-srgb
@@ -258,18 +267,25 @@ contribute back than maintain a parallel codebase. Open an issue or reach out.
 [zencodecs]: https://github.com/imazen/zencodecs
 [zenlayout]: https://github.com/imazen/zenlayout
 [zennode]: https://github.com/imazen/zennode
-[Imageflow]: https://github.com/imazen/imageflow
-[Imageflow Server]: https://github.com/imazen/imageflow-server
-[imageflow-dotnet]: https://github.com/imazen/imageflow-dotnet
-[imageflow-node]: https://github.com/imazen/imageflow-node
-[imageflow-go]: https://github.com/imazen/imageflow-go
-[ImageResizer]: https://github.com/imazen/resizer
+[zenwasm]: https://github.com/imazen/zenwasm
+[zentract]: https://github.com/imazen/zentract
+[zensim]: https://github.com/imazen/zensim
+[fast-ssim2]: https://github.com/imazen/fast-ssim2
+[butteraugli]: https://github.com/imazen/butteraugli
+[zenmetrics]: https://github.com/imazen/zenmetrics
+[resamplescope-rs]: https://github.com/imazen/resamplescope-rs
+[zenanalyze]: https://github.com/imazen/zenanalyze
+[zenpredict]: https://github.com/imazen/zenanalyze
+[zenpicker]: https://github.com/imazen/zenanalyze
+[zenbench]: https://github.com/imazen/zenbench
 [archmage]: https://github.com/imazen/archmage
 [magetypes]: https://github.com/imazen/archmage
 [enough]: https://github.com/imazen/enough
 [whereat]: https://github.com/lilith/whereat
-[zenbench]: https://github.com/imazen/zenbench
 [cargo-copter]: https://github.com/imazen/cargo-copter
-[resamplescope-rs]: https://github.com/imazen/resamplescope-rs
-[codec-eval]: https://github.com/imazen/codec-eval
-[codec-corpus]: https://github.com/imazen/codec-corpus
+[Imageflow]: https://github.com/imazen/imageflow
+[Imageflow Server]: https://github.com/imazen/imageflow-dotnet-server
+[ImageResizer]: https://github.com/imazen/resizer
+[imageflow-dotnet]: https://github.com/imazen/imageflow-dotnet
+[imageflow-node]: https://github.com/imazen/imageflow-node
+[imageflow-go]: https://github.com/imazen/imageflow-go
