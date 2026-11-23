@@ -1467,7 +1467,15 @@ impl Encoder<'_> {
             },
             cancel_token,
             deadline,
-            |frame| init_frame_1(width, height, planes, frame, cancel_token, deadline),
+            &mut {
+                let mut planes = Some(planes);
+                move |frame| match planes.take() {
+                    Some(planes) => {
+                        init_frame_1(width, height, planes, frame, cancel_token, deadline)
+                    }
+                    None => Ok(()),
+                }
+            },
         ).at()?;
 
         let mut serializer_config = zenavif_serialize::Aviffy::new();
@@ -1721,11 +1729,24 @@ impl Encoder<'_> {
                 },
                 cancel_token,
                 deadline,
-                move |frame| {
-                    if use_420 {
-                        init_frame_3_420(width, height, planes, frame, cancel_token, deadline)
-                    } else {
-                        init_frame_3(width, height, planes, frame, cancel_token, deadline)
+                &mut {
+                    let mut planes = Some(planes);
+                    move |frame| match planes.take() {
+                        Some(planes) => {
+                            if use_420 {
+                                init_frame_3_420(
+                                    width,
+                                    height,
+                                    planes,
+                                    frame,
+                                    cancel_token,
+                                    deadline,
+                                )
+                            } else {
+                                init_frame_3(width, height, planes, frame, cancel_token, deadline)
+                            }
+                        }
+                        None => Ok(()),
                     }
                 },
             )
@@ -1773,7 +1794,20 @@ impl Encoder<'_> {
                     },
                     cancel_token_alpha,
                     deadline,
-                    |frame| init_frame_1(width, height, alpha, frame, cancel_token_alpha, deadline),
+                    &mut {
+                        let mut alpha = Some(alpha);
+                        move |frame| match alpha.take() {
+                            Some(alpha) => init_frame_1(
+                                width,
+                                height,
+                                alpha,
+                                frame,
+                                cancel_token_alpha,
+                                deadline,
+                            ),
+                            None => Ok(()),
+                        }
+                    },
                 )
             })
         };
@@ -2894,7 +2928,7 @@ fn encode_to_av1<P: zenrav1e::Pixel>(
     deadline: Option<std::time::Instant>,
     // `init` runs the per-pixel fill loop, so it stays bare `Error` (no `At`)
     // and we attach the trace once, at the single call site below.
-    init: impl FnOnce(&mut Frame<P>) -> core::result::Result<(), Error>,
+    init: &mut dyn FnMut(&mut Frame<P>) -> core::result::Result<(), Error>,
 ) -> Result<Vec<u8>> {
     // Check cancellation/timeout before starting
     if cancel_token.is_some_and(|t| t.is_cancelled()) {
