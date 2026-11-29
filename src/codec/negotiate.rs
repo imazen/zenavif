@@ -280,7 +280,7 @@ fn collapse_untagged_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
 
 fn collapse_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
     use zenpixels::{AlphaMode, Cicp, ColorOrigin, ColorSpace, SampleLayout};
-    use zenpixels_convert::{CompactionReport, analyze_compaction, compact_to_buf};
+    use zenpixels_convert::{CompactionReport, compact_to_buf};
 
     let spec = pixels.format();
     if !matches!(spec.layout, SampleLayout::RGB8 | SampleLayout::RGB16) {
@@ -288,7 +288,7 @@ fn collapse_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
     }
     let origin = pixels.origin();
     let view = pixels.as_view();
-    let report: CompactionReport = analyze_compaction(&view);
+    let report = CompactionReport::measure(&view);
     if report.requires_chroma != Some(false) {
         return None;
     }
@@ -443,7 +443,8 @@ pub(super) fn negotiate_format(
                 if native.layout == zenpixels::SampleLayout::RGB8
                     && matches!(native.color, zenpixels::ColorSpace::Rgb { .. })
                     && pixels.origin().icc.is_none()
-                    && zenpixels_convert::analyze_compaction(&pixels.as_view()).requires_chroma
+                    && zenpixels_convert::CompactionReport::measure(&pixels.as_view())
+                        .requires_chroma
                         == Some(false)
                 {
                     let mut pixels = pixels;

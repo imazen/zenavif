@@ -1072,7 +1072,7 @@ dependencies = [
 [[package]]
 name = "linear-srgb"
 version = "0.6.13"
-source = "git+https://github.com/imazen/linear-srgb?rev=ae83f19426737635fee3dd16f228681019f52585#ae83f19426737635fee3dd16f228681019f52585"
+source = "git+https://github.com/imazen/linear-srgb?rev=2782cc6a2dbd4efaed95b6650f5f04a677be509e#2782cc6a2dbd4efaed95b6650f5f04a677be509e"
 dependencies = [
  "archmage",
  "bytemuck",
@@ -3003,7 +3003,7 @@ dependencies = [
 [[package]]
 name = "zenpixels"
 version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=07a9efb91a3e2d1a693db1b0d057377efcd35966#07a9efb91a3e2d1a693db1b0d057377efcd35966"
+source = "git+https://github.com/imazen/zenpixels?rev=3696e64f4c1c2c75932268653855e2baa5e85c97#3696e64f4c1c2c75932268653855e2baa5e85c97"
 dependencies = [
  "bytemuck",
  "imgref",
@@ -3031,7 +3031,7 @@ dependencies = [
 [[package]]
 name = "zenpixels-convert"
 version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=07a9efb91a3e2d1a693db1b0d057377efcd35966#07a9efb91a3e2d1a693db1b0d057377efcd35966"
+source = "git+https://github.com/imazen/zenpixels?rev=3696e64f4c1c2c75932268653855e2baa5e85c97#3696e64f4c1c2c75932268653855e2baa5e85c97"
 dependencies = [
  "archmage",
  "bytemuck",

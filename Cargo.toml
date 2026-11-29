@@ -783,7 +783,7 @@ required-features = ["encode", "zenav1-aom"]
 
 [patch.crates-io]
 garb = { git = "https://github.com/imazen/garb", rev = "457ff8b9153e9d675a39dc098052b2ffeb6206fa" }
-linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "ae83f19426737635fee3dd16f228681019f52585" }
+linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "2782cc6a2dbd4efaed95b6650f5f04a677be509e" }
 # Keep standalone consumers on the same optional-control family.
 zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "c52b17d196474bdb44821079d0487468e8b5979b" }
 zencodec-coroutine = { git = "https://github.com/imazen/zencodec", rev = "c52b17d196474bdb44821079d0487468e8b5979b" }
@@ -797,8 +797,8 @@ zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e4
 zenpng = { git = "https://github.com/imazen/zenpng", rev = "a25ffa82da11610e86c869529fed3c12cc9ec613" }
 ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "67aba184d7bd672649b8e8536e1bfc9920796f6b" }
 # Coordinated exact animation timing; unify shared types with the native media stack.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "07a9efb91a3e2d1a693db1b0d057377efcd35966" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "07a9efb91a3e2d1a693db1b0d057377efcd35966" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "3696e64f4c1c2c75932268653855e2baa5e85c97" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "3696e64f4c1c2c75932268653855e2baa5e85c97" }
 # Research dependencies still require the earlier pixel API.
 zenpixels-03 = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
 zenpixels-convert-03 = { package = "zenpixels-convert", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }

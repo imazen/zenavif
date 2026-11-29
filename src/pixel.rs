@@ -106,7 +106,7 @@ impl PixelBufExt for PixelBuf {
         &self,
         spec: PixelFormat,
     ) -> Result<PixelBuf, whereat::At<zenpixels_convert::ConvertError>> {
-        let buf = zenpixels_convert::convert_to_buf_with_peak(
+        let buf = zenpixels_convert::ImagePlan::convert_with_peak(
             &self.as_view(),
             &spec,
             &zenpixels_convert::ConvertPolicy::default(),
