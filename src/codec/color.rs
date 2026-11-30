@@ -94,10 +94,7 @@ pub(super) fn spec_for_source(
 }
 
 pub(super) fn hdr_for_source(source: &zencodec::decode::SourceColor) -> zenpixels::HdrMetadata {
-    zenpixels::HdrMetadata {
-        content_light_level: source.content_light_level,
-        mastering: source.mastering_display,
-    }
+    zenpixels::HdrMetadata::new(source.content_light_level, source.mastering_display)
 }
 
 fn with_rendered_cicp(

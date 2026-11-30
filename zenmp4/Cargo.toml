@@ -14,12 +14,12 @@ publish = false
 
 [dependencies]
 zencodec = { version = ">=0.3.0, <0.5.0", default-features = false }
-zencodec-media = { git = "https://github.com/imazen/zencodec", rev = "c52b17d196474bdb44821079d0487468e8b5979b" }
+zencodec-media = { git = "https://github.com/imazen/zencodec", rev = "fbe130f7fb42f342466605b55fef9b4fe5aabc60" }
 zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false }
 
 [dev-dependencies]
-zencodec-media-testkit = { git = "https://github.com/imazen/zencodec", rev = "c52b17d196474bdb44821079d0487468e8b5979b" }
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "c52b17d196474bdb44821079d0487468e8b5979b" }
+zencodec-media-testkit = { git = "https://github.com/imazen/zencodec", rev = "fbe130f7fb42f342466605b55fef9b4fe5aabc60" }
+zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "fbe130f7fb42f342466605b55fef9b4fe5aabc60" }
 
 [lints.rust]
 unsafe_code = "forbid"
