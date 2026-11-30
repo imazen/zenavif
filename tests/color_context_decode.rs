@@ -20,13 +20,13 @@ fn icc_source_attaches_rgb_class_profile() {
     let data = std::fs::read("tests/vectors/libavif/paris_icc_exif_xmp.avif").expect("vector");
     let out = decode_pref(&data, &[]);
     let p = out.buffer();
-    let ColorSpace::Icc { profile, .. } = &p.format().color else {
+    let ColorSpace::Icc { profile, .. } = &p.format().color() else {
         panic!("ICC source must drive active pixel color");
     };
     let icc = profile.as_ref();
     assert_eq!(&icc[16..20], b"RGB ", "RGB-class profile on RGB pixels");
     assert!(
-        p.format().color.to_cicp_lossy().is_none(),
+        p.format().color().to_cicp_lossy().is_none(),
         "active ICC has no second color authority"
     );
     // And it must match what ImageInfo reports as the source profile.
@@ -46,15 +46,15 @@ fn cicp_source_attaches_raw_code_points() {
     let data = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").expect("vector");
     let out = decode_pref(&data, &[]);
     let ctx = out.buffer().origin();
-    assert!(ctx.icc.is_none());
-    let cicp = ctx.cicp.expect("cicp carried");
+    assert!(ctx.icc().is_none());
+    let cicp = ctx.cicp().expect("cicp carried");
     let info_cicp = out.info().source_color.cicp.expect("info cicp");
     let raw = Cicp::new(1, 13, 6, true);
     assert_eq!(cicp, raw);
     assert_eq!(info_cicp, raw);
-    assert_eq!(out.pixels().origin().unwrap().cicp, Some(raw));
+    assert_eq!(out.pixels().origin().unwrap().cicp(), Some(raw));
     assert_eq!(
-        out.pixels().format().color.to_cicp_lossy(),
+        out.pixels().format().color().to_cicp_lossy(),
         Some(Cicp::SRGB)
     );
 }
@@ -66,17 +66,17 @@ fn native_gray_output_carries_context() {
     let data = std::fs::read("tests/vectors/zenavif/mono_gradient_8b_full.avif").expect("fixture");
     let out = decode_pref(&data, &[]);
     let p = out.buffer();
-    assert_eq!(p.format().layout, SampleLayout::GRAY8);
+    assert_eq!(p.format().layout(), SampleLayout::GRAY8);
     let ctx = p.origin();
     assert!(
-        ctx.icc.is_none(),
+        ctx.icc().is_none(),
         "no ICC in the fixture; class gate must not invent one"
     );
     let raw = Cicp::new(2, 2, 2, true);
-    assert_eq!(ctx.cicp, Some(raw));
+    assert_eq!(ctx.cicp(), Some(raw));
     assert_eq!(out.info().source_color.cicp, Some(raw));
     assert_eq!(
-        p.format().color.to_cicp_lossy(),
+        p.format().color().to_cicp_lossy(),
         None,
         "gray uses its own color algebra"
     );
@@ -89,9 +89,9 @@ fn limited_source_range_stays_in_origin_when_gray_codes_are_expanded() {
     let view = out.pixels();
     let raw = Cicp::new(2, 2, 2, false);
     assert_eq!(out.info().source_color.cicp, Some(raw));
-    assert_eq!(view.origin().unwrap().cicp, Some(raw));
+    assert_eq!(view.origin().unwrap().cicp(), Some(raw));
     assert!(matches!(
-        view.format().color,
+        view.format().color(),
         ColorSpace::Gray {
             range: zenpixels::SignalRange::Full,
             ..
@@ -107,9 +107,9 @@ fn negotiated_conversion_propagates_context() {
     let data = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").expect("vector");
     let out = decode_pref(&data, &[PixelFormat::RGBA8_SRGB]);
     let p = out.buffer();
-    assert_eq!(p.format().layout, SampleLayout::RGBA8);
+    assert_eq!(p.format().layout(), SampleLayout::RGBA8);
     assert!(
-        p.origin().kind != OriginKind::Assumed,
+        p.origin().kind() != OriginKind::Assumed,
         "RGB→RGBA negotiation must propagate the color context"
     );
 }
@@ -121,9 +121,9 @@ fn gray_downscale_preserves_context() {
     let data = std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").expect("fixture");
     let out = decode_pref(&data, &[PixelFormat::GRAY8_SRGB]);
     let p = out.buffer();
-    assert_eq!(p.format().layout, SampleLayout::GRAY8);
+    assert_eq!(p.format().layout(), SampleLayout::GRAY8);
     assert!(
-        p.origin().kind != OriginKind::Assumed,
+        p.origin().kind() != OriginKind::Assumed,
         "context must survive the 16→8 bit downscale rebuild"
     );
 }
@@ -146,14 +146,14 @@ fn reconstructed_hdr_carries_linear_cicp() {
         .decode()
         .expect("decode");
     let p = out.buffer();
-    assert_eq!(p.format().layout, SampleLayout::RGBAF32);
+    assert_eq!(p.format().layout(), SampleLayout::RGBAF32);
     assert!(
-        !matches!(p.format().color, ColorSpace::Icc { .. }),
+        !matches!(p.format().color(), ColorSpace::Icc { .. }),
         "no SDR ICC may describe linear f32 output"
     );
     let cicp = p
         .format()
-        .color
+        .color()
         .to_cicp_lossy()
         .expect("active linear CICP");
     assert_eq!(cicp.transfer_characteristics, 8, "H.273 linear transfer");
@@ -161,11 +161,11 @@ fn reconstructed_hdr_carries_linear_cicp() {
     assert!(cicp.full_range);
     let raw = Cicp::new(1, 13, 6, true);
     assert_eq!(out.info().source_color.cicp, Some(raw));
-    assert_eq!(p.origin().cicp, Some(raw));
-    assert_eq!(p.as_view().origin().unwrap().cicp, Some(raw));
+    assert_eq!(p.origin().cicp(), Some(raw));
+    assert_eq!(p.as_view().origin().unwrap().cicp(), Some(raw));
     assert_eq!(cicp, Cicp::LINEAR_SRGB);
     assert_eq!(
-        p.format().color.white(),
+        p.format().color().white(),
         Some(zenpixels::DiffuseWhite::BT2408)
     );
 }
@@ -188,7 +188,7 @@ fn streaming_strips_carry_context() {
         .expect("streaming_decoder");
     let mut strips = 0;
     while let Some((_, strip)) = dec.next_batch().expect("next_batch") {
-        assert_eq!(strip.format().layout.order, ChannelOrder::Gray);
+        assert_eq!(strip.format().layout().order(), ChannelOrder::Gray);
         assert_eq!(
             strip.format(),
             spec,
@@ -213,11 +213,11 @@ fn mono_with_rgb_class_icc_stays_rgb() {
     let out = decode_pref(&data, &[]);
     let p = out.buffer();
     assert_eq!(
-        p.format().layout,
+        p.format().layout(),
         SampleLayout::RGB8,
         "RGB-class ICC must keep the RGB layout it describes"
     );
-    let ColorSpace::Icc { profile: icc, .. } = &p.format().color else {
+    let ColorSpace::Icc { profile: icc, .. } = &p.format().color() else {
         panic!("profile rides the RGB pixels");
     };
     assert_eq!(&icc[16..20], b"RGB ");
@@ -225,7 +225,7 @@ fn mono_with_rgb_class_icc_stays_rgb() {
     // Gray preference: suppression, never a mislabeled collapse.
     let out = decode_pref(&data, &[PixelFormat::GRAY8_SRGB]);
     assert_ne!(
-        out.pixels().format().layout.order,
+        out.pixels().format().layout().order(),
         ChannelOrder::Gray,
         "underivable RGB-class ICC suppresses the gray collapse"
     );
@@ -243,11 +243,11 @@ fn mono_with_derivable_rgb_icc_keeps_the_source_profile_on_gray_output() {
     let out = decode_pref(&data, &[]);
     let p = out.buffer();
     assert_eq!(
-        p.format().layout,
+        p.format().layout(),
         SampleLayout::GRAY8,
         "derivable RGB profile must not force RGB expansion"
     );
-    match &p.format().color {
+    match &p.format().color() {
         ColorSpace::Icc {
             profile,
             color_channels: 1,
@@ -266,8 +266,8 @@ fn mono_with_derivable_rgb_icc_keeps_the_source_profile_on_gray_output() {
     }
     let original = p
         .origin()
-        .icc
-        .as_deref()
+        .icc()
+        .map(AsRef::as_ref)
         .expect("keeps original ICC in provenance");
     let cicp = zenpixels::icc::IccIdentification::from_icc(original)
         .unwrap()
@@ -290,12 +290,12 @@ fn mono_with_gray_class_icc_decodes_native_gray() {
         std::fs::read("tests/vectors/zenavif/mono_gradient_8b_grayicc.avif").expect("fixture");
     let out = decode_pref(&data, &[]);
     let p = out.buffer();
-    assert_eq!(p.format().layout, SampleLayout::GRAY8);
+    assert_eq!(p.format().layout(), SampleLayout::GRAY8);
     let ColorSpace::Icc {
         profile: icc,
         color_channels: 1,
         ..
-    } = &p.format().color
+    } = &p.format().color()
     else {
         panic!("GRAY-class profile rides gray pixels");
     };

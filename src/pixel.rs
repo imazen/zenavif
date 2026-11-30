@@ -9,12 +9,12 @@ use zenpixels::{
 };
 
 pub(crate) const fn native_spec(layout: SampleLayout) -> PixelFormat {
-    let alpha = if layout.order.has_alpha_slot() {
+    let alpha = if layout.order().has_alpha_slot() {
         AlphaMode::Straight
     } else {
         AlphaMode::None
     };
-    let color = if layout.order.is_gray_family() {
+    let color = if layout.order().is_gray_family() {
         ColorSpace::Gray {
             transfer: Transfer::Unknown,
             range: SignalRange::Full,
@@ -30,7 +30,7 @@ pub(crate) const fn native_spec(layout: SampleLayout) -> PixelFormat {
             white: None,
         }
     };
-    PixelFormat::new(layout, color)
+    PixelFormat::new_const(layout, color)
 }
 
 pub(crate) fn from_pixels<P: PixelType + zenpixels::TypedElement>(
@@ -57,7 +57,7 @@ pub(crate) fn try_from_imgref<P: PixelType>(
         .stride()
         .checked_mul(core::mem::size_of::<P>())
         .ok_or_else(invalid)?;
-    if spec.layout != P::LAYOUT {
+    if spec.layout() != P::LAYOUT {
         return Err(invalid());
     }
     PixelView::new_with_format_cow(
@@ -93,7 +93,7 @@ impl PixelBufExt for PixelBuf {
     }
 
     fn retag(self, spec: PixelFormat) -> Self {
-        assert_eq!(self.format().layout, spec.layout);
+        assert_eq!(self.format().layout(), spec.layout());
         let facts = self.facts();
         let mut retagged = self
             .relabel_format(spec)
@@ -123,7 +123,7 @@ pub(crate) fn as_imgref_mut<'a, P: PixelType>(
 ) -> Option<imgref::ImgRefMut<'a, P>> {
     let bpp = core::mem::size_of::<P>();
     let stride = view.stride_bytes();
-    if view.format().layout != P::LAYOUT || !stride.is_multiple_of(bpp) {
+    if view.format().layout() != P::LAYOUT || !stride.is_multiple_of(bpp) {
         return None;
     }
     let (w, h) = (view.width() as usize, view.height() as usize);
@@ -140,28 +140,28 @@ pub(crate) trait PixelFormatExt {
 
 impl PixelFormatExt for PixelFormat {
     fn transfer(&self) -> Transfer {
-        match self.color {
-            ColorSpace::Rgb { transfer, .. } | ColorSpace::Gray { transfer, .. } => transfer,
+        match self.color() {
+            ColorSpace::Rgb { transfer, .. } | ColorSpace::Gray { transfer, .. } => *transfer,
             _ => Transfer::Unknown,
         }
     }
 
     fn primaries(&self) -> Primaries {
-        match self.color {
-            ColorSpace::Rgb { primaries, .. } => primaries,
+        match self.color() {
+            ColorSpace::Rgb { primaries, .. } => *primaries,
             _ => Primaries::Unknown,
         }
     }
 
     fn range(&self) -> SignalRange {
-        match self.color {
-            ColorSpace::Rgb { range, .. } | ColorSpace::Gray { range, .. } => range,
+        match self.color() {
+            ColorSpace::Rgb { range, .. } | ColorSpace::Gray { range, .. } => *range,
             _ => SignalRange::Full,
         }
     }
 
     fn layout_compatible(&self, layout: SampleLayout) -> bool {
-        self.layout == layout
+        self.layout() == layout
     }
 }
 
@@ -179,13 +179,15 @@ pub(crate) fn orient(
 #[cfg(all(feature = "encode", test))]
 pub(crate) fn from_native_imgref<P: PixelType>(img: imgref::ImgRef<'_, P>) -> PixelView<'_> {
     let mut spec = native_spec(P::LAYOUT);
-    match P::LAYOUT.sample {
+    match P::LAYOUT.sample() {
         zenpixels::SampleType::U8 => {
             spec = spec
                 .with_transfer(Transfer::Srgb)
-                .with_primaries(Primaries::Bt709);
+                .unwrap()
+                .with_primaries(Primaries::Bt709)
+                .unwrap();
         }
-        sample if sample.is_float() => spec = spec.with_transfer(Transfer::Linear),
+        sample if sample.is_float() => spec = spec.with_transfer(Transfer::Linear).unwrap(),
         _ => {}
     }
     from_imgref(img, spec)

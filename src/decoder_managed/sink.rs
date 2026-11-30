@@ -191,7 +191,7 @@ impl ManagedAvifDecoder {
         let height = converter.display_height() as u32;
         let desc = converter.descriptor();
         let strip_h = converter.optimal_strip_height();
-        let bpp = desc.layout.bytes_per_pixel();
+        let bpp = desc.layout().bytes_per_pixel();
 
         sink.begin(width, height, desc.clone())
             .map_err(|e| at!(Error::Io(e.to_string())))?;
@@ -312,7 +312,7 @@ impl ManagedAvifDecoder {
             // with the container's CICP (zenavif#37) — the streaming grid path
             // does the same to its stitched strips.
             let desc = crate::convert::descriptor_with_cicp(row_tiles[0].format(), &grid_info);
-            let bpp = desc.layout.bytes_per_pixel();
+            let bpp = desc.layout().bytes_per_pixel();
             let tile_h = row_tiles[0].height() as usize;
 
             // Last tile-row may be clipped to output dimensions

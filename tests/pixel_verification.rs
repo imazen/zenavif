@@ -44,7 +44,7 @@ fn generate_reference(
 
     // Convert to image-rs format and save
     let desc = image.format();
-    if desc.layout == zenpixels::SampleLayout::RGB8 {
+    if desc.layout() == zenpixels::SampleLayout::RGB8 {
         let img = image.try_as_imgref::<rgb::Rgb<u8>>().unwrap();
         let width = img.width() as u32;
         let height = img.height() as u32;
@@ -58,7 +58,7 @@ fn generate_reference(
         }
 
         buffer.save(&output_path)?;
-    } else if desc.layout == zenpixels::SampleLayout::RGBA8 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGBA8 {
         let img = image.try_as_imgref::<rgb::Rgba<u8>>().unwrap();
         let width = img.width() as u32;
         let height = img.height() as u32;
@@ -72,7 +72,7 @@ fn generate_reference(
         }
 
         buffer.save(&output_path)?;
-    } else if desc.layout == zenpixels::SampleLayout::RGB16 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGB16 {
         let img = image.try_as_imgref::<rgb::Rgb<u16>>().unwrap();
         // Convert 16-bit to 8-bit for PNG
         let width = img.width() as u32;
@@ -114,7 +114,7 @@ fn compare_against_reference(
     let reference = image::open(reference_path)?;
 
     let desc = image.format();
-    if desc.layout == zenpixels::SampleLayout::RGB8 {
+    if desc.layout() == zenpixels::SampleLayout::RGB8 {
         let img = image.try_as_imgref::<rgb::Rgb<u8>>().unwrap();
         let ref_rgb = reference.to_rgb8();
         if img.width() != ref_rgb.width() as usize || img.height() != ref_rgb.height() as usize {

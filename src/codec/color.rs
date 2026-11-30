@@ -43,51 +43,41 @@ pub(super) fn spec_for_source(
     source: &zencodec::decode::SourceColor,
 ) -> zenpixels::PixelFormat {
     use zenpixels::{ColorSpace, PixelFormat, RenderingIntent};
-    let shared = zencodec::helpers::pixel_format_for_decoded_pixels(spec.layout, source, None);
+    let layout = spec.layout();
+    let alpha = spec.color().alpha();
     let active = source.authoritative_origin();
-    if let Some(icc) = active.icc {
-        if icc_class_matches_layout(&icc, spec.layout.order)
-            && zenpixels::validate_icc_structure(&icc).is_ok()
-        {
-            if let Ok(checked) = &shared
-                && matches!(checked.color, ColorSpace::Icc { .. })
+    if let Some(icc) = active.icc() {
+        if icc_class_matches_layout(icc, layout.order()) {
+            if let Ok(checked) =
+                zencodec::helpers::pixel_format_for_decoded_pixels(layout, source, None)
+                && matches!(checked.color(), ColorSpace::Icc { .. })
+                && let Ok(checked) = checked.with_alpha(alpha)
             {
-                return checked.clone().with_alpha(spec.color.alpha());
+                return checked;
             }
-            let color_channels = if spec.layout.order.is_gray_family() {
-                1
-            } else {
-                3
-            };
-            return PixelFormat::new(
-                spec.layout,
-                ColorSpace::Icc {
-                    profile: icc,
-                    color_channels,
-                    intent: RenderingIntent::Perceptual,
-                    alpha: spec.color.alpha(),
-                },
-            );
+            if let Ok(color) = ColorSpace::from_icc(icc.clone(), alpha, RenderingIntent::Perceptual)
+                && let Ok(checked) = PixelFormat::new(layout, color)
+            {
+                return checked;
+            }
         }
-        if let Some(cicp) = derived_cicp_from_icc(&icc).or(source.cicp) {
-            if spec.layout.order.is_gray_family()
+        if let Some(cicp) = derived_cicp_from_icc(icc).or(source.cicp) {
+            if layout.order().is_gray_family()
                 && let zenpixels_convert::icc_profiles::SynthesizedIcc::Profile(gray) =
                     zenpixels_convert::icc_profiles::SynthesizedIcc::for_gray_cicp(cicp)
+                && let Ok(color) = ColorSpace::from_icc(
+                    Arc::from(gray.as_ref()),
+                    alpha,
+                    RenderingIntent::RelativeColorimetric,
+                )
+                && let Ok(checked) = PixelFormat::new(layout, color)
             {
-                return PixelFormat::new(
-                    spec.layout,
-                    ColorSpace::Icc {
-                        profile: Arc::from(gray.as_ref()),
-                        color_channels: 1,
-                        intent: RenderingIntent::RelativeColorimetric,
-                        alpha: spec.color.alpha(),
-                    },
-                );
+                return checked;
             }
             return with_rendered_cicp(spec, cicp);
         }
     }
-    if let Some(cicp) = active.cicp {
+    if let Some(cicp) = active.cicp() {
         return with_rendered_cicp(spec, cicp);
     }
     spec
@@ -101,14 +91,18 @@ fn with_rendered_cicp(
     spec: zenpixels::PixelFormat,
     cicp: zenpixels::Cicp,
 ) -> zenpixels::PixelFormat {
-    let spec = spec.with_primaries(
-        zenpixels::Primaries::from_cicp(cicp.color_primaries)
-            .unwrap_or(zenpixels::Primaries::Unknown),
-    );
-    spec.with_transfer(
-        zenpixels::Transfer::from_cicp(cicp.transfer_characteristics)
-            .unwrap_or(zenpixels::Transfer::Unknown),
-    )
+    let color = spec
+        .color()
+        .clone()
+        .with_primaries(
+            zenpixels::Primaries::from_cicp(cicp.color_primaries)
+                .unwrap_or(zenpixels::Primaries::Unknown),
+        )
+        .with_transfer(
+            zenpixels::Transfer::from_cicp(cicp.transfer_characteristics)
+                .unwrap_or(zenpixels::Transfer::Unknown),
+        );
+    zenpixels::PixelFormat::new(spec.layout(), color).unwrap_or(spec)
 }
 
 /// Build the [`zencodec::decode::SourceColor`] for the native info the

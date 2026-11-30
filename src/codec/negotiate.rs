@@ -12,7 +12,7 @@ use super::color::{attach_color_context_class_gated, icc_class_matches_layout};
 /// Check if two descriptors match on pixel format (channel type + alpha),
 /// ignoring transfer function, primaries, and signal range metadata.
 pub(super) fn format_matches(a: &PixelFormat, b: &PixelFormat) -> bool {
-    a.layout == b.layout
+    a.layout() == b.layout()
 }
 
 /// Apply preferred format negotiation to decoder output.
@@ -32,7 +32,7 @@ pub(super) fn format_matches(a: &PixelFormat, b: &PixelFormat) -> bool {
 pub(super) fn wants_gray_output(preferred: &[PixelFormat]) -> bool {
     match preferred.first() {
         None => true,
-        Some(p) => p.layout.order == zenpixels::ChannelOrder::Gray,
+        Some(p) => p.layout().order() == zenpixels::ChannelOrder::Gray,
     }
 }
 
@@ -71,22 +71,23 @@ pub(super) fn wants_gray_output(preferred: &[PixelFormat]) -> bool {
 /// ICC profile that cannot be parsed) then reached zenpixels-convert as an
 /// `Unknown -> sRGB` request, which it rightly refuses (`NeedsCms`), and the
 /// add-alpha preference was declined.
-fn target_descriptor(native: &PixelFormat, pref: &PixelFormat) -> PixelFormat {
-    if pref.layout.sample != native.layout.sample {
-        return pref.clone();
+fn target_descriptor(native: &PixelFormat, pref: &PixelFormat) -> Option<PixelFormat> {
+    if pref.layout().sample() != native.layout().sample() {
+        return Some(pref.clone());
     }
-    let color = if native.layout.order.is_gray_family() && pref.layout.order.is_rgb_family() {
+    let color = if native.layout().order().is_gray_family() && pref.layout().order().is_rgb_family()
+    {
         zenpixels::ColorSpace::Rgb {
             primaries: native.primaries(),
             transfer: native.transfer(),
             range: native.range(),
-            alpha: pref.color.alpha(),
-            white: native.color.white(),
+            alpha: pref.color().alpha(),
+            white: native.color().white(),
         }
     } else {
-        native.color.clone().with_alpha(pref.color.alpha())
+        native.color().clone().with_alpha(pref.color().alpha())
     };
-    PixelFormat::new(pref.layout, color)
+    PixelFormat::new(pref.layout(), color).ok()
 }
 
 /// Whether negotiation is willing to produce `pref` from `native`, judged on
@@ -98,10 +99,10 @@ fn target_descriptor(native: &PixelFormat, pref: &PixelFormat) -> PixelFormat {
 /// exist (zenavif#36).
 pub(super) fn reduction_is_offered(native: &PixelFormat, pref: &PixelFormat) -> bool {
     // Can't upscale bit depth losslessly.
-    if pref.layout.sample.byte_size() > native.layout.sample.byte_size() {
+    if pref.layout().sample().byte_size() > native.layout().sample().byte_size() {
         return false;
     }
-    if pref.layout.order == zenpixels::ChannelOrder::Gray {
+    if pref.layout().order() == zenpixels::ChannelOrder::Gray {
         // Collapsing *colour* to gray is content-verified (R==G==B at the
         // byte level) and therefore never decided from a descriptor. Gray to
         // gray is a plain depth narrow with no such question, and is offered
@@ -110,27 +111,27 @@ pub(super) fn reduction_is_offered(native: &PixelFormat, pref: &PixelFormat) -> 
         // In `negotiate_format` this branch is unreachable: its own gray arm
         // intercepts every Gray preference first (and runs the collapse).
         // Only the strip paths, which have no collapse, get here.
-        return native.layout.order == zenpixels::ChannelOrder::Gray
-            && pref.layout.sample == SampleType::U8
-            && native.layout.sample == SampleType::U16;
+        return native.layout().order() == zenpixels::ChannelOrder::Gray
+            && pref.layout().sample() == SampleType::U8
+            && native.layout().sample() == SampleType::U16;
     }
     // Gray native, color preference at the same depth: expand.
-    if native.layout.order == zenpixels::ChannelOrder::Gray
-        && pref.layout.sample == native.layout.sample
-        && native.layout.sample == SampleType::U8
+    if native.layout().order() == zenpixels::ChannelOrder::Gray
+        && pref.layout().sample() == native.layout().sample()
+        && native.layout().sample() == SampleType::U8
     {
         return true;
     }
     // Caller wants 8-bit and we have 16-bit: downconvert.
-    if pref.layout.sample == SampleType::U8 && native.layout.sample == SampleType::U16 {
+    if pref.layout().sample() == SampleType::U8 && native.layout().sample() == SampleType::U16 {
         return true;
     }
     // Same bit depth, different layout (e.g. RGB vs RGBA). Only at 8-bit —
     // the 16-bit layout changes have never been offered and adding them is a
     // separate, unmeasured widening of the contract.
-    pref.layout.sample == native.layout.sample
-        && native.layout.sample == SampleType::U8
-        && pref.layout.order.has_alpha_slot() != native.layout.order.has_alpha_slot()
+    pref.layout().sample() == native.layout().sample()
+        && native.layout().sample() == SampleType::U8
+        && pref.layout().order().has_alpha_slot() != native.layout().order().has_alpha_slot()
 }
 
 /// Perform an offered reduction, or decline it.
@@ -149,14 +150,14 @@ pub(super) fn reduction_is_offered(native: &PixelFormat, pref: &PixelFormat) -> 
 /// decoded file, so the panic was reachable from untrusted input.
 fn try_reduce(pixels: &PixelBuf, target: PixelFormat) -> Option<PixelBuf> {
     // Adding opaque alpha is a storage operation even for an unknown ICC.
-    if pixels.format().layout == zenpixels::SampleLayout::RGB8
-        && target.layout == zenpixels::SampleLayout::RGBA8
+    if pixels.format().layout() == zenpixels::SampleLayout::RGB8
+        && target.layout() == zenpixels::SampleLayout::RGBA8
         && pixels
             .format()
-            .color
+            .color()
             .clone()
-            .with_alpha(target.color.alpha())
-            == target.color
+            .with_alpha(target.color().alpha())
+            == *target.color()
     {
         let mut out = PixelBuf::new(pixels.width(), pixels.height(), target).ok()?;
         let src = pixels.as_view();
@@ -180,14 +181,14 @@ fn try_reduce(pixels: &PixelBuf, target: PixelFormat) -> Option<PixelBuf> {
     // Unspecified CICP does not establish a transfer conversion. Honor a plain
     // storage narrowing of untagged RGB and keep its original interpretation.
     let src = pixels.format();
-    if src.layout == zenpixels::SampleLayout::RGB16
-        && target.layout == zenpixels::SampleLayout::RGB8
+    if src.layout() == zenpixels::SampleLayout::RGB16
+        && target.layout() == zenpixels::SampleLayout::RGB8
         && src.transfer() == zenpixels::Transfer::Unknown
         && src.primaries() == zenpixels::Primaries::Unknown
         && src.range() == zenpixels::SignalRange::Full
-        && !matches!(src.color, zenpixels::ColorSpace::Icc { .. })
+        && !matches!(src.color(), zenpixels::ColorSpace::Icc { .. })
     {
-        let spec = PixelFormat::new(target.layout, src.color.clone());
+        let spec = PixelFormat::new(target.layout(), src.color().clone()).ok()?;
         let mut out = PixelBuf::new(pixels.width(), pixels.height(), spec).ok()?;
         let src = pixels.as_view();
         let mut dst = out.as_view_mut();
@@ -219,33 +220,39 @@ fn collapse_untagged_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
         range,
         alpha: AlphaMode::None,
         white,
-    } = spec.color
+    } = spec.color()
     else {
         return None;
     };
-    if pixels.origin().icc.is_some() {
+    if pixels.origin().icc().is_some() {
         return None;
     }
     let view = pixels.as_view();
     let gray_color = ColorSpace::Gray {
-        transfer,
-        range,
+        transfer: *transfer,
+        range: *range,
         alpha: AlphaMode::None,
-        white,
+        white: *white,
     };
     let (w, h) = (pixels.width(), pixels.height());
-    let mut out = match spec.layout {
-        SampleLayout::RGB8 => {
-            PixelBuf::new(w, h, PixelFormat::new(SampleLayout::GRAY8, gray_color)).ok()?
-        }
-        SampleLayout::RGB16 => {
-            PixelBuf::new(w, h, PixelFormat::new(SampleLayout::GRAY16, gray_color)).ok()?
-        }
+    let mut out = match spec.layout() {
+        SampleLayout::RGB8 => PixelBuf::new(
+            w,
+            h,
+            PixelFormat::new(SampleLayout::GRAY8, gray_color).ok()?,
+        )
+        .ok()?,
+        SampleLayout::RGB16 => PixelBuf::new(
+            w,
+            h,
+            PixelFormat::new(SampleLayout::GRAY16, gray_color).ok()?,
+        )
+        .ok()?,
         _ => return None,
     };
     {
         let mut dst = out.as_view_mut();
-        match spec.layout {
+        match spec.layout() {
             SampleLayout::RGB8 => {
                 for y in 0..h {
                     let src_row = view.row(y);
@@ -283,25 +290,25 @@ fn collapse_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
     use zenpixels_convert::{CompactionReport, compact_to_buf};
 
     let spec = pixels.format();
-    if !matches!(spec.layout, SampleLayout::RGB8 | SampleLayout::RGB16) {
+    if !matches!(spec.layout(), SampleLayout::RGB8 | SampleLayout::RGB16) {
         return None;
     }
     let origin = pixels.origin();
     let view = pixels.as_view();
     let report = CompactionReport::measure(&view);
-    if report.requires_chroma != Some(false) {
+    if report.requires_chroma() != Some(false) {
         return None;
     }
 
     // The source's nclx describes the coded planes. The compaction planner
     // needs the active ICC alone here, with no coded matrix/range companion.
     // Preserve the complete original carriers on the returned raster.
-    let current = match &spec.color {
+    let current = match &spec.color() {
         ColorSpace::Icc { profile, .. } => ColorOrigin::from_icc(profile.clone()),
         _ => ColorOrigin::assumed(),
     };
     if let Ok(Some(gray)) = compact_to_buf(&view.clone().with_origin(&current))
-        && gray.format().layout.order.is_gray_family()
+        && gray.format().layout().order().is_gray_family()
     {
         return Some(gray.with_origin(origin.clone()));
     }
@@ -310,19 +317,19 @@ fn collapse_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
         return Some(gray);
     }
 
-    let ColorSpace::Icc { profile, .. } = &spec.color else {
+    let ColorSpace::Icc { profile, .. } = &spec.color() else {
         return None;
     };
     let cicp = super::color::derived_cicp_from_icc(profile).or_else(|| {
         // Compatibility fallback for a malformed profile with separately
         // supplied CICP. A real, unidentified RGB profile stays authoritative.
-        (!super::color::icc_class_matches_layout(profile, spec.layout.order))
-            .then_some(origin.cicp)
+        (!super::color::icc_class_matches_layout(profile, spec.layout().order()))
+            .then_some(origin.cicp())
             .flatten()
     })?;
     let rgb = Cicp::new(cicp.color_primaries, cicp.transfer_characteristics, 0, true);
     let color = rgb.to_color_space(AlphaMode::None).ok()?;
-    let fallback_spec = PixelFormat::new(spec.layout, color);
+    let fallback_spec = PixelFormat::new(spec.layout(), color).ok()?;
     let fallback = zenpixels::PixelView::new(
         view.as_strided_bytes(),
         view.width(),
@@ -335,7 +342,7 @@ fn collapse_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
     compact_to_buf(&fallback)
         .ok()
         .flatten()
-        .filter(|gray| gray.format().layout.order.is_gray_family())
+        .filter(|gray| gray.format().layout().order().is_gray_family())
         .map(|gray| gray.with_origin(origin.clone()))
 }
 
@@ -364,7 +371,7 @@ pub(super) fn negotiate_strip_descriptor(
     preferred
         .iter()
         .filter(|pref| reduction_is_offered(native, pref))
-        .map(|pref| target_descriptor(native, pref))
+        .filter_map(|pref| target_descriptor(native, pref))
         .find(|target| {
             // Probe the plan on one pixel. Cheap, and it means the descriptor
             // we announce is always one we can actually deliver.
@@ -387,10 +394,10 @@ pub(super) fn negotiate_strip_descriptor(
 /// `convert_to` at each call site.
 pub(super) fn apply_strip_reduction(pixels: PixelBuf, target: PixelFormat) -> Option<PixelBuf> {
     let native = pixels.format();
-    if native.layout.order == zenpixels::ChannelOrder::Gray
-        && target.layout.order == zenpixels::ChannelOrder::Gray
-        && native.layout.sample == SampleType::U16
-        && target.layout.sample == SampleType::U8
+    if native.layout().order() == zenpixels::ChannelOrder::Gray
+        && target.layout().order() == zenpixels::ChannelOrder::Gray
+        && native.layout().sample() == SampleType::U16
+        && target.layout().sample() == SampleType::U8
     {
         return Some(crate::convert::downscale_to_8bit(pixels));
     }
@@ -421,7 +428,7 @@ pub(super) fn negotiate_format(
     // Find first preferred descriptor we can produce.
     for pref in preferred {
         // Can't upscale bit depth losslessly.
-        if pref.layout.sample.byte_size() > native.layout.sample.byte_size() {
+        if pref.layout().sample().byte_size() > native.layout().sample().byte_size() {
             continue;
         }
 
@@ -435,16 +442,16 @@ pub(super) fn negotiate_format(
         // layout — a gray-class variant is swapped in when derivable,
         // otherwise the collapse is suppressed and we fall through
         // honestly).
-        if pref.layout.order == zenpixels::ChannelOrder::Gray {
-            if source_is_gray && pref.layout.sample == SampleType::U8 {
-                if native.layout.order == zenpixels::ChannelOrder::Gray {
+        if pref.layout().order() == zenpixels::ChannelOrder::Gray {
+            if source_is_gray && pref.layout().sample() == SampleType::U8 {
+                if native.layout().order() == zenpixels::ChannelOrder::Gray {
                     return crate::convert::downscale_to_8bit(pixels);
                 }
-                if native.layout == zenpixels::SampleLayout::RGB8
-                    && matches!(native.color, zenpixels::ColorSpace::Rgb { .. })
-                    && pixels.origin().icc.is_none()
+                if native.layout() == zenpixels::SampleLayout::RGB8
+                    && matches!(native.color(), zenpixels::ColorSpace::Rgb { .. })
+                    && pixels.origin().icc().is_none()
                     && zenpixels_convert::CompactionReport::measure(&pixels.as_view())
-                        .requires_chroma
+                        .requires_chroma()
                         == Some(false)
                 {
                     let mut pixels = pixels;
@@ -452,7 +459,7 @@ pub(super) fn negotiate_format(
                         &mut pixels,
                         zenpixels_convert::AlphaCompaction::RetagOpaque,
                     );
-                    if pixels.format().layout.order == zenpixels::ChannelOrder::Gray {
+                    if pixels.format().layout().order() == zenpixels::ChannelOrder::Gray {
                         return pixels;
                     }
                     if let Some(gray) = collapse_untagged_neutral_rgb(&pixels) {
@@ -474,7 +481,7 @@ pub(super) fn negotiate_format(
         if !reduction_is_offered(native, pref) {
             continue;
         }
-        match try_reduce(&pixels, target_descriptor(native, pref)) {
+        match target_descriptor(native, pref).and_then(|target| try_reduce(&pixels, target)) {
             Some(converted) => return converted,
             // No conversion plan for this pair: decline and let the next
             // preference have its shot (zenavif#39 — never unwind).
@@ -502,15 +509,18 @@ mod tests {
 
         fn with_icc(pixels: PixelBuf, profile: Arc<[u8]>) -> PixelBuf {
             use crate::pixel::PixelBufExt as _;
-            pixels.retag(PixelFormat::new(
-                SampleLayout::RGB8,
-                ColorSpace::Icc {
-                    profile,
-                    color_channels: 3,
-                    alpha: zenpixels::AlphaMode::None,
-                    intent: zenpixels::RenderingIntent::Perceptual,
-                },
-            ))
+            pixels.retag(
+                PixelFormat::new(
+                    SampleLayout::RGB8,
+                    ColorSpace::Icc {
+                        profile,
+                        color_channels: 3,
+                        alpha: zenpixels::AlphaMode::None,
+                        intent: zenpixels::RenderingIntent::Perceptual,
+                    },
+                )
+                .unwrap(),
+            )
         }
 
         fn gray_content_rgb8(w: u32, h: u32) -> PixelBuf {
@@ -531,7 +541,7 @@ mod tests {
             let buf = gray_content_rgb8(9, 4);
             let want: alloc::vec::Vec<u8> = (0..36).map(|i| (i * 7 % 256) as u8).collect();
             let out = negotiate_format(buf, &[PixelFormat::GRAY8_SRGB], true);
-            assert_eq!(out.format().layout, SampleLayout::GRAY8);
+            assert_eq!(out.format().layout(), SampleLayout::GRAY8);
             let s = out.as_view();
             let got: alloc::vec::Vec<u8> = (0..4).flat_map(|y| s.row(y)[..9].to_vec()).collect();
             assert_eq!(got, want, "gray must be the exact channel value");
@@ -547,16 +557,16 @@ mod tests {
             sc.cicp = Some(Cicp::SRGB);
             let buf = attach_color_context_class_gated(gray_content_rgb8(8, 2), &sc);
             let out = negotiate_format(buf, &[PixelFormat::GRAY8_SRGB], true);
-            assert_eq!(out.format().layout, SampleLayout::GRAY8);
+            assert_eq!(out.format().layout(), SampleLayout::GRAY8);
             assert!(matches!(
-                out.format().color,
+                out.format().color(),
                 ColorSpace::Gray {
                     transfer: Transfer::Srgb,
                     ..
                 }
             ));
-            assert_eq!(out.origin().cicp, Some(Cicp::SRGB));
-            assert_eq!(out.origin().icc, Some(profile));
+            assert_eq!(out.origin().cicp(), Some(Cicp::SRGB));
+            assert_eq!(out.origin().icc(), Some(&profile));
         }
 
         #[test]
@@ -572,8 +582,8 @@ mod tests {
                 let input = with_icc(gray_content_rgb8(8, 2), profile.clone())
                     .with_origin(ColorOrigin::from_icc(profile.clone()));
                 let out = negotiate_format(input, &[PixelFormat::GRAY8_SRGB], true);
-                assert_eq!(out.format().layout, SampleLayout::GRAY8);
-                match &out.format().color {
+                assert_eq!(out.format().layout(), SampleLayout::GRAY8);
+                match &out.format().color() {
                     ColorSpace::Icc {
                         profile,
                         color_channels: 1,
@@ -586,7 +596,7 @@ mod tests {
                     wrong => panic!("incorrect active gray color {wrong:?}"),
                 }
                 let view = out.as_view();
-                assert_eq!(view.origin().unwrap().icc, Some(profile));
+                assert_eq!(view.origin().unwrap().icc(), Some(&profile));
                 for y in 0..2 {
                     assert_eq!(
                         view.row(y),
@@ -611,12 +621,12 @@ mod tests {
                 true,
             );
             assert_eq!(
-                out.format().layout,
+                out.format().layout(),
                 SampleLayout::RGBA8,
                 "suppressed collapse must fall through to the next preference"
             );
             assert!(
-                matches!(out.format().color, ColorSpace::Icc { .. }),
+                matches!(out.format().color(), ColorSpace::Icc { .. }),
                 "the original RGB-class context stays with the RGB-class pixels"
             );
         }
@@ -637,7 +647,7 @@ mod tests {
             let buf: PixelBuf = crate::pixel::from_pixels(px, 8, 2).unwrap();
             let out = negotiate_format(buf, &[PixelFormat::GRAY8_SRGB], true);
             assert_ne!(
-                out.format().layout,
+                out.format().layout(),
                 SampleLayout::GRAY8,
                 "colorful pixels must never collapse, whatever the metadata says"
             );
@@ -658,13 +668,13 @@ mod tests {
                 crate::pixel::from_pixels(alloc::vec![rgb::Gray::<u8>::new(7); 8], 4, 2).unwrap();
             let out = attach_color_context_class_gated(gray, &sc);
             assert!(matches!(
-                out.format().color,
+                out.format().color(),
                 ColorSpace::Gray {
                     transfer: Transfer::Srgb,
                     ..
                 }
             ));
-            assert_eq!(out.origin().cicp, Some(Cicp::SRGB));
+            assert_eq!(out.origin().cicp(), Some(Cicp::SRGB));
 
             // Same source on an RGB-layout buffer: the ICC rides.
             let rgbbuf: PixelBuf = crate::pixel::from_pixels(
@@ -675,7 +685,7 @@ mod tests {
             .unwrap();
             let out = attach_color_context_class_gated(rgbbuf, &sc);
             assert!(
-                matches!(out.format().color, ColorSpace::Icc { .. }),
+                matches!(out.format().color(), ColorSpace::Icc { .. }),
                 "RGB-class ICC valid on RGB pixels"
             );
 
@@ -693,13 +703,13 @@ mod tests {
             .unwrap();
             let out = attach_color_context_class_gated(rgbbuf2, &bad_sc);
             assert!(matches!(
-                out.format().color,
+                out.format().color(),
                 ColorSpace::Rgb {
                     transfer: Transfer::Srgb,
                     ..
                 }
             ));
-            assert_eq!(out.origin().cicp, Some(Cicp::SRGB));
+            assert_eq!(out.origin().cicp(), Some(Cicp::SRGB));
         }
 
         /// A GRAY-class ICC is allowed onto gray output (mono AVIFs with

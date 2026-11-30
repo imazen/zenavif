@@ -481,7 +481,7 @@ impl CollectSink {
                 .desc
                 .as_ref()
                 .expect("descriptor from begin")
-                .layout
+                .layout()
                 .bytes_per_pixel();
             let row_bytes = w as usize * bpp;
             for r in 0..h as usize {
@@ -496,7 +496,7 @@ impl CollectSink {
         self.desc
             .as_ref()
             .expect("descriptor")
-            .layout
+            .layout()
             .bytes_per_pixel()
     }
 }
@@ -513,7 +513,7 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
         self.total = (width, height);
         self.desc = Some(descriptor.clone());
         self.image =
-            vec![0u8; width as usize * height as usize * descriptor.layout.bytes_per_pixel()];
+            vec![0u8; width as usize * height as usize * descriptor.layout().bytes_per_pixel()];
         Ok(())
     }
 
@@ -535,7 +535,7 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
             y + height,
             self.total.1
         );
-        let stride = width as usize * descriptor.layout.bytes_per_pixel();
+        let stride = width as usize * descriptor.layout().bytes_per_pixel();
         self.strip.clear();
         self.strip.resize(height as usize * stride, 0);
         self.pending = Some((y, height, width, stride));
@@ -562,7 +562,7 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
 fn packed_bytes(out: &zencodec::decode::DecodeOutput) -> (Vec<u8>, usize, usize, usize) {
     let p = out.pixels();
     let (w, h, stride) = (p.width() as usize, p.height() as usize, p.stride_bytes());
-    let bpp = p.format().layout.bytes_per_pixel();
+    let bpp = p.format().layout().bytes_per_pixel();
     let b = p.as_strided_bytes();
     let packed = (0..h)
         .flat_map(|y| b[y * stride..][..w * bpp].to_vec())
@@ -684,10 +684,12 @@ fn row_sink_mono_matches_buffered_and_streaming_byte_for_byte() {
         let sink_desc = sink.desc.expect("sink descriptor");
 
         assert_eq!(
-            sink_desc.layout, ref_desc.layout,
+            sink_desc.layout(),
+            ref_desc.layout(),
             "{path}: row-sink format {:?} != buffered {:?} — zenavif#35 has regressed; the \
              sink is ignoring `preferred` again",
-            sink_desc.layout, ref_desc.layout
+            sink_desc.layout(),
+            ref_desc.layout()
         );
         assert_eq!(
             sink.image, reference,
@@ -698,9 +700,11 @@ fn row_sink_mono_matches_buffered_and_streaming_byte_for_byte() {
         // handed — the second half of #35 was a re-derived descriptor that
         // could silently disagree with the pixels.
         assert_eq!(
-            reported.native_format.layout, sink_desc.layout,
+            reported.native_format.layout(),
+            sink_desc.layout(),
             "{path}: push_decoder reported {:?} but handed the sink {:?}",
-            reported.native_format.layout, sink_desc.layout
+            reported.native_format.layout(),
+            sink_desc.layout()
         );
 
         // Third path: streaming must agree with both.
@@ -714,16 +718,18 @@ fn row_sink_mono_matches_buffered_and_streaming_byte_for_byte() {
             let strip: PixelView<'_> = strip;
             let d = strip.format();
             stream_desc = Some(d.clone());
-            let row_bytes = strip.width() as usize * d.layout.bytes_per_pixel();
+            let row_bytes = strip.width() as usize * d.layout().bytes_per_pixel();
             for row in 0..strip.height() {
                 streamed.extend_from_slice(&strip.row(row)[..row_bytes]);
             }
         }
         let stream_desc = stream_desc.expect("streaming emitted no strips");
         assert_eq!(
-            stream_desc.layout, sink_desc.layout,
+            stream_desc.layout(),
+            sink_desc.layout(),
             "{path}: streaming format {:?} != row-sink {:?}",
-            stream_desc.layout, sink_desc.layout
+            stream_desc.layout(),
+            sink_desc.layout()
         );
         assert_eq!(
             streamed, sink.image,

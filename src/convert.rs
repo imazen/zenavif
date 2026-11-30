@@ -57,14 +57,16 @@ pub(crate) fn descriptor_with_cicp(
     desc: &PixelFormat,
     info: &crate::image::ImageInfo,
 ) -> PixelFormat {
-    let desc = desc.clone().with_transfer(
-        zenpixels::Transfer::from_cicp(info.transfer_characteristics.0)
-            .unwrap_or(zenpixels::Transfer::Unknown),
-    );
-    desc.with_primaries(
-        zenpixels::Primaries::from_cicp(info.color_primaries.0)
-            .unwrap_or(zenpixels::Primaries::Unknown),
-    )
+    let transfer = zenpixels::Transfer::from_cicp(info.transfer_characteristics.0)
+        .unwrap_or(zenpixels::Transfer::Unknown);
+    let primaries = zenpixels::Primaries::from_cicp(info.color_primaries.0)
+        .unwrap_or(zenpixels::Primaries::Unknown);
+    let color = desc
+        .color()
+        .clone()
+        .with_transfer(transfer)
+        .with_primaries(primaries);
+    PixelFormat::new(desc.layout(), color).unwrap_or_else(|_| desc.clone())
 }
 
 /// Scale a limited-range Y value to full range (8-bit)
@@ -127,7 +129,8 @@ pub fn downscale_to_8bit(image: PixelBuf) -> PixelBuf {
     // The rebuilds below construct fresh buffers — carry the color
     // context across so downstream stages keep self-describing pixels.
     let reattach = |buf: PixelBuf| {
-        let spec = PixelFormat::new(buf.format().layout, desc.color.clone());
+        let spec = PixelFormat::new(buf.format().layout(), desc.color().clone())
+            .expect("the depth change preserves the validated channel order and integer range");
         buf.retag(spec)
             .with_origin(image.origin().clone())
             .with_hdr(image.hdr())
@@ -189,7 +192,7 @@ pub fn downscale_to_8bit(image: PixelBuf) -> PixelBuf {
 /// color depth for `alpha_bits`; the statement ignores it on alpha-less layouts.
 pub(crate) fn state_widened_depth(image: &mut PixelBuf, color_bits: u8, alpha_bits: u8) {
     let depth = zenpixels::sample::ExactDepth::new(
-        image.format().layout.sample,
+        image.format().layout().sample(),
         zenpixels::SignalRange::Full,
         color_bits,
         alpha_bits,

@@ -33,7 +33,7 @@ fn decode_pref(data: &[u8], preferred: &[PixelFormat]) -> DecodeOutput {
 /// Per-pixel u8 gray values from a Gray8 buffer.
 fn gray8_values(out: &DecodeOutput) -> Vec<u8> {
     let p = out.pixels();
-    assert_eq!(p.format().layout, SampleLayout::GRAY8);
+    assert_eq!(p.format().layout(), SampleLayout::GRAY8);
     let (w, h, stride) = (p.width() as usize, p.height() as usize, p.stride_bytes());
     let bytes = p.as_strided_bytes();
     (0..h)
@@ -44,7 +44,7 @@ fn gray8_values(out: &DecodeOutput) -> Vec<u8> {
 /// Per-pixel R values from an Rgb8 buffer.
 fn rgb8_r_values(out: &DecodeOutput) -> Vec<u8> {
     let p = out.pixels();
-    assert_eq!(p.format().layout, SampleLayout::RGB8);
+    assert_eq!(p.format().layout(), SampleLayout::RGB8);
     let (w, h, stride) = (p.width() as usize, p.height() as usize, p.stride_bytes());
     let bytes = p.as_strided_bytes();
     let mut v = Vec::with_capacity(w * h);
@@ -70,7 +70,7 @@ fn mono_decodes_native_gray8_by_default() {
         let gray = decode_pref(&data, &[]);
         let desc = gray.buffer().format();
         assert_eq!(
-            desc.layout,
+            desc.layout(),
             SampleLayout::GRAY8,
             "{label}: no-preference decode of alpha-free mono is native gray"
         );
@@ -108,11 +108,11 @@ fn mono_10bit_decodes_native_gray16() {
     let data = std::fs::read(MONO_10B_FULL).expect("fixture");
     let gray = decode_pref(&data, &[]);
     let p = gray.pixels();
-    assert_eq!(p.format().layout, SampleLayout::GRAY16);
+    assert_eq!(p.format().layout(), SampleLayout::GRAY16);
 
     let rgb = decode_pref(&data, &[PixelFormat::RGB16_SRGB]);
     let rp = rgb.pixels();
-    assert_eq!(rp.format().layout, SampleLayout::RGB16);
+    assert_eq!(rp.format().layout(), SampleLayout::RGB16);
 
     let (w, h) = (p.width() as usize, p.height() as usize);
     let (gs, rs) = (p.stride_bytes(), rp.stride_bytes());
@@ -134,7 +134,7 @@ fn mono_10bit_decodes_native_gray16() {
 fn mono_gray8_preference_on_10bit_downconverts() {
     let data = std::fs::read(MONO_10B_FULL).expect("fixture");
     let gray = decode_pref(&data, &[PixelFormat::GRAY8_SRGB]);
-    assert_eq!(gray.pixels().format().layout, SampleLayout::GRAY8);
+    assert_eq!(gray.pixels().format().layout(), SampleLayout::GRAY8);
     assert_eq!((gray.pixels().width(), gray.pixels().height()), (96, 64));
 }
 
@@ -142,9 +142,9 @@ fn mono_gray8_preference_on_10bit_downconverts() {
 fn mono_rgb_preference_keeps_classic_expansion() {
     let data = std::fs::read(MONO_8B_FULL).expect("fixture");
     let rgb = decode_pref(&data, &[PixelFormat::RGB8_SRGB]);
-    assert_eq!(rgb.pixels().format().layout, SampleLayout::RGB8);
+    assert_eq!(rgb.pixels().format().layout(), SampleLayout::RGB8);
     let rgba = decode_pref(&data, &[PixelFormat::RGBA8_SRGB]);
-    assert_eq!(rgba.pixels().format().layout, SampleLayout::RGBA8);
+    assert_eq!(rgba.pixels().format().layout(), SampleLayout::RGBA8);
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn mono_odd_dimensions_crop() {
     let data = std::fs::read(MONO_5X3).expect("fixture");
     let gray = decode_pref(&data, &[]);
     let p = gray.pixels();
-    assert_eq!(p.format().layout, SampleLayout::GRAY8);
+    assert_eq!(p.format().layout(), SampleLayout::GRAY8);
     assert_eq!(
         (p.width(), p.height()),
         (5, 3),
@@ -167,7 +167,7 @@ fn color_image_never_synthesizes_gray() {
     let data = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").expect("vector");
     let out = decode_pref(&data, &[PixelFormat::GRAY8_SRGB]);
     assert_ne!(
-        out.pixels().format().layout.order,
+        out.pixels().format().layout().order(),
         ChannelOrder::Gray,
         "color sources must not be silently collapsed to gray"
     );
@@ -190,7 +190,7 @@ fn streaming_mono_emits_gray_strips_matching_buffered() {
     let data = std::fs::read(MONO_8B_FULL).expect("fixture");
     let buffered = decode_pref(&data, &[]);
     let bp = buffered.pixels();
-    assert_eq!(bp.format().layout, SampleLayout::GRAY8);
+    assert_eq!(bp.format().layout(), SampleLayout::GRAY8);
 
     let mut dec = zenavif::AvifDecoderConfig::new()
         .job()
@@ -201,7 +201,7 @@ fn streaming_mono_emits_gray_strips_matching_buffered() {
     let mut rows_seen = 0u32;
     while let Some((y, strip)) = dec.next_batch().expect("next_batch") {
         assert_eq!(
-            strip.format().layout,
+            strip.format().layout(),
             SampleLayout::GRAY8,
             "mono streaming must emit gray strips"
         );

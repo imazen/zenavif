@@ -462,7 +462,9 @@ fn encoder_trait_rgb16_pq_bt2020() {
     let img = imgref::ImgVec::new(pixels, 16, 16);
     let desc = PixelFormat::RGB16_SRGB
         .with_transfer(Transfer::Pq)
-        .with_primaries(Primaries::Bt2020);
+        .unwrap()
+        .with_primaries(Primaries::Bt2020)
+        .unwrap();
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(60.0);
     let encoder = config.job().encoder().unwrap();
@@ -491,7 +493,9 @@ fn encoder_trait_rgba16_pq_bt2020() {
     let img = imgref::ImgVec::new(pixels, 16, 16);
     let desc = PixelFormat::RGBA16_SRGB
         .with_transfer(Transfer::Pq)
-        .with_primaries(Primaries::Bt2020);
+        .unwrap()
+        .with_primaries(Primaries::Bt2020)
+        .unwrap();
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(60.0);
     let encoder = config.job().encoder().unwrap();
@@ -519,7 +523,9 @@ fn encoder_trait_rgb16_hlg_bt2020() {
     let img = imgref::ImgVec::new(pixels, 16, 16);
     let desc = PixelFormat::RGB16_SRGB
         .with_transfer(Transfer::Hlg(zenpixels::HlgMode::Scene))
-        .with_primaries(Primaries::Bt2020);
+        .unwrap()
+        .with_primaries(Primaries::Bt2020)
+        .unwrap();
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(60.0);
     let encoder = config.job().encoder().unwrap();
@@ -548,7 +554,9 @@ fn encoder_trait_rgba16_hlg_bt2020() {
     let img = imgref::ImgVec::new(pixels, 16, 16);
     let desc = PixelFormat::RGBA16_SRGB
         .with_transfer(Transfer::Hlg(zenpixels::HlgMode::Scene))
-        .with_primaries(Primaries::Bt2020);
+        .unwrap()
+        .with_primaries(Primaries::Bt2020)
+        .unwrap();
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(60.0);
     let encoder = config.job().encoder().unwrap();
@@ -574,7 +582,7 @@ fn encoder_trait_rgb16_display_p3() {
         })
         .collect();
     let img = imgref::ImgVec::new(pixels, 16, 16);
-    let desc = PixelFormat::RGB16_SRGB.with_primaries(Primaries::DisplayP3);
+    let desc = PixelFormat::RGB16_DISPLAY_P3;
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(60.0);
     let encoder = config.job().encoder().unwrap();
@@ -601,7 +609,7 @@ fn encoder_trait_rgba16_display_p3() {
         })
         .collect();
     let img = imgref::ImgVec::new(pixels, 16, 16);
-    let desc = PixelFormat::RGBA16_SRGB.with_primaries(Primaries::DisplayP3);
+    let desc = PixelFormat::RGBA16_DISPLAY_P3;
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(60.0);
     let encoder = config.job().encoder().unwrap();
@@ -631,7 +639,9 @@ fn encoder_trait_pq_bt2020_roundtrip() {
     let img = imgref::ImgVec::new(pixels, 16, 16);
     let desc = PixelFormat::RGB16_SRGB
         .with_transfer(Transfer::Pq)
-        .with_primaries(Primaries::Bt2020);
+        .unwrap()
+        .with_primaries(Primaries::Bt2020)
+        .unwrap();
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(80.0);
     let encoder = config.job().encoder().unwrap();
@@ -794,8 +804,11 @@ fn encoder_trait_pq_bt2020_narrow_range() {
     let img = imgref::ImgVec::new(pixels, 16, 16);
     let desc = PixelFormat::RGB16_SRGB
         .with_transfer(Transfer::Pq)
+        .unwrap()
         .with_primaries(Primaries::Bt2020)
-        .with_range(SignalRange::Narrow);
+        .unwrap()
+        .with_range(SignalRange::Narrow)
+        .unwrap();
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(60.0);
     let encoder = config.job().encoder().unwrap();
@@ -824,7 +837,9 @@ fn encoder_trait_rgb_f32_pq_bt2020() {
     let img = imgref::ImgVec::new(pixels, 16, 16);
     let desc = PixelFormat::RGBF32_LINEAR
         .with_transfer(Transfer::Pq)
-        .with_primaries(Primaries::Bt2020);
+        .unwrap()
+        .with_primaries(Primaries::Bt2020)
+        .unwrap();
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(60.0);
     let encoder = config.job().encoder().unwrap();
@@ -854,7 +869,9 @@ fn encoder_trait_rgba_f32_hlg_bt2020() {
     let img = imgref::ImgVec::new(pixels, 16, 16);
     let desc = PixelFormat::RGBAF32_LINEAR
         .with_transfer(Transfer::Hlg(zenpixels::HlgMode::Scene))
-        .with_primaries(Primaries::Bt2020);
+        .unwrap()
+        .with_primaries(Primaries::Bt2020)
+        .unwrap();
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(60.0);
     let encoder = config.job().encoder().unwrap();
@@ -884,7 +901,9 @@ fn encoder_trait_f32_pq_roundtrip_preserves_hdr() {
     let img = imgref::ImgVec::new(pixels, 16, 16);
     let desc = PixelFormat::RGBF32_LINEAR
         .with_transfer(Transfer::Pq)
-        .with_primaries(Primaries::Bt2020);
+        .unwrap()
+        .with_primaries(Primaries::Bt2020)
+        .unwrap();
     let slice = crate::pixel::from_imgref(img.as_ref(), desc);
     let config = AvifEncoderConfig::new().with_quality(90.0);
     let encoder = config.job().encoder().unwrap();

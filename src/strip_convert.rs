@@ -159,7 +159,7 @@ impl StripConverter {
     /// within L2 cache (~256 KB). For YUV420, strip height must be even.
     pub fn optimal_strip_height(&self) -> usize {
         let width = self.display_width;
-        let bpp = self.descriptor.layout.bytes_per_pixel();
+        let bpp = self.descriptor.layout().bytes_per_pixel();
         // Bytes per row of output
         let row_bytes_out = width * bpp;
         // Approximate bytes per row of input (Y + U/2 + V/2 for 420)
@@ -226,7 +226,7 @@ impl StripConverter {
             ),
             ConversionState::FullPixels(pixels) => {
                 // Copy the strip from the full pixel buffer
-                let bpp = pixels.format().layout.bytes_per_pixel();
+                let bpp = pixels.format().layout().bytes_per_pixel();
                 let src_slice = pixels.as_view();
                 let mut dst = out_buf.as_view_mut();
                 let width = self.display_width;

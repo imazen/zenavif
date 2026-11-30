@@ -199,7 +199,7 @@ impl AvifEncoder {
         // f32 input that isn't PQ/HLG is stored as 8-bit sRGB
         // (`linear_to_srgb_u8`), so the file's transfer is sRGB whatever the
         // input's was.
-        let stored_srgb = desc.layout.sample == zenpixels::SampleType::F32
+        let stored_srgb = desc.layout().sample() == zenpixels::SampleType::F32
             && !matches!(transfer, Transfer::Pq | Transfer::Hlg(_));
         if let Some(required) = &self.required_metadata {
             let refusal = || {
@@ -207,7 +207,7 @@ impl AvifEncoder {
                     zencodec::UnsupportedOperation::MetadataRetention
                 ))
             };
-            let stored = desc.color.to_cicp_lossy().map(|c| {
+            let stored = desc.color().to_cicp_lossy().map(|c| {
                 let tc = if stored_srgb {
                     13
                 } else {
@@ -227,7 +227,7 @@ impl AvifEncoder {
             if let Some(icc) = required.icc_profile.as_deref() {
                 let same_active_profile = !stored_srgb
                     && matches!(
-                        &desc.color,
+                        &desc.color(),
                         zenpixels::ColorSpace::Icc { profile, .. } if profile.as_ref() == icc
                     );
                 if !same_active_profile
@@ -623,7 +623,7 @@ impl AvifEncoder {
             zenpixels::Transfer::Pq | zenpixels::Transfer::Hlg(_)
         );
 
-        match desc.layout {
+        match desc.layout() {
             SampleLayout::RGBF32 if is_hdr_transfer => {
                 return self.encode_f32_as_u16_rgb(pixels);
             }
@@ -633,7 +633,7 @@ impl AvifEncoder {
             _ => {}
         }
 
-        match desc.layout {
+        match desc.layout() {
             SampleLayout::RGB8 => self.do_encode_rgb8(pixels),
             SampleLayout::RGBA8 => self.do_encode_rgba8(pixels),
             SampleLayout::GRAY8 => self.do_encode_gray8(pixels),

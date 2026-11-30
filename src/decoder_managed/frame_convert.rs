@@ -38,7 +38,7 @@ impl ManagedAvifDecoder {
         alloc_pref: crate::alloc_util::AllocPref,
     ) -> Result<PixelBuf> {
         let descriptor = image.format().clone();
-        let bpp = descriptor.layout.bytes_per_pixel();
+        let bpp = descriptor.layout().bytes_per_pixel();
         let src_w = image.width() as usize;
         let src_h = image.height() as usize;
         let copy_w = width.min(src_w);

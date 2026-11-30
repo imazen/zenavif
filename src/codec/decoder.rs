@@ -197,7 +197,8 @@ impl AvifDecoder<'_> {
                         total_channels: channels,
                         alpha: zenpixels::AlphaMode::None,
                     },
-                );
+                )
+                .map_err(|_| at!(Error::Malformed("invalid gain-map pixel format")))?;
                 let pixels = zenpixels::PixelBuf::from_pod_bytes_unchecked(px, gw, gh, desc)
                     .map_err(|_| {
                         at!(Error::Decode {

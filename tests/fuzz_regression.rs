@@ -164,7 +164,7 @@ impl zencodec::decode::DecodeRowSink for ScratchSink {
         strip: zencodec::decode::RowStrip,
         descriptor: zenpixels::PixelFormat,
     ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
-        let stride = (strip.width as usize).saturating_mul(descriptor.layout.bytes_per_pixel());
+        let stride = (strip.width as usize).saturating_mul(descriptor.layout().bytes_per_pixel());
         let needed = (strip.height as usize).saturating_mul(stride);
         self.buf.clear();
         self.buf.resize(needed, 0);

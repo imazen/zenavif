@@ -197,72 +197,111 @@ impl Default for AvifEncoderConfig {
 }
 
 #[cfg(feature = "encode")]
-static ENCODE_DESCRIPTORS: std::sync::LazyLock<Vec<PixelFormat>> = std::sync::LazyLock::new(|| {
-    vec![
-        // SDR
-        PixelFormat::RGB8_SRGB,
-        PixelFormat::RGBA8_SRGB,
-        PixelFormat::BGRA8_SRGB,
-        PixelFormat::RGBX8_SRGB,
-        PixelFormat::BGRX8_SRGB,
-        PixelFormat::GRAY8_SRGB,
-        PixelFormat::RGBF32_LINEAR,
-        PixelFormat::RGBAF32_LINEAR,
-        PixelFormat::GRAYF32_LINEAR,
-        // f32 PQ BT.2020 (HDR)
-        PixelFormat::RGBF32_LINEAR
-            .with_transfer(zenpixels::Transfer::Pq)
-            .with_primaries(zenpixels::Primaries::Bt2020),
-        PixelFormat::RGBAF32_LINEAR
-            .with_transfer(zenpixels::Transfer::Pq)
-            .with_primaries(zenpixels::Primaries::Bt2020),
-        // f32 HLG BT.2020 (HDR)
-        PixelFormat::RGBF32_LINEAR
-            .with_transfer(zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene))
-            .with_primaries(zenpixels::Primaries::Bt2020),
-        PixelFormat::RGBAF32_LINEAR
-            .with_transfer(zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene))
-            .with_primaries(zenpixels::Primaries::Bt2020),
-        // HDR — 16-bit with PQ/HLG transfer and BT.2020 primaries
-        PixelFormat::RGB16_SRGB,
-        PixelFormat::RGBA16_SRGB,
-        // 16-bit PQ BT.2020
-        PixelFormat::RGB16_SRGB
-            .with_transfer(zenpixels::Transfer::Pq)
-            .with_primaries(zenpixels::Primaries::Bt2020),
-        PixelFormat::RGBA16_SRGB
-            .with_transfer(zenpixels::Transfer::Pq)
-            .with_primaries(zenpixels::Primaries::Bt2020),
-        // 16-bit HLG BT.2020
-        PixelFormat::RGB16_SRGB
-            .with_transfer(zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene))
-            .with_primaries(zenpixels::Primaries::Bt2020),
-        PixelFormat::RGBA16_SRGB
-            .with_transfer(zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene))
-            .with_primaries(zenpixels::Primaries::Bt2020),
-        // 16-bit Display P3 sRGB transfer
-        PixelFormat::RGB16_SRGB.with_primaries(zenpixels::Primaries::DisplayP3),
-        PixelFormat::RGBA16_SRGB.with_primaries(zenpixels::Primaries::DisplayP3),
-        // 16-bit PQ BT.2020 narrow range (broadcast HDR10)
-        PixelFormat::RGB16_SRGB
-            .with_transfer(zenpixels::Transfer::Pq)
-            .with_primaries(zenpixels::Primaries::Bt2020)
-            .with_range(zenpixels::SignalRange::Narrow),
-        PixelFormat::RGBA16_SRGB
-            .with_transfer(zenpixels::Transfer::Pq)
-            .with_primaries(zenpixels::Primaries::Bt2020)
-            .with_range(zenpixels::SignalRange::Narrow),
-        // 16-bit HLG BT.2020 narrow range (broadcast HLG)
-        PixelFormat::RGB16_SRGB
-            .with_transfer(zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene))
-            .with_primaries(zenpixels::Primaries::Bt2020)
-            .with_range(zenpixels::SignalRange::Narrow),
-        PixelFormat::RGBA16_SRGB
-            .with_transfer(zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene))
-            .with_primaries(zenpixels::Primaries::Bt2020)
-            .with_range(zenpixels::SignalRange::Narrow),
-    ]
-});
+const fn avif_bt2100(
+    layout: zenpixels::SampleLayout,
+    transfer: zenpixels::Transfer,
+    range: zenpixels::SignalRange,
+    alpha: zenpixels::AlphaMode,
+) -> PixelFormat {
+    PixelFormat::new_const(
+        layout,
+        zenpixels::ColorSpace::Rgb {
+            primaries: zenpixels::Primaries::Bt2020,
+            transfer,
+            range,
+            alpha,
+            white: None,
+        },
+    )
+}
+
+#[cfg(feature = "encode")]
+static ENCODE_DESCRIPTORS: &[PixelFormat] = &[
+    // SDR
+    PixelFormat::RGB8_SRGB,
+    PixelFormat::RGBA8_SRGB,
+    PixelFormat::BGRA8_SRGB,
+    PixelFormat::RGBX8_SRGB,
+    PixelFormat::BGRX8_SRGB,
+    PixelFormat::GRAY8_SRGB,
+    PixelFormat::RGBF32_LINEAR,
+    PixelFormat::RGBAF32_LINEAR,
+    PixelFormat::GRAYF32_LINEAR,
+    // f32 PQ BT.2020 (HDR)
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBF32,
+        zenpixels::Transfer::Pq,
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::None,
+    ),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBAF32,
+        zenpixels::Transfer::Pq,
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::Straight,
+    ),
+    // f32 HLG BT.2020 (HDR)
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBF32,
+        zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene),
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::None,
+    ),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBAF32,
+        zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene),
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::Straight,
+    ),
+    // HDR — 16-bit with PQ/HLG transfer and BT.2020 primaries
+    PixelFormat::RGB16_SRGB,
+    PixelFormat::RGBA16_SRGB,
+    // 16-bit PQ BT.2020
+    PixelFormat::RGB16_BT2100_PQ,
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBA16,
+        zenpixels::Transfer::Pq,
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::Straight,
+    ),
+    // 16-bit HLG BT.2020
+    PixelFormat::RGB16_BT2100_HLG_SCENE,
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBA16,
+        zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene),
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::Straight,
+    ),
+    // 16-bit Display P3 sRGB transfer
+    PixelFormat::RGB16_DISPLAY_P3,
+    PixelFormat::RGBA16_DISPLAY_P3,
+    // 16-bit PQ BT.2020 narrow range (broadcast HDR10)
+    avif_bt2100(
+        zenpixels::SampleLayout::RGB16,
+        zenpixels::Transfer::Pq,
+        zenpixels::SignalRange::Narrow,
+        zenpixels::AlphaMode::None,
+    ),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBA16,
+        zenpixels::Transfer::Pq,
+        zenpixels::SignalRange::Narrow,
+        zenpixels::AlphaMode::Straight,
+    ),
+    // 16-bit HLG BT.2020 narrow range (broadcast HLG)
+    avif_bt2100(
+        zenpixels::SampleLayout::RGB16,
+        zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene),
+        zenpixels::SignalRange::Narrow,
+        zenpixels::AlphaMode::None,
+    ),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBA16,
+        zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene),
+        zenpixels::SignalRange::Narrow,
+        zenpixels::AlphaMode::Straight,
+    ),
+];
 
 #[cfg(feature = "encode")]
 pub(super) static AVIF_ENCODE_CAPABILITIES: zencodec::encode::EncodeCapabilities =
@@ -362,7 +401,7 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
     }
 
     fn supported_pixel_formats() -> &'static [PixelFormat] {
-        &ENCODE_DESCRIPTORS
+        ENCODE_DESCRIPTORS
     }
 
     fn capabilities() -> &'static zencodec::encode::EncodeCapabilities {
@@ -483,7 +522,7 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
         let speed = self.inner.speed_value();
-        let bpp = image.pixel_format().layout.bytes_per_pixel() as u8;
+        let bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
         // Estimate for the arm THIS config will actually encode on. The model
         // used to serve one number for every backend, which under-predicted
         // Av1Backend::Zenav1Svt by 1.34x at 4K — a cap sized from that is the

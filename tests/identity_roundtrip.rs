@@ -53,9 +53,9 @@ fn independent_lossless_gbr_routes_every_native_code_exactly() {
         } else {
             SampleLayout::RGB16
         };
-        assert_eq!(pixels.format().layout, layout);
+        assert_eq!(pixels.format().layout(), layout);
         let view = pixels.as_view();
-        let depth = ExactDepth::new(layout.sample, SignalRange::Full, bits, bits).unwrap();
+        let depth = ExactDepth::new(layout.sample(), SignalRange::Full, bits, bits).unwrap();
         assert!(depth.holds_for(&view).unwrap());
         if bits > 8 {
             assert_eq!(view.facts().depth, Some(depth));

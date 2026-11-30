@@ -62,7 +62,7 @@ fn f32_linear_input_emits_the_current_srgb_transfer_and_exact_carriers() {
         let out = decoded(output.data());
         let source = &out.info().source_color;
         assert_eq!(source.cicp, Some(Cicp::new(cp, 13, 0, true)));
-        assert_eq!(out.pixels().origin().unwrap().cicp, source.cicp);
+        assert_eq!(out.pixels().origin().unwrap().cicp(), source.cicp);
         if cp == 12 {
             let profile = source
                 .icc_profile

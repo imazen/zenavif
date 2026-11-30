@@ -54,17 +54,17 @@ fn find_linku_vectors() -> Vec<PathBuf> {
 }
 
 fn format_name(desc: &zenpixels::PixelFormat) -> &'static str {
-    if desc.layout == zenpixels::SampleLayout::RGB8 {
+    if desc.layout() == zenpixels::SampleLayout::RGB8 {
         "RGB8"
-    } else if desc.layout == zenpixels::SampleLayout::RGBA8 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGBA8 {
         "RGBA8"
-    } else if desc.layout == zenpixels::SampleLayout::RGB16 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGB16 {
         "RGB16"
-    } else if desc.layout == zenpixels::SampleLayout::RGBA16 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGBA16 {
         "RGBA16"
-    } else if desc.layout == zenpixels::SampleLayout::GRAY8 {
+    } else if desc.layout() == zenpixels::SampleLayout::GRAY8 {
         "GRAY8"
-    } else if desc.layout == zenpixels::SampleLayout::GRAY16 {
+    } else if desc.layout() == zenpixels::SampleLayout::GRAY16 {
         "GRAY16"
     } else {
         "OTHER"
@@ -92,8 +92,8 @@ fn compare_against_libavif(zensim: &Zensim, image: &PixelBuf, ref_path: &Path) -
 
     // For 16-bit and grayscale formats, zensim only supports 8-bit RGB/RGBA.
     // Convert both sides to 8-bit for comparison.
-    let is_8bit_rgb = desc.layout == zenpixels::SampleLayout::RGB8;
-    let is_8bit_rgba = desc.layout == zenpixels::SampleLayout::RGBA8;
+    let is_8bit_rgb = desc.layout() == zenpixels::SampleLayout::RGB8;
+    let is_8bit_rgba = desc.layout() == zenpixels::SampleLayout::RGBA8;
 
     if !is_8bit_rgb && !is_8bit_rgba {
         // For 16-bit / grayscale: convert zenavif output to 8-bit RGB/RGBA via image crate,
@@ -178,8 +178,8 @@ fn compare_via_image_crate(zensim: &Zensim, decoded: &PixelBuf, ref_path: &Path)
     };
 
     let desc = decoded.format();
-    let has_alpha = desc.layout == zenpixels::SampleLayout::RGBA16
-        || desc.layout == zenpixels::SampleLayout::RGBA8;
+    let has_alpha = desc.layout() == zenpixels::SampleLayout::RGBA16
+        || desc.layout() == zenpixels::SampleLayout::RGBA8;
 
     // 16-bit tolerance: allow off-by-2 after quantization to 8-bit
     // (10/12-bit -> 16-bit -> 8-bit loses precision at each step)
@@ -250,7 +250,7 @@ fn decoded_to_rgb8(image: &PixelBuf) -> Vec<[u8; 3]> {
     let w = image.width() as usize;
     let h = image.height() as usize;
 
-    if desc.layout == zenpixels::SampleLayout::RGB8 {
+    if desc.layout() == zenpixels::SampleLayout::RGB8 {
         let img = image.try_as_imgref::<rgb::Rgb<u8>>().unwrap();
         let mut out = Vec::with_capacity(w * h);
         for y in 0..h {
@@ -260,7 +260,7 @@ fn decoded_to_rgb8(image: &PixelBuf) -> Vec<[u8; 3]> {
             }
         }
         out
-    } else if desc.layout == zenpixels::SampleLayout::RGB16 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGB16 {
         let img = image.try_as_imgref::<rgb::Rgb<u16>>().unwrap();
         let mut out = Vec::with_capacity(w * h);
         for y in 0..h {
@@ -270,12 +270,12 @@ fn decoded_to_rgb8(image: &PixelBuf) -> Vec<[u8; 3]> {
             }
         }
         out
-    } else if desc.layout == zenpixels::SampleLayout::GRAY8
-        || desc.layout == zenpixels::SampleLayout::GRAY16
+    } else if desc.layout() == zenpixels::SampleLayout::GRAY8
+        || desc.layout() == zenpixels::SampleLayout::GRAY16
     {
         // Grayscale: expand to RGB
         let slice = image.as_view();
-        let bpp = desc.layout.bytes_per_pixel();
+        let bpp = desc.layout().bytes_per_pixel();
         let mut out = Vec::with_capacity(w * h);
         for y in 0..h {
             let row = slice.row(y as u32);
@@ -306,7 +306,7 @@ fn decoded_to_rgba8(image: &PixelBuf) -> Vec<[u8; 4]> {
     let w = image.width() as usize;
     let h = image.height() as usize;
 
-    if desc.layout == zenpixels::SampleLayout::RGBA8 {
+    if desc.layout() == zenpixels::SampleLayout::RGBA8 {
         let img = image.try_as_imgref::<rgb::Rgba<u8>>().unwrap();
         let mut out = Vec::with_capacity(w * h);
         for y in 0..h {
@@ -316,7 +316,7 @@ fn decoded_to_rgba8(image: &PixelBuf) -> Vec<[u8; 4]> {
             }
         }
         out
-    } else if desc.layout == zenpixels::SampleLayout::RGBA16 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGBA16 {
         let img = image.try_as_imgref::<rgb::Rgba<u16>>().unwrap();
         let mut out = Vec::with_capacity(w * h);
         for y in 0..h {

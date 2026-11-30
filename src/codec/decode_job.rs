@@ -948,7 +948,7 @@ impl NegotiatingSink<'_> {
             target.clone(),
             &meta,
         )?;
-        let row_bytes = strip.width as usize * target.layout.bytes_per_pixel();
+        let row_bytes = strip.width as usize * target.layout().bytes_per_pixel();
         for row in 0..strip.height {
             dst.row_mut(row)[..row_bytes].copy_from_slice(&src.row(row)[..row_bytes]);
         }
@@ -1179,7 +1179,7 @@ mod tests {
                 strip: zencodec::decode::RowStrip,
                 descriptor: PixelFormat,
             ) -> Result<PixelViewMut<'_>, SinkError> {
-                let bpp = descriptor.layout.bytes_per_pixel();
+                let bpp = descriptor.layout().bytes_per_pixel();
                 let stride = strip.width as usize * bpp;
                 let needed = strip.height as usize * stride;
                 self.buf.resize(needed, 0);

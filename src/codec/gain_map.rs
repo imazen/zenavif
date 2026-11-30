@@ -61,7 +61,7 @@ pub(super) fn reconstruct_hdr_pixels(
         )));
     }
     if !matches!(
-        pixels.format().layout,
+        pixels.format().layout(),
         zenpixels::SampleLayout::RGB8 | zenpixels::SampleLayout::RGBA8
     ) {
         return Err(at!(Error::Unsupported(
@@ -107,7 +107,8 @@ pub(super) fn reconstruct_hdr_pixels(
     let spec = hdr
         .format()
         .clone()
-        .with_alpha(zenpixels::AlphaMode::Opaque);
+        .with_alpha(zenpixels::AlphaMode::Opaque)
+        .map_err(|_| at!(Error::Malformed("invalid gain-map output alpha")))?;
     let cll = measure_cll_linear(&hdr);
     let mut metadata = pixels.hdr();
     metadata.content_light_level = Some(zenpixels::ContentLightLevel::new(cll.0, cll.1));
@@ -243,26 +244,26 @@ fn tmap_rational_pairs_survive_exact_pixel_metadata() {
         exact.direction(),
         Some(zenpixels::GainMapDirection::Reverse)
     );
-    assert!(exact.channels.is_multichannel());
+    assert!(exact.channels().is_multichannel());
     assert_eq!(
-        exact.application_space,
+        exact.application_space(),
         zenpixels::GainMapColorSpace::Alternate
     );
-    assert_eq!(exact.base_hdr_headroom.numerator, 8);
-    assert_eq!(exact.base_hdr_headroom.denominator.get(), 4);
-    assert_eq!(exact.alternate_hdr_headroom.denominator.get(), 7);
+    assert_eq!(exact.base_hdr_headroom().numerator, 8);
+    assert_eq!(exact.base_hdr_headroom().denominator.get(), 4);
+    assert_eq!(exact.alternate_hdr_headroom().denominator.get(), 7);
     let component = exact.channel(0);
     assert_eq!(
         (
-            component.base_offset.numerator,
-            component.base_offset.denominator.get()
+            component.base_offset().numerator,
+            component.base_offset().denominator.get()
         ),
         (2, 128)
     );
     assert_eq!(
         (
-            component.alternate_offset.numerator,
-            component.alternate_offset.denominator.get()
+            component.alternate_offset().numerator,
+            component.alternate_offset().denominator.get()
         ),
         (3, 192)
     );

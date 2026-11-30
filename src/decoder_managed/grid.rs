@@ -184,7 +184,7 @@ pub(crate) fn stitch_tile_images(
         return Err(at!(Error::Malformed("invalid grid tile layout")));
     }
     let descriptor = tile_images[0].format();
-    let bpp = descriptor.layout.bytes_per_pixel();
+    let bpp = descriptor.layout().bytes_per_pixel();
     let (tile_w, tile_h) =
         validate_tile_uniformity(&tile_images, cols, output_width, output_height)?;
     let alloc_size = output_width
@@ -303,7 +303,7 @@ mod stitch_tests {
 
     fn make_buffer(w: u32, h: u32, fill: u8) -> PixelBuf {
         let descriptor = PixelFormat::RGBA8_SRGB;
-        let bpp = descriptor.layout.bytes_per_pixel();
+        let bpp = descriptor.layout().bytes_per_pixel();
         let data = vec![fill; (w as usize) * (h as usize) * bpp];
         PixelBuf::from_pod_bytes_unchecked(data, w, h, descriptor).expect("buffer alloc")
     }

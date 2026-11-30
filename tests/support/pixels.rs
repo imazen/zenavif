@@ -3,7 +3,7 @@
 use zenpixels::{AlphaMode, ColorSpace, PixelBuf, PixelFormat, PixelType, PixelView, SampleLayout};
 
 pub fn from_imgref<P: PixelType>(img: imgref::ImgRef<'_, P>, spec: PixelFormat) -> PixelView<'_> {
-    assert_eq!(spec.layout, P::LAYOUT);
+    assert_eq!(spec.layout(), P::LAYOUT);
     PixelView::new_with_format_cow(
         bytemuck::cast_slice(img.buf()),
         img.width() as u32,
@@ -19,14 +19,18 @@ pub fn from_pixels<P: PixelType + zenpixels::TypedElement>(
     w: u32,
     h: u32,
 ) -> PixelBuf {
-    let color = if P::LAYOUT.order.is_gray_family() {
-        PixelFormat::GRAY8_SRGB.color
-    } else if P::LAYOUT.order.has_alpha_slot() {
+    let color = if P::LAYOUT.order().is_gray_family() {
+        ColorSpace::GRAY_SRGB.with_alpha(if P::LAYOUT.order().has_alpha_slot() {
+            AlphaMode::Straight
+        } else {
+            AlphaMode::None
+        })
+    } else if P::LAYOUT.order().has_alpha_slot() {
         ColorSpace::SRGB_ALPHA
     } else {
         ColorSpace::SRGB
     };
-    PixelBuf::from_typed(data, w, h, PixelFormat::new(P::LAYOUT, color)).unwrap()
+    PixelBuf::from_typed(data, w, h, PixelFormat::new_const(P::LAYOUT, color)).unwrap()
 }
 
 pub trait BufTestExt {
@@ -44,12 +48,12 @@ impl BufTestExt for PixelBuf {
 }
 
 pub const fn native_spec(layout: SampleLayout) -> PixelFormat {
-    let alpha = if layout.order.has_alpha_slot() {
+    let alpha = if layout.order().has_alpha_slot() {
         AlphaMode::Straight
     } else {
         AlphaMode::None
     };
-    let color = if layout.order.is_gray_family() {
+    let color = if layout.order().is_gray_family() {
         ColorSpace::Gray {
             transfer: zenpixels::Transfer::Unknown,
             range: zenpixels::SignalRange::Full,
@@ -65,7 +69,7 @@ pub const fn native_spec(layout: SampleLayout) -> PixelFormat {
             white: None,
         }
     };
-    PixelFormat::new(layout, color)
+    PixelFormat::new_const(layout, color)
 }
 
 pub trait SpecTestExt {
@@ -74,15 +78,15 @@ pub trait SpecTestExt {
 }
 impl SpecTestExt for PixelFormat {
     fn transfer(&self) -> zenpixels::Transfer {
-        match self.color {
-            ColorSpace::Gray { transfer, .. } | ColorSpace::Rgb { transfer, .. } => transfer,
+        match self.color() {
+            ColorSpace::Gray { transfer, .. } | ColorSpace::Rgb { transfer, .. } => *transfer,
             _ => zenpixels::Transfer::Unknown,
         }
     }
 
     fn primaries(&self) -> zenpixels::Primaries {
-        match self.color {
-            ColorSpace::Rgb { primaries, .. } => primaries,
+        match self.color() {
+            ColorSpace::Rgb { primaries, .. } => *primaries,
             _ => zenpixels::Primaries::Unknown,
         }
     }

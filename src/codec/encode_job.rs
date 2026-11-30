@@ -582,8 +582,11 @@ pub(super) fn resolve_avif_color(
         let c = rgb.expect("the job supplied a color claim");
         // Preserve the native public CICP code space, including ancillary
         // H.273 values that the algebraic transfer/primaries enums cannot map.
-        c.to_color_space(AlphaMode::None)
-            .unwrap_or_else(|_| crate::pixel::native_spec(zenpixels::SampleLayout::RGB8).color)
+        c.to_color_space(AlphaMode::None).unwrap_or_else(|_| {
+            crate::pixel::native_spec(zenpixels::SampleLayout::RGB8)
+                .color()
+                .clone()
+        })
     };
     let plan = zencodec::resolve_color_emit(&src, &color, &AVIF_ENCODE_CAPABILITIES, emit_policy)
         .map_err(|_| unrepresentable("AVIF carriers cannot express the requested color"))?;

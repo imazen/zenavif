@@ -286,11 +286,11 @@ impl AvifAnimationFrameEncoder {
         }
         let (w, h) = (pixels.width(), pixels.height());
         let desc = pixels.format();
-        let fmt = desc.layout;
+        let fmt = desc.layout();
         if w == 0
             || h == 0
             || desc.range() != zenpixels::SignalRange::Full
-            || matches!(desc.color.alpha(), zenpixels::AlphaMode::Premultiplied)
+            || matches!(desc.color().alpha(), zenpixels::AlphaMode::Premultiplied)
             || !matches!(
                 fmt,
                 zenpixels::SampleLayout::RGB8
@@ -317,7 +317,7 @@ impl AvifAnimationFrameEncoder {
             .frame_count
             .checked_add(1)
             .ok_or_else(|| at!(Error::ResourceLimit("frame count overflow".into())))?;
-        let bytes = u64::from(w) * u64::from(h) * desc.layout.bytes_per_pixel() as u64;
+        let bytes = u64::from(w) * u64::from(h) * desc.layout().bytes_per_pixel() as u64;
         let retained = self
             .retained_bytes
             .checked_add(bytes)
@@ -336,7 +336,7 @@ impl AvifAnimationFrameEncoder {
             .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
         let mut config = self.config.clone();
         if self.frames.is_empty() {
-            if let zenpixels::ColorSpace::Icc { profile, .. } = &desc.color
+            if let zenpixels::ColorSpace::Icc { profile, .. } = &desc.color()
                 && config.icc_profile.is_none()
             {
                 config.icc_profile = Some(profile.to_vec());

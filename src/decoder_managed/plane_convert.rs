@@ -452,7 +452,9 @@ fn convert_8bit_planar_rgb(
 
     PixelBuf::from_imgvec(
         result,
-        crate::pixel::native_spec(zenpixels::SampleLayout::RGB8).color,
+        crate::pixel::native_spec(zenpixels::SampleLayout::RGB8)
+            .color()
+            .clone(),
     )
     .map_err(|_| at!(Error::OutOfMemory))
 }

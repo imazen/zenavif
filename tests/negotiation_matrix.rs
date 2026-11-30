@@ -191,7 +191,7 @@ impl CollectSink {
                 .desc
                 .as_ref()
                 .expect("descriptor from begin")
-                .layout
+                .layout()
                 .bytes_per_pixel();
             let row_bytes = w as usize * bpp;
             for r in 0..h as usize {
@@ -213,7 +213,7 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
         self.total = (width, height);
         self.desc = Some(descriptor.clone());
         self.image =
-            vec![0u8; width as usize * height as usize * descriptor.layout.bytes_per_pixel()];
+            vec![0u8; width as usize * height as usize * descriptor.layout().bytes_per_pixel()];
         Ok(())
     }
 
@@ -232,10 +232,10 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
             self.image =
                 vec![
                     0u8;
-                    width as usize * self.total.1 as usize * descriptor.layout.bytes_per_pixel()
+                    width as usize * self.total.1 as usize * descriptor.layout().bytes_per_pixel()
                 ];
         }
-        let stride = width as usize * descriptor.layout.bytes_per_pixel();
+        let stride = width as usize * descriptor.layout().bytes_per_pixel();
         self.strip.clear();
         self.strip.resize(height as usize * stride, 0);
         self.pending = Some((y, height, width, stride));
@@ -269,7 +269,7 @@ fn run_cell(path: Path, bytes: &[u8], pref: &[PixelFormat]) -> Result<Cell, Stri
                 .map_err(|e| format!("{e}"))?;
             let p = out.pixels();
             let (w, h, stride) = (p.width() as usize, p.height() as usize, p.stride_bytes());
-            let bpp = p.format().layout.bytes_per_pixel();
+            let bpp = p.format().layout().bytes_per_pixel();
             let raw = p.as_strided_bytes();
             let packed = (0..h)
                 .flat_map(|y| raw[y * stride..][..w * bpp].to_vec())
@@ -296,7 +296,7 @@ fn run_cell(path: Path, bytes: &[u8], pref: &[PixelFormat]) -> Result<Cell, Stri
                 desc = Some(d.clone());
                 w = strip.width();
                 rows += strip.height();
-                let row_bytes = strip.width() as usize * d.layout.bytes_per_pixel();
+                let row_bytes = strip.width() as usize * d.layout().bytes_per_pixel();
                 for row in 0..strip.height() {
                     image.extend_from_slice(&strip.row(row)[..row_bytes]);
                 }
@@ -398,13 +398,13 @@ fn no_preferred_cicp_depth_alpha_combination_panics() {
                     Outcome::Ok(cell) => {
                         let expected = cell.dims.0 as usize
                             * cell.dims.1 as usize
-                            * cell.desc.layout.bytes_per_pixel();
+                            * cell.desc.layout().bytes_per_pixel();
                         if cell.bytes.len() != expected {
                             inconsistent.push(format!(
                                 "  {label:<14} {pref_label:<15} {:<15} reported {:?} at {:?} \
                                  = {expected} bytes but produced {}",
                                 path.label(),
-                                cell.desc.layout,
+                                cell.desc.layout(),
                                 cell.dims,
                                 cell.bytes.len()
                             ));
@@ -465,11 +465,11 @@ fn matrix_axes_are_actually_covered() {
         if !transfers.contains(&d.transfer()) {
             transfers.push(d.transfer());
         }
-        depths.insert(d.layout.sample.byte_size());
-        if d.layout.order.has_alpha_slot() {
+        depths.insert(d.layout().sample().byte_size());
+        if d.layout().order().has_alpha_slot() {
             with_alpha += 1;
         }
-        if d.layout.order == zenpixels::ChannelOrder::Gray {
+        if d.layout().order() == zenpixels::ChannelOrder::Gray {
             mono += 1;
         }
     }
@@ -520,12 +520,12 @@ fn all_paths_agree_on_the_negotiated_pixel_format() {
                     continue;
                 };
                 compared += 1;
-                if cell.desc.layout != reference.desc.layout {
+                if cell.desc.layout() != reference.desc.layout() {
                     mismatches.push(format!(
                         "  {label:<14} {pref_label:<15} {:<10} {:?} != buffered {:?}",
                         path.label(),
-                        cell.desc.layout,
-                        reference.desc.layout
+                        cell.desc.layout(),
+                        reference.desc.layout()
                     ));
                 }
             }
@@ -561,7 +561,7 @@ fn all_paths_agree_on_pixels_byte_for_byte() {
                 let Outcome::Ok(cell) = probe(path, &bytes, pref) else {
                     continue;
                 };
-                if cell.desc.layout != reference.desc.layout {
+                if cell.desc.layout() != reference.desc.layout() {
                     continue; // reported by the format test
                 }
                 compared += 1;

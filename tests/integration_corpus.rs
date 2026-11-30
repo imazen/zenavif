@@ -102,17 +102,17 @@ fn test_decode_all_vectors() {
                 match result {
                     Ok(Ok(image)) => {
                         let desc = image.format();
-                        let fmt = if desc.layout == zenpixels::SampleLayout::RGB8 {
+                        let fmt = if desc.layout() == zenpixels::SampleLayout::RGB8 {
                             "RGB8"
-                        } else if desc.layout == zenpixels::SampleLayout::RGBA8 {
+                        } else if desc.layout() == zenpixels::SampleLayout::RGBA8 {
                             "RGBA8"
-                        } else if desc.layout == zenpixels::SampleLayout::RGB16 {
+                        } else if desc.layout() == zenpixels::SampleLayout::RGB16 {
                             "RGB16"
-                        } else if desc.layout == zenpixels::SampleLayout::RGBA16 {
+                        } else if desc.layout() == zenpixels::SampleLayout::RGBA16 {
                             "RGBA16"
-                        } else if desc.layout == zenpixels::SampleLayout::GRAY8 {
+                        } else if desc.layout() == zenpixels::SampleLayout::GRAY8 {
                             "GRAY8"
-                        } else if desc.layout == zenpixels::SampleLayout::GRAY16 {
+                        } else if desc.layout() == zenpixels::SampleLayout::GRAY16 {
                             "GRAY16"
                         } else {
                             "OTHER"

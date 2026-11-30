@@ -31,7 +31,11 @@ fn check_widened(data: &[u8], bits: u8, label: &str) {
         .decode()
         .unwrap();
     let pixels = output.pixels();
-    assert_eq!(pixels.format().layout.sample, SampleType::U16, "{label}");
+    assert_eq!(
+        pixels.format().layout().sample(),
+        SampleType::U16,
+        "{label}"
+    );
     assert_eq!(output.info().source_color.bit_depth, Some(bits), "{label}");
     assert_eq!(
         pixels.facts().depth.map_or(0, |d| d.color_bits()),
@@ -68,7 +72,7 @@ fn eight_bit_results_state_nothing() {
             .decode()
             .unwrap();
         assert_eq!(
-            output.pixels().format().layout.sample,
+            output.pixels().format().layout().sample(),
             SampleType::U8,
             "{name}"
         );

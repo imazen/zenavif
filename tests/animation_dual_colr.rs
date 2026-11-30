@@ -24,7 +24,7 @@ impl zencodec::decode::DecodeRowSink for CollectRows {
         descriptor: zenpixels::PixelFormat,
     ) -> Result<(), zencodec::decode::SinkError> {
         self.1.resize(
-            width as usize * height as usize * descriptor.layout.bytes_per_pixel(),
+            width as usize * height as usize * descriptor.layout().bytes_per_pixel(),
             0,
         );
         self.0 = Some(descriptor);
@@ -36,7 +36,7 @@ impl zencodec::decode::DecodeRowSink for CollectRows {
         descriptor: zenpixels::PixelFormat,
     ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
         assert_eq!(self.0.as_ref().unwrap(), &descriptor);
-        let stride = strip.width as usize * descriptor.layout.bytes_per_pixel();
+        let stride = strip.width as usize * descriptor.layout().bytes_per_pixel();
         zenpixels::PixelViewMut::new_with_format_cow(
             &mut self.1[strip.y as usize * stride..],
             strip.width,

@@ -86,7 +86,7 @@ pub struct AvifStreamingDecoder {
 impl AvifStreamingDecoder {
     /// Stitch decoded tiles horizontally into `self.strip_buffer`.
     fn stitch_tiles(&mut self, tiles: &[PixelBuf], strip_h: u32) -> crate::error::Result<()> {
-        let bpp = self.strip_descriptor.layout.bytes_per_pixel();
+        let bpp = self.strip_descriptor.layout().bytes_per_pixel();
         let mut strip = PixelBuf::new(self.output_width, strip_h, self.strip_descriptor.clone())
             .map_err(|_| at!(Error::OutOfMemory))?;
         {
