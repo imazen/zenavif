@@ -9,7 +9,7 @@ a 0.6.x patch. **0.6.3 (the size=0-box fix, imazen/zenavif#16) must be published
 from commit `c36b822`**, the pre-break release-prep point (CI green there).
 
 ### Fixed
-- Derive finite animation play counts from track and edit-list durations instead of treating every repeating edit list as infinite (`0abe957f`).
+- Derive finite animation play counts from track and edit-list durations instead of treating every repeating edit list as infinite (`ca4befd3`).
 - **`base_q_idx` / `lossless` were read from the wrong bit offset on
   `reduced_still_picture_header` streams — which is what still-AVIF encoders
   emit** (imazen/zenavif#46). `parse_frame_header_quantization`'s
@@ -75,8 +75,8 @@ from commit `c36b822`**, the pre-break release-prep point (CI green there).
   Lenient mode is unchanged in both cases. Strict mode is otherwise untouched:
   non-zero reserved flags outside `pixi`, `a1lx` marked essential, and unknown
   properties marked essential are all still hard errors. Pinned by
-  `tests/parser_leniency_scope.rs` in the root package. (`e63fbcd`, rationale
-  wording corrected in `fca0a31`.)
+  `tests/parser_leniency_scope.rs` in the root package. (`ea738f5`, rationale
+  wording corrected in `246e035`.)
 - **`tests/fuzz_regression.rs` was replaying zero seeds and reporting success**
   (`tests/fuzz_regression.rs`, `fuzz/regression/README.md`, `Cargo.toml`). It
   calls `zenutils_fuzz::RegressionSuite`, whose published `0.1.0` `run()`
