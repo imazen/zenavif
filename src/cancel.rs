@@ -61,7 +61,7 @@ pub(crate) use native::with_relayed_stop;
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::time::Duration;
 
     use enough::{Stop, StopReason};
@@ -131,9 +131,8 @@ mod native {
 
     impl Shutdown {
         fn finish(&self) {
-            // A poisoned mutex here would mean the closure panicked while we held
-            // nothing; recover rather than cascade a second panic out of teardown.
-            let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            // The flag is always valid and finishing only sets it to true.
+            let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
             *done = true;
             drop(done);
             self.cv.notify_all();
@@ -141,15 +140,23 @@ mod native {
 
         /// Sleep up to `POLL_INTERVAL`, returning `true` if work is finished.
         fn wait_or_timeout(&self) -> bool {
-            let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
             if *done {
                 return true;
             }
             let (done, _) = self
                 .cv
                 .wait_timeout(done, POLL_INTERVAL)
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             *done
+        }
+    }
+
+    struct FinishOnDrop<'a>(&'a Shutdown);
+
+    impl Drop for FinishOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.finish();
         }
     }
 
@@ -202,11 +209,9 @@ mod native {
 
             // `Arc<RelayStop>` -> `Arc<dyn Stop>`.
             let token: Arc<dyn Stop> = Arc::clone(&relay) as Arc<dyn Stop>;
-            // Run the work even if it unwinds — the scope joins the watcher either
-            // way, and `finish()` is what stops it parking for a final interval.
-            let out = f(Some(token));
-            shutdown.finish();
-            out
+            // Wake the watcher before the scope joins it, including on unwind.
+            let _finish = FinishOnDrop(&shutdown);
+            f(Some(token))
         })
     }
 
@@ -234,6 +239,30 @@ mod native {
                     token.check().is_ok(),
                     "relay must not report a stop before the source fires"
                 );
+            });
+        }
+
+        #[test]
+        fn relay_joins_after_work_unwinds_without_cancellation() {
+            let source = StopSource::new();
+            let (finished, completion) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        with_relayed_stop(&source, |token| {
+                            assert!(token.is_some());
+                            panic!("work panicked");
+                        });
+                    }));
+                    finished.send(unwind).unwrap();
+                });
+                let result = completion.recv_timeout(Duration::from_secs(5));
+                // Let the worker exit even if the shutdown notification regresses.
+                source.cancel();
+                let panic = result
+                    .expect("relay waited for cancellation after unwind")
+                    .unwrap_err();
+                assert_eq!(panic.downcast_ref::<&str>(), Some(&"work panicked"));
             });
         }
 

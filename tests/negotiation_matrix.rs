@@ -21,6 +21,7 @@
 
 use std::borrow::Cow;
 use std::panic::AssertUnwindSafe;
+use std::sync::PoisonError;
 
 use rgb::{Rgb, Rgba};
 use zenavif::AvifDecoderConfig;
@@ -330,9 +331,8 @@ fn probe(path: Path, bytes: &[u8], pref: &[PixelDescriptor]) -> Outcome {
     let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let sink = std::sync::Arc::clone(&captured);
     std::panic::set_hook(Box::new(move |info| {
-        if let Ok(mut s) = sink.lock() {
-            *s = format!("{}", info);
-        }
+        let message = info.to_string();
+        *sink.lock().unwrap_or_else(PoisonError::into_inner) = message;
     }));
     let r = std::panic::catch_unwind(AssertUnwindSafe(|| run_cell(path, bytes, pref)));
     std::panic::set_hook(prev);
@@ -342,8 +342,8 @@ fn probe(path: Path, bytes: &[u8], pref: &[PixelDescriptor]) -> Outcome {
         Err(_) => Outcome::Panic(
             captured
                 .lock()
-                .map(|s| s.clone())
-                .unwrap_or_else(|_| "<panic message unavailable>".into()),
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         ),
     }
 }
