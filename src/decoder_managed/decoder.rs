@@ -17,6 +17,16 @@ pub(super) struct ManagedRav1d {
     reusable: bool,
 }
 
+struct InvalidateOnUnwind<'a>(Option<&'a mut bool>);
+
+impl Drop for InvalidateOnUnwind<'_> {
+    fn drop(&mut self) {
+        if let Some(reusable) = self.0.take() {
+            *reusable = false;
+        }
+    }
+}
+
 impl ManagedRav1d {
     pub(super) fn with_decoder<T>(
         &mut self,
@@ -33,7 +43,7 @@ impl ManagedRav1d {
             // rav1d may have advanced the stream when it panicked. Keep the
             // handle inaccessible after an unwind and let its usual Drop own
             // teardown. Calling reset here would need a panic-recovery contract.
-            self.reusable = false;
+            let mut invalidate = InvalidateOnUnwind(Some(&mut self.reusable));
             let relayed = token.is_some();
             if relayed {
                 self.decoder.set_stop(token);
@@ -42,7 +52,7 @@ impl ManagedRav1d {
             if relayed {
                 self.decoder.set_stop(None);
             }
-            self.reusable = true;
+            invalidate.0 = None;
             out
         })
     }
