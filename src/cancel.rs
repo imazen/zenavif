@@ -165,10 +165,8 @@ mod native {
     /// `f` receives `None` when `stop` can never fire, and `Some(token)`
     /// otherwise. Pass the token straight to `Decoder::set_stop`.
     ///
-    /// The relay is dropped, and its watcher joined, before this returns — so the
-    /// decoder must not outlive the call. That is exactly how the managed decoder
-    /// is used here (constructed, driven, and finished inside one call), and it is
-    /// why the token can be a borrow at the public boundary at all.
+    /// The watcher joins when this call ends. Any decoder storing the token must
+    /// clear it before reuse, since it will no longer track the caller's stop.
     pub(crate) fn with_relayed_stop<S, R>(stop: &S, f: impl FnOnce(Option<Arc<dyn Stop>>) -> R) -> R
     where
         S: Stop + ?Sized,
@@ -243,6 +241,7 @@ mod native {
         }
 
         #[test]
+        #[cfg(panic = "unwind")]
         fn relay_joins_after_work_unwinds_without_cancellation() {
             let source = StopSource::new();
             let (finished, completion) = std::sync::mpsc::channel();
