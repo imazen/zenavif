@@ -1,9 +1,8 @@
 //! The decoder handle itself: construction, the rav1d frame-decode
 //! plumbing, and the whole-image entry points.
 //!
-//! `decode_frame` is the single place the caller's cancellation token is
-//! installed on (and removed from) the rav1d-safe decoder; every other
-//! module reaches AV1 frames through it.
+//! `decode_frame` handles independent still-image items and relays caller
+//! cancellation to rav1d. The retained decoder also serves animation frames.
 
 use crate::config::DecoderConfig;
 use crate::error::{Error, Result, error_from_rav1d};
@@ -13,9 +12,59 @@ use rav1d_safe::{Decoder as Rav1dDecoder, Frame, Settings};
 use whereat::at;
 use zenpixels::PixelBuffer;
 
+pub(super) struct ManagedRav1d {
+    decoder: Rav1dDecoder,
+    reusable: bool,
+}
+
+struct InvalidateOnUnwind<'a>(Option<&'a mut bool>);
+
+impl Drop for InvalidateOnUnwind<'_> {
+    fn drop(&mut self) {
+        if let Some(reusable) = self.0.take() {
+            *reusable = false;
+        }
+    }
+}
+
+impl ManagedRav1d {
+    pub(super) fn with_decoder<T>(
+        &mut self,
+        stop: &(impl Stop + ?Sized),
+        decode: impl FnOnce(&mut Rav1dDecoder) -> Result<T>,
+    ) -> Result<T> {
+        if !self.reusable {
+            return Err(at!(Error::InvalidState(
+                "rav1d decoder panicked; create a new AVIF decoder".into()
+            )));
+        }
+
+        crate::cancel::with_relayed_stop(stop, |token| {
+            // rav1d may have advanced the stream when it panicked. Keep the
+            // handle inaccessible after an unwind and let its usual Drop own
+            // teardown. Calling reset here would need a panic-recovery contract.
+            let mut invalidate = InvalidateOnUnwind(Some(&mut self.reusable));
+            let relayed = token.is_some();
+            if relayed {
+                self.decoder.set_stop(token);
+            }
+            let out = decode(&mut self.decoder);
+            if relayed {
+                self.decoder.set_stop(None);
+            }
+            invalidate.0 = None;
+            out
+        })
+    }
+}
+
 /// Managed decoder wrapper - 100% safe!
+///
+/// If a decode unwinds in the retained primary rav1d context, subsequent
+/// decodes through that context return [`Error::InvalidState`]. Create a new
+/// decoder to continue.
 pub struct ManagedAvifDecoder {
-    pub(super) decoder: Rav1dDecoder,
+    pub(super) decoder: ManagedRav1d,
     // TODO(whereat): every `self.parser.<m>(...)` (and the `AvifParser::from_owned_with_config`
     // constructor) is currently consumed via `.map_err(|e| at!(Error::from(e)))?`. That is
     // correct today: zenavif-parse (0.6.x) returns a *bare* `Error`, so `at!` is what starts
@@ -133,7 +182,10 @@ impl ManagedAvifDecoder {
         }
 
         Ok(Self {
-            decoder,
+            decoder: ManagedRav1d {
+                decoder,
+                reusable: true,
+            },
             parser,
             prefer_8bit: config.prefer_8bit,
             native_gray: false,
@@ -152,29 +204,16 @@ impl ManagedAvifDecoder {
     /// Takes `decoder` explicitly to avoid borrowing `self` (which would conflict
     /// with borrows of `self.parser` for data access).
     ///
-    /// This is the one place that installs the caller's cancellation token on
-    /// the rav1d-safe decoder, so every caller gets in-flight cancellation from
-    /// passing `stop` — see [`crate::cancel`] for why a borrowed token needs
-    /// relaying and what it costs (nothing, for an `Unstoppable` caller). The
-    /// token is uninstalled again before returning: the relay stops tracking
-    /// the caller the moment this call ends, so leaving it attached would give
-    /// the decoder a token frozen at whatever it last read.
+    /// Installs the caller's relayed stop token for this decode. On ordinary
+    /// return the token is cleared before the decoder is used again.
     pub(super) fn decode_frame(
-        decoder: &mut Rav1dDecoder,
+        decoder: &mut ManagedRav1d,
         data: &[u8],
         context: &'static str,
         stop: &(impl Stop + ?Sized),
     ) -> Result<Frame> {
-        crate::cancel::with_relayed_stop(stop, |token| {
-            let relayed = token.is_some();
-            if relayed {
-                decoder.set_stop(token);
-            }
-            let out = Self::decode_frame_inner(decoder, data, context);
-            if relayed {
-                decoder.set_stop(None);
-            }
-            out
+        decoder.with_decoder(stop, |decoder| {
+            Self::decode_frame_inner(decoder, data, context)
         })
     }
 
@@ -298,5 +337,40 @@ impl ManagedAvifDecoder {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         self.convert_to_image(primary_frame, alpha_frame, stop)
+    }
+}
+
+#[cfg(all(test, panic = "unwind"))]
+mod tests {
+    use super::*;
+    use almost_enough::StopSource;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn managed_decoder_refuses_reuse_after_rav1d_unwinds() {
+        let data = include_bytes!("../../tests/vectors/zenavif/mono_5x3_8b_full.avif");
+        let mut managed = ManagedAvifDecoder::new(data, &DecoderConfig::new().threads(1)).unwrap();
+        let primary = managed.parser.primary_data().unwrap();
+        let stop = StopSource::new();
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            managed
+                .decoder
+                .with_decoder(&stop, |decoder| -> Result<()> {
+                    assert!(decoder.decode(&primary).unwrap().is_some());
+                    stop.cancel();
+                    panic!("rav1d panicked after decoding an item");
+                })
+        }))
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"rav1d panicked after decoding an item")
+        );
+
+        assert!(matches!(
+            managed.decode(&enough::Unstoppable).unwrap_err().error(),
+            Error::InvalidState(_)
+        ));
     }
 }
