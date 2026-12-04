@@ -202,7 +202,12 @@ fn codec_adapter_rescales_mixed_clocks_without_rounding_or_partial_append() {
                 };
                 assert!(anim.push_frame_ticks(pixels(), 1, 0, None).is_err());
                 anim.push_frame_ticks(pixels(), 1001, 30000, None).unwrap();
-                anim.push_frame(pixels(), 23, None).unwrap();
+                anim.push_frame(
+                    pixels(),
+                    zencodec::animation::FrameDuration::from_millis(23),
+                    None,
+                )
+                .unwrap();
                 anim.push_frame_ticks(pixels(), 1001, 60000, None).unwrap();
                 assert!(anim.push_frame_ticks(pixels(), 1, u32::MAX, None).is_err());
                 assert!(anim.push_frame_ticks(pixels(), u32::MAX, 1, None).is_err());

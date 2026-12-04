@@ -38,7 +38,7 @@ fn check_widened(data: &[u8], bits: u8, label: &str) {
     );
     assert_eq!(output.info().source_color.bit_depth, Some(bits), "{label}");
     assert_eq!(
-        pixels.facts().depth.map_or(0, |d| d.color_bits()),
+        pixels.attached_claims().depth.map_or(0, |d| d.color_bits()),
         bits,
         "{label}"
     );
@@ -77,7 +77,11 @@ fn eight_bit_results_state_nothing() {
             "{name}"
         );
         assert_eq!(
-            output.pixels().facts().depth.map_or(0, |d| d.color_bits()),
+            output
+                .pixels()
+                .attached_claims()
+                .depth
+                .map_or(0, |d| d.color_bits()),
             0,
             "{name}"
         );
@@ -135,7 +139,11 @@ fn only_straight_alpha_states_a_depth() {
             .unwrap()
             .decode()
             .unwrap();
-        let exact = output.pixels().facts().depth.map_or(0, |d| d.color_bits());
+        let exact = output
+            .pixels()
+            .attached_claims()
+            .depth
+            .map_or(0, |d| d.color_bits());
         match expected_bits {
             Some(bits) => {
                 assert_eq!(exact, bits);
@@ -172,7 +180,10 @@ fn both_decode_backends_state_the_same_depth() {
         )
         .unwrap();
         assert_eq!(
-            decoded.facts().depth.map_or(0, |d| d.color_bits()),
+            decoded
+                .attached_claims()
+                .depth
+                .map_or(0, |d| d.color_bits()),
             10,
             "{backend:?}"
         );
@@ -185,7 +196,10 @@ fn both_decode_backends_state_the_same_depth() {
         )
         .unwrap();
         assert_eq!(
-            narrowed.facts().depth.map_or(0, |d| d.color_bits()),
+            narrowed
+                .attached_claims()
+                .depth
+                .map_or(0, |d| d.color_bits()),
             0,
             "{backend:?}"
         );

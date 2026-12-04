@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use enough::Stop;
-use zencodec::plane::{AnyPlane, PlanarLayout, PlaneEncoding, PlaneRef, PlaneSpec};
+use zencodec::plane::{PlanarLayout, PlaneFormat, PlaneView, SampleStride};
 use zencodec::time::Timestamp;
 use zencodec_media::frame::{
     ColorClaim, Frame, FrameGeometry, FrameInterpretation, FrameTiming, MapError, MappedPlanes,
@@ -117,10 +117,25 @@ fn decode_err(e: whereat::At<rav1d_safe::Error>) -> SessionError<Av1SessionError
 /// 6.4.2), Y, Cb, Cr otherwise.
 fn plane_roles(subsampling: Subsampling, matrix_coefficients: u8) -> Vec<PlaneRole> {
     match (subsampling, matrix_coefficients) {
-        (Subsampling::Mono, _) => vec![PlaneRole::Luma],
-        (_, 0) => vec![PlaneRole::Green, PlaneRole::Blue, PlaneRole::Red],
-        _ => vec![PlaneRole::Luma, PlaneRole::Cb, PlaneRole::Cr],
+        (Subsampling::Mono, _) => vec![PlaneRole::Y],
+        (_, 0) => vec![PlaneRole::G, PlaneRole::B, PlaneRole::R],
+        _ => vec![PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr],
     }
+}
+
+fn plane_format_for(
+    role: PlaneRole,
+    encoding: SampleEncoding,
+    subsampling: Subsampling,
+) -> Option<PlaneFormat> {
+    let packing = encoding.to_bit_packing()?;
+    let mut fmt = PlaneFormat::new(role, encoding.storage())
+        .try_with_packing(packing)
+        .ok()?;
+    if matches!(role, PlaneRole::Cb | PlaneRole::Cr) {
+        fmt = fmt.with_chroma_subsampling(subsampling);
+    }
+    Some(fmt)
 }
 
 /// Length of a temporal delimiter OBU at the start of `b`, or 0. Container
@@ -348,15 +363,13 @@ impl Av1VideoDecoder {
         let container = config.video.and_then(|v| v.color);
         let resolved = resolve_color(bitstream, container);
         let roles = plane_roles(subsampling, resolved.matrix_coefficients);
-        let layout = PlanarLayout::new(
-            roles
-                .into_iter()
-                .map(|role| PlaneSpec::new(role, PlaneEncoding::Code(encoding)))
-                .collect(),
-            subsampling,
-            siting,
-        )
-        .map_err(|_| SessionError::Codec(Av1SessionError::InputMismatch))?;
+        let formats: Vec<PlaneFormat> = roles
+            .into_iter()
+            .map(|role| plane_format_for(role, encoding, subsampling))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(SessionError::Codec(Av1SessionError::InputMismatch))?;
+        let layout = PlanarLayout::new(&formats, subsampling, siting)
+            .map_err(|_| SessionError::Codec(Av1SessionError::InputMismatch))?;
         let interpretation = FrameInterpretation::new(geometry, layout)
             .with_color(ColorClaim::new(Some(bitstream), container, Some(resolved)))
             .with_config_epoch(config.epoch);
@@ -397,7 +410,7 @@ impl Av1VideoDecoder {
                 if cur >= max_held {
                     return Err(SessionError::Limit(
                         zencodec_media::limits::MediaLimitExceeded::check(
-                            zencodec::LimitKind::Frames,
+                            zencodec::errors::LimitKind::Frames,
                             (cur + 1) as u64,
                             max_held as u64,
                         )
@@ -417,9 +430,11 @@ impl Av1VideoDecoder {
         } else {
             None
         };
+        let pic_layout = interpretation.layout;
         Ok(Frame::new(
             Arc::new(Av1Picture {
                 frame: f,
+                layout: pic_layout,
                 _lease: lease,
             }),
             interpretation,
@@ -627,20 +642,20 @@ impl Drop for HeldLease {
 /// place.
 struct Av1Picture {
     frame: rav1d_safe::Frame,
+    layout: PlanarLayout,
     _lease: Option<HeldLease>,
 }
 
 impl Picture for Av1Picture {
     fn map(&self) -> Result<Box<dyn MappedPlanes + '_>, MapError> {
-        let bits = self.frame.bit_depth();
         Ok(match self.frame.planes() {
             rav1d_safe::Planes::Depth8(p) => Box::new(Planes8 {
                 views: [Some(p.y()), p.u(), p.v()],
+                layout: self.layout,
             }),
             rav1d_safe::Planes::Depth16(p) => Box::new(Planes16 {
                 views: [Some(p.y()), p.u(), p.v()],
-                encoding: SampleEncoding::new(SampleType::U16, bits, 0)
-                    .map_err(|_| MapError::Unavailable)?,
+                layout: self.layout,
             }),
         })
     }
@@ -648,6 +663,7 @@ impl Picture for Av1Picture {
 
 struct Planes8<'a> {
     views: [Option<rav1d_safe::PlaneView8<'a>>; 3],
+    layout: PlanarLayout,
 }
 
 impl MappedPlanes for Planes8<'_> {
@@ -655,24 +671,23 @@ impl MappedPlanes for Planes8<'_> {
         self.views.iter().flatten().count()
     }
 
-    fn plane(&self, index: usize) -> Option<AnyPlane<'_>> {
+    fn plane(&self, index: usize) -> Option<PlaneView<'_>> {
         let v = self.views.get(index)?.as_ref()?;
-        PlaneRef::new(v.as_slice(), v.width(), v.height(), v.stride())
-            .ok()
-            .map(AnyPlane::U8)
-    }
-
-    fn encoding(&self, index: usize) -> Option<PlaneEncoding> {
-        self.views.get(index)?.as_ref()?;
-        Some(PlaneEncoding::Code(
-            SampleEncoding::new(SampleType::U8, 8, 0).expect("valid 8-bit encoding"),
-        ))
+        let fmt = *self.layout.planes().get(index)?;
+        PlaneView::from_samples_strided(
+            v.as_slice(),
+            u32::try_from(v.width()).ok()?,
+            u32::try_from(v.height()).ok()?,
+            SampleStride::new(v.stride()),
+            fmt,
+        )
+        .ok()
     }
 }
 
 struct Planes16<'a> {
     views: [Option<rav1d_safe::PlaneView16<'a>>; 3],
-    encoding: SampleEncoding,
+    layout: PlanarLayout,
 }
 
 impl MappedPlanes for Planes16<'_> {
@@ -680,16 +695,17 @@ impl MappedPlanes for Planes16<'_> {
         self.views.iter().flatten().count()
     }
 
-    fn plane(&self, index: usize) -> Option<AnyPlane<'_>> {
+    fn plane(&self, index: usize) -> Option<PlaneView<'_>> {
         let v = self.views.get(index)?.as_ref()?;
-        PlaneRef::new(v.as_slice(), v.width(), v.height(), v.stride())
-            .ok()
-            .map(AnyPlane::U16)
-    }
-
-    fn encoding(&self, index: usize) -> Option<PlaneEncoding> {
-        self.views.get(index)?.as_ref()?;
-        Some(PlaneEncoding::Code(self.encoding))
+        let fmt = *self.layout.planes().get(index)?;
+        PlaneView::from_samples_strided(
+            v.as_slice(),
+            u32::try_from(v.width()).ok()?,
+            u32::try_from(v.height()).ok()?,
+            SampleStride::new(v.stride()),
+            fmt,
+        )
+        .ok()
     }
 }
 
@@ -876,7 +892,7 @@ impl Av1DecodeFactory {
     fn open_concrete(
         &self,
         plan: &zencodec_media::registry::VideoDecodePlan,
-        run: &zencodec::JobResources,
+        run: &zencodec_media::resources::JobResources,
     ) -> Result<Av1VideoDecoder, zencodec_media::registry::MediaError> {
         run.check_stop()?;
         if plan.config.codec != CodecId::Av1 {
@@ -995,15 +1011,11 @@ fn av1c_possible_layouts(
     };
     let enc = SampleEncoding::new(st, bits, 0).ok()?;
     let make = |matrix: u8| {
-        PlanarLayout::new(
-            plane_roles(sub, matrix)
-                .into_iter()
-                .map(|r| PlaneSpec::new(r, PlaneEncoding::Code(enc)))
-                .collect(),
-            sub,
-            siting,
-        )
-        .ok()
+        let formats: Vec<PlaneFormat> = plane_roles(sub, matrix)
+            .into_iter()
+            .map(|r| plane_format_for(r, enc, sub))
+            .collect::<Option<Vec<_>>>()?;
+        PlanarLayout::new(&formats, sub, siting).ok()
     };
     if matches!(sub, Subsampling::Yuv444) {
         match container_color.map(|c| c.matrix_coefficients) {
@@ -1022,7 +1034,7 @@ impl zencodec_media::registry::VideoDecodeFactory for Av1DecodeFactory {
         &self,
         config: &CodecConfig,
         need: &zencodec_media::registry::VideoDecodeNeeds,
-        run: &zencodec::JobResources,
+        run: &zencodec_media::resources::JobResources,
     ) -> Result<zencodec_media::registry::VideoDecodePlan, zencodec_media::registry::MediaError>
     {
         run.check_stop()?;
@@ -1092,7 +1104,7 @@ impl zencodec_media::registry::VideoDecodeFactory for Av1DecodeFactory {
     fn open(
         &self,
         plan: &zencodec_media::registry::VideoDecodePlan,
-        run: &zencodec::JobResources,
+        run: &zencodec_media::resources::JobResources,
     ) -> Result<
         Box<zencodec_media::registry::LocalVideoDecoder>,
         zencodec_media::registry::MediaError,
@@ -1104,7 +1116,7 @@ impl zencodec_media::registry::VideoDecodeFactory for Av1DecodeFactory {
     fn open_send(
         &self,
         plan: &zencodec_media::registry::VideoDecodePlan,
-        run: &zencodec::JobResources,
+        run: &zencodec_media::resources::JobResources,
     ) -> Result<Box<zencodec_media::session::DynVideoDecoder>, zencodec_media::registry::MediaError>
     {
         let dec = self.open_concrete(plan, run)?;
@@ -1122,7 +1134,6 @@ mod encode {
 
     use enough::Stop;
     use num_traits::FromPrimitive;
-    use zencodec::plane::{AnyPlane, PlaneEncoding};
     use zencodec::time::{TimeBase, Timestamp};
     use zencodec_media::frame::Frame;
     use zencodec_media::packet::{Packet, RandomAccess};
@@ -1645,8 +1656,8 @@ mod encode {
         }
         for (index, &(w, h)) in dims.iter().enumerate() {
             let plane = mapped.plane(index).ok_or(SendError::Input)?;
-            if (plane.width(), plane.height()) != (w, h)
-                || mapped.encoding(index) != Some(PlaneEncoding::Code(encoding))
+            if (plane.width() as usize, plane.height() as usize) != (w, h)
+                || plane.format().sample_encoding() != Some(encoding)
             {
                 return Err(SendError::Input);
             }
@@ -1657,15 +1668,17 @@ mod encode {
             let mut slice = out.planes[index].mut_slice(Default::default());
             for (y, row) in slice.rows_iter_mut().take(h).enumerate() {
                 let dst = row.get_mut(..w).ok_or(SendError::Input)?;
-                match &plane {
-                    AnyPlane::U8(src) => {
-                        let src = src.row(y).ok_or(SendError::Input)?;
+                match plane.format().sample() {
+                    zenpixels::SampleType::U8 => {
+                        let src = plane.row_as::<u8>(y as u32).map_err(|_| SendError::Input)?;
                         for (d, &v) in dst.iter_mut().zip(src) {
                             *d = P::cast_from(v);
                         }
                     }
-                    AnyPlane::U16(src) => {
-                        let src = src.row(y).ok_or(SendError::Input)?;
+                    zenpixels::SampleType::U16 => {
+                        let src = plane
+                            .row_as::<u16>(y as u32)
+                            .map_err(|_| SendError::Input)?;
                         for (d, &v) in dst.iter_mut().zip(src) {
                             *d = P::cast_from(v);
                         }
@@ -1707,20 +1720,22 @@ mod encode {
         let mut wide = Vec::new();
         for (index, &(w, h)) in dims.iter().enumerate() {
             let plane = mapped.plane(index).ok_or(SendError::Input)?;
-            if (plane.width(), plane.height()) != (w, h)
-                || mapped.encoding(index) != Some(PlaneEncoding::Code(encoding))
+            if (plane.width() as usize, plane.height() as usize) != (w, h)
+                || plane.format().sample_encoding() != Some(encoding)
             {
                 return Err(SendError::Input);
             }
             let (mut p8, mut p16) = (Vec::new(), Vec::new());
             for y in 0..h {
-                match &plane {
-                    AnyPlane::U8(r) => {
-                        let r = r.row(y).ok_or(SendError::Input)?;
+                match plane.format().sample() {
+                    zenpixels::SampleType::U8 => {
+                        let r = plane.row_as::<u8>(y as u32).map_err(|_| SendError::Input)?;
                         p8.extend_from_slice(r.get(..w).ok_or(SendError::Input)?)
                     }
-                    AnyPlane::U16(r) => {
-                        let r = r.row(y).ok_or(SendError::Input)?;
+                    zenpixels::SampleType::U16 => {
+                        let r = plane
+                            .row_as::<u16>(y as u32)
+                            .map_err(|_| SendError::Input)?;
                         p16.extend_from_slice(r.get(..w).ok_or(SendError::Input)?)
                     }
                     _ => return Err(SendError::Input),
@@ -2118,7 +2133,7 @@ mod encode {
             interp: &zencodec_media::frame::FrameInterpretation,
             fidelity: Option<&zencodec::encode::Fidelity>,
             max_in_flight: usize,
-            run: &zencodec::JobResources,
+            run: &zencodec_media::resources::JobResources,
         ) -> Result<(Av1EncodeSettings, u32), zencodec_media::registry::MediaError> {
             use zencodec_media::registry::MediaError;
             use zencodec_media::session::UnsupportedMedia;
@@ -2201,13 +2216,13 @@ mod encode {
                         if max_in_flight < 1 {
                             return Err(MediaError::Unsupported(UnsupportedMedia::Codec));
                         }
-                        let svt_supported = match (bit_depth, subsampling) {
-                            (8, Subsampling::Mono | Subsampling::Yuv420 | Subsampling::Yuv444) => {
-                                true
-                            }
-                            (10, Subsampling::Mono | Subsampling::Yuv420) => true,
-                            _ => false,
-                        };
+                        let svt_supported = matches!(
+                            (bit_depth, subsampling),
+                            (
+                                8,
+                                Subsampling::Mono | Subsampling::Yuv420 | Subsampling::Yuv444
+                            ) | (10, Subsampling::Mono | Subsampling::Yuv420)
+                        );
                         if !svt_supported {
                             return Err(MediaError::Unsupported(UnsupportedMedia::Codec));
                         }
@@ -2261,7 +2276,7 @@ mod encode {
         fn open_concrete(
             &self,
             plan: &zencodec_media::registry::VideoEncodePlan,
-            run: &zencodec::JobResources,
+            run: &zencodec_media::resources::JobResources,
         ) -> Result<Av1VideoEncoder, zencodec_media::registry::MediaError> {
             run.check_stop()?;
             if plan.codec != CodecId::Av1 {
@@ -2302,7 +2317,7 @@ mod encode {
         fn quote(
             &self,
             need: &zencodec_media::registry::VideoEncodeNeeds,
-            run: &zencodec::JobResources,
+            run: &zencodec_media::resources::JobResources,
         ) -> Result<zencodec_media::registry::VideoEncodePlan, zencodec_media::registry::MediaError>
         {
             run.check_stop()?;
@@ -2347,7 +2362,7 @@ mod encode {
         fn open(
             &self,
             plan: &zencodec_media::registry::VideoEncodePlan,
-            run: &zencodec::JobResources,
+            run: &zencodec_media::resources::JobResources,
         ) -> Result<
             Box<zencodec_media::registry::LocalVideoEncoder>,
             zencodec_media::registry::MediaError,
@@ -2359,7 +2374,7 @@ mod encode {
         fn open_send(
             &self,
             plan: &zencodec_media::registry::VideoEncodePlan,
-            run: &zencodec::JobResources,
+            run: &zencodec_media::resources::JobResources,
         ) -> Result<
             Box<zencodec_media::session::DynVideoEncoder>,
             zencodec_media::registry::MediaError,

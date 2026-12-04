@@ -24,6 +24,7 @@ mod pixel_support;
 use pixel_support::SpecTestExt as _;
 use std::borrow::Cow;
 use std::panic::AssertUnwindSafe;
+use std::sync::PoisonError;
 
 use rgb::{Rgb, Rgba};
 use zenavif::AvifDecoderConfig;
@@ -220,7 +221,7 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
     fn provide_next_buffer(
         &mut self,
         strip: zencodec::decode::RowStrip,
-        descriptor: PixelFormat,
+        descriptor: &PixelFormat,
     ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
         let (y, width, height) = (strip.y, strip.width, strip.height);
         self.flush_pending();
@@ -244,7 +245,7 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
             width,
             height,
             stride,
-            zenpixels::FormatCow::from_owned(descriptor),
+            zenpixels::FormatCow::from_owned(descriptor.clone()),
         )
         .expect("strip buffer sized from the codec's own geometry"))
     }
@@ -345,9 +346,8 @@ fn probe(path: Path, bytes: &[u8], pref: &[PixelFormat]) -> Outcome {
     let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let sink = std::sync::Arc::clone(&captured);
     std::panic::set_hook(Box::new(move |info| {
-        if let Ok(mut s) = sink.lock() {
-            *s = format!("{}", info);
-        }
+        let message = info.to_string();
+        *sink.lock().unwrap_or_else(PoisonError::into_inner) = message;
     }));
     let r = std::panic::catch_unwind(AssertUnwindSafe(|| run_cell(path, bytes, pref)));
     std::panic::set_hook(prev);
@@ -357,8 +357,8 @@ fn probe(path: Path, bytes: &[u8], pref: &[PixelFormat]) -> Outcome {
         Err(_) => Outcome::Panic(
             captured
                 .lock()
-                .map(|s| s.clone())
-                .unwrap_or_else(|_| "<panic message unavailable>".into()),
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         ),
     }
 }
@@ -692,7 +692,7 @@ fn reconstruct_hdr_is_refused_identically_on_all_three_paths() {
         "tests/vectors/libavif/seine_hdr_gainmap_small_srgb.avif",
         "tests/vectors/libavif/seine_hdr_gainmap_srgb.avif",
     ];
-    let render = zencodec::GainMapRender::ReconstructHdr {
+    let render = zencodec::decode::GainMapRender::ReconstructHdr {
         target_headroom: None,
     };
 
@@ -740,7 +740,7 @@ fn reconstruct_hdr_is_refused_identically_on_all_three_paths() {
 fn reconstruct_hdr_refusal_has_the_same_category_on_all_three_paths() {
     let fixture = "tests/vectors/libavif/seine_hdr_gainmap_srgb.avif";
     let bytes = read(fixture);
-    let render = zencodec::GainMapRender::ReconstructHdr {
+    let render = zencodec::decode::GainMapRender::ReconstructHdr {
         target_headroom: None,
     };
 
@@ -917,8 +917,8 @@ fn decode_into_refuses_hdr_with_an_unsupported_error() {
         );
     assert_eq!(
         err.error().category(),
-        zencodec::ErrorCategory::Image(zencodec::ImageError::Unsupported(
-            zencodec::UnsupportedImageKind::Feature
+        zencodec::ErrorCategory::Image(zencodec::errors::ImageError::Unsupported(
+            zencodec::errors::UnsupportedImageKind::Feature
         )),
         "the refusal must carry an Unsupported category a caller can branch on, got: {err}"
     );

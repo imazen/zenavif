@@ -8,7 +8,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU32;
 
-use zencodec::JobResources;
 use zencodec::source::{NativeBound, SourceAccess};
 use zencodec::time::{FrameDuration, Rounding, TimeBase, Timestamp};
 use zencodec_media::container::{
@@ -21,6 +20,7 @@ use zencodec_media::packet::{Packet, RandomAccess};
 use zencodec_media::registry::{
     ContainerId, ContainerProbe, DemuxFactory, DemuxNeeds, DemuxOffer, MediaError, ProbeLimits,
 };
+use zencodec_media::resources::JobResources;
 use zencodec_media::session::{SessionError, UnsupportedMedia};
 use zencodec_media::timeline::{EditRate, EditSegment, TrackTiming};
 use zencodec_media::track::{

@@ -8,7 +8,7 @@ use std::process::Command;
 use zencodec::source::{AccessPattern, SourceAccess};
 use zencodec::storage::StorageBudget;
 use zencodec::time::{FrameDuration, TimeBase, Timestamp};
-use zencodec::{JobResources, NoPulse, Pulse as _, ResourceLimits};
+use zencodec::{NoPulse, Pulse as _, ResourceLimits};
 use zencodec_media::container::{
     DemuxEvent, Demuxer, Input, MuxHint, Muxer, PacketWrite, SeekMode, SeekScope, SeekStatus,
     SeekTarget, SeekableDemuxer,
@@ -19,6 +19,7 @@ use zencodec_media::registry::{
     ContainerId, ContainerProbe, DemuxFactory, DemuxNeeds, MuxFactory, MuxNeeds, ProbeLimits,
     TimingPolicy,
 };
+use zencodec_media::resources::JobResources;
 use zencodec_media::session::SessionError;
 use zencodec_media::timeline::{EditRate, EditSegment, TrackTiming};
 use zencodec_media::track::{CodecId, TrackInfo, VideoTrackInfo};

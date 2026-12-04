@@ -98,7 +98,7 @@ fn main() {
                 assert_eq!(actual.height(), reference.height());
                 assert_eq!(actual.format(), reference.format());
                 let row_bytes =
-                    reference.width() as usize * reference.format().layout.bytes_per_pixel();
+                    reference.width() as usize * reference.format().layout().bytes_per_pixel();
                 for y in 0..reference.height() {
                     assert_eq!(
                         &actual.as_view().row(y)[..row_bytes],

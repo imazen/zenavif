@@ -218,7 +218,7 @@ impl ManagedAvifDecoder {
             let mut sink_buf = sink
                 .provide_next_buffer(
                     zencodec::decode::RowStrip::new(y_offset as u32, width, h as u32),
-                    desc.clone(),
+                    &desc,
                 )
                 .map_err(|e| at!(Error::Io(e.to_string())))?;
 
@@ -332,7 +332,7 @@ impl ManagedAvifDecoder {
             let mut sink_buf = sink
                 .provide_next_buffer(
                     zencodec::decode::RowStrip::new(y_offset, output_width as u32, strip_h as u32),
-                    desc,
+                    &desc,
                 )
                 .map_err(|e| at!(Error::Io(e.to_string())))?;
             for py in 0..strip_h {

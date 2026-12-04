@@ -58,7 +58,7 @@ fn independent_lossless_gbr_routes_every_native_code_exactly() {
         let depth = ExactDepth::new(layout.sample(), SignalRange::Full, bits, bits).unwrap();
         assert!(depth.holds_for(&view).unwrap());
         if bits > 8 {
-            assert_eq!(view.facts().depth, Some(depth));
+            assert_eq!(view.attached_claims().depth, Some(depth));
         }
         let max = (1u16 << bits) - 1;
         for y in 0..16 {

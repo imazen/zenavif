@@ -126,9 +126,11 @@ fn fuzz_regression() {
                 for reconstruct in [false, true] {
                     let mut job = zenavif::AvifDecoderConfig::new().job();
                     if reconstruct {
-                        job = job.with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
-                            target_headroom: None,
-                        });
+                        job = job.with_gain_map_render(
+                            zencodec::decode::GainMapRender::ReconstructHdr {
+                                target_headroom: None,
+                            },
+                        );
                     }
                     if let Ok(inv) = job.inventory(input) {
                         assert_eq!(inv.input_len(), input.len() as u64);
@@ -162,7 +164,7 @@ impl zencodec::decode::DecodeRowSink for ScratchSink {
     fn provide_next_buffer(
         &mut self,
         strip: zencodec::decode::RowStrip,
-        descriptor: zenpixels::PixelFormat,
+        descriptor: &zenpixels::PixelFormat,
     ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
         let stride = (strip.width as usize).saturating_mul(descriptor.layout().bytes_per_pixel());
         let needed = (strip.height as usize).saturating_mul(stride);
@@ -173,7 +175,7 @@ impl zencodec::decode::DecodeRowSink for ScratchSink {
             strip.width,
             strip.height,
             stride,
-            zenpixels::FormatCow::from_owned(descriptor),
+            zenpixels::FormatCow::from_owned(descriptor.clone()),
         )
         .map_err(|_| zencodec::decode::SinkError::from("scratch buffer rejected"))
     }

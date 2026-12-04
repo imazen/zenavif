@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use whereat::At;
-use zencodec::ColorAuthority;
+use zencodec::color::ColorAuthority;
 use zencodec::{CodecError, Metadata, ResourceLimits};
 
 use super::anim_encoder::AvifAnimationFrameEncoder;
@@ -68,6 +68,7 @@ impl AvifEncodeJob {
 impl zencodec::encode::EncodeJob for AvifEncodeJob {
     type Error = At<CodecError>;
     type Enc = AvifEncoder;
+    type RowEnc = super::encoder::AvifRowEncoder;
     type AnimationFrameEnc = AvifAnimationFrameEncoder;
 
     fn with_pulse(mut self, pulse: zencodec::SharedPulse) -> Self {
@@ -162,9 +163,6 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
         use zencodec::encode::EncodePolicy;
         let mut admitted = EncodePolicy::none();
         admitted.color = policy.color;
-        admitted.embed_icc = policy.embed_icc;
-        admitted.embed_exif = policy.embed_exif;
-        admitted.embed_xmp = policy.embed_xmp;
         if admitted != policy {
             return Err(zencodec::UnsupportedOperation::EncodePolicy);
         }
@@ -210,6 +208,14 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
         };
         super::declared::plan(declaration, orientation, applied, &self.limits)
             .map_err(|e| Box::new(e) as zencodec::encode::BoxedError)
+    }
+
+    fn row_encoder(
+        self,
+        declaration: &zencodec::encode::EncodeDeclaration,
+    ) -> Result<Self::RowEnc, Self::Error> {
+        let encoder = self.encoder()?;
+        super::encoder::AvifRowEncoder::new(encoder, declaration)
     }
 
     fn encoder(self) -> Result<AvifEncoder, At<CodecError>> {
@@ -329,22 +335,7 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
             }
             // threads == 0 only from future unknown variants; leave default
         }
-        // Apply encode policy: suppress metadata the policy disallows.
-        let exif = match self.policy {
-            Some(ref p) if !p.resolve_exif(true) => None,
-            _ => exif,
-        };
-        // `plan_icc` already encodes the keep/synthesize/drop decision from
-        // resolve_color_emit. The coarse `embed_icc: Some(false)` gate is an
-        // explicit caller override that can still suppress an otherwise-kept ICC.
-        let icc_profile = match self.policy {
-            Some(ref p) if !p.resolve_icc(true) => None,
-            _ => plan_icc,
-        };
-        let xmp = match self.policy {
-            Some(ref p) if !p.resolve_xmp(true) => None,
-            _ => xmp,
-        };
+        let icc_profile = plan_icc;
         Ok(AvifEncoder {
             planned_orientation,
             declaration: None,
@@ -457,20 +448,13 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
             }
         }
         // Apply metadata
-        let policy = self.policy.as_ref();
-        if let Some(exif) = self.exif
-            && policy.is_none_or(|p| p.resolve_exif(true))
-        {
+        if let Some(exif) = self.exif {
             config = config.exif(exif.to_vec());
         }
-        if let Some(icc) = plan_icc
-            && policy.is_none_or(|p| p.resolve_icc(true))
-        {
+        if let Some(icc) = plan_icc {
             config = config.icc_profile(icc.to_vec());
         }
-        if let Some(xmp) = self.xmp
-            && policy.is_none_or(|p| p.resolve_xmp(true))
-        {
+        if let Some(xmp) = self.xmp {
             config = config.xmp(xmp.to_vec());
         }
 
@@ -588,15 +572,18 @@ pub(super) fn resolve_avif_color(
                 .clone()
         })
     };
-    let plan = zencodec::resolve_color_emit(&src, &color, &AVIF_ENCODE_CAPABILITIES, emit_policy)
-        .map_err(|_| unrepresentable("AVIF carriers cannot express the requested color"))?;
+    let plan =
+        zencodec::color::resolve_color_emit(&src, &color, &AVIF_ENCODE_CAPABILITIES, emit_policy)
+            .map_err(|_| unrepresentable("AVIF carriers cannot express the requested color"))?;
 
     let icc_out = match plan.icc {
-        zencodec::IccDisposition::KeepSource => icc,
-        disposition @ (zencodec::IccDisposition::SynthesizeFrom(c)
-        | zencodec::IccDisposition::SynthesizeGrayFrom(c)) => {
-            let profile = if matches!(disposition, zencodec::IccDisposition::SynthesizeGrayFrom(_))
-            {
+        zencodec::color::IccDisposition::KeepSource => icc,
+        disposition @ (zencodec::color::IccDisposition::SynthesizeFrom(c)
+        | zencodec::color::IccDisposition::SynthesizeGrayFrom(c)) => {
+            let profile = if matches!(
+                disposition,
+                zencodec::color::IccDisposition::SynthesizeGrayFrom(_)
+            ) {
                 SynthesizedIcc::for_gray_cicp(c)
             } else {
                 SynthesizedIcc::for_cicp(c)
@@ -607,7 +594,7 @@ pub(super) fn resolve_avif_color(
                 _ => return Err(unrepresentable("AVIF requires an unavailable ICC profile")),
             }
         }
-        zencodec::IccDisposition::Drop => None,
+        zencodec::color::IccDisposition::Drop => None,
         // IccDisposition is #[non_exhaustive]; a future variant defaults to not
         // embedding an ICC (safe — nclx still carries the color).
         _ => return Err(unrepresentable("unrecognized ICC emission disposition")),
@@ -714,9 +701,7 @@ mod tests {
         let mut job = AvifEncoderConfig::new().job();
         assert_eq!(job.try_set_policy(EncodePolicy::none()), Ok(()));
         assert_eq!(
-            job.try_set_policy(
-                EncodePolicy::strip_all().with_color(zencodec::ColorEmitPolicy::Compact)
-            ),
+            job.try_set_policy(EncodePolicy::none().with_color(zencodec::ColorEmitPolicy::Compact)),
             Ok(())
         );
         let retained = job.policy;

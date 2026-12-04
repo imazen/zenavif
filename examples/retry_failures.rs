@@ -43,13 +43,13 @@ fn main() {
             Ok(Ok(img)) => {
                 passed += 1;
                 let desc = img.format();
-                let dims = if desc.layout == zenpixels::SampleLayout::RGB8 {
+                let dims = if desc.layout() == zenpixels::SampleLayout::RGB8 {
                     format!("{}x{} rgb8", img.width(), img.height())
-                } else if desc.layout == zenpixels::SampleLayout::RGBA8 {
+                } else if desc.layout() == zenpixels::SampleLayout::RGBA8 {
                     format!("{}x{} rgba8", img.width(), img.height())
-                } else if desc.layout == zenpixels::SampleLayout::RGB16 {
+                } else if desc.layout() == zenpixels::SampleLayout::RGB16 {
                     format!("{}x{} rgb16", img.width(), img.height())
-                } else if desc.layout == zenpixels::SampleLayout::RGBA16 {
+                } else if desc.layout() == zenpixels::SampleLayout::RGBA16 {
                     format!("{}x{} rgba16", img.width(), img.height())
                 } else {
                     format!("{}x{} {:?}", img.width(), img.height(), desc)

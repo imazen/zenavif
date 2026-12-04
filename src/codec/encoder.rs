@@ -550,11 +550,12 @@ impl AvifEncoder {
 }
 
 #[cfg(feature = "encode")]
-impl zencodec::encode::Encoder for AvifEncoder {
-    fn begin_declared(
+impl AvifEncoder {
+    /// Validate and lock a declared whole-raster encode plan before encoding.
+    pub fn begin_declared(
         &mut self,
         declaration: &zencodec::encode::EncodeDeclaration,
-    ) -> Result<zencodec::encode::EncodePlan, Self::Error> {
+    ) -> Result<zencodec::encode::EncodePlan, At<CodecError>> {
         if self.declaration.is_some() {
             return Err(super::declared::refusal(
                 zencodec::encode::EncodePlanError::Changed,
@@ -584,7 +585,122 @@ impl zencodec::encode::Encoder for AvifEncoder {
         );
         Ok(plan)
     }
+}
 
+/// Row-pushing AVIF encoder backed by whole-raster buffering before AV1 encode.
+#[cfg(feature = "encode")]
+pub struct AvifRowEncoder {
+    encoder: AvifEncoder,
+    plan: zencodec::encode::EncodePlan,
+    declaration: zencodec::encode::EncodeDeclaration,
+    rows_pushed: u32,
+    bytes: Vec<u8>,
+}
+
+#[cfg(feature = "encode")]
+impl AvifRowEncoder {
+    pub(super) fn new(
+        mut encoder: AvifEncoder,
+        declaration: &zencodec::encode::EncodeDeclaration,
+    ) -> Result<Self, At<CodecError>> {
+        let plan = encoder.begin_declared(declaration)?;
+        let row_bytes = (declaration.width as usize)
+            .checked_mul(declaration.pixel_format.layout().bytes_per_pixel())
+            .ok_or_else(|| Error::InvalidParameters("row byte count overflow".into()))?;
+        let total_bytes = row_bytes
+            .checked_mul(declaration.height as usize)
+            .ok_or_else(|| Error::InvalidParameters("raster byte count overflow".into()))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(total_bytes)
+            .map_err(|_| at!(Error::OutOfMemory))
+            .map_err(CodecError::of)?;
+        Ok(Self {
+            encoder,
+            plan,
+            declaration: zencodec::encode::EncodeDeclaration::new(
+                declaration.width,
+                declaration.height,
+                declaration.pixel_format.clone(),
+            )
+            .with_access(declaration.access),
+            rows_pushed: 0,
+            bytes,
+        })
+    }
+}
+
+#[cfg(feature = "encode")]
+impl zencodec::encode::RowEncoder for AvifRowEncoder {
+    type Error = At<CodecError>;
+
+    fn reject(op: zencodec::UnsupportedOperation) -> Self::Error {
+        Error::UnsupportedOperation(op).into()
+    }
+
+    fn plan(&self) -> &zencodec::encode::EncodePlan {
+        &self.plan
+    }
+
+    fn push_rows(&mut self, rows: PixelView<'_>) -> Result<(), Self::Error> {
+        if rows.width() != self.declaration.width || rows.format() != &self.declaration.pixel_format
+        {
+            return Err(super::declared::refusal(
+                zencodec::encode::EncodePlanError::Changed,
+            ));
+        }
+        let next = self
+            .rows_pushed
+            .checked_add(rows.height())
+            .ok_or_else(|| super::declared::refusal(zencodec::encode::EncodePlanError::Changed))?;
+        if next > self.declaration.height {
+            return Err(super::declared::refusal(
+                zencodec::encode::EncodePlanError::Changed,
+            ));
+        }
+        let bpp = self.declaration.pixel_format.layout().bytes_per_pixel();
+        let row_bytes = self.declaration.width as usize * bpp;
+        let stride = rows.stride_bytes();
+        let src = rows.as_strided_bytes();
+        for y in 0..rows.height() as usize {
+            self.bytes
+                .extend_from_slice(&src[y * stride..y * stride + row_bytes]);
+        }
+        self.rows_pushed = next;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<EncodeOutput, Self::Error> {
+        use zencodec::encode::Encoder as _;
+        if self.rows_pushed != self.declaration.height {
+            return Err(super::declared::refusal(
+                zencodec::encode::EncodePlanError::Changed,
+            ));
+        }
+        let bpp = self.declaration.pixel_format.layout().bytes_per_pixel();
+        let stride = self.declaration.width as usize * bpp;
+        let view = PixelView::new(
+            &self.bytes,
+            self.declaration.width,
+            self.declaration.height,
+            stride,
+            &self.declaration.pixel_format,
+        )
+        .map_err(|_| Error::InvalidParameters("buffered AVIF raster invalid".into()))?;
+        self.encoder.encode(view)
+    }
+
+    fn finish_output(
+        self,
+    ) -> Result<zencodec::output_patch::OutputFinish<EncodeOutput>, Self::Error> {
+        Ok(zencodec::output_patch::OutputFinish::forward(
+            self.finish()?,
+        ))
+    }
+}
+
+#[cfg(feature = "encode")]
+impl zencodec::encode::Encoder for AvifEncoder {
     type Error = At<CodecError>;
 
     fn reject(op: zencodec::UnsupportedOperation) -> At<CodecError> {

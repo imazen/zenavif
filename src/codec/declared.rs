@@ -6,7 +6,7 @@ use zenpixels::PixelFormat;
 pub(super) fn refusal(error: impl core::error::Error + Send + Sync + 'static) -> At<CodecError> {
     whereat::at!(CodecError::from_parts(
         Some("zenavif"),
-        ErrorCategory::Request(zencodec::RequestError::Unsupported(
+        ErrorCategory::Request(zencodec::errors::RequestError::Unsupported(
             UnsupportedOperation::EncodePlanning
         )),
         Box::new(error),
@@ -44,7 +44,7 @@ pub(super) fn plan(
     plan.validate(declaration).map_err(refusal)?;
     let (width, height) = applied.output_dimensions(declaration.width, declaration.height);
     limits.check_dimensions(width, height).map_err(|error| {
-        use zencodec::CategorizedError as _;
+        use zencodec::errors::CategorizedError as _;
         whereat::at!(CodecError::from_parts(
             Some("zenavif"),
             error.category(),

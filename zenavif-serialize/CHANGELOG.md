@@ -18,9 +18,9 @@ version is pre-bumped to prevent an accidental semver-violating 0.1.5.
   allocation — the crate deliberately avoids that overhead).
 
 ### Fixed
-- Animation now writes repetition edit lists, poster alpha, premultiplied associations and ICC/Exif/XMP/CICP/CLLI/MDCV metadata on color items and tracks; adds checked serialization (`0abe957f`).
+- Animation now writes repetition edit lists, poster alpha, premultiplied associations and ICC/Exif/XMP/CICP/CLLI/MDCV metadata on color items and tracks; adds checked serialization (`ca4befd3`).
 - **The primary item's `av1C` now restates the payload's own `seq_profile` and
-  chroma format instead of the caller's settings** (`ae9a354f`). `Aviffy::new()`
+  chroma format instead of the caller's settings** (`99aae3e9`). `Aviffy::new()`
   defaults to `min_seq_profile = 1` and `chroma_subsampling = NONE` (4:4:4), so a
   caller that set only the colour/CICP knobs muxed a genuinely 4:2:0 profile-0
   payload with an `av1C` claiming `seq_profile = 1` / `ssx = ssy = 0` — an illegal

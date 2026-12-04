@@ -68,4 +68,4 @@ pub use encode_config::AvifEncoderConfig;
 #[cfg(feature = "encode")]
 pub use encode_job::AvifEncodeJob;
 #[cfg(feature = "encode")]
-pub use encoder::AvifEncoder;
+pub use encoder::{AvifEncoder, AvifRowEncoder};

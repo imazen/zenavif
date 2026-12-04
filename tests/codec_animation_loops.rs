@@ -36,7 +36,7 @@ fn encode(backend: Av1Backend, count: Option<u32>) -> Vec<u8> {
         );
         anim.push_frame(
             pixel_support::from_imgref(image.as_ref(), zenpixels::PixelFormat::RGBA8_SRGB),
-            duration,
+            zencodec::animation::FrameDuration::from_millis(duration),
             None,
         )
         .unwrap();

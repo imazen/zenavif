@@ -2,8 +2,10 @@
 //! plus the [`zencodec::decode::DecodePolicy`] metadata stripping applied to
 //! the result.
 
-use zencodec::ColorAuthority;
-use zencodec::{GainMapPresence, ImageFormat, ImageInfo, Supplements};
+use zencodec::advanced::Supplements;
+use zencodec::color::ColorAuthority;
+use zencodec::gainmap::GainMapPresence;
+use zencodec::{ImageFormat, ImageInfo};
 
 use super::gain_map::convert_gain_map_presence;
 use super::orientation::avif_to_orientation;

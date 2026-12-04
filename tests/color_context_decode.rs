@@ -138,7 +138,7 @@ fn reconstructed_hdr_carries_linear_cicp() {
     let data = std::fs::read("tests/vectors/libavif/seine_sdr_gainmap_srgb.avif").expect("vector");
     let out = zenavif::AvifDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+        .with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr {
             target_headroom: None,
         })
         .decoder(Cow::Borrowed(&data), &[])
@@ -165,7 +165,7 @@ fn reconstructed_hdr_carries_linear_cicp() {
     assert_eq!(p.as_view().origin().unwrap().cicp(), Some(raw));
     assert_eq!(cicp, Cicp::LINEAR_SRGB);
     assert_eq!(
-        p.format().color().white(),
+        p.format().color().diffuse_white(),
         Some(zenpixels::DiffuseWhite::BT2408)
     );
 }

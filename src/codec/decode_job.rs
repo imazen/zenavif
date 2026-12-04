@@ -48,7 +48,7 @@ pub struct AvifDecodeJob {
     /// [`zencodec::decode::DecodedGainMap`]; `ReconstructHdr` additionally
     /// applies it (ultrahdr-core) producing linear f32 HDR pixels — see
     /// `with_gain_map_render`. Default `BaseOnly`.
-    pub(super) gain_map_render: zencodec::GainMapRender,
+    pub(super) gain_map_render: zencodec::decode::GainMapRender,
     /// How to handle the image's stored orientation (`irot`/`imir`).
     /// Default [`OrientationHint::Preserve`](zencodec::OrientationHint::Preserve).
     pub(super) orientation: zencodec::OrientationHint,
@@ -146,6 +146,10 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
     type StreamDec = AvifStreamingDecoder;
     type AnimationFrameDec = AvifAnimationFrameDecoder;
 
+    fn wrap_sink_error(err: zencodec::decode::SinkError) -> Self::Error {
+        Error::ResourceLimit(err.to_string()).into()
+    }
+
     fn with_pulse(mut self, pulse: zencodec::SharedPulse) -> Self {
         self.pulse = Some(pulse);
         self
@@ -193,7 +197,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
     /// for transcode use. Files without a gain map decode as honest SDR.
     /// Alpha-carrying or >8-bit bases are refused loudly — use
     /// [`zencodec::gainmap::GainMapRender::Components`] and apply downstream for those.
-    fn with_gain_map_render(mut self, render: zencodec::GainMapRender) -> Self {
+    fn with_gain_map_render(mut self, render: zencodec::decode::GainMapRender) -> Self {
         self.gain_map_render = render;
         self
     }
@@ -253,7 +257,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
         if will_auto_orient(self.orientation)
             || matches!(
                 self.gain_map_render,
-                zencodec::GainMapRender::ReconstructHdr { .. }
+                zencodec::decode::GainMapRender::ReconstructHdr { .. }
             )
         {
             return zencodec::helpers::copy_decode_to_sink(self, data, sink, preferred, |e| {
@@ -363,7 +367,7 @@ impl AvifDecodeJob {
         self.limits
             .check_input_size(data.len() as u64)
             .map_err(|e| {
-                use zencodec::CategorizedError;
+                use zencodec::errors::CategorizedError;
                 at!(CodecError::from_parts(
                     Some("zenavif"),
                     e.category(),
@@ -397,8 +401,8 @@ impl AvifDecodeJob {
         // codec/decoder.rs: ReconstructHdr applies the gain map; Components
         // and `extract_gain_map` hand it to the caller.
         let gain_map = match self.gain_map_render {
-            zencodec::GainMapRender::ReconstructHdr { .. } => GainMapUse::Reconstruct,
-            zencodec::GainMapRender::Components => GainMapUse::Surface,
+            zencodec::decode::GainMapRender::ReconstructHdr { .. } => GainMapUse::Reconstruct,
+            zencodec::decode::GainMapRender::Components => GainMapUse::Surface,
             _ if self.extract_gain_map => GainMapUse::Surface,
             _ => GainMapUse::Describe,
         };
@@ -493,7 +497,7 @@ impl AvifDecodeJob {
         let mono_source = native_info.monochrome && !native_info.has_alpha;
         let reconstructing = matches!(
             self.gain_map_render,
-            zencodec::GainMapRender::ReconstructHdr { .. }
+            zencodec::decode::GainMapRender::ReconstructHdr { .. }
         ) && native_info.gain_map.is_some();
         if mono_source
             && !reconstructing
@@ -509,7 +513,8 @@ impl AvifDecodeJob {
         // full buffer, reconstruct, then emit fixed-height strips —
         // same shape as the orientation-bake path below. Files without
         // a gain map fall through to honest SDR streaming.
-        if let zencodec::GainMapRender::ReconstructHdr { target_headroom } = self.gain_map_render
+        if let zencodec::decode::GainMapRender::ReconstructHdr { target_headroom } =
+            self.gain_map_render
             && native_info.gain_map.is_some()
         {
             let (pixels, native_info) = decoder.decode_full(&pulse)?;
@@ -808,7 +813,7 @@ impl AvifDecodeJob {
         let mono_source = probe_info.monochrome && !probe_info.has_alpha;
         let reconstructing = matches!(
             self.gain_map_render,
-            zencodec::GainMapRender::ReconstructHdr { .. }
+            zencodec::decode::GainMapRender::ReconstructHdr { .. }
         ) && probe_info.gain_map.is_some();
         if mono_source
             && !reconstructing
@@ -945,7 +950,7 @@ impl NegotiatingSink<'_> {
         let mut dst = self.inner.provide_buffer_with_metadata(
             zencodec::decode::BatchMeta::final_rows(strip.y),
             strip.dimensions(),
-            target.clone(),
+            target,
             &meta,
         )?;
         let row_bytes = strip.width as usize * target.layout().bytes_per_pixel();
@@ -970,11 +975,11 @@ impl zencodec::decode::DecodeRowSink for NegotiatingSink<'_> {
     fn provide_next_buffer(
         &mut self,
         strip: zencodec::decode::RowStrip,
-        descriptor: PixelFormat,
+        descriptor: &PixelFormat,
     ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
         // `begin` is skipped when a decode produces no strips, and the grid
         // sink calls it lazily; resolve from whichever arrives first.
-        let (stamped, target) = self.resolve(descriptor);
+        let (stamped, target) = self.resolve(descriptor.clone());
         self.flush_pending()?;
         match target {
             // No reduction: the codec writes straight into the caller's
@@ -987,7 +992,7 @@ impl zencodec::decode::DecodeRowSink for NegotiatingSink<'_> {
                 self.inner.provide_buffer_with_metadata(
                     zencodec::decode::BatchMeta::final_rows(strip.y),
                     strip.dimensions(),
-                    stamped,
+                    &stamped,
                     &meta,
                 )
             }
@@ -1177,7 +1182,7 @@ mod tests {
             fn provide_next_buffer(
                 &mut self,
                 strip: zencodec::decode::RowStrip,
-                descriptor: PixelFormat,
+                descriptor: &PixelFormat,
             ) -> Result<PixelViewMut<'_>, SinkError> {
                 let bpp = descriptor.layout().bytes_per_pixel();
                 let stride = strip.width as usize * bpp;
@@ -1188,7 +1193,7 @@ mod tests {
                     strip.width,
                     strip.height,
                     stride,
-                    zenpixels::FormatCow::from_owned(descriptor),
+                    zenpixels::FormatCow::from_owned(descriptor.clone()),
                 )
                 .expect("buffer sized correctly"))
             }
@@ -1297,8 +1302,8 @@ mod tests {
         // original `matches!(.., Error::ResourceLimit(_))` intent.
         assert_eq!(
             err.error().category(),
-            zencodec::ErrorCategory::Resource(zencodec::ResourceError::Limits(
-                zencodec::LimitKind::Memory
+            zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+                zencodec::errors::LimitKind::Memory
             )),
             "expected a memory Resource(Limits) category, got: {err}"
         );
@@ -1346,8 +1351,8 @@ mod tests {
         // original `matches!(.., Error::ResourceLimit(_))` intent.
         assert_eq!(
             err.error().category(),
-            zencodec::ErrorCategory::Resource(zencodec::ResourceError::Limits(
-                zencodec::LimitKind::Memory
+            zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+                zencodec::errors::LimitKind::Memory
             )),
             "expected a memory Resource(Limits) category, got: {err}"
         );

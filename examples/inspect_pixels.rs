@@ -13,7 +13,7 @@ fn main() {
     let img = zenavif::decode_with(&data, &config, &zenavif::Unstoppable).unwrap();
 
     let desc = img.format();
-    if desc.layout == zenpixels::SampleLayout::RGB8 {
+    if desc.layout() == zenpixels::SampleLayout::RGB8 {
         let buf = img.as_view().as_imgref::<rgb::Rgb<u8>>().unwrap();
         println!("RGB8 {}x{}", buf.width(), buf.height());
         for y in 0..3.min(buf.height()) {
@@ -39,7 +39,7 @@ fn main() {
             sg as f64 / count as f64,
             sb as f64 / count as f64
         );
-    } else if desc.layout == zenpixels::SampleLayout::RGBA8 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGBA8 {
         let buf = img.as_view().as_imgref::<rgb::Rgba<u8>>().unwrap();
         println!("RGBA8 {}x{}", buf.width(), buf.height());
         for y in 0..3.min(buf.height()) {

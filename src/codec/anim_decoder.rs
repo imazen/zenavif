@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use whereat::{At, ResultAtExt as _, at};
-use zencodec::{AnimationFrame, CodecError, ImageInfo, ResourceLimits};
+use zencodec::animation::AnimationFrame;
+use zencodec::{CodecError, ImageInfo, ResourceLimits};
 use zenpixels::{PixelBuf, PixelFormat};
 
 use super::color::attach_color_context_class_gated;

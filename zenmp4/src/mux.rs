@@ -7,7 +7,6 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use zencodec::JobResources;
 use zencodec::encode::OutputBuffer;
 use zencodec::source::NativeBound;
 use zencodec::time::{Rounding, TimeBase, Timestamp, duration_to_ticks};
@@ -19,6 +18,7 @@ use zencodec_media::packet::{Packet, RandomAccess};
 use zencodec_media::registry::{
     ContainerId, MediaError, MuxFactory, MuxNeeds, MuxPlan, TimingPolicy,
 };
+use zencodec_media::resources::JobResources;
 use zencodec_media::session::{ErasedError, ProtocolViolation, SessionError, UnsupportedMedia};
 use zencodec_media::timeline::{EditRate, EditSegment};
 use zencodec_media::track::{CodecId, TrackInfo, TrackKind};

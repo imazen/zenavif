@@ -203,7 +203,9 @@ pub use codec::{
     AvifAnimationFrameDecoder, AvifDecodeJob, AvifDecoder as AvifZenDecoder, AvifDecoderConfig,
 };
 #[cfg(feature = "encode")]
-pub use codec::{AvifAnimationFrameEncoder, AvifEncodeJob, AvifEncoder, AvifEncoderConfig};
+pub use codec::{
+    AvifAnimationFrameEncoder, AvifEncodeJob, AvifEncoder, AvifEncoderConfig, AvifRowEncoder,
+};
 pub use config::DecoderConfig;
 pub use decode_av1::decode_av1_obu;
 // DECODE-BENCH FORK: raw-OBU decode-to-YUV seam + second backend (zenav1-aom).

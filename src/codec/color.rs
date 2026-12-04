@@ -3,7 +3,7 @@
 use crate::pixel::PixelBufExt as _;
 use std::sync::Arc;
 
-use zencodec::ColorAuthority;
+use zencodec::color::ColorAuthority;
 use zenpixels::PixelBuf;
 
 /// Set transfer function and color primaries from native CICP on the pixel buffer.

@@ -569,7 +569,6 @@ fn encoder_trait_rgba16_hlg_bt2020() {
 #[test]
 fn encoder_trait_rgb16_display_p3() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
-    use zenpixels::Primaries;
 
     let pixels: Vec<Rgb<u16>> = (0..16 * 16)
         .map(|i| {
@@ -595,7 +594,6 @@ fn encoder_trait_rgb16_display_p3() {
 #[test]
 fn encoder_trait_rgba16_display_p3() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
-    use zenpixels::Primaries;
 
     let pixels: Vec<Rgba<u16>> = (0..16 * 16)
         .map(|i| {
@@ -690,7 +688,10 @@ fn caller_cicp_wins_over_descriptor_color() {
     let encoder = AvifEncoderConfig::new()
         .with_quality(90.0)
         .job()
-        .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+        .with_unfiltered_metadata(zenmeta::metadata::filter(
+            &meta,
+            &zencodec::MetadataPolicy::PreserveExact,
+        ))
         .encoder()
         .unwrap();
     let encoded = encoder.encode(slice).unwrap();

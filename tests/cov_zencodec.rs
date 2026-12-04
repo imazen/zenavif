@@ -64,14 +64,14 @@ fn decode_preserve(data: &[u8]) -> zencodec::decode::DecodeOutput {
 /// in a perceptual-metric dependency.
 fn mean_abs_diff_rgb8(a: &PixelBuf, b: &PixelBuf) -> f64 {
     assert_eq!((a.width(), a.height()), (b.width(), b.height()));
-    let a = zenpixels_convert::convert_to_buf_with_peak(
+    let a = zenpixels_convert::ImagePlan::convert_with_peak(
         &a.as_view(),
         &PixelFormat::RGB8_SRGB,
         &zenpixels_convert::ConvertPolicy::default(),
         zenpixels::PeakSource::Declared,
     )
     .unwrap();
-    let b = zenpixels_convert::convert_to_buf_with_peak(
+    let b = zenpixels_convert::ImagePlan::convert_with_peak(
         &b.as_view(),
         &PixelFormat::RGB8_SRGB,
         &zenpixels_convert::ConvertPolicy::default(),
@@ -520,7 +520,7 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
     fn provide_next_buffer(
         &mut self,
         strip: zencodec::decode::RowStrip,
-        descriptor: PixelFormat,
+        descriptor: &PixelFormat,
     ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
         let (y, width, height) = (strip.y, strip.width, strip.height);
         assert!(self.began, "provide_next_buffer before begin");
@@ -545,7 +545,7 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
             width,
             height,
             stride,
-            zenpixels::FormatCow::from_owned(descriptor),
+            zenpixels::FormatCow::from_owned(descriptor.clone()),
         )
         .expect("strip buffer sized from the codec's own geometry"))
     }

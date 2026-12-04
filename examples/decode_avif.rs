@@ -34,7 +34,7 @@ fn main() {
     let mut encoder = png::Encoder::new(writer, width, height);
 
     let desc = image.format();
-    if desc.layout == zenpixels::SampleLayout::RGB8 {
+    if desc.layout() == zenpixels::SampleLayout::RGB8 {
         let img = image.as_view().as_imgref::<rgb::Rgb<u8>>().unwrap();
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
@@ -43,7 +43,7 @@ fn main() {
         writer
             .write_image_data(&pixels)
             .expect("Failed to write PNG data");
-    } else if desc.layout == zenpixels::SampleLayout::RGBA8 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGBA8 {
         let img = image.as_view().as_imgref::<rgb::Rgba<u8>>().unwrap();
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
@@ -56,7 +56,7 @@ fn main() {
         writer
             .write_image_data(&pixels)
             .expect("Failed to write PNG data");
-    } else if desc.layout == zenpixels::SampleLayout::RGB16 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGB16 {
         let img = image.as_view().as_imgref::<rgb::Rgb<u16>>().unwrap();
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Sixteen);
@@ -70,7 +70,7 @@ fn main() {
         writer
             .write_image_data(&pixels)
             .expect("Failed to write PNG data");
-    } else if desc.layout == zenpixels::SampleLayout::RGBA16 {
+    } else if desc.layout() == zenpixels::SampleLayout::RGBA16 {
         let img = image.as_view().as_imgref::<rgb::Rgba<u16>>().unwrap();
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Sixteen);
@@ -84,7 +84,7 @@ fn main() {
         writer
             .write_image_data(&pixels)
             .expect("Failed to write PNG data");
-    } else if desc.layout == zenpixels::SampleLayout::GRAY8 {
+    } else if desc.layout() == zenpixels::SampleLayout::GRAY8 {
         encoder.set_color(png::ColorType::Grayscale);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().expect("Failed to write PNG header");
@@ -96,7 +96,7 @@ fn main() {
         writer
             .write_image_data(&data)
             .expect("Failed to write PNG data");
-    } else if desc.layout == zenpixels::SampleLayout::GRAY16 {
+    } else if desc.layout() == zenpixels::SampleLayout::GRAY16 {
         encoder.set_color(png::ColorType::Grayscale);
         encoder.set_depth(png::BitDepth::Sixteen);
         let mut writer = encoder.write_header().expect("Failed to write PNG header");

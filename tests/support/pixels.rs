@@ -58,7 +58,7 @@ pub const fn native_spec(layout: SampleLayout) -> PixelFormat {
             transfer: zenpixels::Transfer::Unknown,
             range: zenpixels::SignalRange::Full,
             alpha,
-            white: None,
+            diffuse_white: None,
         }
     } else {
         ColorSpace::Rgb {
@@ -66,7 +66,7 @@ pub const fn native_spec(layout: SampleLayout) -> PixelFormat {
             transfer: zenpixels::Transfer::Unknown,
             range: zenpixels::SignalRange::Full,
             alpha,
-            white: None,
+            diffuse_white: None,
         }
     };
     PixelFormat::new_const(layout, color)

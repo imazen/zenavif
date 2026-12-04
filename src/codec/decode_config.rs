@@ -419,7 +419,7 @@ impl zencodec::decode::DecoderConfig for AvifDecoderConfig {
             start_frame_index: 0,
             policy: None,
             extract_gain_map,
-            gain_map_render: zencodec::GainMapRender::default(),
+            gain_map_render: zencodec::decode::GainMapRender::default(),
             orientation,
         }
     }
@@ -437,7 +437,8 @@ mod tests {
         use alloc::borrow::Cow;
         use whereat::At;
         use zencodec::decode::{Decode as _, DecodeJob as _, DecoderConfig as _};
-        use zencodec::{AllocPreference, CodecError, ResourceLimits};
+        use zencodec::resources::AllocPreference;
+        use zencodec::{CodecError, ResourceLimits};
 
         extern crate alloc;
 

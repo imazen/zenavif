@@ -187,6 +187,34 @@ impl AvifEncoderConfig {
                 .map_err(zencodec::CodecError::of)?,
         )
     }
+
+    /// Set generic quality on a 0..=100 scale, calibrated to AVIF quality.
+    #[must_use]
+    pub fn with_generic_quality(mut self, quality: f32) -> Self {
+        let clamped = quality.clamp(0.0, 100.0);
+        self.trait_quality = Some(clamped);
+        let native = calibrated_avif_quality(clamped);
+        self.inner = self.inner.quality(native);
+        self
+    }
+
+    /// Configured generic quality, if set.
+    #[must_use]
+    pub fn generic_quality(&self) -> Option<f32> {
+        self.trait_quality
+    }
+
+    /// Enable or disable lossless encoding.
+    #[must_use]
+    pub fn with_lossless(self, lossless: bool) -> Self {
+        self.with_lossless_mode(lossless)
+    }
+
+    /// Whether lossless encoding is enabled.
+    #[must_use]
+    pub fn is_lossless(&self) -> Option<bool> {
+        Some(self.lossless)
+    }
 }
 
 #[cfg(feature = "encode")]
@@ -210,7 +238,7 @@ const fn avif_bt2100(
             transfer,
             range,
             alpha,
-            white: None,
+            diffuse_white: None,
         },
     )
 }
@@ -420,26 +448,6 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
 
     fn generic_effort(&self) -> Option<i32> {
         self.trait_effort
-    }
-
-    fn with_generic_quality(mut self, quality: f32) -> Self {
-        let clamped = quality.clamp(0.0, 100.0);
-        self.trait_quality = Some(clamped);
-        let native = calibrated_avif_quality(clamped);
-        self.inner = self.inner.quality(native);
-        self
-    }
-
-    fn generic_quality(&self) -> Option<f32> {
-        self.trait_quality
-    }
-
-    fn with_lossless(self, lossless: bool) -> Self {
-        self.with_lossless_mode(lossless)
-    }
-
-    fn is_lossless(&self) -> Option<bool> {
-        Some(self.lossless)
     }
 
     /// Honor a [`Fidelity`](zencodec::encode::Fidelity) target as natively as

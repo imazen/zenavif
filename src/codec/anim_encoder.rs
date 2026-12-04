@@ -208,15 +208,6 @@ impl zencodec::encode::AnimationFrameEncoder for AvifAnimationFrameEncoder {
     fn push_frame(
         &mut self,
         pixels: PixelView<'_>,
-        duration_ms: u32,
-        pulse: Option<&dyn zencodec::Pulse>,
-    ) -> Result<(), At<CodecError>> {
-        self.push_frame_ticks(pixels, duration_ms, 1000, pulse)
-    }
-
-    fn push_frame_timed(
-        &mut self,
-        pixels: PixelView<'_>,
         duration: zencodec::animation::FrameDuration,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<zencodec::animation::FrameDuration, At<CodecError>> {
@@ -653,7 +644,12 @@ mod tests {
             let pixels: Vec<Rgb<u8>> = vec![*color; 64 * 64];
             let img = imgref::ImgVec::new(pixels, 64, 64);
             let ps = crate::pixel::from_native_imgref(img.as_ref());
-            enc.push_frame(ps, 100, None).unwrap();
+            enc.push_frame(
+                ps,
+                zencodec::animation::FrameDuration::from_millis(100),
+                None,
+            )
+            .unwrap();
         }
 
         let output = enc.finish(None).expect("animation finish should succeed");

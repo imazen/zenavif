@@ -10,31 +10,31 @@
 ## summary
 #
 #   pub modules                                11
-#   pub types (struct/enum/trait/alias)        98
-#   pub consts/statics                         39
+#   pub types (struct/enum/trait/alias)       101
+#   pub consts/statics                         47
 #   free functions                             52
-#   inherent methods                          228
+#   inherent methods                          233
 #   struct fields                             250
 #   enum variants                              97
 #   re-exports                                  7
-#   trait roster entries (type × trait)       299
-#   auto-trait-complete types                  66
-#   auto-trait exceptions                       8
+#   trait roster entries (type × trait)       308
+#   auto-trait-complete types                  68
+#   auto-trait exceptions                       9
 #
 # per-module pub lines:
-#   (root)                          375
+#   (root)                          389
 #   backend_router                   80
 #   backend_tuner                   132
 #   fast_heads                       29
 #   heuristics                        1
-#   media                            46
+#   media                            48
 #   palette_gate                     10
 #   q0_head                           3
 #   two_pass                         23
 #   two_pass_zensim                  60
 #   zensim_c                         23
 
-## items (748 lines)
+## items (764 lines)
 
 pub use FRAME_HINTS_LIVE
 pub use SPATIAL_HINTS_LIVE
@@ -267,6 +267,16 @@ pub media::Av1SessionError::UnsupportedBitDepth(u8)
 #[non_exhaustive] pub enum media::Av1VideoBackend
 pub media::Av1VideoBackend::Zenav1Svt
 pub media::Av1VideoBackend::Zenrav1e
+pub struct media::Av1DecodeFactory
+pub const fn media::Av1DecodeFactory::new() -> Self
+pub const fn media::Av1DecodeFactory::with_threads(self, u32) -> Self
+pub struct media::Av1EncodeFactory
+pub const fn media::Av1EncodeFactory::new() -> Self
+pub const fn media::Av1EncodeFactory::with_backend(self, media::Av1VideoBackend) -> Self
+pub const fn media::Av1EncodeFactory::with_key_frame_interval(self, u64) -> Self
+pub const fn media::Av1EncodeFactory::with_quantizer(self, u8) -> Self
+pub const fn media::Av1EncodeFactory::with_speed(self, u8) -> Self
+pub const fn media::Av1EncodeFactory::with_threads(self, usize) -> Self
 #[non_exhaustive] pub struct media::Av1EncodeSettings
 pub media::Av1EncodeSettings::backend: media::Av1VideoBackend
 pub media::Av1EncodeSettings::bit_depth: u8
@@ -511,6 +521,7 @@ pub fn AvifDecoder::new(&[u8], &DecoderConfig) -> Result<Self>
 pub struct AvifEncodeJob
 pub fn AvifEncodeJob::with_exif(self, impl core::convert::Into<alloc::rcs::arc::Arc<[u8]>>) -> Self
 pub struct AvifEncoder
+pub fn AvifEncoder::begin_declared(&mut self, &zencodec::encode_plan::EncodeDeclaration) -> core::result::Result<zencodec::encode_plan::EncodePlan, whereat::at::At<zencodec::error::CodecError>>
 pub struct AvifEncoderConfig
 pub fn AvifEncoderConfig::encode_gray8(&self, imgref::ImgRef<'_, rgb::formats::gray::Gray_v08<u8>>) -> core::result::Result<zencodec::output::EncodeOutput, whereat::at::At<zencodec::error::CodecError>>
 pub fn AvifEncoderConfig::encode_gray_f32(&self, imgref::ImgRef<'_, rgb::formats::gray::Gray_v08<f32>>) -> core::result::Result<zencodec::output::EncodeOutput, whereat::at::At<zencodec::error::CodecError>>
@@ -518,14 +529,19 @@ pub fn AvifEncoderConfig::encode_rgb8(&self, imgref::ImgRef<'_, rgb::formats::rg
 pub fn AvifEncoderConfig::encode_rgb_f32(&self, imgref::ImgRef<'_, rgb::formats::rgb::Rgb<f32>>) -> core::result::Result<zencodec::output::EncodeOutput, whereat::at::At<zencodec::error::CodecError>>
 pub fn AvifEncoderConfig::encode_rgba8(&self, imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>) -> core::result::Result<zencodec::output::EncodeOutput, whereat::at::At<zencodec::error::CodecError>>
 pub fn AvifEncoderConfig::encode_rgba_f32(&self, imgref::ImgRef<'_, rgb::formats::rgba::Rgba<f32>>) -> core::result::Result<zencodec::output::EncodeOutput, whereat::at::At<zencodec::error::CodecError>>
+pub fn AvifEncoderConfig::generic_quality(&self) -> core::option::Option<f32>
 pub fn AvifEncoderConfig::inner(&self) -> &EncoderConfig
 pub fn AvifEncoderConfig::inner_mut(&mut self) -> &mut EncoderConfig
+pub fn AvifEncoderConfig::is_lossless(&self) -> core::option::Option<bool>
 pub fn AvifEncoderConfig::new() -> Self
 pub fn AvifEncoderConfig::with_alpha_quality_value(self, f32) -> Self
 pub fn AvifEncoderConfig::with_effort_u32(self, u32) -> Self
 pub fn AvifEncoderConfig::with_gain_map(self, alloc::vec::Vec<u8>, u32, u32, u8, alloc::vec::Vec<u8>) -> Self
+pub fn AvifEncoderConfig::with_generic_quality(self, f32) -> Self
+pub fn AvifEncoderConfig::with_lossless(self, bool) -> Self
 pub fn AvifEncoderConfig::with_lossless_mode(self, bool) -> Self
 pub fn AvifEncoderConfig::with_quality(self, f32) -> Self
+pub struct AvifRowEncoder
 pub struct AvifTune [also: backend_tuner]
 pub fn backend_tuner::AvifTune::backend(&self) -> Av1Backend
 pub fn backend_tuner::AvifTune::cell_label(&self) -> &str
@@ -785,7 +801,7 @@ pub fn encode_rgba8_with_target(imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>
 pub fn encode_with(&zenpixels::buffer::PixelBuf, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn quality_for_quantizer(u8) -> f32
 
-## trait impls (72 types)
+## trait impls (75 types)
 
 AnimationFrame: Clone
 AnimationFrame16: Clone
@@ -798,6 +814,7 @@ AvifAnimationFrameEncoder: zencodec::traits::encoder::AnimationFrameEncoder
 AvifEncodeJob: zencodec::traits::encoding::EncodeJob
 AvifEncoder: zencodec::traits::encoder::Encoder
 AvifEncoderConfig: Clone, Debug, Default, zencodec::traits::encoding::EncoderConfig
+AvifRowEncoder: zencodec::traits::encoder::RowEncoder
 EncodeAlphaMode: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
 EncodeBitDepth: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
 EncodeChromaSubsampling: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
@@ -844,6 +861,8 @@ backend_tuner::stub::WallTimeModel: Clone, Copy, Debug, PartialEq
 fast_heads::FastTierBudgets: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
 fast_heads::PartitionBudget: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
 fast_heads::TxBudget: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+media::Av1DecodeFactory: Clone, Debug, Default, zencodec_media::registry::VideoDecodeFactory
+media::Av1EncodeFactory: Clone, Debug, Default, zencodec_media::registry::VideoEncodeFactory
 media::Av1EncodeSettings: Clone, Debug
 media::Av1SessionError: Clone, Debug, Display, Eq, Error, PartialEq
 media::Av1VideoBackend: Clone, Copy, Debug, Default, Eq, Hash, PartialEq
@@ -862,10 +881,11 @@ zensim_c::ZensimC: Default
 
 ## auto traits
 
-66 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+68 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 AvifAnimationFrameEncoder: !RefUnwindSafe !UnwindSafe
 AvifEncodeJob: !RefUnwindSafe !UnwindSafe
 AvifEncoder: !RefUnwindSafe !UnwindSafe
+AvifRowEncoder: !RefUnwindSafe !UnwindSafe
 TimedAnimationFrame<P>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
 media::Av1SessionError: !RefUnwindSafe !UnwindSafe
 media::Av1VideoDecoder: !RefUnwindSafe !UnwindSafe

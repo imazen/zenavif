@@ -82,7 +82,7 @@ fn target_descriptor(native: &PixelFormat, pref: &PixelFormat) -> Option<PixelFo
             transfer: native.transfer(),
             range: native.range(),
             alpha: pref.color().alpha(),
-            white: native.color().white(),
+            diffuse_white: native.color().diffuse_white(),
         }
     } else {
         native.color().clone().with_alpha(pref.color().alpha())
@@ -219,7 +219,7 @@ fn collapse_untagged_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
         transfer,
         range,
         alpha: AlphaMode::None,
-        white,
+        diffuse_white,
     } = spec.color()
     else {
         return None;
@@ -232,7 +232,7 @@ fn collapse_untagged_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
         transfer: *transfer,
         range: *range,
         alpha: AlphaMode::None,
-        white: *white,
+        diffuse_white: *diffuse_white,
     };
     let (w, h) = (pixels.width(), pixels.height());
     let mut out = match spec.layout() {

@@ -7,7 +7,7 @@
 use crate::pixel::PixelBufExt as _;
 use enough::Stop;
 use whereat::{At, at};
-use zencodec::GainMapPresence;
+use zencodec::gainmap::{GainMapInfo, GainMapMetadata, GainMapPresence};
 
 use crate::error::Error;
 
@@ -119,10 +119,11 @@ pub(super) fn reconstruct_hdr_pixels(
     Ok((hdr, cll))
 }
 
-fn full_display_boost(params: &zencodec::GainMapParams) -> f32 {
+fn full_display_boost(params: &GainMapMetadata) -> f32 {
     params
-        .base_hdr_headroom
-        .max(params.alternate_hdr_headroom)
+        .base_hdr_headroom()
+        .to_f64()
+        .max(params.alternate_hdr_headroom().to_f64())
         .exp2() as f32
 }
 
@@ -155,9 +156,7 @@ fn measure_cll_linear(pixels: &zenpixels::PixelBuf) -> (u16, u16) {
     (to_nits(peak), to_nits(fall))
 }
 
-pub(super) fn convert_gain_map_info(
-    gm: &crate::image::AvifGainMap,
-) -> Option<zencodec::GainMapInfo> {
+pub(super) fn convert_gain_map_info(gm: &crate::image::AvifGainMap) -> Option<GainMapInfo> {
     // Parse AV1 sequence header to get gain map image dimensions.
     let (width, height, gm_channels_from_av1) =
         match zenavif_parse::AV1Metadata::parse_av1_bitstream(&gm.gain_map_data) {
@@ -169,12 +168,8 @@ pub(super) fn convert_gain_map_info(
             Err(_) => return None,
         };
 
-    let params = zencodec::gainmap::parse_iso21496_fmt(
-        &gm.metadata.to_bytes(),
-        zencodec::gainmap::Iso21496Format::AvifTmap,
-    )
-    .ok()?;
-    let mut gm_info = zencodec::GainMapInfo::new(params, width, height, gm_channels_from_av1);
+    let params = GainMapMetadata::try_from(&gm.metadata).ok()?;
+    let mut gm_info = GainMapInfo::new(params, width, height, gm_channels_from_av1);
 
     // Convert alternate rendition color info to CICP / ICC.
     match &gm.alt_color_info {
@@ -227,15 +222,8 @@ fn tmap_rational_pairs_survive_exact_pixel_metadata() {
     let wire = source.to_bytes();
     let parsed = zenavif_parse::GainMapMetadata::parse_tmap_bytes(&wire).unwrap();
     assert_eq!(parsed, source);
-    let params =
-        zencodec::gainmap::parse_iso21496_fmt(&wire, zencodec::gainmap::Iso21496Format::AvifTmap)
-            .unwrap();
-    let exact = params.exact_metadata().unwrap();
-    let reencoded = zencodec::gainmap::serialize_iso21496_fmt(
-        &params,
-        zencodec::gainmap::Iso21496Format::AvifTmap,
-    )
-    .unwrap();
+    let exact = GainMapMetadata::try_from(&parsed).unwrap();
+    let reencoded = zenavif_parse::GainMapMetadata::from(&exact).to_bytes();
     assert_eq!(
         zenavif_parse::GainMapMetadata::parse_tmap_bytes(&reencoded).unwrap(),
         source
@@ -252,7 +240,7 @@ fn tmap_rational_pairs_survive_exact_pixel_metadata() {
     assert_eq!(exact.base_hdr_headroom().numerator, 8);
     assert_eq!(exact.base_hdr_headroom().denominator.get(), 4);
     assert_eq!(exact.alternate_hdr_headroom().denominator.get(), 7);
-    let component = exact.channel(0);
+    let component = exact.channels().channel(0);
     assert_eq!(
         (
             component.base_offset().numerator,
@@ -267,28 +255,42 @@ fn tmap_rational_pairs_survive_exact_pixel_metadata() {
         ),
         (3, 192)
     );
-    let float = zencodec::GainMapParams::from(&parsed);
-    let canonical = zenavif_parse::GainMapMetadata::from(&float);
-    assert_eq!(float.channels[0].base_offset, 1.0 / 64.0);
-    assert_ne!(canonical.to_bytes(), wire);
+    assert_eq!(component.base_offset().to_f64(), 1.0 / 64.0);
+    assert_eq!(reencoded, wire);
 }
 
 #[test]
 fn default_headroom_rounds_once_after_exact_fraction_exponentiation() {
-    let mut params = zencodec::GainMapParams::default();
-    params.base_hdr_headroom = 7.0 / 3.0;
-    params.alternate_hdr_headroom = 0.0;
-    let mut wire = zenavif_parse::GainMapMetadata::from(&params);
-    wire.base_hdr_headroom_n = 7;
-    wire.base_hdr_headroom_d = 3;
-    let params = zencodec::gainmap::parse_iso21496_fmt(
-        &wire.to_bytes(),
-        zencodec::gainmap::Iso21496Format::AvifTmap,
+    use core::num::NonZeroU32;
+    use zencodec::gainmap::{
+        GainMapChannels, GainMapColorSpace, GainMapComponent, SignedFraction, UnsignedFraction,
+    };
+    let comp = GainMapComponent::new(
+        SignedFraction::ZERO,
+        SignedFraction::new(1, NonZeroU32::new(1).unwrap()),
+        UnsignedFraction::new(1, NonZeroU32::new(1).unwrap()),
+        SignedFraction::ONE_64TH,
+        SignedFraction::ONE_64TH,
     )
     .unwrap();
-    assert_eq!(full_display_boost(&params).to_bits(), 0x40a1_4518);
+    let params = GainMapMetadata::new(
+        GainMapChannels::Shared(comp),
+        UnsignedFraction::new(7, NonZeroU32::new(3).unwrap()),
+        UnsignedFraction::new(0, NonZeroU32::new(1).unwrap()),
+        GainMapColorSpace::Base,
+    )
+    .unwrap();
+    let wire = zenavif_parse::GainMapMetadata::from(&params);
+    assert_eq!((wire.base_hdr_headroom_n, wire.base_hdr_headroom_d), (7, 3));
+    let roundtripped = GainMapMetadata::try_from(
+        &zenavif_parse::GainMapMetadata::parse_tmap_bytes(&wire.to_bytes()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(full_display_boost(&roundtripped).to_bits(), 0x40a1_4518);
     assert_ne!(
-        full_display_boost(&params).to_bits(),
-        (params.base_hdr_headroom as f32).exp2().to_bits()
+        full_display_boost(&roundtripped).to_bits(),
+        (roundtripped.base_hdr_headroom().to_f64() as f32)
+            .exp2()
+            .to_bits()
     );
 }

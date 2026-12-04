@@ -28,7 +28,7 @@ pub struct AvifDecoder<'a> {
     pub(super) limits: ResourceLimits,
     pub(super) policy: Option<zencodec::decode::DecodePolicy>,
     pub(super) extract_gain_map: bool,
-    pub(super) gain_map_render: zencodec::GainMapRender,
+    pub(super) gain_map_render: zencodec::decode::GainMapRender,
     /// How to handle the image's stored orientation (`irot`/`imir`).
     /// Default [`OrientationHint::Preserve`](zencodec::OrientationHint::Preserve).
     pub(super) orientation: zencodec::OrientationHint,
@@ -81,7 +81,7 @@ impl AvifDecoder<'_> {
         let mono_source = native_info.monochrome && !native_info.has_alpha;
         let reconstructing = matches!(
             self.gain_map_render,
-            zencodec::GainMapRender::ReconstructHdr { .. }
+            zencodec::decode::GainMapRender::ReconstructHdr { .. }
         ) && native_info.gain_map.is_some();
         if mono_source
             && !reconstructing
@@ -110,7 +110,7 @@ impl AvifDecoder<'_> {
         // reconstructed pixels per the zencodec contract.
         let mut reconstructed_cll: Option<(u16, u16)> = None;
         let reconstruct_target = match self.gain_map_render {
-            zencodec::GainMapRender::ReconstructHdr { target_headroom }
+            zencodec::decode::GainMapRender::ReconstructHdr { target_headroom }
                 if native_info.gain_map.is_some() =>
             {
                 Some(target_headroom)
@@ -164,9 +164,9 @@ impl AvifDecoder<'_> {
         // components are still surfaced for transcode use. Unknown
         // future modes are refused, never mis-rendered.
         let surface_components = match self.gain_map_render {
-            zencodec::GainMapRender::BaseOnly => false,
-            zencodec::GainMapRender::Components
-            | zencodec::GainMapRender::ReconstructHdr { .. } => true,
+            zencodec::decode::GainMapRender::BaseOnly => false,
+            zencodec::decode::GainMapRender::Components
+            | zencodec::decode::GainMapRender::ReconstructHdr { .. } => true,
             _ => {
                 return Err(at!(Error::InvalidParameters(
                     "unrecognized GainMapRender mode".into()
@@ -199,13 +199,12 @@ impl AvifDecoder<'_> {
                     },
                 )
                 .map_err(|_| at!(Error::Malformed("invalid gain-map pixel format")))?;
-                let pixels = zenpixels::PixelBuf::from_pod_bytes_unchecked(px, gw, gh, desc)
-                    .map_err(|_| {
-                        at!(Error::Decode {
-                            code: -1,
-                            msg: "gain-map pixel buffer creation failed",
-                        })
-                    })?;
+                let pixels = zenpixels::PixelBuf::from_bytes(px, gw, gh, desc).map_err(|_| {
+                    at!(Error::Decode {
+                        code: -1,
+                        msg: "gain-map pixel buffer creation failed",
+                    })
+                })?;
                 let gain = zencodec::decode::DecodedGainMap::try_new(pixels, metadata.clone())
                     .map_err(|_| at!(Error::Malformed("invalid gain-map pixels")))?;
                 output = output.with_extras(gain);

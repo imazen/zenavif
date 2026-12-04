@@ -2003,8 +2003,8 @@ fn gain_map_zencodec_from_roundtrip_seine() {
     let parser = zenavif_parse::AvifParser::from_bytes(&bytes).expect("from_bytes");
     let meta = parser.gain_map_metadata().expect("gain map metadata");
 
-    // Convert to zencodec (f64) and back
-    let params = zencodec::GainMapParams::from(meta);
+    // Convert to zencodec (exact rational) and back
+    let params = zencodec::gainmap::GainMapMetadata::try_from(meta).unwrap();
     let reparsed = zenavif_parse::GainMapMetadata::from(&params);
 
     // The continued-fraction encoding should recover the same rationals
@@ -2037,16 +2037,31 @@ fn gain_map_zencodec_from_roundtrip_seine() {
 
 #[test]
 fn gain_map_zencodec_backward_direction_preserved() {
-    // Verify backward_direction survives the zencodec roundtrip
-    let original = make_tmap_bytes(false, false, true, 1, 4, 4, 1);
+    // Verify backward_direction survives the zencodec roundtrip with ISO 21496-1
+    // consistent reverse headrooms (base 4/1 > alternate 1/4).
+    let original = make_tmap_bytes(false, false, true, 4, 1, 1, 4);
     let meta = zenavif_parse::GainMapMetadata::parse_tmap_bytes(&original).unwrap();
     assert!(meta.backward_direction);
 
-    let params = zencodec::GainMapParams::from(&meta);
-    assert!(params.backward_direction, "zencodec must carry backward_direction");
+    let params = zencodec::gainmap::GainMapMetadata::try_from(&meta).unwrap();
+    assert_eq!(
+        params.backward_direction(),
+        Some(true),
+        "zencodec must carry backward_direction"
+    );
 
     let reparsed = zenavif_parse::GainMapMetadata::from(&params);
     assert!(reparsed.backward_direction, "backward_direction must survive zencodec roundtrip");
+}
+
+#[test]
+fn gain_map_zencodec_inconsistent_direction_rejected() {
+    // ISO 21496-1 requires base_hdr_headroom > alternate_hdr_headroom when
+    // backward_direction is true; contradictory headrooms (1/4 < 4/1) must be rejected.
+    let original = make_tmap_bytes(false, false, true, 1, 4, 4, 1);
+    let meta = zenavif_parse::GainMapMetadata::parse_tmap_bytes(&original).unwrap();
+    assert!(meta.backward_direction);
+    assert!(zencodec::gainmap::GainMapMetadata::try_from(&meta).is_err());
 }
 
 // ============================================================================

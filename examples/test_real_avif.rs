@@ -22,12 +22,12 @@ fn main() {
             println!("✓ Successfully decoded {}", test_file);
 
             let desc = image.format();
-            if desc.layout == zenpixels::SampleLayout::RGB8 {
+            if desc.layout() == zenpixels::SampleLayout::RGB8 {
                 let img = image.as_view().as_imgref::<rgb::Rgb<u8>>().unwrap();
                 println!("  Size: {}x{}", img.width(), img.height());
                 let first = img.buf()[0];
                 println!("  First pixel: R={}, G={}, B={}", first.r, first.g, first.b);
-            } else if desc.layout == zenpixels::SampleLayout::RGBA8 {
+            } else if desc.layout() == zenpixels::SampleLayout::RGBA8 {
                 let img = image.as_view().as_imgref::<rgb::Rgba<u8>>().unwrap();
                 println!("  Size: {}x{}", img.width(), img.height());
                 let first = img.buf()[0];

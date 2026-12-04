@@ -272,8 +272,8 @@ DecodeConfig: Clone, Debug, Default
 Error: Debug, Display, Error, From<alloc::collections::TryReserveError>, From<alloc::string::FromUtf8Error>, From<bitreader::BitReaderError>, From<core::io::error::Error>, From<core::num::error::TryFromIntError>, From<enough::reason::StopReason>, zencodec::error::CategorizedError
 FrameIterator<'_>: ExactSizeIterator
 FrameIterator<'a>: Iterator
-GainMapChannel: Clone, Copy, Debug, Eq, From<&zencodec::gainmap::GainMapChannel>, PartialEq
-GainMapMetadata: Clone, Debug, Eq, From<&zencodec::gainmap::GainMapParams>, PartialEq
+GainMapChannel: Clone, Copy, Debug, Eq, From<&zenpixels::color::GainMapComponent>, PartialEq
+GainMapMetadata: Clone, Debug, Eq, From<&zenpixels::color::GainMapMetadata>, PartialEq
 GridConfig: Clone, Debug, PartialEq
 ImageMirror: Clone, Copy, Debug, Eq, PartialEq
 ImageRotation: Clone, Copy, Debug, Eq, PartialEq
@@ -284,8 +284,8 @@ OperatingPointSelector: Clone, Copy, Debug, Eq, PartialEq
 ParseOptions: Clone, Copy, Debug, Default
 PixelAspectRatio: Clone, Copy, Debug, Eq, PartialEq
 core::io::error::Error: From<Error>
-zencodec::gainmap::GainMapChannel: From<&GainMapChannel>
-zencodec::gainmap::GainMapParams: From<&GainMapMetadata>
+zenpixels::color::GainMapComponent: TryFrom<&GainMapChannel>
+zenpixels::color::GainMapMetadata: TryFrom<&GainMapMetadata>
 
 ## auto traits
 

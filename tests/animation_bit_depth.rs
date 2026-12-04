@@ -200,7 +200,13 @@ fn codec_animation_depth_request_reaches_color_and_alpha_streams() {
                 };
                 // Typed U16 storage alone carries no transfer interpretation.
                 // These authored values are sRGB codes, replicated into U16.
-                encoder.push_frame(pixels, duration, None).unwrap();
+                encoder
+                    .push_frame(
+                        pixels,
+                        zencodec::animation::FrameDuration::from_millis(duration),
+                        None,
+                    )
+                    .unwrap();
             }
             let encoded = encoder.finish(None).unwrap();
             let parser = zenavif_parse::AvifParser::from_bytes(encoded.data()).unwrap();

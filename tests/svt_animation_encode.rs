@@ -286,7 +286,7 @@ fn svt_animation_is_wired_through_codec_traits() {
         );
         enc.push_frame(
             pixel_support::from_imgref(img.as_ref(), zenpixels::PixelFormat::RGBA8_SRGB),
-            duration,
+            zencodec::animation::FrameDuration::from_millis(duration),
             None,
         )
         .unwrap();

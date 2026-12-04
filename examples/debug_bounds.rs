@@ -19,13 +19,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 image.height()
             );
             let desc = image.format();
-            let fmt = if desc.layout == zenpixels::SampleLayout::RGB8 {
+            let fmt = if desc.layout() == zenpixels::SampleLayout::RGB8 {
                 "RGB8"
-            } else if desc.layout == zenpixels::SampleLayout::RGBA8 {
+            } else if desc.layout() == zenpixels::SampleLayout::RGBA8 {
                 "RGBA8"
-            } else if desc.layout == zenpixels::SampleLayout::RGB16 {
+            } else if desc.layout() == zenpixels::SampleLayout::RGB16 {
                 "RGB16"
-            } else if desc.layout == zenpixels::SampleLayout::RGBA16 {
+            } else if desc.layout() == zenpixels::SampleLayout::RGBA16 {
                 "RGBA16"
             } else {
                 "Other"

@@ -56,7 +56,10 @@ fn f32_linear_input_emits_the_current_srgb_transfer_and_exact_carriers() {
     ] {
         let mut job = config().job();
         if let Some(meta) = meta {
-            job = job.with_unfiltered_metadata(meta.filtered(&MetadataPolicy::PreserveExact));
+            job = job.with_unfiltered_metadata(zenmeta::metadata::filter(
+                &meta,
+                &MetadataPolicy::PreserveExact,
+            ));
         }
         let output = job.encoder().unwrap().encode(linear(&px)).unwrap();
         let out = decoded(output.data());
@@ -74,10 +77,13 @@ fn f32_linear_input_emits_the_current_srgb_transfer_and_exact_carriers() {
                     .or_else(|| zenpixels::icc::IccIdentification::from_icc(profile)?.to_cicp()),
                 Some(Cicp::DISPLAY_P3)
             );
-            assert_eq!(source.color_authority, zencodec::ColorAuthority::Icc);
+            assert_eq!(source.color_authority, zencodec::color::ColorAuthority::Icc);
         } else {
             assert!(source.icc_profile.is_none());
-            assert_eq!(source.color_authority, zencodec::ColorAuthority::Cicp);
+            assert_eq!(
+                source.color_authority,
+                zencodec::color::ColorAuthority::Cicp
+            );
         }
     }
 }
@@ -140,7 +146,7 @@ fn checked_metadata_retention_preserves_bytes_and_refuses_a_changed_transfer() {
     let source = &out.info().source_color;
     assert_eq!(source.cicp, Some(Cicp::SRGB));
     assert_eq!(source.icc_profile.as_deref(), Some(profiles::SRGB));
-    assert_eq!(source.color_authority, zencodec::ColorAuthority::Icc);
+    assert_eq!(source.color_authority, zencodec::color::ColorAuthority::Icc);
     let parser = zenavif_parse::AvifParser::from_bytes(output.data()).unwrap();
     assert_eq!(
         parser.xmp().transpose().unwrap().as_deref(),
@@ -162,7 +168,7 @@ fn checked_metadata_retention_preserves_bytes_and_refuses_a_changed_transfer() {
         .unwrap_err();
     assert_eq!(
         err.error().category(),
-        zencodec::ErrorCategory::Request(zencodec::RequestError::Unsupported(
+        zencodec::ErrorCategory::Request(zencodec::errors::RequestError::Unsupported(
             zencodec::UnsupportedOperation::MetadataRetention
         ))
     );
@@ -186,7 +192,7 @@ fn checked_metadata_refuses_malformed_icc_before_encoder_creation() {
         .unwrap();
     assert_eq!(
         typed.error().category(),
-        zencodec::ErrorCategory::Request(zencodec::RequestError::Unsupported(
+        zencodec::ErrorCategory::Request(zencodec::errors::RequestError::Unsupported(
             zencodec::UnsupportedOperation::MetadataRetention
         ))
     );

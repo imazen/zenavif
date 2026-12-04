@@ -358,7 +358,7 @@ fn decode_gain_map_via_zencodec_extras() {
     let dec = zenavif::AvifDecoderConfig::new();
     let output = dec
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::Components)
+        .with_gain_map_render(zencodec::decode::GainMapRender::Components)
         .decoder(std::borrow::Cow::Borrowed(&data), &[])
         .expect("decoder")
         .decode()
@@ -410,7 +410,7 @@ fn decode_reconstruct(data: &[u8], target_headroom: Option<f32>) -> zencodec::de
     use zencodec::decode::{Decode as _, DecodeJob as _, DecoderConfig as _};
     zenavif::AvifDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr { target_headroom })
+        .with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr { target_headroom })
         .decoder(std::borrow::Cow::Borrowed(data), &[])
         .expect("decoder")
         .decode()
@@ -462,7 +462,7 @@ fn gain_map_render_reconstructs_linear_hdr() {
     let gm = output
         .extras::<GainMapSource>()
         .expect("components still surfaced on ReconstructHdr");
-    let alt_headroom = gm.metadata.params.alternate_hdr_headroom as f32;
+    let alt_headroom = gm.metadata.params.alternate_hdr_headroom().to_f64() as f32;
     assert!(
         alt_headroom > 0.0,
         "seine vector's alternate rendition is HDR"
@@ -592,10 +592,10 @@ fn mono_gain_sample_drives_three_independent_iso_records() {
     let out = decode_reconstruct(&data, Some(8.0));
     let raw = out.extras::<GainMapSource>().unwrap();
     assert_eq!(raw.data.as_slice(), independent::MONO_WHITE);
-    assert_eq!(raw.metadata.params.iso_channel_count(), Some(3));
+    assert!(raw.metadata.params.channels().is_multichannel());
     let map = out.extras::<zencodec::decode::DecodedGainMap>().unwrap();
     assert_eq!((map.width(), map.height(), map.channels()), (16, 16, 1));
-    assert_eq!(map.metadata.params.iso_channel_count(), Some(3));
+    assert!(map.metadata.params.channels().is_multichannel());
     assert_eq!(map.metadata.channels, 1);
     for row in 0..16 {
         assert_eq!(map.pixels.as_view().row(row), &[255; 16]);
@@ -629,7 +629,7 @@ fn gain_map_components_survive_typed_unsupported_reconstruction() {
         assert_eq!(source.transfer_characteristics == 16, hdr);
         let make_job = || zenavif::AvifDecoderConfig::new().job();
         let components = make_job()
-            .with_gain_map_render(zencodec::GainMapRender::Components)
+            .with_gain_map_render(zencodec::decode::GainMapRender::Components)
             .decoder(Cow::Borrowed(&data), &[])
             .unwrap()
             .decode()
@@ -637,7 +637,7 @@ fn gain_map_components_survive_typed_unsupported_reconstruction() {
         assert_eq!(components.info().has_alpha, alpha.is_some());
         let raw = components.extras::<GainMapSource>().unwrap();
         assert_eq!(raw.data.as_slice(), independent::MONO_WHITE);
-        assert_eq!(raw.metadata.params.backward_direction, hdr);
+        assert_eq!(raw.metadata.params.backward_direction(), Some(hdr));
         let map = components
             .extras::<zencodec::decode::DecodedGainMap>()
             .unwrap();
@@ -658,13 +658,13 @@ fn gain_map_components_survive_typed_unsupported_reconstruction() {
             }
         } else {
             assert_eq!(base_view.format().layout(), zenpixels::SampleLayout::RGB16);
-            let exact = base_view.facts().depth.unwrap();
+            let exact = base_view.attached_claims().depth.unwrap();
             assert_eq!(exact.color_bits(), bits);
             assert!(exact.holds_for(&base_view).unwrap());
         }
 
         let result = make_job()
-            .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+            .with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr {
                 target_headroom: Some(2.0),
             })
             .decoder(Cow::Borrowed(&data), &[])
@@ -672,8 +672,8 @@ fn gain_map_components_survive_typed_unsupported_reconstruction() {
         let err = result.expect_err("reconstruction must refuse before producing pixels");
         assert!(matches!(
             err.error().category(),
-            zencodec::ErrorCategory::Image(zencodec::ImageError::Unsupported(
-                zencodec::UnsupportedImageKind::Feature
+            zencodec::ErrorCategory::Image(zencodec::errors::ImageError::Unsupported(
+                zencodec::errors::UnsupportedImageKind::Feature
             ))
         ));
         assert!(err.to_string().contains(if alpha.is_some() {
@@ -709,7 +709,7 @@ fn reconstructed_cll_uses_native_max_rgb_and_exact_nits() {
         }
     ));
     assert_eq!(
-        view.format().color().white(),
+        view.format().color().diffuse_white(),
         Some(zenpixels::DiffuseWhite::BT2408)
     );
     let native = [
@@ -824,7 +824,7 @@ fn streaming_reconstruct_matches_buffered() {
 
     let mut dec = zenavif::AvifDecoderConfig::new()
         .job()
-        .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+        .with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr {
             target_headroom: None,
         })
         .streaming_decoder(std::borrow::Cow::Borrowed(&data), &[])

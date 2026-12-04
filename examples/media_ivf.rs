@@ -20,12 +20,11 @@ use std::sync::Arc;
 
 use zenavif::media::{Av1EncodeSettings, Av1VideoDecoder, Av1VideoEncoder};
 use zencodec::NoPulse;
-use zencodec::plane::{AnyPlane, PlanarLayout, PlaneBuf, PlaneEncoding, PlaneSpec};
+use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneFormat};
 use zencodec::sample::{ChromaSiting, ChromaSubsampling as Subsampling, SampleEncoding};
 use zencodec::time::{TimeBase, Timestamp};
 use zencodec_media::frame::{
-    Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlane, OwnedPlanes, PlaneRole,
-    Presentation,
+    Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlanes, PlaneRole, Presentation,
 };
 use zencodec_media::packet::Packet;
 use zencodec_media::session::{CodecConfig, Receive, SendStatus, VideoDecoder, VideoEncoder};
@@ -108,20 +107,26 @@ fn encode(args: &[String]) -> Res<()> {
         SampleEncoding::new(SampleType::U16, bits, 0)?
     };
     let roles = if matches!(sub, Subsampling::Mono) {
-        vec![PlaneRole::Luma]
+        vec![PlaneRole::Y]
     } else {
-        vec![PlaneRole::Luma, PlaneRole::Cb, PlaneRole::Cr]
+        vec![PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr]
     };
+    let packing = encoding.to_bit_packing().ok_or("bit packing")?;
+    let formats: Vec<PlaneFormat> = roles
+        .into_iter()
+        .map(|role| {
+            let mut fmt = PlaneFormat::new(role, encoding.storage())
+                .try_with_packing(packing)
+                .expect("valid plane packing");
+            if matches!(role, PlaneRole::Cb | PlaneRole::Cr) {
+                fmt = fmt.with_chroma_subsampling(sub);
+            }
+            fmt
+        })
+        .collect();
     let interp = Arc::new(FrameInterpretation::new(
         FrameGeometry::full(w, h),
-        PlanarLayout::new(
-            roles
-                .into_iter()
-                .map(|role| PlaneSpec::new(role, PlaneEncoding::Code(encoding)))
-                .collect(),
-            sub,
-            ChromaSiting::Unknown,
-        )?,
+        PlanarLayout::new(&formats, sub, ChromaSiting::Unknown)?,
     ));
     let mut settings = Av1EncodeSettings::new(w, h)
         .with_bit_depth(bits)
@@ -139,25 +144,26 @@ fn encode(args: &[String]) -> Res<()> {
         let mut at = 0;
         let planes = dims
             .iter()
-            .map(|&(pw, ph)| {
+            .zip(formats.iter().copied())
+            .map(|(&(pw, ph), fmt)| {
                 let n = pw * ph * bps;
                 let bytes = &chunk[at..at + n];
                 at += n;
                 if bits == 8 {
-                    OwnedPlane::U8(PlaneBuf::new(bytes.to_vec(), pw, ph, pw).unwrap())
+                    PlaneBuf::from_samples(bytes.to_vec(), pw as u32, ph as u32, fmt).unwrap()
                 } else {
-                    let words = bytes
+                    let words: Vec<u16> = bytes
                         .as_chunks::<2>()
                         .0
                         .iter()
                         .map(|b| u16::from_le_bytes(*b))
                         .collect();
-                    OwnedPlane::U16(PlaneBuf::new(words, pw, ph, pw).unwrap())
+                    PlaneBuf::from_samples(words, pw as u32, ph as u32, fmt).unwrap()
                 }
             })
             .collect();
         let frame = Frame::new(
-            Arc::new(OwnedPlanes::new(planes, encoding)?),
+            Arc::new(OwnedPlanes::new(planes)),
             Arc::clone(&interp),
             FrameTiming::at(Timestamp::new(i as i64, tb)).with_duration_ticks(1),
             Presentation::default(),
@@ -239,15 +245,15 @@ fn decode(args: &[String]) -> Res<()> {
         let m = f.map()?;
         for c in 0..m.plane_count() {
             let plane = m.plane(c).ok_or("plane")?;
-            match plane {
-                AnyPlane::U8(p) => {
-                    for row in p.rows() {
-                        out.write_all(row)?;
+            match plane.format().sample() {
+                SampleType::U8 => {
+                    for y in 0..plane.height() {
+                        out.write_all(plane.row_as::<u8>(y)?)?;
                     }
                 }
-                AnyPlane::U16(p) => {
-                    for row in p.rows() {
-                        for word in row {
+                SampleType::U16 => {
+                    for y in 0..plane.height() {
+                        for word in plane.row_as::<u16>(y)? {
                             out.write_all(&word.to_le_bytes())?;
                         }
                     }

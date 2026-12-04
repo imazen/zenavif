@@ -6,12 +6,11 @@ use std::sync::Arc;
 
 use zenavif::media::{Av1EncodeSettings, Av1SessionError, Av1VideoDecoder, Av1VideoEncoder};
 use zencodec::NoPulse;
-use zencodec::image::ComponentCodePlane as CodePlane;
-use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneEncoding, PlaneSpec};
+use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneFormat};
 use zencodec::time::{TimeBase, Timestamp};
 use zencodec_media::frame::{
-    ColorClaim, Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlane, OwnedPlanes,
-    PlaneRole, Presentation,
+    ColorClaim, Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlanes, PlaneRole,
+    Presentation,
 };
 use zencodec_media::packet::{Packet, RandomAccess};
 use zencodec_media::session::CodecConfig;
@@ -30,20 +29,27 @@ const U8_ENCODING: SampleEncoding = match SampleEncoding::new(zenpixels::SampleT
     Err(_) => panic!("valid 8-bit encoding"),
 };
 
+fn plane_fmt(role: PlaneRole, encoding: SampleEncoding, sub: Subsampling) -> PlaneFormat {
+    let mut fmt = PlaneFormat::new(role, encoding.storage())
+        .try_with_packing(encoding.to_bit_packing().expect("bit packing"))
+        .expect("plane packing");
+    if matches!(role, PlaneRole::Cb | PlaneRole::Cr) {
+        fmt = fmt.with_chroma_subsampling(sub);
+    }
+    fmt
+}
+
 fn layout(
     sub: Subsampling,
     siting: ChromaSiting,
     encoding: SampleEncoding,
     roles: Vec<PlaneRole>,
 ) -> Result<PlanarLayout, zencodec::plane::LayoutError> {
-    PlanarLayout::new(
-        roles
-            .into_iter()
-            .map(|role| PlaneSpec::new(role, PlaneEncoding::Code(encoding)))
-            .collect(),
-        sub,
-        siting,
-    )
+    let formats: Vec<PlaneFormat> = roles
+        .into_iter()
+        .map(|role| plane_fmt(role, encoding, sub))
+        .collect();
+    PlanarLayout::new(&formats, sub, siting)
 }
 
 fn code(frame: usize, component: usize, x: usize, y: usize, bits: u8) -> u16 {
@@ -98,9 +104,9 @@ fn frame_for(s: &Av1EncodeSettings, i: usize, pts: i64) -> Frame {
 /// The planes AV1 carries: G, B, R under the identity matrix.
 fn roles(sub: Subsampling, matrix: u8) -> Vec<PlaneRole> {
     match (sub, matrix) {
-        (Subsampling::Mono, _) => vec![PlaneRole::Luma],
-        (_, 0) => vec![PlaneRole::Green, PlaneRole::Blue, PlaneRole::Red],
-        _ => vec![PlaneRole::Luma, PlaneRole::Cb, PlaneRole::Cr],
+        (Subsampling::Mono, _) => vec![PlaneRole::Y],
+        (_, 0) => vec![PlaneRole::G, PlaneRole::B, PlaneRole::R],
+        _ => vec![PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr],
     }
 }
 
@@ -115,29 +121,29 @@ fn frame_with(
     h: u32,
     pts: i64,
 ) -> Frame {
-    let planes: Vec<OwnedPlane> = dims(sub, w, h)
-        .into_iter()
-        .enumerate()
-        .map(|(c, (pw, ph))| {
-            let codes = (0..ph).flat_map(|y| (0..pw).map(move |x| code(i, c, x, y, bits)));
-            if bits == 8 {
-                OwnedPlane::U8(PlaneBuf::new(codes.map(|v| v as u8).collect(), pw, ph, pw).unwrap())
-            } else {
-                OwnedPlane::U16(PlaneBuf::new(codes.collect(), pw, ph, pw).unwrap())
-            }
-        })
-        .collect();
     let enc = if bits == 8 {
         U8_ENCODING
     } else {
         SampleEncoding::new(SampleType::U16, bits, 0).unwrap()
     };
-    let interp = FrameInterpretation::new(
-        FrameGeometry::full(w, h),
-        layout(sub, siting, enc, roles(sub, matrix)).unwrap(),
-    );
+    let pl = layout(sub, siting, enc, roles(sub, matrix)).unwrap();
+    let planes: Vec<PlaneBuf> = dims(sub, w, h)
+        .into_iter()
+        .zip(pl.planes().iter().copied())
+        .enumerate()
+        .map(|(c, ((pw, ph), fmt))| {
+            let codes = (0..ph).flat_map(|y| (0..pw).map(move |x| code(i, c, x, y, bits)));
+            if bits == 8 {
+                PlaneBuf::from_samples(codes.map(|v| v as u8).collect(), pw as u32, ph as u32, fmt)
+                    .unwrap()
+            } else {
+                PlaneBuf::from_samples(codes.collect(), pw as u32, ph as u32, fmt).unwrap()
+            }
+        })
+        .collect();
+    let interp = FrameInterpretation::new(FrameGeometry::full(w, h), pl);
     Frame::new(
-        Arc::new(OwnedPlanes::new(planes, enc).unwrap()),
+        Arc::new(OwnedPlanes::new(planes)),
         Arc::new(interp),
         FrameTiming::at(Timestamp::new(pts, TB)).with_duration_ticks(40),
         Presentation::default(),
@@ -277,13 +283,21 @@ fn lossless_frames_decode_sample_exact() {
             assert_eq!(f.timing().pts.unwrap().ticks(), pts[i], "{name}");
             let m = f.map().unwrap();
             for (c, (pw, ph)) in dims(sub, w, h).into_iter().enumerate() {
-                let p = CodePlane::new(m.plane(c).unwrap(), it.uniform_code_encoding().unwrap())
-                    .unwrap();
-                assert_eq!((p.width(), p.height()), (pw, ph), "{name}");
+                let p = m.plane(c).unwrap();
+                assert_eq!(
+                    p.format().sample_encoding(),
+                    it.uniform_code_encoding(),
+                    "{name}"
+                );
+                assert_eq!(
+                    (p.width() as usize, p.height() as usize),
+                    (pw, ph),
+                    "{name}"
+                );
                 for y in 0..ph {
                     for x in 0..pw {
                         assert_eq!(
-                            p.code(x, y),
+                            p.code_u32(x as u32, y as u32, 0).map(|v| v as u16),
                             Some(code(i, c, x, y, bits)),
                             "{name} f{i} c{c} ({x},{y})"
                         );
@@ -418,16 +432,11 @@ fn frames_that_would_need_conversion_are_refused() {
     assert!(refused(&mut enc, &bt709), "primaries and matrix");
     // Cb and Cr swapped; G, B, R under a YUV matrix; an alpha plane.
     for roles in [
-        vec![PlaneRole::Luma, PlaneRole::Cr, PlaneRole::Cb],
-        vec![PlaneRole::Green, PlaneRole::Blue, PlaneRole::Red],
-        vec![
-            PlaneRole::Luma,
-            PlaneRole::Cb,
-            PlaneRole::Cr,
-            PlaneRole::Alpha,
-        ],
+        vec![PlaneRole::Y, PlaneRole::Cr, PlaneRole::Cb],
+        vec![PlaneRole::G, PlaneRole::B, PlaneRole::R],
+        vec![PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr, PlaneRole::Alpha],
     ] {
-        if roles[0] == PlaneRole::Green {
+        if roles[0] == PlaneRole::G {
             // The new validated carrier rejects subsampled RGB at construction.
             assert!(
                 layout(
@@ -465,21 +474,25 @@ fn frames_that_would_need_conversion_are_refused() {
     // Pictures that do not hold what the interpretation says: one plane,
     // short chroma, a different sample encoding.
     let interp = ok.interpretation();
-    let luma = OwnedPlane::U8(PlaneBuf::new(vec![128; 32 * 32], 32, 32, 32).unwrap());
-    let chroma =
-        |w: usize, h: usize| OwnedPlane::U8(PlaneBuf::new(vec![128; w * h], w, h, w).unwrap());
+    let y_fmt = plane_fmt(PlaneRole::Y, U8_ENCODING, Subsampling::Yuv420);
+    let cb_fmt = plane_fmt(PlaneRole::Cb, U8_ENCODING, Subsampling::Yuv420);
+    let cr_fmt = plane_fmt(PlaneRole::Cr, U8_ENCODING, Subsampling::Yuv420);
+    let luma = PlaneBuf::from_samples(vec![128u8; 32 * 32], 32, 32, y_fmt).unwrap();
+    let chroma = |w: u32, h: u32, fmt: PlaneFormat| {
+        PlaneBuf::from_samples(vec![128u8; (w * h) as usize], w, h, fmt).unwrap()
+    };
     let pictures = [
-        OwnedPlanes::new(vec![luma.clone()], U8_ENCODING).unwrap(),
-        OwnedPlanes::new(
-            vec![luma.clone(), chroma(16, 15), chroma(16, 15)],
-            U8_ENCODING,
-        )
-        .unwrap(),
-        OwnedPlanes::new(
-            vec![luma.clone(), chroma(17, 16), chroma(17, 16)],
-            U8_ENCODING,
-        )
-        .unwrap(),
+        OwnedPlanes::new(vec![luma.clone()]),
+        OwnedPlanes::new(vec![
+            luma.clone(),
+            chroma(16, 15, cb_fmt),
+            chroma(16, 15, cr_fmt),
+        ]),
+        OwnedPlanes::new(vec![
+            luma.clone(),
+            chroma(17, 16, cb_fmt),
+            chroma(17, 16, cr_fmt),
+        ]),
     ];
     for (n, picture) in pictures.into_iter().enumerate() {
         let f = Frame::new(
@@ -495,11 +508,21 @@ fn frames_that_would_need_conversion_are_refused() {
     let mut enc10 = Av1VideoEncoder::new(s10.clone(), TB).unwrap();
     let ok10 = frame_for(&s10, 0, 0);
     let msb = SampleEncoding::new(SampleType::U16, 10, 6).unwrap();
-    let word = |w: usize, h: usize| {
-        OwnedPlane::U16(PlaneBuf::new(vec![512 << 6; w * h], w, h, w).unwrap())
+    let word = |w: u32, h: u32, role: PlaneRole| {
+        PlaneBuf::from_samples(
+            vec![512u16 << 6; (w * h) as usize],
+            w,
+            h,
+            plane_fmt(role, msb, Subsampling::Yuv420),
+        )
+        .unwrap()
     };
     let shifted = Frame::new(
-        Arc::new(OwnedPlanes::new(vec![word(32, 32), word(16, 16), word(16, 16)], msb).unwrap()),
+        Arc::new(OwnedPlanes::new(vec![
+            word(32, 32, PlaneRole::Y),
+            word(16, 16, PlaneRole::Cb),
+            word(16, 16, PlaneRole::Cr),
+        ])),
         Arc::clone(ok10.interpretation()),
         FrameTiming::at(Timestamp::new(0, TB)),
         Presentation::default(),
@@ -615,14 +638,10 @@ fn planes(f: &Frame) -> Vec<Vec<Option<u16>>> {
     let m = f.map().unwrap();
     (0..m.plane_count())
         .map(|c| {
-            let p = CodePlane::new(
-                m.plane(c).unwrap(),
-                f.interpretation().uniform_code_encoding().unwrap(),
-            )
-            .unwrap();
+            let p = m.plane(c).unwrap();
             (0..p.height())
                 .flat_map(|y| (0..p.width()).map(move |x| (x, y)))
-                .map(|(x, y)| p.code(x, y))
+                .map(|(x, y)| p.code_u32(x, y, 0).map(|v| v as u16))
                 .collect()
         })
         .collect()
@@ -1194,33 +1213,32 @@ mod svt {
     /// A smooth moving gradient: content a lossy encode keeps close.
     fn smooth(s: &Av1EncodeSettings, i: usize, pts: i64) -> Frame {
         let max = (1u32 << s.bit_depth) - 1;
-        let planes: Vec<OwnedPlane> = dims(s.subsampling, s.width, s.height)
+        let template = frame_for(s, 0, pts);
+        let planes: Vec<PlaneBuf> = dims(s.subsampling, s.width, s.height)
             .into_iter()
+            .zip(template.interpretation().layout.planes().iter().copied())
             .enumerate()
-            .map(|(c, (pw, ph))| {
+            .map(|(c, ((pw, ph), fmt))| {
                 let v = move |x: usize, y: usize| {
                     let t = (x * 3 + y * 2 + i * 4 + c * 40) as u32 % 200 + 20;
                     (t * max / 255) as u16
                 };
                 let codes = (0..ph).flat_map(move |y| (0..pw).map(move |x| v(x, y)));
                 if s.bit_depth == 8 {
-                    OwnedPlane::U8(
-                        PlaneBuf::new(codes.map(|v| v as u8).collect(), pw, ph, pw).unwrap(),
+                    PlaneBuf::from_samples(
+                        codes.map(|v| v as u8).collect(),
+                        pw as u32,
+                        ph as u32,
+                        fmt,
                     )
+                    .unwrap()
                 } else {
-                    OwnedPlane::U16(PlaneBuf::new(codes.collect(), pw, ph, pw).unwrap())
+                    PlaneBuf::from_samples(codes.collect(), pw as u32, ph as u32, fmt).unwrap()
                 }
             })
             .collect();
-        let template = frame_for(s, 0, pts);
         Frame::new(
-            Arc::new(
-                OwnedPlanes::new(
-                    planes,
-                    template.interpretation().uniform_code_encoding().unwrap(),
-                )
-                .unwrap(),
-            ),
+            Arc::new(OwnedPlanes::new(planes)),
             Arc::clone(template.interpretation()),
             FrameTiming::at(Timestamp::new(pts, TB)).with_duration_ticks(40),
             Presentation::default(),
@@ -1231,20 +1249,13 @@ mod svt {
         let (ma, mb) = (a.map().unwrap(), b.map().unwrap());
         let mut worst = f64::INFINITY;
         for c in 0..ma.plane_count() {
-            let pa = CodePlane::new(
-                ma.plane(c).unwrap(),
-                a.interpretation().uniform_code_encoding().unwrap(),
-            )
-            .unwrap();
-            let pb = CodePlane::new(
-                mb.plane(c).unwrap(),
-                b.interpretation().uniform_code_encoding().unwrap(),
-            )
-            .unwrap();
+            let pa = ma.plane(c).unwrap();
+            let pb = mb.plane(c).unwrap();
             let mut se = 0f64;
             for y in 0..pa.height() {
                 for x in 0..pa.width() {
-                    let d = f64::from(pa.code(x, y).unwrap()) - f64::from(pb.code(x, y).unwrap());
+                    let d = f64::from(pa.code_u32(x, y, 0).unwrap())
+                        - f64::from(pb.code_u32(x, y, 0).unwrap());
                     se += d * d;
                 }
             }
@@ -1600,7 +1611,7 @@ fn narrow_and_full_hdr_codes_survive_media_and_avif_mux() {
                 };
                 let stored = decode(zencodec::OrientationHint::Preserve);
                 let baked = decode(zencodec::OrientationHint::Correct);
-                assert_eq!(stored.buffer().origin().cicp, Some(color), "{name}");
+                assert_eq!(stored.buffer().origin().cicp(), Some(color), "{name}");
                 assert_eq!(baked.buffer().origin(), stored.buffer().origin(), "{name}");
                 assert_eq!(baked.buffer().hdr(), stored.buffer().hdr(), "{name}");
                 assert_eq!(
@@ -1614,7 +1625,7 @@ fn narrow_and_full_hdr_codes_survive_media_and_avif_mux() {
                     "{name}"
                 );
                 assert_eq!(
-                    baked.buffer().format().color.to_cicp_lossy(),
+                    baked.buffer().format().color().to_cicp_lossy(),
                     Some(Cicp::new(9, transfer, 0, true)),
                     "{name}"
                 );
@@ -1634,14 +1645,14 @@ fn narrow_and_full_hdr_codes_survive_media_and_avif_mux() {
 #[test]
 fn av1_factories_register_in_codec_set_and_roundtrip_bit_exact() {
     use zenavif::media::{Av1DecodeFactory, Av1EncodeFactory};
+    use zencodec::advanced::{NamedFactory, RegistrationId};
     use zencodec::storage::StorageBudget;
-    use zencodec::{
-        CodecSet, JobResources, NamedFactory, Pulse as _, RegistrationId, ResourceLimits,
-    };
+    use zencodec::{CodecSet, Pulse as _, ResourceLimits};
     use zencodec_media::registry::{
         VideoDecodeFactory, VideoDecodeNeeds, VideoDecodeRole, VideoEncodeFactory,
         VideoEncodeNeeds, VideoEncodeRole,
     };
+    use zencodec_media::resources::JobResources;
 
     let set = CodecSet::new()
         .with_role::<VideoEncodeRole>(
@@ -1735,7 +1746,7 @@ fn av1_factories_register_in_codec_set_and_roundtrip_bit_exact() {
     let mut no_av1c_cfg = out_cfg.clone();
     no_av1c_cfg.private = None;
     let mut only_8_420 = VideoDecodeNeeds::new((32, 32), 9);
-    only_8_420.accepted_layouts = Arc::from([src.interpretation().layout.clone()]);
+    only_8_420.accepted_layouts = Arc::from([src.interpretation().layout]);
     assert!(dec_factory.quote(&no_av1c_cfg, &only_8_420, &run).is_err());
     assert!(dec_factory.quote(&out_cfg, &only_8_420, &run).is_ok());
 
@@ -1843,14 +1854,11 @@ fn av1_factories_register_in_codec_set_and_roundtrip_bit_exact() {
 
     // Shifted 10-bit layout, width 65536, and max_in_flight_frames < 5 must be refused in quote.
     let shifted_enc = SampleEncoding::new(SampleType::U16, 10, 6).unwrap();
-    let shifted_layout = PlanarLayout::new(
-        vec![
-            PlaneSpec::new(PlaneRole::Luma, PlaneEncoding::Code(shifted_enc)),
-            PlaneSpec::new(PlaneRole::Cb, PlaneEncoding::Code(shifted_enc)),
-            PlaneSpec::new(PlaneRole::Cr, PlaneEncoding::Code(shifted_enc)),
-        ],
+    let shifted_layout = layout(
         Subsampling::Yuv420,
         ChromaSiting::Unknown,
+        shifted_enc,
+        vec![PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr],
     )
     .unwrap();
     let shifted_interp = Arc::new(FrameInterpretation::new(
@@ -1868,7 +1876,7 @@ fn av1_factories_register_in_codec_set_and_roundtrip_bit_exact() {
     );
     let huge_interp = Arc::new(FrameInterpretation::new(
         FrameGeometry::full(65536, 32),
-        src.interpretation().layout.clone(),
+        src.interpretation().layout,
     ));
     assert!(
         enc_factory
@@ -1903,18 +1911,15 @@ fn av1_factories_register_in_codec_set_and_roundtrip_bit_exact() {
         zencodec_media::track::VideoTrackInfo::new(32, 32).with_color(Cicp::new(1, 13, 0, true)),
     );
     let enc8 = SampleEncoding::new(SampleType::U8, 8, 0).unwrap();
-    let gbr_only_layout = PlanarLayout::new(
-        vec![
-            PlaneSpec::new(PlaneRole::Green, PlaneEncoding::Code(enc8)),
-            PlaneSpec::new(PlaneRole::Blue, PlaneEncoding::Code(enc8)),
-            PlaneSpec::new(PlaneRole::Red, PlaneEncoding::Code(enc8)),
-        ],
+    let gbr_only_layout = layout(
         Subsampling::Yuv444,
         ChromaSiting::Unknown,
+        enc8,
+        vec![PlaneRole::G, PlaneRole::B, PlaneRole::R],
     )
     .unwrap();
     let mut gbr_need = VideoDecodeNeeds::new((32, 32), 9);
-    gbr_need.accepted_layouts = Arc::from([gbr_only_layout.clone()]);
+    gbr_need.accepted_layouts = Arc::from([gbr_only_layout]);
     let gbr_plan = dec_factory.quote(&cfg444, &gbr_need, &run).unwrap();
     let mut gbr_dec = dec_factory.open_send(&gbr_plan, &run).unwrap();
     let mut gbr_pkt = pkts444[0].clone();

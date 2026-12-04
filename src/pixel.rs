@@ -19,7 +19,7 @@ pub(crate) const fn native_spec(layout: SampleLayout) -> PixelFormat {
             transfer: Transfer::Unknown,
             range: SignalRange::Full,
             alpha,
-            white: None,
+            diffuse_white: None,
         }
     } else {
         ColorSpace::Rgb {
@@ -27,7 +27,7 @@ pub(crate) const fn native_spec(layout: SampleLayout) -> PixelFormat {
             transfer: Transfer::Unknown,
             range: SignalRange::Full,
             alpha,
-            white: None,
+            diffuse_white: None,
         }
     };
     PixelFormat::new_const(layout, color)
@@ -94,11 +94,11 @@ impl PixelBufExt for PixelBuf {
 
     fn retag(self, spec: PixelFormat) -> Self {
         assert_eq!(self.format().layout(), spec.layout());
-        let facts = self.facts();
+        let claims = self.attached_claims();
         let mut retagged = self
             .relabel_format(spec)
             .expect("valid color for the same layout");
-        retagged.assume_facts(facts);
+        retagged.assume_claims(claims);
         retagged
     }
 
