@@ -4,7 +4,11 @@
 
 ### QUEUED BREAKING CHANGES
 
+- Update the shared codec and media interfaces to zencodec PR #228 and zenpixels 0.5. Native decode now returns `PixelBuf`, and shared jobs accept `PixelFormat` and `PixelView`. Gain-map interchange preserves exact wire fractions.
+
 ### zenavif
+
+- Add checked AVIF effort, decode complexity, independent alpha quality, and `AvifCustomParams`. Resolve and replay operating points through concrete or erased encode jobs. Zenravif and AOM expose the decode filters their AVIF adapters can control.
 
 - Reuse checked YUV row workspace across strips and store adjacent chroma interpolation outputs together; retain exact pixels and public signatures. Keep the scoped cancellation watcher native-only so threadless Wasm uses boundary checks (`5e4630af`).
 

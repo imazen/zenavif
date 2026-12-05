@@ -4,14 +4,11 @@
 use zencodec::decode::{Decode as _, DecodeJob as _, DecoderConfig as _};
 use zencodec::gainmap::GainMapSource;
 
-fn peak_linear(pixels: &zenpixels::PixelSlice<'_>) -> f32 {
-    assert_eq!(
-        pixels.descriptor().pixel_format(),
-        zenpixels::PixelFormat::RgbaF32
-    );
-    let stride = pixels.stride();
+fn peak_linear(pixels: &zenpixels::PixelView<'_>) -> f32 {
+    assert_eq!(pixels.format().layout(), zenpixels::SampleLayout::RGBAF32);
+    let stride = pixels.stride_bytes();
     let bytes = pixels.as_strided_bytes();
-    let (w, h) = (pixels.width() as usize, pixels.rows() as usize);
+    let (w, h) = (pixels.width() as usize, pixels.height() as usize);
     let mut peak = f32::MIN;
     for y in 0..h {
         let row: &[f32] = rgb::bytemuck::cast_slice(&bytes[y * stride..][..w * 16]);
@@ -29,7 +26,7 @@ fn probe(name: &str) {
     for th in [Some(1.0f32), Some(2.0), None] {
         let out = zenavif::AvifDecoderConfig::new()
             .job()
-            .with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+            .with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr {
                 target_headroom: th,
             })
             .decoder(std::borrow::Cow::Borrowed(&data), &[])
@@ -47,9 +44,9 @@ fn probe(name: &str) {
                 let (bh, ah, bd) = gm
                     .map(|g| {
                         (
-                            g.metadata.params.base_hdr_headroom,
-                            g.metadata.params.alternate_hdr_headroom,
-                            g.metadata.params.backward_direction,
+                            g.metadata.params.base_hdr_headroom().to_f64(),
+                            g.metadata.params.alternate_hdr_headroom().to_f64(),
+                            g.metadata.params.backward_direction().unwrap_or(false),
                         )
                     })
                     .unwrap_or((-1.0, -1.0, false));

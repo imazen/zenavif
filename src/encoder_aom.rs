@@ -461,7 +461,7 @@ pub(crate) fn key_frame_config(
     // ("CDEF has been found to blur images"), loop restoration on. Both
     // are byte-gated upstream at every speed in this combination.
     cfg.enable_cdef = false;
-    cfg.enable_restoration = true;
+    cfg.enable_restoration = !config.aom_disable_restoration.unwrap_or(false);
     // The previous dependency revision did not search either screen tool.
     // Cancellation plumbing must not silently enable additional RD searches.
     cfg.enable_palette = false;
