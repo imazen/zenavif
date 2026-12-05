@@ -699,6 +699,8 @@ remain deferred while this newly measured baseline failure is unresolved.
 
 ## Known Bugs
 
+- The macOS MP4 oracle requires Homebrew `ffmpeg-full`: the regular package omits libaom-av1. Select the full package's keg-only bin directory explicitly; retain the encoder capability check and unchanged real interoperability test.
+
 - CI workspace/coverage tests require FFmpeg and ffprobe for zenmp4's VP8,
   VP9 and AV1 progressive/fragmented MP4 interoperability test. Missing
   provisioning failed Linux ARM and coverage before any oracle comparison.

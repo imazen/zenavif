@@ -12,7 +12,9 @@ runs:
     - name: Install FFmpeg (macOS, native architecture)
       if: runner.os == 'macOS'
       shell: bash
-      run: brew install ffmpeg
+      run: |
+        brew install ffmpeg-full
+        printf '%s\n' "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
     - name: Install FFmpeg (Windows x64 oracle)
       if: runner.os == 'Windows'
       # This installer supports Windows x64 binaries only. Windows 11 ARM
