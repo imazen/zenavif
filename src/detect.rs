@@ -304,7 +304,7 @@ fn qp_to_quality(qp: u8) -> f32 {
     quality.clamp(1.0, 100.0)
 }
 
-impl zencodec::SourceEncodingDetails for AvifProbe {
+impl zencodec::decode::SourceEncodingDetails for AvifProbe {
     fn source_generic_quality(&self) -> Option<f32> {
         self.quality.as_ref().map(|q| q.estimated_quality)
     }
@@ -417,7 +417,7 @@ mod tests {
 
                     // Source encoding details trait
                     {
-                        use zencodec::SourceEncodingDetails;
+                        use zencodec::decode::SourceEncodingDetails;
                         if info.lossless == Some(true) {
                             assert!(info.is_lossless(), "{name}: lossless but trait says false");
                         }

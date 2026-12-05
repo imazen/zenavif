@@ -7,12 +7,12 @@
 // dispositions against what the decoder reports.
 
 use libfuzzer_sys::fuzz_target;
-use zencodec::decode::{DecodeJob, DecoderConfig};
+use zencodec::decode::{DecodeJob, DecoderConfig, GainMapRender};
 
 fuzz_target!(|data: &[u8]| {
     let mut job = zenavif::AvifDecoderConfig::new().job();
     if data.first().is_some_and(|b| b & 1 != 0) {
-        job = job.with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+        job = job.with_gain_map_render(GainMapRender::ReconstructHdr {
             target_headroom: None,
         });
     }

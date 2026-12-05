@@ -1160,7 +1160,22 @@ fn r2_moov_meta(mv: Vec<u8>) -> Vec<u8> {
 // ── Gain-map cases (supported_gainmap_writer_version_with_extra_bytes) ─────
 
 fn gain_map_base() -> Vec<u8> {
-    vector("libavif/supported_gainmap_writer_version_with_extra_bytes.avif")
+    let mut data = vector("libavif/supported_gainmap_writer_version_with_extra_bytes.avif");
+    let tmap = item_types(&data)
+        .into_iter()
+        .find(|(_, kind)| kind == b"tmap")
+        .unwrap()
+        .0;
+    let (offset, length) = bmff::item_data(&data, tmap)[0];
+    // The libavif extension fixture predates the backward-direction flag.
+    // These consumption tests need its parsed reverse headrooms to be
+    // representable in the shared exact-rational gain-map type.
+    let metadata =
+        zenavif_parse::GainMapMetadata::parse_tmap_bytes(&data[offset..offset + length]).unwrap();
+    assert!(!metadata.backward_direction);
+    assert!(metadata.base_hdr_headroom_n > 0 && metadata.alternate_hdr_headroom_n == 0);
+    data[offset + 5] |= 0x04;
+    data
 }
 
 /// `(id, type)` of every infe of the top-level meta.

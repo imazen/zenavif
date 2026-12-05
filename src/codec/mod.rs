@@ -53,6 +53,8 @@ mod info;
 #[cfg(feature = "inventory")]
 mod inventory;
 mod negotiate;
+#[cfg(feature = "encode")]
+mod operating_point;
 mod orientation;
 mod streaming;
 mod threads;
@@ -68,4 +70,6 @@ pub use encode_config::AvifEncoderConfig;
 #[cfg(feature = "encode")]
 pub use encode_job::AvifEncodeJob;
 #[cfg(feature = "encode")]
-pub use encoder::AvifEncoder;
+pub use encoder::{AvifEncoder, AvifRowEncoder};
+#[cfg(feature = "encode")]
+pub use operating_point::AvifCustomParams;

@@ -301,7 +301,6 @@ pub(crate) fn validate_adapter_controls(
         #[cfg(not(feature = "__expert"))]
         if config.override_partition_range.is_some()
             || config.override_complex_prediction_modes.is_some()
-            || config.override_lrf.is_some()
             || config.override_fast_deblock.is_some()
         {
             return Err(
