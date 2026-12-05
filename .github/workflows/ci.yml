@@ -36,7 +36,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           # zenavif-parse's corpus tests read the av1-avif and link-u
           # submodules fail-loud (same as its pre-absorb CI).
@@ -48,7 +48,7 @@ jobs:
       # ones live outside git, so provision them here (cached per OS).
       - name: Cache test vectors
         id: vectors-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: tests/vectors
           key: avif-test-vectors-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh') }}
@@ -192,7 +192,7 @@ jobs:
     name: Resolves without the AV1 backend siblings
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Clone ONLY imazen/zenanalyze into ../zenanalyze
         shell: bash
         run: |
@@ -219,7 +219,7 @@ jobs:
     name: Feature permutations
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/clone-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -259,7 +259,7 @@ jobs:
     name: WASM (wasm32-wasip1, members)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       # Loading ANY workspace manifest parses the whole workspace, including
       # zenavif's ../ravif and ../zenanalyze path deps — so the siblings are
       # needed even for member-scoped checks.
@@ -283,7 +283,7 @@ jobs:
     name: Test (i686 cross)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: ./.github/actions/clone-siblings
@@ -300,7 +300,7 @@ jobs:
       # workspace, so host-downloaded tests/vectors is visible in-container).
       - name: Cache test vectors
         id: vectors-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: tests/vectors
           key: avif-test-vectors-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh') }}
@@ -338,7 +338,7 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/clone-siblings
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -348,7 +348,7 @@ jobs:
       # them to compile (same cache as the test jobs).
       - name: Cache test vectors
         id: vectors-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: tests/vectors
           key: avif-test-vectors-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh') }}
@@ -374,7 +374,7 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/clone-siblings
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -390,7 +390,7 @@ jobs:
     name: MSRV
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/clone-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-hack
@@ -402,7 +402,7 @@ jobs:
     name: Coverage
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
       - uses: ./.github/actions/clone-siblings
@@ -413,7 +413,7 @@ jobs:
       # decode tests read downloaded vectors, so provision them here too.
       - name: Cache test vectors
         id: vectors-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: tests/vectors
           key: avif-test-vectors-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh') }}
@@ -426,7 +426,7 @@ jobs:
       - name: Generate coverage
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
       - name: Upload coverage
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: lcov.info
           fail_ci_if_error: false
@@ -438,7 +438,7 @@ jobs:
     name: Gate A3 (thread-count byte determinism)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/clone-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
