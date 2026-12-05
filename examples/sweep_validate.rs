@@ -279,6 +279,7 @@ fn main() {
 
     let mut hard_failures: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    check_operating_point_fingerprint(&mut hard_failures);
 
     // ------------------------------------------------------------------
     // Corpus: 2 CID22-512 photos (center-cropped to 256²) + 3 synthetic
@@ -547,6 +548,18 @@ fn main() {
             expect_equal: false,
         },
         AliasPair {
+            label: "current speed-10 preset enables CDEF at q80",
+            a: pin(EncoderConfig::new().quality(80.0).speed(10)).with_cdef(Some(true)),
+            b: pin(EncoderConfig::new().quality(80.0).speed(10)),
+            expect_equal: true,
+        },
+        AliasPair {
+            label: "disabling CDEF at speed 10 and q80 changes the encode",
+            a: pin(EncoderConfig::new().quality(80.0).speed(10)).with_cdef(Some(false)),
+            b: pin(EncoderConfig::new().quality(80.0).speed(10)),
+            expect_equal: false,
+        },
+        AliasPair {
             label: "vaq_strength inert when vaq off: 1.0 vs 3.0",
             a: pin(EncoderConfig::new().quality(50.0).speed(6)).with_vaq(false, 1.0),
             b: pin(EncoderConfig::new().quality(50.0).speed(6)).with_vaq(false, 3.0),
@@ -785,6 +798,38 @@ fn main() {
     }
 
     finish(out_path, tsv, hard_failures, warnings)
+}
+
+fn check_operating_point_fingerprint(failures: &mut Vec<String>) {
+    use zenavif::{AvifEncoderConfig, EncodeBitDepth, expert::InternalParams};
+    use zencodec::{
+        encode::{DecodeComplexity, Effort, EncodeParams, EncoderConfig as _},
+        estimate::ImageCharacteristics,
+    };
+
+    let mut template = AvifEncoderConfig::new();
+    let base = EncoderConfig::new()
+        .quality(30.0)
+        .bit_depth(EncodeBitDepth::Eight)
+        .threads(Some(1));
+    *template.inner_mut() = base.clone();
+    let image = ImageCharacteristics::new(256, 256, zenpixels::PixelFormat::RGB8_SRGB);
+    let params = EncodeParams::new()
+        .with_effort(Effort::codec_specific(6))
+        .with_decode_complexity(DecodeComplexity::Fastest);
+    let mut filters = InternalParams::default();
+    filters.lrf = Some(false);
+    let native = base
+        .speed(6)
+        .with_cdef(Some(false))
+        .with_internal_params(filters);
+    match template.try_resolve_operating_point_with(&params, &image) {
+        Ok(point) if point.resolved_fingerprint() == Some(fingerprint(&native)) => {}
+        Ok(_) => {
+            failures.push("operating point and equivalent sweep state hash differently".into())
+        }
+        Err(error) => failures.push(format!("operating point could not be resolved: {error}")),
+    }
 }
 
 fn finish(out_path: String, tsv: String, hard_failures: Vec<String>, warnings: Vec<String>) {

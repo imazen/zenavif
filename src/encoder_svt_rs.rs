@@ -140,8 +140,6 @@ pub(crate) fn speed_to_svt_preset(speed: u8) -> u8 {
 /// [`speed_to_svt_preset`]. Fingerprinting an svt-rs config with
 /// zenravif's mediators would therefore both miss real aliases and risk
 /// merging cells that differ, so the fingerprint routes here instead.
-// Only `src/sweep.rs` (behind `__expert`) calls this.
-#[cfg_attr(not(feature = "__expert"), allow(dead_code))]
 pub(crate) fn svt_resolved_identity(config: &crate::EncoderConfig) -> (i8, u8, u8) {
     (
         config

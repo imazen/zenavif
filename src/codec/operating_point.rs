@@ -1,8 +1,6 @@
 //! Lower shared encode requests to the AVIF settings used by the actual job.
 
 use std::borrow::Cow;
-use std::fmt::{self, Write as _};
-use std::hash::{DefaultHasher, Hash, Hasher};
 
 use zencodec::encode::{
     ConflictPolicy, ConflictResolution, CustomCodecParams, DecodeComplexity, DecodeComplexityError,
@@ -328,11 +326,13 @@ fn filter_defaults(config: &EncoderConfig) -> (bool, bool) {
     match config.backend {
         #[cfg(feature = "encode-imazen")]
         Av1Backend::Zenravif => {
-            let speed = config.speed_effective();
-            let low_quality = crate::encode_plan::quality_to_quantizer(config.quality) > 150;
+            let (cdef, lrf) = crate::encode_plan::zenravif_filter_defaults(
+                config.speed_effective(),
+                crate::encode_plan::quality_to_quantizer(config.quality),
+            );
             (
-                config.override_cdef.unwrap_or(low_quality || speed >= 9),
-                config.override_lrf.unwrap_or(low_quality && speed <= 8),
+                config.override_cdef.unwrap_or(cdef),
+                config.override_lrf.unwrap_or(lrf),
             )
         }
         #[cfg(feature = "zenav1-aom-encode")]
@@ -991,21 +991,13 @@ impl AvifEncoderConfig {
             _ => config.bit_depth,
         };
         replay.bit_depth = Some(config.bit_depth);
-        if config.backend == Av1Backend::Zenav1Svt {
-            // Wrapper speeds 7 through 10 select the same SVT preset.
-            config.speed = effort_speed(&config, effective_effort, None).unwrap_or(speed);
-        } else {
-            config.speed = speed;
-        }
-        if !has_alpha || config.lossless {
-            config.alpha_quality = None;
-        } else {
-            config.alpha_quality = Some(crate::encoder::effective_alpha_quality(&config));
-        }
+        // Keep the resolved wrapper speed and alpha fallback. SVT can use
+        // wrapper speed for alpha even when color uses a routed native preset.
+        config.speed = speed;
         let mut point = OperatingPoint::new(effective_tier)
             .with_effective_effort(effective_effort)
             .with_effective_native_effort(native)
-            .with_resolved_fingerprint(fingerprint(&config, image))
+            .with_resolved_fingerprint(crate::encode_fingerprint::fingerprint(&config))
             .with_resolved_custom(replay)
             .with_adjustments(adjustments);
         if let Some(request) = requested_tier {
@@ -1049,37 +1041,4 @@ impl AvifEncoderConfig {
         }
         Ok(point)
     }
-}
-
-fn fingerprint(config: &EncoderConfig, image: &ImageCharacteristics) -> u64 {
-    struct HashWriter(DefaultHasher);
-    impl fmt::Write for HashWriter {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            self.0.write(s.as_bytes());
-            Ok(())
-        }
-    }
-
-    // Operating-point identities are local to this build. The derived
-    // native config representation includes the metadata, private backend
-    // controls and expert knobs that a template can carry.
-    let mut config = config.clone();
-    if !config.lossless {
-        let quantize = match config.backend {
-            #[cfg(feature = "zenav1-aom-encode")]
-            Av1Backend::Zenav1Aom => |q| crate::encoder_aom::quality_to_cq_level(q) as u8,
-            #[cfg(feature = "zenav1-svt")]
-            Av1Backend::Zenav1Svt => crate::encoder_svt_rs::quality_to_qp_gated,
-            _ => crate::encode_plan::quality_to_quantizer,
-        };
-        config.quality = f32::from(quantize(config.quality));
-        config.alpha_quality = config.alpha_quality.map(|q| f32::from(quantize(q)));
-    }
-    let mut hash = HashWriter(DefaultHasher::new());
-    "zenavif operating point v1".hash(&mut hash.0);
-    image.width().hash(&mut hash.0);
-    image.height().hash(&mut hash.0);
-    image.frame_count().hash(&mut hash.0);
-    let _ = write!(hash, "{:?}\n{config:?}", image.pixel_format());
-    hash.0.finish()
 }

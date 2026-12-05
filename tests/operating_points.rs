@@ -524,3 +524,131 @@ fn measured_costs_apply_to_the_calibrated_photo_shape() {
     assert_eq!(graphic.relative_file_size(), None);
     assert!(point.collapses_with(&graphic));
 }
+
+#[cfg(feature = "__expert")]
+#[test]
+fn sweep_and_operating_points_agree_over_resolved_settings() {
+    use zenavif::{EncodePixelRange, expert::InternalParams, sweep::fingerprint};
+
+    let config = config();
+    let image = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
+    for effort in [
+        Effort::fixed(0.0),
+        Effort::fixed(0.5),
+        Effort::adaptive(0.35),
+        Effort::codec_specific(3),
+    ] {
+        for tier in [
+            DecodeComplexity::Normal,
+            DecodeComplexity::Unconstrained,
+            DecodeComplexity::Fast,
+            DecodeComplexity::Fastest,
+        ] {
+            for quality in [30.0, 87.0] {
+                for (depth, chroma, range, threads) in [
+                    (
+                        EncodeBitDepth::Eight,
+                        EncodeChromaSubsampling::Yuv444,
+                        EncodePixelRange::Full,
+                        1,
+                    ),
+                    (
+                        EncodeBitDepth::Ten,
+                        EncodeChromaSubsampling::Yuv420,
+                        EncodePixelRange::Limited,
+                        2,
+                    ),
+                ] {
+                    let params = EncodeParams::new()
+                        .with_effort(effort)
+                        .with_decode_complexity(tier)
+                        .with_fidelity(Fidelity::codec_quality(quality))
+                        .with_custom(
+                            AvifCustomParams::new()
+                                .with_bit_depth(depth)
+                                .with_chroma_subsampling(chroma)
+                                .with_pixel_range(range)
+                                .with_threads(threads),
+                        );
+                    let point = config
+                        .try_resolve_operating_point_with(&params, &image)
+                        .unwrap();
+                    let expected_speed = match effort {
+                        Effort::CodecSpecific(speed) => speed,
+                        Effort::Adaptive(base) => Effort::map_level_to_range(
+                            Effort::adaptive_level_for_image(base, &image),
+                            [10, 1],
+                        ),
+                        Effort::Fixed(level) => Effort::map_level_to_range(level, [10, 1]),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(point.effective_native_effort(), Some(expected_speed));
+                    let configured = params.apply(config.clone()).unwrap();
+                    let mut filters = InternalParams::default();
+                    if matches!(tier, DecodeComplexity::Fast | DecodeComplexity::Fastest) {
+                        filters.lrf = Some(false);
+                    }
+                    let native = configured
+                        .inner()
+                        .clone()
+                        .speed(expected_speed as u8)
+                        .with_cdef((tier == DecodeComplexity::Fastest).then_some(false))
+                        .with_internal_params(filters);
+                    assert_eq!(
+                        point.resolved_fingerprint(),
+                        Some(fingerprint(&native)),
+                        "{effort:?} {tier:?} q{quality} {depth:?} {chroma:?} {range:?}",
+                    );
+                    assert_eq!(
+                        config
+                            .try_resolve_operating_point_with(
+                                &point.apply_to_params(&params),
+                                &image
+                            )
+                            .unwrap()
+                            .resolved_fingerprint(),
+                        point.resolved_fingerprint(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "__expert")]
+#[test]
+fn expert_speed_overrides_are_distinct_from_the_shared_base_digest() {
+    use zenavif::{expert::InternalParams, sweep::fingerprint};
+
+    let image = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
+    let mut config = config();
+    *config.inner_mut() = config.inner().clone().bit_depth(EncodeBitDepth::Eight);
+    let base = config.try_resolve_operating_point(&image).unwrap();
+    assert_eq!(
+        base.resolved_fingerprint(),
+        Some(fingerprint(config.inner()))
+    );
+
+    let mut partition = InternalParams::default();
+    partition.partition_range = Some((4, 16));
+    let mut prediction = InternalParams::default();
+    prediction.complex_prediction_modes = Some(false);
+    let mut deblock = InternalParams::default();
+    deblock.fast_deblock = Some(false);
+    let mut restoration = InternalParams::default();
+    restoration.lrf = Some(true);
+    let mut digests = std::collections::HashSet::from([base.resolved_fingerprint().unwrap()]);
+    for params in [partition, prediction, deblock, restoration] {
+        let mut overridden = config.clone();
+        *overridden.inner_mut() = config.inner().clone().with_internal_params(params);
+        let native = fingerprint(overridden.inner());
+        assert!(digests.insert(native));
+        assert_eq!(
+            overridden
+                .try_resolve_operating_point(&image)
+                .unwrap()
+                .resolved_fingerprint(),
+            Some(native),
+        );
+    }
+}

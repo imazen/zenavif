@@ -89,6 +89,8 @@ mod decoder_managed;
 /// AVIF quality estimation and re-encoding recommendations.
 pub mod detect;
 #[cfg(feature = "encode")]
+mod encode_fingerprint;
+#[cfg(feature = "encode")]
 mod encode_plan;
 #[cfg(feature = "encode")]
 mod encoder;
