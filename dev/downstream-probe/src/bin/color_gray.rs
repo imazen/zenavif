@@ -25,8 +25,8 @@ fn check(profile: &[u8], class: IccColorSpace, expected: &str) {
         .unwrap();
     let view = result.pixels();
     let origin = view.origin().unwrap();
-    assert_eq!(origin.icc.as_deref(), Some(profile));
-    assert_eq!(origin.cicp, Some(Cicp::new(2, 2, 2, true)));
+    assert_eq!(origin.icc().map(|icc| icc.as_ref()), Some(profile));
+    assert_eq!(origin.cicp(), Some(Cicp::new(2, 2, 2, true)));
     assert_eq!(
         result.info().source_color.icc_profile.as_deref(),
         Some(profile)

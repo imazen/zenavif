@@ -5,12 +5,11 @@ use std::sync::Arc;
 
 use zenavif::media::{Av1EncodeSettings, Av1VideoEncoder};
 use zencodec::NoPulse;
-use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneEncoding, PlaneSpec};
+use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneFormat};
 use zencodec::sample::{ChromaSiting, ChromaSubsampling as Subsampling, SampleEncoding};
 use zencodec::time::{TimeBase, Timestamp};
 use zencodec_media::frame::{
-    Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlane, OwnedPlanes, PlaneRole,
-    Presentation,
+    Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlanes, PlaneRole, Presentation,
 };
 use zencodec_media::session::{Receive, SendStatus, VideoEncoder};
 
@@ -20,25 +19,35 @@ const U8_ENCODING: SampleEncoding = match SampleEncoding::new(zenpixels::SampleT
 };
 
 fn frame(index: i64) -> Frame {
-    let planes = [(32, 32), (16, 16), (16, 16)]
+    let formats = [PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr].map(|role| {
+        let format = PlaneFormat::new(role, U8_ENCODING.storage())
+            .try_with_packing(U8_ENCODING.to_bit_packing().unwrap())
+            .unwrap();
+        if matches!(role, PlaneRole::Cb | PlaneRole::Cr) {
+            format.with_chroma_subsampling(Subsampling::Yuv420)
+        } else {
+            format
+        }
+    });
+    let layout = PlanarLayout::new(&formats, Subsampling::Yuv420, ChromaSiting::Unknown).unwrap();
+    let planes = [(32u32, 32u32), (16, 16), (16, 16)]
         .into_iter()
-        .map(|(width, height)| {
-            OwnedPlane::U8(PlaneBuf::new(vec![128; width * height], width, height, width).unwrap())
+        .zip(formats)
+        .map(|((width, height), format)| {
+            PlaneBuf::from_vec(
+                vec![128u8; width as usize * height as usize],
+                width,
+                height,
+                format,
+            )
+            .unwrap()
         })
         .collect();
     Frame::new(
-        Arc::new(OwnedPlanes::new(planes, U8_ENCODING).unwrap()),
+        Arc::new(OwnedPlanes::new(planes)),
         Arc::new(FrameInterpretation::new(
             FrameGeometry::full(32, 32),
-            PlanarLayout::new(
-                [PlaneRole::Luma, PlaneRole::Cb, PlaneRole::Cr]
-                    .into_iter()
-                    .map(|role| PlaneSpec::new(role, PlaneEncoding::Code(U8_ENCODING)))
-                    .collect(),
-                Subsampling::Yuv420,
-                ChromaSiting::Unknown,
-            )
-            .unwrap(),
+            layout,
         )),
         FrameTiming::at(Timestamp::new(index * 40, TimeBase::MILLIS)).with_duration_ticks(40),
         Presentation::default(),

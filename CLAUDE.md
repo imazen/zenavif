@@ -699,6 +699,18 @@ remain deferred while this newly measured baseline failure is unresolved.
 
 ## Known Bugs
 
+- Pixel 0.6 integration exposed 16 stale orientation-test API calls: EXIF
+  writing/filtering now lives in zenmeta, categorized errors in the public
+  errors module, and color binding on declarations is fallible. The test
+  uses those public entry points with its original policies and assertions.
+  Standalone fuzz/downstream patch tables must match the root separately.
+  Test compilation also requires the pinned libavif inputs; use the existing
+  prepare-test-vectors helper rather than skipping missing fixtures.
+  Fuzz row-buffer loans use a borrowed format and retain an owned format clone
+  on the returned view. The downstream queue probe now builds explicit U8
+  plane formats (the original 128-valued Y/Cb/Cr planes), and color probes use
+  public origin accessors. Existing queue admission semantics are unchanged.
+
 - Untouched main `252baa40` also fails five production-feature animation
   tests because zenravif `214e484` refuses their 13-pixel canvas height
   (minimum 16), plus `inventory_cases::review_cases_conform_and_pin_their_sentinels`

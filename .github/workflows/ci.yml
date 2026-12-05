@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, review/zenmeta-integration]
   pull_request:
-    branches: [main]
+    branches: [main, feat/zenpixels-0.5]
   # Manual trigger — used when GitHub's pull_request event delivery stalls
   # (observed 2026-07-23: two pushes to an open PR produced no runs; only
   # dispatch fired).

@@ -21,11 +21,14 @@ fn source() -> Vec<u8> {
         .collect()
 }
 
-#[allow(deprecated)] // the only EXIF writer zencodec 0.1.26 has
 fn exif_with(o: Orientation) -> Vec<u8> {
-    let mut e = zencodec::exif::Exif::new(zencodec::exif::TextEncoding::Ascii);
+    let mut e = zenmeta::exif::Exif::new(zenmeta::exif::TextEncoding::Ascii);
     e.set_orientation(o);
     e.to_bytes()
+}
+
+fn retained_metadata(metadata: Metadata) -> Metadata {
+    zenmeta::metadata::filter(&metadata, &MetadataPolicy::PreserveExact)
 }
 
 #[test]
@@ -50,7 +53,7 @@ fn stills_are_written_upright_with_orientation_1() {
         let bytes = zenavif::AvifEncoderConfig::new()
             .with_lossless(true)
             .job()
-            .with_unfiltered_metadata(meta.filtered(&MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(retained_metadata(meta))
             .encoder()
             .unwrap()
             .encode(slice)
@@ -138,14 +141,14 @@ fn explicit_stored_orientation_keeps_samples_and_geometry_typed_and_erased() {
             .job()
             .try_with_orientation_mode(EncodeOrientation::PreserveStored)
             .unwrap()
-            .with_unfiltered_metadata(meta.clone().filtered(&MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(retained_metadata(meta.clone()))
             .encoder()
             .unwrap()
             .encode(slice.clone())
             .unwrap()
             .into_vec();
         let mut erased = config.job().into_dyn_job();
-        erased.set_unfiltered_metadata(meta.filtered(&MetadataPolicy::PreserveExact));
+        erased.set_unfiltered_metadata(retained_metadata(meta));
         erased
             .try_set_orientation_mode(EncodeOrientation::PreserveStored)
             .unwrap();
@@ -164,12 +167,9 @@ fn explicit_stored_orientation_keeps_samples_and_geometry_typed_and_erased() {
         let request = zencodec::operation::EncodeOptions::new(zencodec::ImageFormat::Avif)
             .require_orientation_mode(EncodeOrientation::PreserveStored);
         let mut regular = request.prepare(&codecs).unwrap().pop().unwrap().into_job();
-        regular.set_unfiltered_metadata(
-            Metadata::none()
-                .with_orientation(o)
-                .with_exif(exif_with(o))
-                .filtered(&MetadataPolicy::PreserveExact),
-        );
+        regular.set_unfiltered_metadata(retained_metadata(
+            Metadata::none().with_orientation(o).with_exif(exif_with(o)),
+        ));
         assert_eq!(
             regular
                 .into_encoder()
@@ -185,12 +185,9 @@ fn explicit_stored_orientation_keeps_samples_and_geometry_typed_and_erased() {
             .pop()
             .unwrap()
             .into_job();
-        send.set_unfiltered_metadata(
-            Metadata::none()
-                .with_orientation(o)
-                .with_exif(exif_with(o))
-                .filtered(&MetadataPolicy::PreserveExact),
-        );
+        send.set_unfiltered_metadata(retained_metadata(
+            Metadata::none().with_orientation(o).with_exif(exif_with(o)),
+        ));
         assert_eq!(
             send.into_encoder()
                 .unwrap()
@@ -232,7 +229,7 @@ fn explicit_bake_retains_default_still_bytes_and_refuses_animation() {
     let expected = config
         .clone()
         .job()
-        .with_unfiltered_metadata(meta.clone().filtered(&MetadataPolicy::PreserveExact))
+        .with_unfiltered_metadata(retained_metadata(meta.clone()))
         .encoder()
         .unwrap()
         .encode(slice.clone())
@@ -241,7 +238,7 @@ fn explicit_bake_retains_default_still_bytes_and_refuses_animation() {
     let actual = config
         .clone()
         .job()
-        .with_unfiltered_metadata(meta.filtered(&MetadataPolicy::PreserveExact))
+        .with_unfiltered_metadata(retained_metadata(meta))
         .try_with_orientation_mode(EncodeOrientation::Bake)
         .unwrap()
         .encoder()
@@ -285,11 +282,9 @@ fn retained_orientation_plan_matches_native_start_and_bytes() {
                 config
                     .clone()
                     .job()
-                    .with_unfiltered_metadata(
-                        Metadata::none()
-                            .with_orientation(orientation)
-                            .filtered(&MetadataPolicy::PreserveExact),
-                    )
+                    .with_unfiltered_metadata(retained_metadata(
+                        Metadata::none().with_orientation(orientation),
+                    ))
                     .try_with_orientation_mode(mode)
                     .unwrap()
             };
@@ -381,7 +376,7 @@ fn unsupported_declarations_refuse_without_poisoning_startup() {
         intent: zenpixels::RenderingIntent::Perceptual,
     };
     let unsupported = [
-        valid.clone().with_color(context),
+        valid.clone().with_color(context).unwrap(),
         EncodeDeclaration::new(W, H, PixelFormat::RGB16_SRGB),
     ];
     for declaration in unsupported {
@@ -422,10 +417,8 @@ fn unsupported_declarations_refuse_without_poisoning_startup() {
 #[test]
 fn preflight_keeps_resource_category_and_original_limit() {
     use zencodec::encode::EncodeDeclaration;
-    use zencodec::{
-        CategorizedError as _, ErrorCategory, LimitExceeded, LimitKind, ResourceError,
-        ResourceLimits,
-    };
+    use zencodec::errors::{CategorizedError as _, LimitKind, ResourceError};
+    use zencodec::{ErrorCategory, LimitExceeded, ResourceLimits};
     let declaration = EncodeDeclaration::new(W, H, PixelFormat::RGB8_SRGB);
     let job = zenavif::AvifEncoderConfig::new()
         .job()
@@ -483,7 +476,7 @@ fn exact_depth_and_late_color_are_not_silently_ignored() {
         alpha: zenpixels::AlphaMode::None,
         intent: zenpixels::RenderingIntent::Perceptual,
     };
-    let spec = PixelFormat::new(zenpixels::SampleLayout::RGB8, color);
+    let spec = PixelFormat::new(zenpixels::SampleLayout::RGB8, color).unwrap();
     let input = PixelView::new(&pixels, W, H, W as usize * 3, &spec).unwrap();
     let error = encoder.encode(input).unwrap_err();
     assert_eq!(
