@@ -445,10 +445,9 @@ fn main() {
     }
 
     // ------------------------------------------------------------------
-    // Check 2: no inert single-deviation label. Each non-default base id
-    // must produce different bytes from the default stratum at the same
-    // q on at least one image. (Probes whose override equals the preset
-    // dedupe away at plan time — whatever survives must be live.)
+    // Check 2: each single-deviation trial must be live on at least one
+    // applicable image. Verify the exact preset identities of the explicit
+    // expert pins that the archived digest previously omitted.
     // ------------------------------------------------------------------
     let default_base = {
         let c = &plan.cells[0];
@@ -489,6 +488,35 @@ fn main() {
                     if dh != h {
                         differs_somewhere = true;
                     }
+                }
+            }
+        }
+        if matches!(base.as_str(), "s4-part4.16" | "s4-fdb0") {
+            // The explicit partition/deblock requests now carry identities
+            // even when they repeat the s4 preset. The planner must retain
+            // the separate keys and every sampled encode must agree.
+            if compared != Q_GRID.len() * images.len() || differs_somewhere {
+                hard_failures.push(format!(
+                    "EXPERT PRESET IDENTITY: {base} differs from {default_base} or lacks a paired encode"
+                ));
+            }
+            continue;
+        }
+        if *base == "s4-rdotx1" && compared > 0 && !differs_somewhere {
+            // At high quality and a long edge >= 1024, s4's small-image
+            // transform RDO rule no longer enables the search by default.
+            let wide_noise = generate_noise(1024, 256);
+            let defaults = EncoderConfig::new().quality(85.0).speed(4).threads(Some(1));
+            let forced = defaults.clone().with_rdo_tx_decision(Some(true));
+            let encode = |config| pool.install(|| encode_rgb8(wide_noise.as_ref(), config, stop()));
+            match (encode(&defaults), encode(&forced)) {
+                (Ok(a), Ok(b)) => {
+                    compared += 1;
+                    differs_somewhere = fingerprint(&defaults) != fingerprint(&forced)
+                        && a.avif_file != b.avif_file;
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    hard_failures.push(format!("s4 transform RDO witness failed: {e}"));
                 }
             }
         }
