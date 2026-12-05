@@ -699,6 +699,15 @@ remain deferred while this newly measured baseline failure is unresolved.
 
 ## Known Bugs
 
+- CI workspace/coverage tests require FFmpeg and ffprobe for zenmp4's VP8,
+  VP9 and AV1 progressive/fragmented MP4 interoperability test. Missing
+  provisioning failed Linux ARM and coverage before any oracle comparison.
+  The shared setup action now installs the tools on all five native test
+  runners and coverage, logs both versions, and requires libvpx, libvpx-vp9,
+  libaom-av1 and testsrc. Windows ARM uses the installer's explicit x64
+  oracle under emulation; Rust tests remain native. Current i686 commands
+  select only zenavif/parser/serializer, not zenmp4's integration tests.
+
 - Pixel 0.6 integration exposed 16 stale orientation-test API calls: EXIF
   writing/filtering now lives in zenmeta, categorized errors in the public
   errors module, and color binding on declarations is fallible. The test
