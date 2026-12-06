@@ -17,6 +17,7 @@ use std::path::Path;
 
 use zenavif::AvifDecoderConfig;
 use zencodec::decode::{AnimationFrameDecoder, Decode, DecodeJob, DecoderConfig};
+use zencodec::gainmap::{GainMapColorSpace, GainMapDirection, GainMapPresence};
 use zencodec::inventory::{Disposition, Inventory, MetadataKind, Part, PartKind, PartTag};
 
 // ── A small ISOBMFF builder and editor ──────────────────────────────────────
@@ -1062,12 +1063,62 @@ fn second_entry(mv: Vec<u8>) -> Vec<u8> {
     mv2
 }
 
-/// An mdhd after the stbl inside minf (read_minf returns at the stbl).
+fn mdhd_timescale_offset(mdhd: &[u8], header: usize) -> usize {
+    header
+        + match mdhd[header] {
+            0 => 12,
+            1 => 20,
+            version => panic!("unexpected mdhd version {version}"),
+        }
+}
+
+/// An mdhd after stbl inside minf, with a conflicting timescale.
 fn minf_tail(mv: Vec<u8>) -> Vec<u8> {
     let mut mdhd = bmff::get_box(&mv, &[b"moov", b"trak", b"mdia", b"mdhd"]);
-    let ts = bmff::be(&mdhd, 20, 4) as u32;
-    mdhd[20..24].copy_from_slice(&(ts * 4).to_be_bytes());
+    let header = if bmff::be(&mdhd, 0, 4) == 1 { 16 } else { 8 };
+    let at = mdhd_timescale_offset(&mdhd, header);
+    assert_eq!(bmff::be(&mdhd, at, 4), 30);
+    mdhd[at..at + 4].copy_from_slice(&120u32.to_be_bytes());
+    assert_eq!(bmff::be(&mdhd, at, 4), 120);
     bmff::append_child(&mv, &[b"moov", b"trak", b"mdia", b"minf"], &mdhd, false)
+}
+
+fn assert_same_animation(base: &[u8], data: &[u8]) {
+    let mut expected = AvifDecoderConfig::new()
+        .job()
+        .animation_frame_decoder(Cow::Borrowed(base), &[])
+        .unwrap();
+    let mut actual = AvifDecoderConfig::new()
+        .job()
+        .animation_frame_decoder(Cow::Borrowed(data), &[])
+        .unwrap();
+    for index in 0..5 {
+        let timing = actual.frame_timing(index).unwrap();
+        assert_eq!(timing, expected.frame_timing(index).unwrap());
+        assert_eq!((timing.timescale, timing.duration_in_timescales), (30, 1));
+        let reference = expected.render_next_frame_owned(None).unwrap().unwrap();
+        let frame = actual.render_next_frame_owned(None).unwrap().unwrap();
+        assert_eq!(
+            frame.duration(),
+            zencodec::animation::FrameDuration::new(1, 30).unwrap()
+        );
+        assert_eq!(frame.duration(), reference.duration());
+        let (pixels, reference) = (frame.pixels(), reference.pixels());
+        assert_eq!(pixels.format(), reference.format());
+        assert_eq!(
+            (pixels.width(), pixels.height()),
+            (reference.width(), reference.height())
+        );
+        for row in 0..pixels.height() {
+            assert_eq!(
+                pixels.row(row),
+                reference.row(row),
+                "frame {index}, row {row}"
+            );
+        }
+    }
+    assert!(expected.render_next_frame_owned(None).unwrap().is_none());
+    assert!(actual.render_next_frame_owned(None).unwrap().is_none());
 }
 
 /// Two moov boxes: the first (with an ICC colr in its sample entry) is
@@ -1177,11 +1228,7 @@ fn item_types(d: &[u8]) -> Vec<(u32, [u8; 4])> {
 /// An ICC colr associated with the tmap item before its nclx.
 fn gm_tmap_icc_first() -> Vec<u8> {
     let g = gain_map_base();
-    let tmap = item_types(&g)
-        .into_iter()
-        .find(|(_, t)| t == b"tmap")
-        .unwrap()
-        .0;
+    let tmap = gain_map_tmap(&g);
     let n_props = bmff::locate_all(&g, &[b"meta", b"iprp", b"ipco"])
         .first()
         .map(|b| {
@@ -1218,25 +1265,47 @@ fn gm_tmap_icc_first() -> Vec<u8> {
 }
 
 /// The gain-map image's bytes after its first 40 replaced by a sentinel.
-fn gm_frame_overwritten() -> Vec<u8> {
-    let g = gain_map_base();
-    let tmap = item_types(&g)
+fn gain_map_tmap(data: &[u8]) -> u32 {
+    item_types(data)
         .into_iter()
         .find(|(_, t)| t == b"tmap")
         .unwrap()
-        .0;
+        .0
+}
+
+fn gain_map_extent(data: &[u8]) -> (usize, usize) {
+    let tmap = gain_map_tmap(data);
     // The tmap's second dimg input is the gain-map image (iref version 0).
-    let gm = bmff::locate_all(&g, &[b"meta", b"iref", b"dimg"])
+    let gm = bmff::locate_all(data, &[b"meta", b"iref", b"dimg"])
         .iter()
-        .map(|b| &g[b.pos + b.hdr..b.end])
+        .map(|b| &data[b.pos + b.hdr..b.end])
         .find(|c| bmff::be(c, 0, 2) as u32 == tmap)
         .map(|c| bmff::be(c, 6, 2) as u32)
         .unwrap();
-    let (off, len) = bmff::item_data(&g, gm)[0];
-    let mut d = g.clone();
-    let sent = b"GAINMAP-FRAME-SENTINEL-".repeat(16);
-    d[off + 40..off + len].copy_from_slice(&sent[..len - 40]);
+    let [(offset, len)] = bmff::item_data(data, gm).try_into().unwrap();
+    (offset, len)
+}
+
+fn gm_frame_overwritten() -> Vec<u8> {
+    let mut d = gain_map_base();
+    overwrite_gain_map_frame(&mut d);
     d
+}
+
+fn overwrite_gain_map_frame(data: &mut [u8]) {
+    let (off, len) = gain_map_extent(data);
+    let sent = b"GAINMAP-FRAME-SENTINEL-".repeat(16);
+    data[off + 40..off + len].copy_from_slice(&sent[..len - 40]);
+}
+
+fn gm_valid_direction(mut data: Vec<u8>) -> Vec<u8> {
+    let tmap = gain_map_tmap(&data);
+    let [(offset, len)] = bmff::item_data(&data, tmap).try_into().unwrap();
+    assert!(len > 5);
+    assert_eq!(&data[offset..offset + 5], &[0, 0, 0, 0, 0]);
+    assert_eq!(data[offset + 5], 0xc0);
+    data[offset + 5] = 0xc4;
+    data
 }
 
 // ── Oracles ─────────────────────────────────────────────────────────────────
@@ -1264,6 +1333,8 @@ struct Reports {
     xmp: Vec<Vec<u8>>,
     icc: Vec<Vec<u8>>,
     decoded: bool,
+    /// Typed gain-map observations from the still probe and decode.
+    gain_maps: Vec<(bool, GainMapPresence)>,
     /// A digest of everything returned: info, pixels, frames, errors.
     sig: Vec<u64>,
 }
@@ -1283,7 +1354,11 @@ fn reports(data: &[u8]) -> Reports {
         r.sig.push(hash(&format!("{info:?}")));
     };
     match AvifDecoderConfig::new().job().probe_full(data) {
-        Ok(info) => take(&mut r, &info),
+        Ok(info) => {
+            r.gain_maps
+                .push((info.supplements.gain_map, info.gain_map.clone()));
+            take(&mut r, &info);
+        }
         Err(e) => r.sig.push(hash(&format!("probe: {e}"))),
     }
     match AvifDecoderConfig::new()
@@ -1293,7 +1368,10 @@ fn reports(data: &[u8]) -> Reports {
     {
         Ok(out) => {
             r.decoded = true;
-            take(&mut r, out.info());
+            let info = out.info();
+            r.gain_maps
+                .push((info.supplements.gain_map, info.gain_map.clone()));
+            take(&mut r, info);
             r.sig.push(hash(out.pixels().as_strided_bytes()));
         }
         Err(e) => r.sig.push(hash(&format!("decode: {e}"))),
@@ -1437,7 +1515,8 @@ fn check_reverse(name: &str, data: &[u8], inv: &Inventory, base: &Reports) -> Ve
                 for b in &mut m[x] {
                     *b ^= 0xA5;
                 }
-                reports(&m).sig != base.sig
+                let observed = reports(&m);
+                observed.sig != base.sig || observed.gain_maps != base.gain_maps
             });
         if !changes && !p.detail().is_some_and(|d| d.contains(NO_CHANGE)) {
             failures.push(format!(
@@ -1488,8 +1567,6 @@ type Check = Box<dyn Fn(&[u8], &Inventory)>;
 struct Case {
     name: &'static str,
     data: Vec<u8>,
-    /// zenavif-parse rejects the file: nothing decodes.
-    rejected: bool,
     /// `(sentinel, disposition of the leaf holding each occurrence)`.
     sentinels: Vec<(&'static [u8], Disposition)>,
     extra: Option<Check>,
@@ -1499,7 +1576,6 @@ fn case(name: &'static str, data: Vec<u8>, sentinels: Vec<(&'static [u8], Dispos
     Case {
         name,
         data,
-        rejected: false,
         sentinels,
         extra: None,
     }
@@ -1539,11 +1615,129 @@ fn property_is(tag: &'static [u8; 4], label: Option<&'static str>, d: Dispositio
     })
 }
 
+fn assert_gain_map_unknown(data: &[u8]) {
+    let observed = reports(data);
+    assert_eq!(
+        observed.gain_maps,
+        [
+            (true, GainMapPresence::Unknown),
+            (true, GainMapPresence::Unknown)
+        ]
+    );
+}
+
+fn gain_map_description(with_icc: bool) -> Check {
+    Box::new(move |data, inv| {
+        let observed = reports(data);
+        assert_eq!(observed.gain_maps.len(), 2);
+        assert_eq!(observed.gain_maps[0], observed.gain_maps[1]);
+        let (supplement, presence) = &observed.gain_maps[0];
+        assert!(*supplement);
+        let info = presence
+            .info()
+            .expect("the valid-direction twin returns a description");
+        let params = info.params;
+        let unsigned = |f: zencodec::gainmap::UnsignedFraction| (f.numerator, f.denominator.get());
+        let signed = |f: zencodec::gainmap::SignedFraction| (f.numerator, f.denominator.get());
+        assert_eq!(unsigned(params.base_hdr_headroom()), (6, 2));
+        assert_eq!(unsigned(params.alternate_hdr_headroom()), (0, 1));
+        assert_eq!(params.application_space(), GainMapColorSpace::Base);
+        assert_eq!(params.backward_direction(), Some(true));
+        assert_eq!(params.direction(), Some(GainMapDirection::Reverse));
+        assert!(params.channels().is_multichannel());
+        let exact = [
+            ((-1, 1), (11, 1), (1, 1), (0, 1000), (0, 1000)),
+            ((-1, 2), (12, 2), (1, 2), (10, 1000), (20, 1000)),
+            ((-1, 3), (13, 3), (1, 3), (20, 1000), (40, 1000)),
+        ];
+        for (channel, expected) in exact.into_iter().enumerate() {
+            let p = params.channel(channel);
+            assert_eq!(
+                (
+                    signed(p.min_gain_stops()),
+                    signed(p.max_gain_stops()),
+                    unsigned(p.gamma()),
+                    signed(p.base_offset()),
+                    signed(p.alternate_offset()),
+                ),
+                expected,
+            );
+        }
+        assert_eq!(
+            (info.width, info.height, info.channels, info.bit_depth),
+            (50, 50, 3, 8)
+        );
+        if with_icc {
+            assert_eq!(info.alternate_cicp, None);
+            assert_eq!(
+                info.alternate_icc.as_deref(),
+                Some(b"\0\0\0\x1eTMAP-ALT-ICC-SENTINEL-30BYTES!".as_slice())
+            );
+        } else {
+            assert_eq!(info.alternate_icc, None);
+            assert_eq!(
+                info.alternate_cicp,
+                Some(zencodec::Cicp::new(1, 13, 6, true))
+            );
+        }
+        let (offset, len) = gain_map_extent(data);
+        let header = offset + 4;
+        assert_eq!(
+            leaf_at(inv, header as u64).disposition(),
+            Disposition::Metadata(MetadataKind::GainMap)
+        );
+        assert_eq!(
+            leaf_at(inv, (offset + len - 1) as u64).disposition(),
+            Disposition::Skipped
+        );
+        let mut damaged = data.to_vec();
+        damaged[header] ^= 0xa5;
+        assert_gain_map_unknown(&damaged);
+        if with_icc {
+            let mut damaged = data.to_vec();
+            overwrite_gain_map_frame(&mut damaged);
+            assert_ne!(damaged, data);
+            assert_eq!(reports(&damaged).gain_maps, observed.gain_maps);
+        } else {
+            let intact = gm_valid_direction(gain_map_base());
+            assert_ne!(intact, data);
+            assert_eq!(reports(&intact).gain_maps, observed.gain_maps);
+        }
+    })
+}
+
+fn dropped_gain_map(with_icc: bool) -> Check {
+    Box::new(move |data, inv| {
+        assert_gain_map_unknown(data);
+        let (offset, len) = gain_map_extent(data);
+        assert_eq!(
+            leaf_at(inv, (offset + 4) as u64).disposition(),
+            Disposition::Dropped
+        );
+        assert_eq!(
+            leaf_at(inv, (offset + len - 1) as u64).disposition(),
+            Disposition::Skipped
+        );
+        if !with_icc {
+            let alternate = bmff::locate_all(data, &[b"meta", b"iprp", b"ipco", b"colr"])
+                .into_iter()
+                .find(|b| &data[b.pos + b.hdr..b.end] == b"nclx\0\x01\0\x0d\0\x06\x80")
+                .expect("alternate nclx");
+            assert_eq!(
+                leaf_at(inv, (alternate.end - 1) as u64).disposition(),
+                Disposition::Dropped
+            );
+        }
+    })
+}
+
 fn cases() -> Vec<Case> {
     use Disposition as D;
     use MetadataKind as K;
     let w = white();
     let a = anim();
+    let anim_base = anim_build(&a, None, TrackExif::None, None);
+    let animation_reference = anim_base.clone();
     let av1 = w.av1.clone();
     let mut v = vec![
         case("base", Still::base(&w).build(&w), vec![]),
@@ -1673,7 +1867,13 @@ fn cases() -> Vec<Case> {
             vec![(b"SECOND-ENTRY-ICC-SENTINEL!!!", D::Skipped)],
         ),
         Case {
-            rejected: true,
+            extra: Some(Box::new(move |data, inv| {
+                let box_ = bmff::locate(data, &[b"moov", b"trak", b"mdia", b"minf", b"mdhd"], 0);
+                let at = box_.pos + mdhd_timescale_offset(&data[box_.pos..box_.end], box_.hdr);
+                assert_eq!(bmff::be(data, at, 4), 120);
+                assert_eq!(leaf_at(inv, at as u64).disposition(), D::Skipped);
+                assert_same_animation(&animation_reference, data);
+            })),
             ..case(
                 "anim_mdhd_after_stbl",
                 anim_build(&a, None, TrackExif::None, Some(&minf_tail)),
@@ -1685,12 +1885,34 @@ fn cases() -> Vec<Case> {
             anim_dup_moov(&a),
             vec![(b"FIRST-MOOV-ICC-SENTINEL!!!", D::Dropped)],
         ),
-        case(
-            "gm_tmap_icc_first",
-            gm_tmap_icc_first(),
-            vec![(b"TMAP-ALT-ICC-SENTINEL", D::Metadata(K::GainMap))],
-        ),
-        case("gm_frame_overwritten", gm_frame_overwritten(), vec![]),
+        Case {
+            extra: Some(dropped_gain_map(true)),
+            ..case(
+                "gm_tmap_icc_first",
+                gm_tmap_icc_first(),
+                vec![(b"TMAP-ALT-ICC-SENTINEL", D::Dropped)],
+            )
+        },
+        Case {
+            extra: Some(dropped_gain_map(false)),
+            ..case("gm_frame_overwritten", gm_frame_overwritten(), vec![])
+        },
+        Case {
+            extra: Some(gain_map_description(true)),
+            ..case(
+                "gm_tmap_icc_first_valid_direction",
+                gm_valid_direction(gm_tmap_icc_first()),
+                vec![(b"TMAP-ALT-ICC-SENTINEL", D::Metadata(K::GainMap))],
+            )
+        },
+        Case {
+            extra: Some(gain_map_description(false)),
+            ..case(
+                "gm_frame_overwritten_valid_direction",
+                gm_valid_direction(gm_frame_overwritten()),
+                vec![(b"GAINMAP-FRAME-SENTINEL-", D::Skipped)],
+            )
+        },
         case(
             "r2_dup_iprp_ipma_payload",
             r2_dup_iprp_ipma_payload(&w),
@@ -1748,11 +1970,7 @@ fn cases() -> Vec<Case> {
             )
         },
     ];
-    v.push(case(
-        "anim_base",
-        anim_build(&a, None, TrackExif::None, None),
-        vec![],
-    ));
+    v.push(case("anim_base", anim_base, vec![]));
     v
 }
 
@@ -1761,16 +1979,8 @@ fn review_cases_conform_and_pin_their_sentinels() {
     let mut failures = Vec::new();
     for c in cases() {
         let r = reports(&c.data);
-        if c.rejected {
-            assert!(
-                !r.decoded,
-                "{}: expected zenavif-parse to reject it",
-                c.name
-            );
-        } else {
-            zencodec_testkit::check_inventory(AvifDecoderConfig::new(), &c.data)
-                .unwrap_or_else(|e| panic!("{}: {e}", c.name));
-        }
+        zencodec_testkit::check_inventory(AvifDecoderConfig::new(), &c.data)
+            .unwrap_or_else(|e| panic!("{}: {e}", c.name));
         let inv = inventory_of(&c.data);
         check_oracle(c.name, &c.data, &inv, &r);
         for (s, want) in &c.sentinels {

@@ -1408,14 +1408,7 @@ impl Walker<'_> {
                 ));
             }
             let kids = self.children_index();
-            for (t, alpha) in [(color, false), (alpha, true)] {
-                if let Some(t) = t {
-                    for stsd in self.traks[t].stsds.clone() {
-                        self.decide_stsd(&kids, stsd, alpha, opts);
-                    }
-                }
-            }
-            // zenavif#62: read_minf returns at the first stbl.
+            // read_minf keeps the first stbl and skips later children.
             for t in [color, alpha].into_iter().flatten() {
                 let tnode = self.traks[t].node;
                 let minfs: Vec<usize> = (0..self.nodes.len())
@@ -1431,7 +1424,20 @@ impl Walker<'_> {
                         .position(|&i| self.nodes[i].tag == PartTag::FourCc(*b"stbl"))
                     {
                         for &i in &mk[k + 1..] {
-                            self.mark_desynced(&kids, i, "read_minf returns at the first stbl");
+                            self.skip_subtree(
+                                &kids,
+                                i,
+                                "read_minf keeps the first sample table and skips this child",
+                            );
+                        }
+                    }
+                }
+            }
+            for (t, alpha) in [(color, false), (alpha, true)] {
+                if let Some(t) = t {
+                    for stsd in self.traks[t].stsds.clone() {
+                        if self.nodes[stsd].disp != D::Skipped {
+                            self.decide_stsd(&kids, stsd, alpha, opts);
                         }
                     }
                 }
@@ -1633,7 +1639,7 @@ impl Walker<'_> {
         ));
     }
 
-    /// Mark a sample entry and its consumed descendants `Skipped`.
+    /// Mark an unread child and its consumed descendants `Skipped`.
     fn skip_subtree(&mut self, kids: &[Vec<usize>], root: usize, why: &str) {
         for i in Self::subtree(kids, root) {
             if self.nodes[i].disp.is_consumed() {
@@ -2109,6 +2115,8 @@ fn prop_kind(p: &PropRec) -> [u8; 4] {
 #[derive(Default)]
 struct Model {
     items: BTreeMap<u32, Use>,
+    /// Offset of the opaque terminal AV1 frame payload within the gain item.
+    described_gain_map_tail: Option<(u32, u64)>,
     /// Keyed by 0-based `ipco` index.
     props: BTreeMap<usize, Use>,
     /// References the decode consults, by `iref` child node.
@@ -2146,6 +2154,49 @@ fn locate(base: &[u8], s: &[u8]) -> Option<Range<u64>> {
     let off = p - b;
     let end = off.checked_add(s.len())?;
     (end <= base.len()).then_some(off as u64..end as u64)
+}
+
+/// The payload of a terminal Frame OBU after a sequence header. Describe
+/// ignores its optional quantization result. The framing still affects
+/// whether the metadata parser succeeds, so leave it with the header bytes.
+fn terminal_frame_payload(mut data: &[u8]) -> Option<u64> {
+    let len = data.len();
+    let mut sequence = false;
+    // A still gain image can begin with a temporal delimiter. Keep other
+    // layouts whole instead of assuming which bytes the parser skips.
+    for _ in 0..3 {
+        let (&header, rest) = data.split_first()?;
+        if header & 0x80 != 0 {
+            return None;
+        }
+        data = rest.get(usize::from(header & 4 != 0)..)?;
+        let size = if header & 2 == 0 {
+            data.len()
+        } else {
+            let mut value = 0u64;
+            let mut size = None;
+            for shift in (0..56).step_by(7) {
+                let (&byte, rest) = data.split_first()?;
+                data = rest;
+                value |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    size = usize::try_from(value).ok();
+                    break;
+                }
+            }
+            size?
+        };
+        match (header >> 3) & 0x0f {
+            1 => sequence = true,
+            2 => {}
+            6 if sequence && size == data.len() && size != 0 => {
+                return Some((len - size) as u64);
+            }
+            _ => return None,
+        }
+        data = data.get(size..)?;
+    }
+    None
 }
 
 impl Model {
@@ -2387,24 +2438,69 @@ impl Model {
                 .map(|r| (r.3, r.4))
                 .collect();
             inputs.sort_by_key(|&(_, idx)| idx);
-            if inputs.len() >= 2 && inputs[0].0 == primary && parser.gain_map_metadata().is_some() {
+            if inputs.len() >= 2
+                && inputs[0].0 == primary
+                && let Some(metadata) = parser.gain_map_metadata()
+            {
                 let gm = inputs[1].0;
+                // Match convert_gain_map_info without copying a borrowed item
+                // or cloning alternate ICC data just to classify its use.
+                w.check_stop()?;
+                let data = parser.gain_map_data().and_then(Result::ok);
+                let params_valid = zencodec::gainmap::GainMapMetadata::try_from(metadata).is_ok();
+                let available = params_valid
+                    && data.as_deref().is_some_and(|d| {
+                        zenavif_parse::AV1Metadata::parse_av1_bitstream(d).is_ok()
+                    });
+                w.check_stop()?;
+                let description = Disposition::Metadata(MetadataKind::GainMap);
                 set(
                     &mut m.items,
                     tmap,
-                    Disposition::Metadata(MetadataKind::GainMap),
-                    "ISO 21496-1 gain-map parameters, reported in ImageInfo::gain_map",
+                    if available {
+                        description
+                    } else {
+                        Disposition::Structure
+                    },
+                    if available {
+                        "ISO 21496-1 gain-map parameters, reported in ImageInfo::gain_map"
+                    } else {
+                        "ISO 21496-1 gain-map parameters establish presence but no gain-map description is returned"
+                    },
                 );
-                let (gm_disp, gm_why) = match opts.gain_map {
-                    GainMapUse::Describe => (
-                        Disposition::Metadata(MetadataKind::GainMap),
-                        "gain-map image: only its sequence and first frame headers are read (convert_gain_map_info sizes ImageInfo::gain_map)",
+                if opts.gain_map == GainMapUse::Describe {
+                    m.described_gain_map_tail = data
+                        .as_deref()
+                        .and_then(terminal_frame_payload)
+                        .map(|start| (gm, start));
+                }
+                let (gm_disp, gm_why) = match (
+                    params_valid,
+                    data.is_some(),
+                    available,
+                    opts.gain_map,
+                ) {
+                    (false, _, _, _) => (
+                        Disposition::Dropped,
+                        "gain-map image: the ISO 21496-1 parameters cannot be converted, so the image supplies no returned dimensions or pixels",
                     ),
-                    GainMapUse::Surface => (
-                        Disposition::Metadata(MetadataKind::GainMap),
+                    (_, false, _, _) => (
+                        Disposition::Dropped,
+                        "gain-map image: the item cannot be resolved",
+                    ),
+                    (_, _, false, _) => (
+                        Disposition::Structure,
+                        "gain-map image: its AV1 headers do not supply a description; the header result determines the reported presence",
+                    ),
+                    (_, _, true, GainMapUse::Describe) => (
+                        description,
+                        "gain-map image: AV1 headers supply the dimensions and channel count of ImageInfo::gain_map",
+                    ),
+                    (_, _, true, GainMapUse::Surface) => (
+                        description,
                         "gain-map image: handed to the caller (extract_gain_map: GainMapSource; GainMapRender::Components: decoded to DecodedGainMap)",
                     ),
-                    GainMapUse::Reconstruct => (
+                    (_, _, true, GainMapUse::Reconstruct) => (
                         Disposition::ImageData,
                         "gain-map image: decoded and applied to the base (GainMapRender::ReconstructHdr)",
                     ),
@@ -2414,8 +2510,18 @@ impl Model {
                     set(
                         &mut m.props,
                         i,
-                        Disposition::Metadata(MetadataKind::GainMap),
-                        format!("item {tmap}: alternate rendition colour"),
+                        if available {
+                            description
+                        } else {
+                            Disposition::Dropped
+                        },
+                        if available {
+                            format!("item {tmap}: alternate rendition colour")
+                        } else {
+                            format!(
+                                "item {tmap}: alternate rendition colour parsed but dropped because no gain-map description is returned"
+                            )
+                        },
                     );
                 }
                 for i in props_of(tmap).into_iter().chain(props_of(gm)) {
@@ -2828,6 +2934,7 @@ fn default_use(info: &Infe) -> Use {
     Use { disp, why }
 }
 
+#[derive(Clone)]
 struct Cand {
     item: u32,
     /// How remarks name this extent.
@@ -3127,7 +3234,8 @@ impl Walker<'_> {
                 self.check_stop()?;
                 let id = loc.id;
                 let info = declared.get(&id);
-                let u = if located.insert(id) {
+                let first_location = located.insert(id);
+                let u = if first_location {
                     item_use(id, info.map(|(_, i)| i))
                 } else {
                     Use {
@@ -3135,6 +3243,10 @@ impl Walker<'_> {
                         why: "repeats an earlier iloc entry for this item".to_string(),
                     }
                 };
+                let mut gain_map_header_remaining = model
+                    .and_then(|m| m.described_gain_map_tail)
+                    .filter(|(item, _)| first_location && *item == id)
+                    .map(|(_, offset)| offset);
                 let label = info.and_then(|(l, _)| l.clone());
                 if loc.data_ref != 0 {
                     self.note(
@@ -3212,12 +3324,7 @@ impl Walker<'_> {
                     if len == 0 {
                         why.push_str("; length 0: runs to the end of its source");
                     }
-                    if cands.len() >= self.max_nodes {
-                        return Err(at!(Error::Inventory(InventoryError::TooManyParts {
-                            max: DEFAULT_MAX_PARTS
-                        })));
-                    }
-                    cands.push(Cand {
+                    let mut candidate = Cand {
                         item: id,
                         who: format!("item {id} extent {k}/{n}"),
                         range: start..end,
@@ -3228,7 +3335,32 @@ impl Walker<'_> {
                         tag: PartTag::Code(id),
                         note_to,
                         holder: None,
-                    });
+                    };
+                    let mut tail = None;
+                    if let Some(remaining) = &mut gain_map_header_remaining {
+                        let length = end - start;
+                        let header_len = (*remaining).min(length);
+                        *remaining -= header_len;
+                        const SKIP_TAIL: &str = "terminal AV1 frame payload: gain-map Describe does not use its coded pixels or optional quantization";
+                        if header_len == 0 {
+                            candidate.disp = Disposition::Skipped;
+                            candidate.why = SKIP_TAIL.to_owned();
+                        } else if header_len < length {
+                            let mut skipped = candidate.clone();
+                            skipped.range.start += header_len;
+                            skipped.disp = Disposition::Skipped;
+                            skipped.why = SKIP_TAIL.to_owned();
+                            candidate.range.end = skipped.range.start;
+                            tail = Some(skipped);
+                        }
+                    }
+                    if cands.len() + 1 + usize::from(tail.is_some()) > self.max_nodes {
+                        return Err(at!(Error::Inventory(InventoryError::TooManyParts {
+                            max: DEFAULT_MAX_PARTS
+                        })));
+                    }
+                    cands.push(candidate);
+                    cands.extend(tail);
                 }
             }
         }
@@ -3743,10 +3875,11 @@ impl Walker<'_> {
                         ));
                     }
                 }
-                Disposition::Metadata(MetadataKind::GainMap) if !label.starts_with("item") => {
+                Disposition::Metadata(MetadataKind::GainMap) | Disposition::Structure
+                    if label.starts_with("ISO 21496-1") =>
+                {
                     // The tmap payload starts with its version byte (0).
-                    if label.starts_with("ISO 21496-1")
-                        && let Some(end) = iso21496_avif_len(d)
+                    if let Some(end) = iso21496_avif_len(d)
                         && end < d.len()
                     {
                         parts.push((

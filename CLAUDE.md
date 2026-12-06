@@ -712,17 +712,15 @@ remain deferred while this newly measured baseline failure is unresolved.
   A pure selector control covers both platforms without mutating environment
   variables; every existing ffprobe and full-decode oracle assertion remains.
 
-- Inventory CI run47584838571 reproduces the same two failures on native
-  x86_64 at both `a23110ac` (pixel0.5) and `344877ce` (pixel0.6), with
-  `--features inventory --test inventory_cases`. The inventory, parser and
-  case sources are unchanged. `anim_mdhd_after_stbl` still expects rejection,
-  although read_minf now consumes/skips its tail after the earlier #62 fix.
-  The reverse oracle also reports the same four unobservable gain-map leaves:
-  two header-only gain-map extents, an ICC trailer and alternate colour property.
-  Describe's gain-map conversion can return Unknown instead of rich metadata;
-  inventory claims need an audit against the actual conversion result.
-  Assertions are retained; this is a pre-existing
-  inventory/observation disagreement requiring a separately reviewed repair.
+- Fixed the two inventory failures from CI run47584838571, reproduced
+  at both `a23110ac` (pixel 0.5) and `344877ce` (pixel 0.6).
+  The inventory skips children after the first sample table, and the
+  displaced 120 Hz mdhd leaves all five 30 Hz frames and their timestamps
+  intact. Gain-map dispositions follow the checked ISO parameters and AV1
+  header result. The existing invalid-direction cases keep Unknown presence
+  and drop alternate colour. Their valid-direction twins pin the exact
+  returned parameters, ICC and nclx. The original whole and half payload
+  reverse checks remain active.
 
 - The macOS MP4 oracle requires Homebrew `ffmpeg-full`: the regular package omits libaom-av1. Select the full package's keg-only bin directory explicitly; retain the encoder capability check and unchanged real interoperability test.
 
