@@ -1264,7 +1264,6 @@ fn gm_tmap_icc_first() -> Vec<u8> {
     )
 }
 
-/// The gain-map image's bytes after its first 40 replaced by a sentinel.
 fn gain_map_tmap(data: &[u8]) -> u32 {
     item_types(data)
         .into_iter()
@@ -1273,16 +1272,21 @@ fn gain_map_tmap(data: &[u8]) -> u32 {
         .0
 }
 
-fn gain_map_extent(data: &[u8]) -> (usize, usize) {
+fn gain_map_image(data: &[u8]) -> u32 {
     let tmap = gain_map_tmap(data);
     // The tmap's second dimg input is the gain-map image (iref version 0).
-    let gm = bmff::locate_all(data, &[b"meta", b"iref", b"dimg"])
+    bmff::locate_all(data, &[b"meta", b"iref", b"dimg"])
         .iter()
         .map(|b| &data[b.pos + b.hdr..b.end])
         .find(|c| bmff::be(c, 0, 2) as u32 == tmap)
         .map(|c| bmff::be(c, 6, 2) as u32)
+        .unwrap()
+}
+
+fn gain_map_extent(data: &[u8]) -> (usize, usize) {
+    let [(offset, len)] = bmff::item_data(data, gain_map_image(data))
+        .try_into()
         .unwrap();
-    let [(offset, len)] = bmff::item_data(data, gm).try_into().unwrap();
     (offset, len)
 }
 
@@ -2029,6 +2033,143 @@ fn flipping_a_consumed_part_changes_the_output() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn fragmented_gain_map_assembly_is_bounded() {
+    use zencodec::ErrorCategory;
+    use zencodec::ResourceLimits;
+    use zencodec::errors::{LimitKind, ResourceError};
+
+    let base = gm_valid_direction(gain_map_base());
+    let gm = gain_map_image(&base);
+    let (offset, len) = gain_map_extent(&base);
+    let mid = len / 2;
+    let expected = reports(&base).gain_maps;
+    assert!(
+        expected
+            .iter()
+            .all(|(_, presence)| presence.info().is_some())
+    );
+    // The same item remains readable by borrowing even at the tighter limit.
+    let tight = ResourceLimits::none().with_max_memory((len - 1) as u64);
+    let borrowed = AvifDecoderConfig::new()
+        .job()
+        .with_limits(tight)
+        .inventory(&base)
+        .unwrap();
+    assert_eq!(
+        leaf_at(&borrowed, (offset + 4) as u64).disposition(),
+        Disposition::Metadata(MetadataKind::GainMap)
+    );
+
+    for idat in [false, true] {
+        let locs: Vec<bmff::Loc> = item_types(&base)
+            .into_iter()
+            .map(|(id, _)| {
+                if id == gm {
+                    let start = if idat { 0 } else { offset };
+                    (
+                        id as u16,
+                        u16::from(idat),
+                        vec![
+                            (start as u32, mid as u32),
+                            ((start + mid) as u32, (len - mid) as u32),
+                        ],
+                    )
+                } else {
+                    (
+                        id as u16,
+                        0,
+                        bmff::item_data(&base, id)
+                            .into_iter()
+                            .map(|(o, l)| (o as u32, l as u32))
+                            .collect(),
+                    )
+                }
+            })
+            .collect();
+        let mut data = bmff::rewrite_box(&base, &[b"meta", b"iloc"], &bmff::iloc(&locs));
+        if idat {
+            let item = bx(b"idat", &base[offset..offset + len]);
+            data = bmff::append_child(&data, &[b"meta"], &item, true);
+        }
+        assert_eq!(reports(&data).gain_maps, expected, "idat={idat}");
+        let inventory = AvifDecoderConfig::new()
+            .job()
+            .with_limits(ResourceLimits::none().with_max_memory(len as u64))
+            .inventory(&data)
+            .unwrap();
+        inventory.validate().unwrap();
+        assert!(inventory.parts().iter().any(|part| {
+            part.tag() == &PartTag::Code(gm)
+                && part.disposition() == Disposition::Metadata(MetadataKind::GainMap)
+        }));
+        let err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight)
+            .inventory(&data)
+            .unwrap_err();
+        assert_eq!(
+            err.error().category(),
+            ErrorCategory::Resource(ResourceError::Limits(LimitKind::Memory)),
+            "idat={idat}: {err}"
+        );
+        assert!(
+            err.to_string().contains("fragmented gain-map item"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn gain_map_grid_tile_payload_stays_image_data() {
+    let mut data = gm_valid_direction(gain_map_base());
+    let gm = gain_map_image(&data);
+    let pitm = bmff::locate(&data, &[b"meta", b"pitm"], 0);
+    let primary = bmff::be(&data, pitm.pos + pitm.hdr + 4, 2) as u16;
+    let infe = bmff::locate_all(&data, &[b"meta", b"iinf", b"infe"])
+        .into_iter()
+        .find(|b| bmff::be(&data, b.pos + b.hdr + 4, 2) == u64::from(primary))
+        .unwrap();
+    let kind = infe.pos + infe.hdr + 8;
+    assert_eq!(&data[kind..kind + 4], b"av01");
+    data[kind..kind + 4].copy_from_slice(b"grid");
+    let [(at, len)] = bmff::item_data(&data, u32::from(primary))
+        .try_into()
+        .unwrap();
+    let descriptor = [0, 0, 0, 0, 0, 50, 0, 50];
+    assert!(len >= descriptor.len());
+    data[at..at + descriptor.len()].copy_from_slice(&descriptor);
+    // The grid decoder supports color-only grids. Remove the seed's alpha
+    // declaration, including the property the decoder checks independently.
+    let aux = bmff::locate(&data, &[b"meta", b"iprp", b"ipco", b"auxC"], 0);
+    let alpha = aux.pos
+        + data[aux.pos..aux.end]
+            .windows(6)
+            .position(|bytes| bytes == b"alpha\0")
+            .unwrap();
+    data[alpha..alpha + 5].copy_from_slice(b"other");
+    data = bmff::rewrite_box(&data, &[b"meta", b"iref", b"auxl"], &[]);
+    let tile = bmff::iref_entry(b"dimg", primary, &[gm as u16]);
+    data = bmff::append_child(&data, &[b"meta", b"iref"], &tile, true);
+
+    let decoded = AvifDecoderConfig::new()
+        .job()
+        .decoder(Cow::Borrowed(&data), &[])
+        .and_then(Decode::decode)
+        .expect("the shared gain-map item decodes as the displayed grid tile");
+    assert_eq!(
+        (decoded.pixels().width(), decoded.pixels().height()),
+        (50, 50)
+    );
+    assert!(decoded.info().gain_map.info().is_some());
+    let (at, len) = gain_map_extent(&data);
+    let inventory = inventory_of(&data);
+    let payload = leaf_at(&inventory, (at + len - 1) as u64);
+    assert_eq!(payload.tag(), &PartTag::Code(gm));
+    assert_eq!(payload.disposition(), Disposition::ImageData);
+    assert_eq!(payload.range(), at as u64..(at + len) as u64);
 }
 
 /// An iloc with more extents than the walker's budget (65,536): the bytes

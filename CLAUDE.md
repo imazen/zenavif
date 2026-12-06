@@ -722,6 +722,11 @@ remain deferred while this newly measured baseline failure is unresolved.
   returned parameters, ICC and nclx. The original whole and half payload
   reverse checks remain active.
 
+- The inventory bounds fragmented gain-map assembly by the configured memory
+  limit, polls during the scan and copy, and propagates allocation errors.
+  A single extent is borrowed. Terminal gain-map payload used by a displayed
+  grid tile or alpha plane retains its ImageData disposition.
+
 - The macOS MP4 oracle requires Homebrew `ffmpeg-full`: the regular package omits libaom-av1. Select the full package's keg-only bin directory explicitly; retain the encoder capability check and unchanged real interoperability test.
 
 - CI workspace/coverage tests require FFmpeg and ffprobe for zenmp4's VP8,

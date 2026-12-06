@@ -27,6 +27,7 @@
 //!   container, or bytes inside a container too short for a box header, are
 //!   `Malformed`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -92,8 +93,7 @@ pub(crate) struct Options {
     pub(crate) allow_animation: bool,
 }
 
-/// Map every structural part of `data`. Errors only on cancellation or when
-/// the part cap is reached.
+/// Map every structural part of `data`, respecting cancellation and resource limits.
 pub(crate) fn inventory(
     data: &[u8],
     opts: &Options,
@@ -450,6 +450,28 @@ struct Loc {
     base: u64,
     /// `(offset, length)`; length 0 means "to the end of the source".
     extents: Vec<(u64, u64)>,
+    complete: bool,
+}
+
+impl Loc {
+    fn extent_range(
+        &self,
+        (offset, len): (u64, u64),
+        source: &Range<u64>,
+        file_extent_end: impl FnOnce(u64) -> u64,
+    ) -> Result<Range<u64>, &'static str> {
+        let start = source
+            .start
+            .checked_add(self.base)
+            .and_then(|base| base.checked_add(offset))
+            .ok_or("offset overflows")?;
+        let end = match (len, self.method) {
+            (0, 1) => source.end,
+            (0, _) => file_extent_end(start),
+            _ => start.checked_add(len).ok_or("length overflows")?,
+        };
+        Ok(start..end)
+    }
 }
 
 struct Bits<'a> {
@@ -562,6 +584,7 @@ fn read_iloc(
                 data_ref,
                 base,
                 extents,
+                complete: rest == 0,
             });
         }
     }
@@ -820,6 +843,96 @@ impl<'a> Walker<'a> {
 
     fn check_stop(&self) -> Result<(), At<Error>> {
         self.stop.check().map_err(|r| at!(Error::Cancelled(r)))
+    }
+
+    fn primary_idat_body(&self) -> Option<Range<u64>> {
+        self.idats
+            .iter()
+            .find(|(_, top)| *top)
+            .and_then(|&(node, _)| self.nodes[node].body.clone())
+    }
+
+    fn gain_map_data(
+        &self,
+        item: u32,
+        max_memory: Option<u64>,
+    ) -> Result<Option<Cow<'a, [u8]>>, At<Error>> {
+        let Some(loc) = self
+            .ilocs
+            .iter()
+            .filter_map(|(_, entries, _)| entries.as_ref().ok())
+            .flatten()
+            .find(|loc| loc.id == item)
+        else {
+            return Ok(None);
+        };
+        if !loc.complete {
+            return Err(at!(Error::Inventory(InventoryError::TooManyParts {
+                max: DEFAULT_MAX_PARTS
+            })));
+        }
+        let file_len = self.data.len() as u64;
+        let source = match (loc.method, loc.data_ref) {
+            (0, 0) => 0..file_len,
+            (1, 0) => match self.primary_idat_body() {
+                Some(body) => body,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let extent = |spec| {
+            let range = loc
+                .extent_range(spec, &source, |start| {
+                    self.mdats
+                        .iter()
+                        .filter_map(|&node| self.nodes[node].body.as_ref())
+                        .find(|body| body.contains(&start))
+                        .map_or(file_len, |body| body.end)
+                })
+                .ok()?;
+            if range.end > source.end {
+                return None;
+            }
+            self.data
+                .get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+        };
+
+        self.check_stop()?;
+        if let [spec] = loc.extents.as_slice() {
+            return Ok(extent(*spec).map(Cow::Borrowed));
+        }
+        // Count the logical bytes, including any repeated spans, before allocating.
+        let mut size = 0usize;
+        for &spec in &loc.extents {
+            self.check_stop()?;
+            let Some(bytes) = extent(spec) else {
+                return Ok(None);
+            };
+            size = size
+                .checked_add(bytes.len())
+                .ok_or_else(|| at!(Error::ResourceLimit("gain-map item size overflows".into())))?;
+        }
+        if let Some(limit) = max_memory
+            && size as u64 > limit
+        {
+            return Err(at!(Error::ResourceLimit(format!(
+                "fragmented gain-map item needs {size} bytes, exceeding the {limit}-byte memory limit"
+            ))));
+        }
+        self.check_stop()?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| at!(Error::OutOfMemory))?;
+        for &spec in &loc.extents {
+            let Some(bytes) = extent(spec) else {
+                return Ok(None);
+            };
+            for chunk in bytes.chunks(64 * 1024) {
+                self.check_stop()?;
+                data.extend_from_slice(chunk);
+            }
+        }
+        Ok(Some(Cow::Owned(data)))
     }
 
     fn add(&mut self, node: Node) -> Result<usize, At<Error>> {
@@ -2443,11 +2556,14 @@ impl Model {
                 && let Some(metadata) = parser.gain_map_metadata()
             {
                 let gm = inputs[1].0;
-                // Match convert_gain_map_info without copying a borrowed item
-                // or cloning alternate ICC data just to classify its use.
-                w.check_stop()?;
-                let data = parser.gain_map_data().and_then(Result::ok);
                 let params_valid = zencodec::gainmap::GainMapMetadata::try_from(metadata).is_ok();
+                // Describe may still classify unused frame bytes when the
+                // parameters are invalid. Other uses need no item in that case.
+                let data = if params_valid || opts.gain_map == GainMapUse::Describe {
+                    w.gain_map_data(gm, opts.parse_config.peak_memory_limit)?
+                } else {
+                    None
+                };
                 let available = params_valid
                     && data.as_deref().is_some_and(|d| {
                         zenavif_parse::AV1Metadata::parse_av1_bitstream(d).is_ok()
@@ -3193,11 +3309,7 @@ impl Walker<'_> {
         }
         self.props = props;
 
-        let idat_body = self
-            .idats
-            .iter()
-            .find(|(_, top)| *top)
-            .and_then(|&(n, _)| self.nodes[n].body.clone());
+        let idat_body = self.primary_idat_body();
 
         // Item extents (zenavif-parse `read_iloc`, `resolve_item`).
         let file_len = self.data.len() as u64;
@@ -3245,7 +3357,9 @@ impl Walker<'_> {
                 };
                 let mut gain_map_header_remaining = model
                     .and_then(|m| m.described_gain_map_tail)
-                    .filter(|(item, _)| first_location && *item == id)
+                    .filter(|(item, _)| {
+                        first_location && *item == id && u.disp != Disposition::ImageData
+                    })
                     .map(|(_, offset)| offset);
                 let label = info.and_then(|(l, _)| l.clone());
                 if loc.data_ref != 0 {
@@ -3278,38 +3392,18 @@ impl Walker<'_> {
                 let n = loc.extents.len();
                 for (k, &(off, len)) in loc.extents.iter().enumerate() {
                     let k = k + 1;
-                    let Some(start) = src
-                        .start
-                        .checked_add(loc.base)
-                        .and_then(|v| v.checked_add(off))
-                    else {
-                        self.note(
-                            note_to,
-                            format!("item {id} extent {k}/{n}: offset overflows"),
-                        );
-                        continue;
-                    };
                     // Length 0 reads to the end of the source: the mdat that
                     // holds the start, else the file (`resolve_extents_from_raw`).
-                    let end = if len == 0 {
-                        if loc.method == 1 {
-                            src.end
-                        } else {
-                            mdat_bodies
-                                .iter()
-                                .find(|b| b.start <= start && start < b.end)
-                                .map_or(file_len, |b| b.end)
-                        }
-                    } else {
-                        match start.checked_add(len) {
-                            Some(e) => e,
-                            None => {
-                                self.note(
-                                    note_to,
-                                    format!("item {id} extent {k}/{n}: length overflows"),
-                                );
-                                continue;
-                            }
+                    let Range { start, end } = match loc.extent_range((off, len), &src, |start| {
+                        mdat_bodies
+                            .iter()
+                            .find(|b| b.contains(&start))
+                            .map_or(file_len, |b| b.end)
+                    }) {
+                        Ok(range) => range,
+                        Err(reason) => {
+                            self.note(note_to, format!("item {id} extent {k}/{n}: {reason}"));
+                            continue;
                         }
                     };
                     if end > src.end || start >= end {
