@@ -726,6 +726,9 @@ remain deferred while this newly measured baseline failure is unresolved.
   limit, polls during the scan and copy, and propagates allocation errors.
   A single extent is borrowed. Terminal gain-map payload used by a displayed
   grid tile or alpha plane retains its ImageData disposition.
+  When the walker omits a selected location at its 65,536-entry cap, inventory
+  reports the cap. Empty extents still poll during copy, and an ordered lookup
+  bounds the work needed to find the enclosing mdat.
 
 - The macOS MP4 oracle requires Homebrew `ffmpeg-full`: the regular package omits libaom-av1. Select the full package's keg-only bin directory explicitly; retain the encoder capability check and unchanged real interoperability test.
 

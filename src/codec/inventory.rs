@@ -46,7 +46,7 @@ const MAX_DEPTH: usize = 32;
 const MAX_LABEL: usize = 64;
 /// Remarks kept per part; the rest are counted.
 const MAX_NOTES: usize = 24;
-/// Extents read from one `iloc` box; more are counted, not placed.
+/// Maximum location records per `iloc` and extents across the walk.
 const MAX_ILOC_EXTENTS: usize = 1 << 16;
 
 /// zenavif-parse `AvifParser::build`: the only alpha URN it recognises.
@@ -489,16 +489,20 @@ impl Bits<'_> {
     }
 }
 
-/// `(entries, extents not listed)`. `budget` is the number of extents still
-/// to list across every `iloc` read; extents past it are counted, and
-/// skipped arithmetically rather than read one by one (zero-width fields
-/// make an extent cost no input bytes). The outer `Err` is cancellation.
-#[allow(clippy::type_complexity)]
+struct Iloc {
+    entries: Vec<Loc>,
+    skipped_extents: usize,
+    omitted_records: bool,
+}
+
+/// `budget` is the number of extents still to list across every `iloc` read.
+/// Extents past it are counted and skipped arithmetically (zero-width
+/// fields make an extent cost no input bytes). The outer `Err` is cancellation.
 fn read_iloc(
     c: &[u8],
     budget: &mut usize,
     stop: &dyn enough::Stop,
-) -> Result<Result<(Vec<Loc>, usize), String>, enough::StopReason> {
+) -> Result<Result<Iloc, String>, enough::StopReason> {
     let version = match c.first() {
         Some(&v) if v <= 2 => v,
         Some(&v) => return Ok(Err(format!("iloc version {v}"))),
@@ -588,7 +592,11 @@ fn read_iloc(
             });
         }
     }
-    Ok(Ok((out, skipped)))
+    Ok(Ok(Iloc {
+        entries: out,
+        skipped_extents: skipped,
+        omitted_records: count > MAX_ILOC_EXTENTS as u64,
+    }))
 }
 
 /// One `iref` child: `(type, from, [to])`.
@@ -663,8 +671,8 @@ struct Walker<'a> {
     idats: Vec<(usize, bool)>,
     pitm: Option<(usize, u32)>,
     infes: Vec<InfeRec>,
-    /// `(node, entries or the reason they could not be read, extents not read)`.
-    ilocs: Vec<(usize, Result<Vec<Loc>, String>, usize)>,
+    /// `(node, locations or the reason they could not be read)`.
+    ilocs: Vec<(usize, Result<Iloc, String>)>,
     /// Extents left to read across every `iloc` box.
     iloc_budget: usize,
     /// Some `iloc` extents were not read: the budget ran out.
@@ -852,25 +860,36 @@ impl<'a> Walker<'a> {
             .and_then(|&(node, _)| self.nodes[node].body.clone())
     }
 
+    fn file_extent_end(&self, start: u64) -> u64 {
+        // Top-level mdat boxes are disjoint and in file order. If the start
+        // is outside the selected box body, an unspecified extent runs to EOF.
+        let next = self
+            .mdats
+            .partition_point(|&node| self.nodes[node].range.end <= start);
+        self.mdats
+            .get(next)
+            .and_then(|&node| self.nodes[node].body.as_ref())
+            .filter(|body| body.contains(&start))
+            .map_or(self.data.len() as u64, |body| body.end)
+    }
+
     fn gain_map_data(
         &self,
         item: u32,
         max_memory: Option<u64>,
     ) -> Result<Option<Cow<'a, [u8]>>, At<Error>> {
-        let Some(loc) = self
-            .ilocs
-            .iter()
-            .filter_map(|(_, entries, _)| entries.as_ref().ok())
-            .flatten()
-            .find(|loc| loc.id == item)
-        else {
+        let Some((_, Ok(iloc))) = self.ilocs.first() else {
             return Ok(None);
         };
-        if !loc.complete {
-            return Err(at!(Error::Inventory(InventoryError::TooManyParts {
-                max: DEFAULT_MAX_PARTS
-            })));
-        }
+        let loc = match iloc.entries.iter().find(|loc| loc.id == item) {
+            Some(loc) if loc.complete => loc,
+            None if !iloc.omitted_records => return Ok(None),
+            _ => {
+                return Err(at!(Error::Inventory(InventoryError::TooManyParts {
+                    max: MAX_ILOC_EXTENTS as u32
+                })));
+            }
+        };
         let file_len = self.data.len() as u64;
         let source = match (loc.method, loc.data_ref) {
             (0, 0) => 0..file_len,
@@ -882,13 +901,7 @@ impl<'a> Walker<'a> {
         };
         let extent = |spec| {
             let range = loc
-                .extent_range(spec, &source, |start| {
-                    self.mdats
-                        .iter()
-                        .filter_map(|&node| self.nodes[node].body.as_ref())
-                        .find(|body| body.contains(&start))
-                        .map_or(file_len, |body| body.end)
-                })
+                .extent_range(spec, &source, |start| self.file_extent_end(start))
                 .ok()?;
             if range.end > source.end {
                 return None;
@@ -924,6 +937,7 @@ impl<'a> Walker<'a> {
         data.try_reserve_exact(size)
             .map_err(|_| at!(Error::OutOfMemory))?;
         for &spec in &loc.extents {
+            self.check_stop()?;
             let Some(bytes) = extent(spec) else {
                 return Ok(None);
             };
@@ -1238,19 +1252,13 @@ impl<'a> Walker<'a> {
                 // only the first iloc of the first meta can be used. One
                 // extent budget covers every iloc this walk reads.
                 let first = self.metas.len() == 1 && self.ilocs.is_empty();
-                let (entries, skipped) = if first {
-                    match read_iloc(c, &mut self.iloc_budget, self.stop) {
-                        Ok(Ok((e, s))) => (Ok(e), s),
-                        Ok(Err(e)) => (Err(e), 0),
-                        Err(r) => return Err(at!(Error::Cancelled(r))),
-                    }
+                let entries = if first {
+                    read_iloc(c, &mut self.iloc_budget, self.stop)
+                        .map_err(|reason| at!(Error::Cancelled(reason)))?
                 } else {
-                    (
-                        Err("not read: zenavif-parse rejects a second iloc or meta".to_string()),
-                        0,
-                    )
+                    Err("not read: zenavif-parse rejects a second iloc or meta".to_string())
                 };
-                self.ilocs.push((id, entries, skipped));
+                self.ilocs.push((id, entries));
             }
             (Ctx::Meta, b"idat") => self.idats.push((id, true)),
             (_, b"idat") => {
@@ -1378,9 +1386,9 @@ impl<'a> Walker<'a> {
             }
             (Ctx::TrackMeta, b"iloc") => {
                 let r = match read_iloc(c, &mut self.iloc_budget, self.stop) {
-                    Ok(Ok((e, skipped))) => {
-                        self.iloc_budget_exhausted |= skipped > 0;
-                        Ok(e)
+                    Ok(Ok(locations)) => {
+                        self.iloc_budget_exhausted |= locations.skipped_extents > 0;
+                        Ok(locations.entries)
                     }
                     Ok(Err(e)) => Err(e),
                     Err(r) => return Err(at!(Error::Cancelled(r))),
@@ -3313,11 +3321,6 @@ impl Walker<'_> {
 
         // Item extents (zenavif-parse `read_iloc`, `resolve_item`).
         let file_len = self.data.len() as u64;
-        let mdat_bodies: Vec<Range<u64>> = self
-            .mdats
-            .iter()
-            .filter_map(|&m| self.nodes[m].body.clone())
-            .collect();
         if model.is_some_and(|m| m.too_many) {
             return Err(at!(Error::Inventory(InventoryError::TooManyParts {
                 max: DEFAULT_MAX_PARTS
@@ -3325,8 +3328,12 @@ impl Walker<'_> {
         }
         let mut cands: Vec<Cand> = Vec::new();
         let mut located: BTreeSet<u32> = BTreeSet::new();
-        for (note_to, entries, skipped) in std::mem::take(&mut self.ilocs) {
-            let locs = match entries {
+        for (note_to, entries) in std::mem::take(&mut self.ilocs) {
+            let Iloc {
+                entries: locs,
+                skipped_extents: skipped,
+                ..
+            } = match entries {
                 Ok(v) => v,
                 Err(e) => {
                     self.note(note_to, format!("unreadable: {e}"));
@@ -3394,12 +3401,9 @@ impl Walker<'_> {
                     let k = k + 1;
                     // Length 0 reads to the end of the source: the mdat that
                     // holds the start, else the file (`resolve_extents_from_raw`).
-                    let Range { start, end } = match loc.extent_range((off, len), &src, |start| {
-                        mdat_bodies
-                            .iter()
-                            .find(|b| b.contains(&start))
-                            .map_or(file_len, |b| b.end)
-                    }) {
+                    let Range { start, end } = match loc
+                        .extent_range((off, len), &src, |start| self.file_extent_end(start))
+                    {
                         Ok(range) => range,
                         Err(reason) => {
                             self.note(note_to, format!("item {id} extent {k}/{n}: {reason}"));
@@ -4045,4 +4049,78 @@ fn iso21496_avif_len(d: &[u8]) -> Option<usize> {
         16 + 40 * channels
     };
     Some(6 + body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn file_locations(count: u32) -> Iloc {
+        let mut iloc = vec![2, 0, 0, 0, 0x44, 0];
+        iloc.extend_from_slice(&count.to_be_bytes());
+        for item in 1..=count {
+            iloc.extend_from_slice(&item.to_be_bytes());
+            iloc.extend_from_slice(&[0, 0, 0, 0, 0, 1]); // method, data ref, extent count
+            iloc.extend_from_slice(&0u32.to_be_bytes()); // offset
+            iloc.extend_from_slice(&1u32.to_be_bytes()); // length
+        }
+        let mut budget = MAX_ILOC_EXTENTS;
+        read_iloc(&iloc, &mut budget, &enough::Unstoppable)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn omitted_gain_location_reports_the_iloc_cap() {
+        let mut w = Walker::new(b"x", &enough::Unstoppable);
+        w.ilocs.push((0, Ok(file_locations(1))));
+        assert!(w.gain_map_data(2, None).unwrap().is_none());
+
+        let omitted = 65_537;
+        w.ilocs[0].1 = Ok(file_locations(omitted));
+        assert!(matches!(
+            w.gain_map_data(1, None).unwrap(),
+            Some(Cow::Borrowed(b"x"))
+        ));
+        assert!(matches!(
+            w.gain_map_data(omitted, None).unwrap_err().error(),
+            Error::Inventory(InventoryError::TooManyParts { max: 65_536 })
+        ));
+    }
+
+    #[test]
+    fn empty_copy_extent_preserves_timeout() {
+        struct StopOnSeventhPoll(AtomicUsize);
+        impl enough::Stop for StopOnSeventhPoll {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 6 {
+                    Err(enough::StopReason::TimedOut)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let data = b"\0\0\0\x09mdatA\0\0\0\x09mdatB\0\0\0\x08free";
+        let stop = StopOnSeventhPoll(AtomicUsize::new(0));
+        let mut w = Walker::new(data, &enough::Unstoppable);
+        let eof = data.len() as u64;
+        w.walk(None, 0, eof, Ctx::Top, 0).unwrap();
+        assert_eq!(w.file_extent_end(8), 9);
+        assert_eq!(w.file_extent_end(17), 18);
+        assert_eq!(w.file_extent_end(9), eof);
+        assert_eq!(w.file_extent_end(eof), eof);
+        let mut locations = file_locations(1);
+        locations.entries[0].extents = vec![(8, 0), (eof, 0)];
+        w.ilocs.push((0, Ok(locations)));
+        assert_eq!(w.gain_map_data(1, Some(1)).unwrap().unwrap().as_ref(), b"A");
+
+        // Poll seven is the start of the second copy extent. It has no
+        // chunks, so a stop checked only inside the chunk loop misses it.
+        w.stop = &stop;
+        assert!(matches!(
+            w.gain_map_data(1, Some(1)).unwrap_err().error(),
+            Error::Cancelled(enough::StopReason::TimedOut)
+        ));
+    }
 }
