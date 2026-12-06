@@ -699,6 +699,13 @@ remain deferred while this newly measured baseline failure is unresolved.
 
 ## Known Bugs
 
+- The animation colour fixture used 17x13 despite the pinned zenravif 214e484
+  video backend's zenrav1e 1ac9ab56 requiring non-still dimensions >=16. That
+  same backend and fixture were present before pixel0.6; still pictures have
+  a separate >=1 rule. The colour-only fixture now uses valid odd 17x17 while
+  retaining its sample formula, alpha, depths, color cases and exact assertions.
+  No encoder limit or small-still-image contract was changed.
+
 - The required zenmp4 FFmpeg oracle assumed HOME on Windows (CI job145877417015).
   Its scratch root now selects USERPROFILE on Windows and HOME on Unix,
   retaining ~/tmp/zenmp4-interop and failing on missing/empty platform values.
@@ -712,8 +719,9 @@ remain deferred while this newly measured baseline failure is unresolved.
   although read_minf now consumes/skips its tail after the earlier #62 fix.
   The reverse oracle also reports the same four unobservable gain-map leaves:
   two header-only gain-map extents, an ICC trailer and alternate colour property.
-  Describe now exposes presence/dimensions, while inventory explanations still
-  claim richer ImageInfo data. Assertions are retained; this is a pre-existing
+  Describe's gain-map conversion can return Unknown instead of rich metadata;
+  inventory claims need an audit against the actual conversion result.
+  Assertions are retained; this is a pre-existing
   inventory/observation disagreement requiring a separately reviewed repair.
 
 - The macOS MP4 oracle requires Homebrew `ffmpeg-full`: the regular package omits libaom-av1. Select the full package's keg-only bin directory explicitly; retain the encoder capability check and unchanged real interoperability test.
