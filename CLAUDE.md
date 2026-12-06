@@ -699,6 +699,17 @@ remain deferred while this newly measured baseline failure is unresolved.
 
 ## Known Bugs
 
+- Inventory CI run47584838571 reproduces the same two failures on native
+  x86_64 at both `a23110ac` (pixel0.5) and `344877ce` (pixel0.6), with
+  `--features inventory --test inventory_cases`. The inventory, parser and
+  case sources are unchanged. `anim_mdhd_after_stbl` still expects rejection,
+  although read_minf now consumes/skips its tail after the earlier #62 fix.
+  The reverse oracle also reports the same four unobservable gain-map leaves:
+  two header-only gain-map extents, an ICC trailer and alternate colour property.
+  Describe now exposes presence/dimensions, while inventory explanations still
+  claim richer ImageInfo data. Assertions are retained; this is a pre-existing
+  inventory/observation disagreement requiring a separately reviewed repair.
+
 - The macOS MP4 oracle requires Homebrew `ffmpeg-full`: the regular package omits libaom-av1. Select the full package's keg-only bin directory explicitly; retain the encoder capability check and unchanged real interoperability test.
 
 - CI workspace/coverage tests require FFmpeg and ffprobe for zenmp4's VP8,
