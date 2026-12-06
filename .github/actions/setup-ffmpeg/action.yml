@@ -1,0 +1,28 @@
+name: Provision MP4 interoperability oracle
+description: Install FFmpeg and ffprobe, and require the VP8/VP9/AV1 test capabilities.
+runs:
+  using: composite
+  steps:
+    - name: Install FFmpeg (Linux, native architecture)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y ffmpeg
+    - name: Install FFmpeg (macOS, native architecture)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install ffmpeg-full
+        printf '%s\n' "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+    - name: Install FFmpeg (Windows x64 oracle)
+      if: runner.os == 'Windows'
+      # This installer supports Windows x64 binaries only. Windows 11 ARM
+      # executes the external oracle through x64 emulation; Rust stays native.
+      uses: FedericoCarboni/setup-ffmpeg@36c6454b5a2348e7794ba2d82a21506605921e3d # v3
+      with:
+        architecture: x64
+        ffmpeg-version: release
+    - name: Check oracle versions and capabilities
+      shell: bash
+      run: bash scripts/check-ffmpeg-oracle.sh

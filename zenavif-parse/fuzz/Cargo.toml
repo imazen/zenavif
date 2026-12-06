@@ -35,5 +35,5 @@ bench = false
 
 # This standalone workspace inherits no parent patches.
 [patch.crates-io]
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "5d4f6c473404c09c95f404543f8a16a1e3cb8477" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "7fa068834f8074c2630a352b25f355f7c90751f8" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "15c63d8191fb44dbbdceb780bff405e540d08ab0" }

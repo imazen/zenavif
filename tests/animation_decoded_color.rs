@@ -9,13 +9,14 @@ use zencodec::decode::{AnimationFrameDecoder, DecodeJob, DecoderConfig};
 use zenpixels::{PixelFormat, Primaries, Transfer};
 
 fn encoded(depth: u8, cp: u8, tc: u8, identity: bool) -> Vec<u8> {
+    // The pinned non-still encoder requires both dimensions >=16; keep odd geometry.
     let frames = [0, 1].map(|n| zenavif::TimedAnimationFrame {
         pixels: imgref::Img::new(
-            (0..17 * 13)
+            (0..17 * 17)
                 .map(|i| rgb::RGBA8::new((i * 37 + n * 11) as u8, 127, 3, (i * 19) as u8))
                 .collect(),
             17,
-            13,
+            17,
         ),
         duration_ticks: 1,
     });

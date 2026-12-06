@@ -12,6 +12,8 @@ use zencodec::{
 };
 use zenpixels::{PixelBuf, PixelFormat};
 
+// The animation encoder requires both dimensions >= 16. Keep successful
+// fixtures odd-sized; invalid dimensions below test canvas admission.
 fn pixels(w: u32, h: u32) -> PixelBuf {
     PixelBuf::from_samples(
         vec![80u8; w as usize * h as usize * 3],
@@ -35,7 +37,7 @@ fn rejected_frame_does_not_commit_canvas_format_or_clock() {
         .with_loop_count(Some(2))
         .animation_frame_encoder()
         .unwrap();
-    let wide = pixels(18, 13);
+    let wide = pixels(18, 17);
     assert!(
         encoder
             .push_frame_exact(
@@ -45,12 +47,12 @@ fn rejected_frame_does_not_commit_canvas_format_or_clock() {
             )
             .is_err()
     );
-    let good = pixels(17, 13);
+    let good = pixels(17, 17);
     let first = FrameDuration::new(1001, 30000).unwrap();
     encoder
         .push_frame_exact(good.as_view(), first, None)
         .unwrap();
-    let wrong_height = pixels(17, 12);
+    let wrong_height = pixels(17, 16);
     assert!(
         encoder
             .push_frame_exact(
@@ -74,15 +76,15 @@ fn rejected_frame_does_not_commit_canvas_format_or_clock() {
         let frame = decoder.render_next_frame(None).unwrap().unwrap();
         assert_eq!(frame.frame_index(), index);
         assert_eq!(frame.duration(), first);
-        assert_eq!((frame.pixels().width(), frame.pixels().height()), (17, 13));
+        assert_eq!((frame.pixels().width(), frame.pixels().height()), (17, 17));
     }
     assert!(decoder.render_next_frame(None).unwrap().is_none());
 }
 
 #[test]
 fn buffered_memory_and_duration_limits_count_all_accepted_frames() {
-    let input = pixels(17, 13);
-    let bytes = 17 * 13 * 3;
+    let input = pixels(17, 17);
+    let bytes = 17 * 17 * 3;
     let config = config();
     let mut memory = config
         .clone()
@@ -159,7 +161,7 @@ fn animation_decode_keeps_job_stop_and_counts_skipped_pixels() {
             }
         }
     }
-    let input = pixels(17, 13);
+    let input = pixels(17, 17);
     let mut encoder = config().job().animation_frame_encoder().unwrap();
     for _ in 0..3 {
         encoder
@@ -187,7 +189,7 @@ fn animation_decode_keeps_job_stop_and_counts_skipped_pixels() {
     );
     let mut limited = zenavif::AvifDecoderConfig::new()
         .job()
-        .with_limits(ResourceLimits::none().with_max_total_pixels(17 * 13 * 2))
+        .with_limits(ResourceLimits::none().with_max_total_pixels(17 * 17 * 2))
         .with_start_frame_index(2)
         .animation_frame_decoder(Cow::Borrowed(bytes.data()), &[])
         .unwrap();
@@ -214,8 +216,8 @@ fn animation_decode_keeps_job_stop_and_counts_skipped_pixels() {
 #[test]
 fn reported_timing_fallback_is_atomic_and_exact_refusal_is_typed() {
     use zencodec_testkit::ExpectedError;
-    let input = pixels(17, 13);
-    let wrong_size = pixels(18, 13);
+    let input = pixels(17, 17);
+    let wrong_size = pixels(18, 17);
     let config = config();
     let mut encoder = config.job().animation_frame_encoder().unwrap();
     let first = FrameDuration::new(1, 1000).unwrap();

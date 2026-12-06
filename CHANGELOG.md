@@ -6,7 +6,13 @@
 
 ### zenavif
 
+- Native pixel buffers/views now use zenpixels/zenpixels-convert 0.6 (`15c63d81`) with zencodec family `c01e2aa8`. Consumers must share that pixel identity; native frame, color and cancellation behavior is retained. Root, fuzz and standalone consumer pins match.
+
 - Reuse checked YUV row workspace across strips and store adjacent chroma interpolation outputs together; retain exact pixels and public signatures. Keep the scoped cancellation watcher native-only so threadless Wasm uses boundary checks (`052de2d3`).
+
+### zenmp4
+
+- Container media/frame metadata uses the same zenpixels 0.6 and zencodec-media family; standalone fuzz pins follow the workspace. Packet bytes and timing rules are unchanged.
 
 ### zenavif-parse
 

@@ -740,7 +740,7 @@ dependencies = [
 [[package]]
 name = "ultrahdr-core"
 version = "0.6.0"
-source = "git+https://github.com/imazen/ultrahdr?rev=b50a0bf9e1b7ed1d43aba1c4feb21f62e516718c#b50a0bf9e1b7ed1d43aba1c4feb21f62e516718c"
+source = "git+https://github.com/imazen/ultrahdr?rev=f2ace4feb1a3c30ca03b9a6bc318a60d3826dc57#f2ace4feb1a3c30ca03b9a6bc318a60d3826dc57"
 dependencies = [
  "bytemuck",
  "enough",
@@ -903,14 +903,12 @@ dependencies = [
 
 [[package]]
 name = "zencodec"
-version = "0.3.0"
-source = "git+https://github.com/imazen/zencodec?rev=5d4f6c473404c09c95f404543f8a16a1e3cb8477#5d4f6c473404c09c95f404543f8a16a1e3cb8477"
+version = "0.2.0"
+source = "git+https://github.com/imazen/zencodec?rev=c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43#c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43"
 dependencies = [
- "almost-enough",
  "bytemuck",
  "enough",
  "how-far",
- "libm",
  "spin",
  "whereat",
  "zenpixels",
@@ -918,8 +916,8 @@ dependencies = [
 
 [[package]]
 name = "zenmeta"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=5d4f6c473404c09c95f404543f8a16a1e3cb8477#5d4f6c473404c09c95f404543f8a16a1e3cb8477"
+version = "0.1.0"
+source = "git+https://github.com/imazen/zencodec?rev=c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43#c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43"
 dependencies = [
  "zencodec",
  "zenpixels",
@@ -927,8 +925,8 @@ dependencies = [
 
 [[package]]
 name = "zenpixels"
-version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=7fa068834f8074c2630a352b25f355f7c90751f8#7fa068834f8074c2630a352b25f355f7c90751f8"
+version = "0.6.0"
+source = "git+https://github.com/imazen/zenpixels?rev=15c63d8191fb44dbbdceb780bff405e540d08ab0#15c63d8191fb44dbbdceb780bff405e540d08ab0"
 dependencies = [
  "bytemuck",
  "imgref",
@@ -938,20 +936,19 @@ dependencies = [
 
 [[package]]
 name = "zenpixels-convert"
-version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=7fa068834f8074c2630a352b25f355f7c90751f8#7fa068834f8074c2630a352b25f355f7c90751f8"
+version = "0.6.0"
+source = "git+https://github.com/imazen/zenpixels?rev=15c63d8191fb44dbbdceb780bff405e540d08ab0#15c63d8191fb44dbbdceb780bff405e540d08ab0"
 dependencies = [
  "archmage",
  "bytemuck",
  "enough",
  "garb",
+ "how-far",
  "libm",
  "linear-srgb",
  "magemath",
  "magetypes",
  "once_cell",
- "pastey",
- "rgb",
  "whereat",
  "zenpixels",
 ]
@@ -978,28 +975,28 @@ dependencies = [
 
 [[patch.unused]]
 name = "zencodec-coroutine"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=5d4f6c473404c09c95f404543f8a16a1e3cb8477#5d4f6c473404c09c95f404543f8a16a1e3cb8477"
+version = "0.1.0"
+source = "git+https://github.com/imazen/zencodec?rev=c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43#c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43"
 
 [[patch.unused]]
 name = "zencodec-io"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=5d4f6c473404c09c95f404543f8a16a1e3cb8477#5d4f6c473404c09c95f404543f8a16a1e3cb8477"
+version = "0.1.0"
+source = "git+https://github.com/imazen/zencodec?rev=c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43#c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43"
 
 [[patch.unused]]
 name = "zencodec-media"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=5d4f6c473404c09c95f404543f8a16a1e3cb8477#5d4f6c473404c09c95f404543f8a16a1e3cb8477"
+version = "0.1.0"
+source = "git+https://github.com/imazen/zencodec?rev=c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43#c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43"
 
 [[patch.unused]]
 name = "zencodec-media-testkit"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=5d4f6c473404c09c95f404543f8a16a1e3cb8477#5d4f6c473404c09c95f404543f8a16a1e3cb8477"
+version = "0.1.0"
+source = "git+https://github.com/imazen/zencodec?rev=c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43#c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43"
 
 [[patch.unused]]
 name = "zencodec-testkit"
-version = "0.3.0"
-source = "git+https://github.com/imazen/zencodec?rev=5d4f6c473404c09c95f404543f8a16a1e3cb8477#5d4f6c473404c09c95f404543f8a16a1e3cb8477"
+version = "0.2.0"
+source = "git+https://github.com/imazen/zencodec?rev=c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43#c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43"
 
 [[patch.unused]]
 name = "zenpixels"

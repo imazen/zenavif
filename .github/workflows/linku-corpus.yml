@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, feat/zenpixels-0.5]
   # Allow manual trigger for debugging
   workflow_dispatch:
 

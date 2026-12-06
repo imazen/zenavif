@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, review/zenmeta-integration]
   pull_request:
-    branches: [main]
+    branches: [main, feat/zenpixels-0.5]
   # Manual trigger — used when GitHub's pull_request event delivery stalls
   # (observed 2026-07-23: two pushes to an open PR produced no runs; only
   # dispatch fired).
@@ -42,6 +42,7 @@ jobs:
           # submodules fail-loud (same as its pre-absorb CI).
           submodules: recursive
       - uses: ./.github/actions/clone-siblings
+      - uses: ./.github/actions/setup-ffmpeg
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Some integration tests read libavif vectors fail-loud; the larger
@@ -406,6 +407,7 @@ jobs:
         with:
           submodules: recursive
       - uses: ./.github/actions/clone-siblings
+      - uses: ./.github/actions/setup-ffmpeg
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: Swatinem/rust-cache@v2

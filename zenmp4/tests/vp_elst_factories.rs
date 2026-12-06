@@ -805,13 +805,60 @@ fn parse_ivf_packets(ivf: &[u8]) -> ParsedIvf {
     }
 }
 
+fn oracle_home(
+    home: Option<&std::ffi::OsStr>,
+    user_profile: Option<&std::ffi::OsStr>,
+    windows: bool,
+) -> Result<std::path::PathBuf, &'static str> {
+    let (selected, missing) = if windows {
+        (
+            user_profile,
+            "USERPROFILE is required for Windows oracle scratch",
+        )
+    } else {
+        (home, "HOME is required for Unix oracle scratch")
+    };
+    selected
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .ok_or(missing)
+}
+
+#[test]
+fn oracle_home_uses_the_platform_variable_and_refuses_missing_or_empty_values() {
+    use std::ffi::OsStr;
+    let unix = OsStr::new("unix-home");
+    let windows = OsStr::new("windows-profile");
+    assert_eq!(
+        oracle_home(Some(unix), Some(windows), false).unwrap(),
+        std::path::PathBuf::from(unix)
+    );
+    assert_eq!(
+        oracle_home(Some(unix), Some(windows), true).unwrap(),
+        std::path::PathBuf::from(windows)
+    );
+    assert_eq!(
+        oracle_home(None, Some(windows), true).unwrap(),
+        std::path::PathBuf::from(windows)
+    );
+    assert!(oracle_home(None, Some(windows), false).is_err());
+    assert!(oracle_home(Some(unix), None, true).is_err());
+    assert!(oracle_home(Some(OsStr::new("")), Some(windows), false).is_err());
+    assert!(oracle_home(Some(unix), Some(OsStr::new("")), true).is_err());
+}
+
 #[test]
 fn ffmpeg_interop_vp8_vp9_and_av1_mp4_progressive_and_fragmented() {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         panic!("ffmpeg oracle required for interop test");
     }
-    let tmp_dir =
-        std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("tmp/zenmp4-interop");
+    let tmp_dir = oracle_home(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+        cfg!(windows),
+    )
+    .expect("configure the platform home for the required FFmpeg oracle")
+    .join("tmp/zenmp4-interop");
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
     for (name, encoder, codec_id) in [

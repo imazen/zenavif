@@ -699,6 +699,60 @@ remain deferred while this newly measured baseline failure is unresolved.
 
 ## Known Bugs
 
+- The animation colour fixture used 17x13 despite the pinned zenravif 214e484
+  video backend's zenrav1e 1ac9ab56 requiring non-still dimensions >=16. That
+  same backend and fixture were present before pixel0.6; still pictures have
+  a separate >=1 rule. The colour-only fixture now uses valid odd 17x17 while
+  retaining its sample formula, alpha, depths, color cases and exact assertions.
+  No encoder limit or small-still-image contract was changed.
+
+- The required zenmp4 FFmpeg oracle assumed HOME on Windows (CI job145877417015).
+  Its scratch root now selects USERPROFILE on Windows and HOME on Unix,
+  retaining ~/tmp/zenmp4-interop and failing on missing/empty platform values.
+  A pure selector control covers both platforms without mutating environment
+  variables; every existing ffprobe and full-decode oracle assertion remains.
+
+- Fixed the two inventory failures from CI run47584838571, reproduced
+  at both `a23110ac` (pixel 0.5) and `344877ce` (pixel 0.6).
+  The inventory skips children after the first sample table, and the
+  displaced 120 Hz mdhd leaves all five 30 Hz frames and their timestamps
+  intact. Gain-map dispositions follow the checked ISO parameters and AV1
+  header result. The existing invalid-direction cases keep Unknown presence
+  and drop alternate colour. Their valid-direction twins pin the exact
+  returned parameters, ICC and nclx. The original whole and half payload
+  reverse checks remain active.
+
+- The inventory bounds fragmented gain-map assembly by the configured memory
+  limit, polls during the scan and copy, and propagates allocation errors.
+  A single extent is borrowed. Terminal gain-map payload used by a displayed
+  grid tile or alpha plane retains its ImageData disposition.
+  When the walker omits a selected location at its 65,536-entry cap, inventory
+  reports the cap. Empty extents still poll during copy, and an ordered lookup
+  bounds the work needed to find the enclosing mdat.
+
+- The macOS MP4 oracle requires Homebrew `ffmpeg-full`: the regular package omits libaom-av1. Select the full package's keg-only bin directory explicitly; retain the encoder capability check and unchanged real interoperability test.
+
+- CI workspace/coverage tests require FFmpeg and ffprobe for zenmp4's VP8,
+  VP9 and AV1 progressive/fragmented MP4 interoperability test. Missing
+  provisioning failed Linux ARM and coverage before any oracle comparison.
+  The shared setup action now installs the tools on all five native test
+  runners and coverage, logs both versions, and requires libvpx, libvpx-vp9,
+  libaom-av1 and testsrc. Windows ARM uses the installer's explicit x64
+  oracle under emulation; Rust tests remain native. Current i686 commands
+  select only zenavif/parser/serializer, not zenmp4's integration tests.
+
+- Pixel 0.6 integration exposed 16 stale orientation-test API calls: EXIF
+  writing/filtering now lives in zenmeta, categorized errors in the public
+  errors module, and color binding on declarations is fallible. The test
+  uses those public entry points with its original policies and assertions.
+  Standalone fuzz/downstream patch tables must match the root separately.
+  Test compilation also requires the pinned libavif inputs; use the existing
+  prepare-test-vectors helper rather than skipping missing fixtures.
+  Fuzz row-buffer loans use a borrowed format and retain an owned format clone
+  on the returned view. The downstream queue probe now builds explicit U8
+  plane formats (the original 128-valued Y/Cb/Cr planes), and color probes use
+  public origin accessors. Existing queue admission semantics are unchanged.
+
 - Untouched main `252baa40` also fails five production-feature animation
   tests because zenravif `214e484` refuses their 13-pixel canvas height
   (minimum 16), plus `inventory_cases::review_cases_conform_and_pin_their_sentinels`
@@ -2061,3 +2115,7 @@ s6/mixed/q60 SSIM2 is 64.170 against 67.227, and s10/mixed/q85 is 45820 bytes
 against 48783, before and after. The envelopes are unchanged; this work does
 not qualify or repair the encoder cohort. Keep these failures visible rather
 than re-pinning them during a decode/parser refactor.
+
+### Animation admission fixtures
+
+The animation admission tests also require at least 16 pixels in both dimensions for the selected zenravif/zenrav1e non-still encoder. Their successful fixtures are 17×17, and the rejected canvas-height witness uses 17×16 so its dimensions are encoder-valid but incompatible with the accepted canvas. Memory and cumulative-pixel budgets remain derived from the actual frame area; timing, cancellation, atomicity and error-category assertions are unchanged.

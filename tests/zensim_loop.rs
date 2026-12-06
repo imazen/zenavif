@@ -7,54 +7,17 @@
 #![cfg(feature = "two-pass-zensim")]
 
 use almost_enough::{StopToken, Unstoppable};
-use imgref::ImgVec;
-use rgb::Rgb;
 use zenavif::{
     EncoderConfig, SPATIAL_HINTS_LIVE, ZensimLoopOptions, anchor_quality_for_zensim,
     encode_rgb8_zensim_loop,
 };
 
+#[path = "../src/target_quality/test_fixture.rs"]
+mod fixture;
+use fixture::test_image;
+
 fn stop() -> StopToken {
     StopToken::new(Unstoppable)
-}
-
-/// Deterministic pseudo-random byte without a rand dependency (same mixer
-/// as `tests/target_quality.rs`).
-fn mix(x: u32, y: u32, salt: u32) -> u8 {
-    let mut h = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B) ^ salt;
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xC2B2_AE35);
-    (h >> 16) as u8
-}
-
-/// Structured content whose quality→score curve moves smoothly through the
-/// mid range, with a deliberately NON-uniform error profile: the left half
-/// is a smooth gradient (cheap, low error) and the right half is dense
-/// texture (expensive, high error), so the diffmap has real spatial
-/// structure for the pooling to find.
-fn test_image(w: usize, h: usize) -> ImgVec<Rgb<u8>> {
-    let pixels = (0..h)
-        .flat_map(|y| {
-            (0..w).map(move |x| {
-                let smooth = ((x * 200) / w.max(1)) as u8;
-                if x * 2 < w {
-                    Rgb {
-                        r: smooth,
-                        g: smooth.saturating_add(20),
-                        b: 255 - smooth,
-                    }
-                } else {
-                    let tex = mix(x as u32, y as u32, 11);
-                    Rgb {
-                        r: smooth.saturating_add(tex >> 1),
-                        g: tex,
-                        b: (255 - smooth).saturating_add(tex >> 2),
-                    }
-                }
-            })
-        })
-        .collect();
-    ImgVec::new(pixels, w, h)
 }
 
 fn base_config() -> EncoderConfig {
@@ -86,66 +49,6 @@ fn converges_on_a_zensim_target() {
         assert_eq!(out.quality, out.pass1_quality);
         assert!((out.score - out.pass1_score).abs() < 1e-12);
     }
-}
-
-#[test]
-fn low_target_lands_no_worse_than_the_secant_baseline() {
-    // The LOW-target band is the hard one, and not only because the
-    // score-vs-quality curve is steepest there: quality maps to an INTEGER
-    // AV1 quantizer index, so the achievable scores are a discrete lattice
-    // and one step can move zensim by more than a 1.0 tolerance — measured
-    // in `benchmarks/zensim_score_lattice_2026-08-06.tsv`: adjacent
-    // achievable scores are 0.82–1.05 apart at the median and ~50% of the
-    // gaps exceed 1.0. Asserting unconditional convergence there would be
-    // asserting something the codec cannot deliver — so the contract is
-    // comparative instead, which is also the actual claim of this loop: it
-    // must get at least as close as the existing search, from the same
-    // input, with the same budget.
-    use zenavif::{TargetMetric, TargetOptions, encode_rgb8_with_target};
-    let img = test_image(192, 192);
-    let target = 35.0;
-    let (tolerance, max_encodes) = (1.0, 8);
-
-    let baseline = encode_rgb8_with_target(
-        img.as_ref(),
-        &base_config(),
-        TargetMetric::Zensim(target),
-        &TargetOptions {
-            tolerance,
-            max_encodes,
-            ..Default::default()
-        },
-        stop(),
-    )
-    .expect("secant baseline");
-
-    let out = encode_rgb8_zensim_loop(
-        img.as_ref(),
-        &base_config(),
-        target,
-        &ZensimLoopOptions {
-            tolerance,
-            max_encodes,
-            ..Default::default()
-        },
-        stop(),
-    )
-    .expect("zensim loop");
-
-    let (loop_err, base_err) = ((out.score - target).abs(), (baseline.score - target).abs());
-    assert!(
-        loop_err <= base_err + 1e-6,
-        "loop landed further from {target} than the secant baseline: \
-         loop {:.3} (q {:.2}, {} encodes) vs baseline {:.3} (q {:.2}, {} encodes)",
-        out.score,
-        out.quality,
-        out.encodes,
-        baseline.score,
-        baseline.quality,
-        baseline.encodes
-    );
-    // And it must never claim convergence it did not reach.
-    assert_eq!(out.converged, loop_err <= tolerance);
 }
 
 #[test]
