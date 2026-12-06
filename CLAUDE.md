@@ -2109,3 +2109,7 @@ s6/mixed/q60 SSIM2 is 64.170 against 67.227, and s10/mixed/q85 is 45820 bytes
 against 48783, before and after. The envelopes are unchanged; this work does
 not qualify or repair the encoder cohort. Keep these failures visible rather
 than re-pinning them during a decode/parser refactor.
+
+### Animation admission fixtures
+
+The animation admission tests also require at least 16 pixels in both dimensions for the selected zenravif/zenrav1e non-still encoder. Their successful fixtures are 17×17, and the rejected canvas-height witness uses 17×16 so its dimensions are encoder-valid but incompatible with the accepted canvas. Memory and cumulative-pixel budgets remain derived from the actual frame area; timing, cancellation, atomicity and error-category assertions are unchanged.
