@@ -23,6 +23,9 @@ use imgref::{ImgRef, ImgVec};
 use rgb::Rgb;
 use whereat::at;
 
+#[cfg(all(test, feature = "two-pass-zensim"))]
+mod zensim_loop_tests;
+
 /// Which perceptual metric to converge on, and the target score.
 ///
 /// `#[non_exhaustive]`: metric variants are expected to keep arriving — this
