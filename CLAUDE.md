@@ -699,6 +699,12 @@ remain deferred while this newly measured baseline failure is unresolved.
 
 ## Known Bugs
 
+- The required zenmp4 FFmpeg oracle assumed HOME on Windows (CI job145877417015).
+  Its scratch root now selects USERPROFILE on Windows and HOME on Unix,
+  retaining ~/tmp/zenmp4-interop and failing on missing/empty platform values.
+  A pure selector control covers both platforms without mutating environment
+  variables; every existing ffprobe and full-decode oracle assertion remains.
+
 - Inventory CI run47584838571 reproduces the same two failures on native
   x86_64 at both `a23110ac` (pixel0.5) and `344877ce` (pixel0.6), with
   `--features inventory --test inventory_cases`. The inventory, parser and
