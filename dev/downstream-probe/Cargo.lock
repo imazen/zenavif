@@ -1470,12 +1470,12 @@ dependencies = [
 [[patch.unused]]
 name = "zenanalyze"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zenanalyze?rev=9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2#9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2"
+source = "git+https://github.com/imazen/zenanalyze?rev=45c9fd3bbe1393a62ae2314a54841a8f479d6771#45c9fd3bbe1393a62ae2314a54841a8f479d6771"
 
 [[patch.unused]]
 name = "zenanalyze-api"
 version = "0.1.1"
-source = "git+https://github.com/imazen/zenanalyze?rev=9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2#9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2"
+source = "git+https://github.com/imazen/zenanalyze?rev=45c9fd3bbe1393a62ae2314a54841a8f479d6771#45c9fd3bbe1393a62ae2314a54841a8f479d6771"
 
 [[patch.unused]]
 name = "zencodec-coroutine"
