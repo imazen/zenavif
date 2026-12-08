@@ -297,7 +297,7 @@ fn lossless_frames_decode_sample_exact() {
                 for y in 0..ph {
                     for x in 0..pw {
                         assert_eq!(
-                            p.code_u32(x as u32, y as u32, 0).map(|v| v as u16),
+                            plane_sample_u16(&p, x as u32, y as u32),
                             Some(code(i, c, x, y, bits)),
                             "{name} f{i} c{c} ({x},{y})"
                         );
@@ -634,6 +634,19 @@ fn the_decoder_meets_its_contract_on_encoded_streams() {
     }
 }
 
+fn plane_sample_u16(p: &zenpixels::PlaneView<'_>, x: u32, y: u32) -> Option<u16> {
+    match p.format().sample() {
+        zenpixels::SampleType::U8 => p
+            .row_as::<u8>(y)
+            .ok()?
+            .get(x as usize)
+            .copied()
+            .map(u16::from),
+        zenpixels::SampleType::U16 => p.row_as::<u16>(y).ok()?.get(x as usize).copied(),
+        _ => None,
+    }
+}
+
 fn planes(f: &Frame) -> Vec<Vec<Option<u16>>> {
     let m = f.map().unwrap();
     (0..m.plane_count())
@@ -641,7 +654,7 @@ fn planes(f: &Frame) -> Vec<Vec<Option<u16>>> {
             let p = m.plane(c).unwrap();
             (0..p.height())
                 .flat_map(|y| (0..p.width()).map(move |x| (x, y)))
-                .map(|(x, y)| p.code_u32(x, y, 0).map(|v| v as u16))
+                .map(|(x, y)| plane_sample_u16(&p, x, y))
                 .collect()
         })
         .collect()
@@ -1205,7 +1218,6 @@ fn av1c_matches_the_sequence_header() {
 }
 
 /// zenav1-svt behind the same session.
-#[cfg(feature = "zenav1-svt")]
 mod svt {
     use super::*;
     use zenavif::media::Av1VideoBackend;
@@ -1245,6 +1257,98 @@ mod svt {
         )
     }
 
+    /// `f`'s planes at wider strides, each padded differently, with garbage
+    /// that is out of range at 10 bits. Only the last row of each plane goes
+    /// without padding, so these are the exact minimum buffers.
+    fn with_padding(f: &Frame, garbage: u16) -> Frame {
+        let mapped = f.map().unwrap();
+        let planes: Vec<PlaneBuf> = (0..mapped.plane_count())
+            .map(|c| {
+                let plane = mapped.plane(c).unwrap();
+                let (pw, ph) = (plane.width() as usize, plane.height() as usize);
+                let stride = pw + 3 + c * 4;
+                let needed = (ph - 1) * stride + pw;
+                let fmt = plane.format();
+                match fmt.sample() {
+                    zenpixels::SampleType::U8 => {
+                        let mut out = vec![garbage as u8; needed];
+                        for y in 0..ph {
+                            let row = plane.row_as::<u8>(y as u32).unwrap();
+                            out[y * stride..y * stride + pw].copy_from_slice(&row[..pw]);
+                        }
+                        PlaneBuf::from_samples_strided(
+                            out,
+                            pw as u32,
+                            ph as u32,
+                            zenpixels::SampleStride::new(stride),
+                            fmt,
+                        )
+                        .unwrap()
+                    }
+                    zenpixels::SampleType::U16 => {
+                        let mut out = vec![garbage; needed];
+                        for y in 0..ph {
+                            let row = plane.row_as::<u16>(y as u32).unwrap();
+                            out[y * stride..y * stride + pw].copy_from_slice(&row[..pw]);
+                        }
+                        PlaneBuf::from_samples_strided(
+                            out,
+                            pw as u32,
+                            ph as u32,
+                            zenpixels::SampleStride::new(stride),
+                            fmt,
+                        )
+                        .unwrap()
+                    }
+                    other => panic!("unexpected sample type: {other:?}"),
+                }
+            })
+            .collect();
+        Frame::new(
+            Arc::new(OwnedPlanes::new(planes)),
+            Arc::clone(f.interpretation()),
+            f.timing(),
+            Presentation::default(),
+        )
+    }
+
+    /// The session borrows the mapped planes at their strides, so a padded
+    /// frame must code to the bytes of the tight one.
+    #[test]
+    fn padded_planes_code_to_the_bytes_of_tight_ones() {
+        for (bits, sub, speed) in [
+            (8, Subsampling::Yuv420, 10),
+            (8, Subsampling::Yuv444, 10),
+            (8, Subsampling::Mono, 10),
+            (10, Subsampling::Yuv420, 10),
+            (10, Subsampling::Yuv444, 6),
+            (10, Subsampling::Mono, 10),
+        ] {
+            let what = format!("{bits}-bit {sub:?}");
+            for (w, h) in [(48, 32), (64, 64), (49, 33)] {
+                let s = Av1EncodeSettings::new(w, h)
+                    .with_backend(Av1VideoBackend::Zenav1Svt)
+                    .with_bit_depth(bits)
+                    .with_subsampling(sub)
+                    .with_color(Cicp::new(1, 1, 1, false))
+                    .with_quantizer(80)
+                    .with_speed(speed)
+                    .with_key_frame_interval(1)
+                    .with_threads(1);
+                let tight: Vec<Frame> = (0..3).map(|i| smooth(&s, i, i as i64 * 40)).collect();
+                let padded: Vec<Frame> = tight.iter().map(|f| with_padding(f, 0xFFFF)).collect();
+                let mut a = Av1VideoEncoder::new(s.clone(), TB).unwrap();
+                let mut b = Av1VideoEncoder::new(s, TB).unwrap();
+                let (pa, pb) = (encode(&mut a, &tight), encode(&mut b, &padded));
+                assert_eq!(pa.len(), 3, "{what}");
+                assert_eq!(pa.len(), pb.len(), "{what}");
+                for (x, y) in pa.iter().zip(&pb) {
+                    assert!(x.bytes() == y.bytes(), "{what} {w}x{h}: stream differs");
+                }
+            }
+        }
+    }
+
     fn psnr(a: &Frame, b: &Frame, bits: u8) -> f64 {
         let (ma, mb) = (a.map().unwrap(), b.map().unwrap());
         let mut worst = f64::INFINITY;
@@ -1254,8 +1358,8 @@ mod svt {
             let mut se = 0f64;
             for y in 0..pa.height() {
                 for x in 0..pa.width() {
-                    let d = f64::from(pa.code_u32(x, y, 0).unwrap())
-                        - f64::from(pb.code_u32(x, y, 0).unwrap());
+                    let d = f64::from(plane_sample_u16(&pa, x, y).unwrap())
+                        - f64::from(plane_sample_u16(&pb, x, y).unwrap());
                     se += d * d;
                 }
             }
@@ -1432,7 +1536,6 @@ fn owned_stops_are_polled_inside_the_encoder_backend() {
     // token reached zenrav1e rather than just the session boundary.
     assert!(owned.0.load(Ordering::Relaxed) - before > 2);
 
-    #[cfg(feature = "zenav1-svt")]
     {
         let owned = Arc::new(Probe::default());
         let s = settings(8, Subsampling::Yuv420, 32, 32)
@@ -1746,7 +1849,7 @@ fn av1_factories_register_in_codec_set_and_roundtrip_bit_exact() {
     let mut no_av1c_cfg = out_cfg.clone();
     no_av1c_cfg.private = None;
     let mut only_8_420 = VideoDecodeNeeds::new((32, 32), 9);
-    only_8_420.accepted_layouts = Arc::from([src.interpretation().layout]);
+    only_8_420.accepted_layouts = Arc::from([src.interpretation().layout.clone()]);
     assert!(dec_factory.quote(&no_av1c_cfg, &only_8_420, &run).is_err());
     assert!(dec_factory.quote(&out_cfg, &only_8_420, &run).is_ok());
 
@@ -1876,7 +1979,7 @@ fn av1_factories_register_in_codec_set_and_roundtrip_bit_exact() {
     );
     let huge_interp = Arc::new(FrameInterpretation::new(
         FrameGeometry::full(65536, 32),
-        src.interpretation().layout,
+        src.interpretation().layout.clone(),
     ));
     assert!(
         enc_factory
@@ -1919,7 +2022,7 @@ fn av1_factories_register_in_codec_set_and_roundtrip_bit_exact() {
     )
     .unwrap();
     let mut gbr_need = VideoDecodeNeeds::new((32, 32), 9);
-    gbr_need.accepted_layouts = Arc::from([gbr_only_layout]);
+    gbr_need.accepted_layouts = Arc::from([gbr_only_layout.clone()]);
     let gbr_plan = dec_factory.quote(&cfg444, &gbr_need, &run).unwrap();
     let mut gbr_dec = dec_factory.open_send(&gbr_plan, &run).unwrap();
     let mut gbr_pkt = pkts444[0].clone();

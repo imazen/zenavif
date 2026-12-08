@@ -258,6 +258,23 @@ impl crate::EncoderConfig {
             // duplicated match is exactly what let `EncodeBitDepth::Twelve`
             // reach a backend that cannot code it.
             let bit_depth = self.coded_bit_depth_bits(input.input_is_16bit);
+            if self.lossless && (input.input_is_16bit || bit_depth != 8) {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: "Av1Backend::Zenav1Svt",
+                    param: "lossless",
+                    detail: "source-lossless SVT requires 8-bit input and output",
+                });
+            }
+            if self.lossless
+                && input.input_has_alpha
+                && self.alpha_color_mode == crate::EncodeAlphaMode::Premultiplied
+            {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: "Av1Backend::Zenav1Svt",
+                    param: "alpha_color_mode",
+                    detail: "source-lossless RGBA requires unassociated alpha",
+                });
+            }
             if let Some(detail) = crate::encoder_svt_rs::svt_rs_depth_error(
                 bit_depth,
                 self.speed,
@@ -266,6 +283,15 @@ impl crate::EncoderConfig {
                 return Err(ValidationError::BackendUnsupportedParam {
                     backend: "Av1Backend::Zenav1Svt",
                     param: "bit_depth=Ten with alpha",
+                    detail,
+                });
+            }
+            if let Some(detail) =
+                crate::encoder_svt_rs::svt_rs_444_depth_preset_error(self, bit_depth)
+            {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: "Av1Backend::Zenav1Svt",
+                    param: "chroma_subsampling=Yuv444 with 10-bit",
                     detail,
                 });
             }
@@ -467,20 +493,13 @@ impl crate::EncoderConfig {
     #[cfg(feature = "zenav1-svt")]
     fn validate_svt_rs_scope(&self) -> Result<(), ValidationError> {
         const BACKEND: &str = "Av1Backend::Zenav1Svt";
-        if self.chroma_subsampling != crate::EncodeChromaSubsampling::Yuv420 {
-            return Err(ValidationError::BackendUnsupportedParam {
-                backend: BACKEND,
-                param: "chroma_subsampling=Yuv444",
-                detail: "only Yuv420 is implemented (zenav1-svt 4:2:0 still pipeline); \
-                         set .chroma_subsampling(EncodeChromaSubsampling::Yuv420)",
-            });
-        }
-        if self.color_model != crate::EncodeColorModel::YCbCr {
+        if self.color_model == crate::EncodeColorModel::Rgb
+            && self.chroma_subsampling != crate::EncodeChromaSubsampling::Yuv444
+        {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: BACKEND,
                 param: "color_model=Rgb",
-                detail: "only the YCbCr model is implemented (identity/RGB has no \
-                         defined 4:2:0 subsampling)",
+                detail: "identity/RGB requires Yuv444 subsampling",
             });
         }
         if self.pixel_range == Some(crate::EncodePixelRange::Limited) {
@@ -491,11 +510,23 @@ impl crate::EncoderConfig {
             });
         }
 
-        if self.lossless {
+        if self.lossless
+            && (self.color_model != crate::EncodeColorModel::Rgb
+                || self.chroma_subsampling != crate::EncodeChromaSubsampling::Yuv444)
+        {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: BACKEND,
                 param: "lossless",
-                detail: "this RGB adapter does not expose source-lossless encoding; the raw SVT codec supports coded-lossless planes",
+                detail: "source-lossless SVT requires RGB identity planes and 4:4:4; QP 0 over converted 4:2:0 planes does not preserve RGB",
+            });
+        }
+        if self.bit_depth == crate::EncodeBitDepth::Ten
+            && let Some(detail) = crate::encoder_svt_rs::svt_rs_444_depth_preset_error(self, 10)
+        {
+            return Err(ValidationError::BackendUnsupportedParam {
+                backend: BACKEND,
+                param: "chroma_subsampling=Yuv444 with 10-bit",
+                detail,
             });
         }
         Ok(())

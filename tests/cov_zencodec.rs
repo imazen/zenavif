@@ -64,14 +64,14 @@ fn decode_preserve(data: &[u8]) -> zencodec::decode::DecodeOutput {
 /// in a perceptual-metric dependency.
 fn mean_abs_diff_rgb8(a: &PixelBuf, b: &PixelBuf) -> f64 {
     assert_eq!((a.width(), a.height()), (b.width(), b.height()));
-    let a = zenpixels_convert::ImagePlan::convert_with_peak(
+    let a = zenpixels_convert::PixelPlan::convert_with_peak(
         &a.as_view(),
         &PixelFormat::RGB8_SRGB,
         &zenpixels_convert::ConvertPolicy::default(),
         zenpixels::PeakSource::Declared,
     )
     .unwrap();
-    let b = zenpixels_convert::ImagePlan::convert_with_peak(
+    let b = zenpixels_convert::PixelPlan::convert_with_peak(
         &b.as_view(),
         &PixelFormat::RGB8_SRGB,
         &zenpixels_convert::ConvertPolicy::default(),
@@ -407,8 +407,8 @@ fn decode_is_byte_identical_under_every_threading_policy() {
             .decode()
             .unwrap_or_else(|e| panic!("decode under {policy:?}: {e:?}"));
         let p = out.pixels();
-        let (w, h, stride) = (p.width() as usize, p.height() as usize, p.stride_bytes());
-        let b = p.as_strided_bytes();
+        let (w, h) = (p.width() as usize, p.height() as usize);
+        let (b, stride) = p.as_strided().unwrap();
         (0..h)
             .flat_map(|y| b[y * stride..][..w * 3].to_vec())
             .collect()
@@ -540,14 +540,16 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
         self.strip.resize(height as usize * stride, 0);
         self.pending = Some((y, height, width, stride));
         self.strips += 1;
-        Ok(zenpixels::PixelViewMut::new_with_format_cow(
-            &mut self.strip,
-            width,
-            height,
-            stride,
-            zenpixels::FormatCow::from_owned(descriptor.clone()),
+        Ok(
+            zenpixels::PixelViewMut::new(
+                &mut self.strip,
+                width,
+                height,
+                stride,
+                descriptor.clone(),
+            )
+            .expect("strip buffer sized from the codec's own geometry"),
         )
-        .expect("strip buffer sized from the codec's own geometry"))
     }
 
     fn finish(&mut self) -> Result<(), zencodec::decode::SinkError> {
@@ -561,9 +563,13 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
 /// Tightly-packed copy of a decoded buffer's bytes.
 fn packed_bytes(out: &zencodec::decode::DecodeOutput) -> (Vec<u8>, usize, usize, usize) {
     let p = out.pixels();
-    let (w, h, stride) = (p.width() as usize, p.height() as usize, p.stride_bytes());
+    let (w, h, stride) = (
+        p.width() as usize,
+        p.height() as usize,
+        p.as_strided().unwrap().1,
+    );
     let bpp = p.format().layout().bytes_per_pixel();
-    let b = p.as_strided_bytes();
+    let b = p.as_strided().unwrap().0;
     let packed = (0..h)
         .flat_map(|y| b[y * stride..][..w * bpp].to_vec())
         .collect();

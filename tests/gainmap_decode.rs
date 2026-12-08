@@ -420,8 +420,7 @@ fn decode_reconstruct(data: &[u8], target_headroom: Option<f32>) -> zencodec::de
 /// Peak linear value (max over R,G,B of every pixel) of an RgbaF32 buffer.
 fn peak_linear(pixels: &zenpixels::PixelView<'_>) -> f32 {
     assert_eq!(pixels.format().layout(), zenpixels::SampleLayout::RGBAF32);
-    let stride = pixels.stride_bytes();
-    let bytes = pixels.as_strided_bytes();
+    let (bytes, stride) = pixels.as_strided().unwrap();
     let (w, h) = (pixels.width() as usize, pixels.height() as usize);
     let mut peak = f32::MIN;
     for y in 0..h {

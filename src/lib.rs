@@ -89,6 +89,8 @@ mod decoder_managed;
 /// AVIF quality estimation and re-encoding recommendations.
 pub mod detect;
 #[cfg(feature = "encode")]
+mod encode_fingerprint;
+#[cfg(feature = "encode")]
 mod encode_plan;
 #[cfg(feature = "encode")]
 mod encoder;
@@ -204,7 +206,8 @@ pub use codec::{
 };
 #[cfg(feature = "encode")]
 pub use codec::{
-    AvifAnimationFrameEncoder, AvifEncodeJob, AvifEncoder, AvifEncoderConfig, AvifRowEncoder,
+    AvifAnimationFrameEncoder, AvifCustomParams, AvifEncodeJob, AvifEncoder, AvifEncoderConfig,
+    AvifRowEncoder,
 };
 pub use config::DecoderConfig;
 pub use decode_av1::decode_av1_obu;
@@ -371,7 +374,7 @@ pub fn encode_with(
                     "pixel buffer row stride is {} bytes, which is not a whole number of \
                      {}-byte {} pixels; re-pack the buffer with a stride divisible by the \
                      pixel size before encoding",
-                    image.stride_bytes(),
+                    image.as_strided().map_or(0, |(_, s)| s),
                     core::mem::size_of::<$t>(),
                     stringify!($t),
                 )))

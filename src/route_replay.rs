@@ -36,6 +36,8 @@ stored_config! {
     svt_film_grain: SvtFilmGrainConfig => "svt_grain",
     quality: f32,
     speed: u8,
+    #[cfg(feature = "zenav1-aom-encode")]
+    aom_disable_restoration: Option<bool>,
     alpha_quality: Option<f32>,
     bit_depth: EncodeBitDepth,
     color_model: EncodeColorModel,
@@ -382,10 +384,10 @@ mod svt_policy {
                 Ok(match p {
                     svtav1::avif::EncodingPolicy::Zen => 0u8,
                     svtav1::avif::EncodingPolicy::SvtParity(
-                        svtav1::avif::SvtReference::Mainline420,
+                        svtav1::avif::SvtReference::Mainline431,
                     ) => 1,
                     svtav1::avif::EncodingPolicy::SvtParity(
-                        svtav1::avif::SvtReference::Hybrid3115,
+                        svtav1::avif::SvtReference::Ratchet,
                     ) => 2,
                     _ => return Err(serde::ser::Error::custom("unsupported SVT reference")),
                 })
@@ -400,10 +402,10 @@ mod svt_policy {
             .map(|v| match v {
                 0 => Ok(svtav1::avif::EncodingPolicy::Zen),
                 1 => Ok(svtav1::avif::EncodingPolicy::SvtParity(
-                    svtav1::avif::SvtReference::Mainline420,
+                    svtav1::avif::SvtReference::Mainline431,
                 )),
                 2 => Ok(svtav1::avif::EncodingPolicy::SvtParity(
-                    svtav1::avif::SvtReference::Hybrid3115,
+                    svtav1::avif::SvtReference::Ratchet,
                 )),
                 _ => Err(serde::de::Error::custom("unknown SVT policy")),
             })

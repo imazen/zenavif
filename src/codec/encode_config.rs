@@ -10,11 +10,22 @@ use zencodec::{CodecError, ImageFormat, ResourceLimits};
 use zenpixels::PixelFormat;
 
 use super::encode_job::AvifEncodeJob;
+use super::operating_point::{EncodeControls, decode_options, effort_options, effort_speed};
+use zencodec::encode::{
+    DecodeComplexity, DecodeComplexityError, DecodeComplexityOption, Effort, EffortError,
+    EffortSupport, EncodeParams, EncodeParamsError, OperatingPoint,
+};
+use zencodec::estimate::ImageCharacteristics;
 
 /// AVIF encoder configuration implementing [`zencodec::encode::EncoderConfig`].
 ///
 /// Wraps [`crate::EncoderConfig`] and tracks universal quality/effort/lossless
-/// settings for the trait interface.
+/// settings for the trait interface. Shared `EncodeParams` can select a
+/// backend-native or size-adaptive effort, constrain decode filters, or set
+/// independent alpha quality. Decode tier discovery reflects the configured
+/// backend and coding tools. Constrained Zenravif tiers require
+/// `encode-imazen` and an image without a separately coded lossy alpha track
+/// or a pre-encoded gain map.
 ///
 /// # Examples
 ///
@@ -33,9 +44,12 @@ pub struct AvifEncoderConfig {
     /// Trait-level effort (0-10 signed scale). Inverted to AVIF speed.
     trait_effort: Option<i32>,
     /// Trait-level calibrated quality (0.0-100.0).
-    trait_quality: Option<f32>,
+    pub(super) trait_quality: Option<f32>,
+    pub(super) quality_pinned: bool,
     /// Whether lossless is explicitly enabled.
-    lossless: bool,
+    pub(super) lossless: bool,
+    pub(super) controls: EncodeControls,
+    pub(super) speed_pinned: bool,
 }
 
 #[cfg(feature = "encode")]
@@ -47,7 +61,10 @@ impl AvifEncoderConfig {
             inner: crate::EncoderConfig::new(),
             trait_effort: None,
             trait_quality: None,
+            quality_pinned: false,
             lossless: false,
+            controls: EncodeControls::default(),
+            speed_pinned: false,
         }
     }
 
@@ -66,6 +83,8 @@ impl AvifEncoderConfig {
     #[must_use]
     pub fn with_quality(mut self, quality: f32) -> Self {
         self.inner = self.inner.quality(quality);
+        self.quality_pinned = true;
+        self.trait_quality = None;
         self
     }
 
@@ -73,6 +92,8 @@ impl AvifEncoderConfig {
     #[must_use]
     pub fn with_effort_u32(mut self, effort: u32) -> Self {
         self.inner = self.inner.speed(effort.min(10) as u8);
+        self.speed_pinned = true;
+        self.controls.effort = None;
         self
     }
 
@@ -193,6 +214,7 @@ impl AvifEncoderConfig {
     pub fn with_generic_quality(mut self, quality: f32) -> Self {
         let clamped = quality.clamp(0.0, 100.0);
         self.trait_quality = Some(clamped);
+        self.quality_pinned = false;
         let native = calibrated_avif_quality(clamped);
         self.inner = self.inner.quality(native);
         self
@@ -439,6 +461,8 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
     fn with_generic_effort(mut self, effort: i32) -> Self {
         let clamped = effort.clamp(0, 10);
         self.trait_effort = Some(clamped);
+        self.speed_pinned = true;
+        self.controls.effort = None;
         // Invert: effort 0 = fastest (speed 10), effort 10 = slowest (speed 1)
         // rav1e requires speed in 1..=10, so clamp the result
         let speed = (10 - clamped).clamp(1, 10) as u8;
@@ -448,6 +472,73 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
 
     fn generic_effort(&self) -> Option<i32> {
         self.trait_effort
+    }
+
+    fn try_with_effort(mut self, effort: Effort) -> Result<Self, EffortError> {
+        effort_speed(&self.inner, effort, None)?;
+        self.controls.effort = Some(effort);
+        self.speed_pinned = false;
+        Ok(self)
+    }
+
+    fn effort(&self) -> Option<Effort> {
+        self.controls.effort
+    }
+
+    fn supported_efforts(&self) -> EffortSupport {
+        effort_options(&self.inner)
+    }
+
+    fn try_with_decode_complexity(
+        mut self,
+        tier: DecodeComplexity,
+    ) -> Result<Self, DecodeComplexityError> {
+        if !self
+            .supported_decode_complexities()
+            .iter()
+            .any(|o| o.matches(tier))
+        {
+            return Err(DecodeComplexityError::Unsupported);
+        }
+        self.controls.decode = Some(tier);
+        Ok(self)
+    }
+
+    fn decode_complexity(&self) -> Option<DecodeComplexity> {
+        self.controls.decode
+    }
+
+    fn supported_decode_complexities(&self) -> std::borrow::Cow<'static, [DecodeComplexityOption]> {
+        let mut config = self.inner.clone();
+        if let Some(effort) = self.controls.effort
+            && let Ok(speed) = effort_speed(&config, effort, None)
+        {
+            config.speed = speed;
+        }
+        decode_options(
+            &config,
+            matches!(self.controls.effort, Some(Effort::Adaptive(_))),
+        )
+    }
+
+    fn try_with_params(self, params: &EncodeParams) -> Result<Self, EncodeParamsError> {
+        self.apply_params(params).map(|(config, _)| config)
+    }
+
+    fn try_resolve_operating_point(
+        &self,
+        image: &ImageCharacteristics,
+    ) -> Result<OperatingPoint, EncodeParamsError> {
+        self.resolve_point(image, None, Vec::new())
+    }
+
+    fn try_resolve_operating_point_with(
+        &self,
+        params: &EncodeParams,
+        image: &ImageCharacteristics,
+    ) -> Result<OperatingPoint, EncodeParamsError> {
+        let (config, adjustments) = self.clone().apply_params(params)?;
+        config.resolve_point(image, Some(params), adjustments)
     }
 
     /// Honor a [`Fidelity`](zencodec::encode::Fidelity) target as natively as
@@ -469,7 +560,7 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
                 // `encode-imazen`; elsewhere it sets `self.lossless = true` over
                 // a q100 lossy encode, which would make the report lie. Keep the
                 // report honest by not claiming lossless on those builds.
-                if cfg!(feature = "encode-imazen") {
+                if super::operating_point::available_fidelity(&self.inner) {
                     self.with_lossless(true)
                 } else {
                     self.with_lossless(false).with_generic_quality(100.0)
@@ -529,7 +620,16 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
-        let speed = self.inner.speed_value();
+        let speed = self
+            .controls
+            .effort
+            .and_then(|effort| {
+                let pixels = image
+                    .pixels()
+                    .saturating_mul(u64::from(image.frame_count()));
+                effort_speed(&self.inner, effort, Some(pixels)).ok()
+            })
+            .unwrap_or_else(|| self.inner.speed_effective());
         let bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
         // Estimate for the arm THIS config will actually encode on. The model
         // used to serve one number for every backend, which under-predicted

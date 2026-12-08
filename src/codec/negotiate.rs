@@ -330,11 +330,12 @@ fn collapse_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
     let rgb = Cicp::new(cicp.color_primaries, cicp.transfer_characteristics, 0, true);
     let color = rgb.to_color_space(AlphaMode::None).ok()?;
     let fallback_spec = PixelFormat::new(spec.layout(), color).ok()?;
+    let (raw_bytes, raw_stride) = view.as_strided()?;
     let fallback = zenpixels::PixelView::new(
-        view.as_strided_bytes(),
+        raw_bytes,
         view.width(),
         view.height(),
-        view.stride_bytes(),
+        raw_stride,
         &fallback_spec,
     )
     .ok()?

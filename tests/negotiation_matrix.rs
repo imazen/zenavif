@@ -240,14 +240,16 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
         self.strip.clear();
         self.strip.resize(height as usize * stride, 0);
         self.pending = Some((y, height, width, stride));
-        Ok(zenpixels::PixelViewMut::new_with_format_cow(
-            &mut self.strip,
-            width,
-            height,
-            stride,
-            zenpixels::FormatCow::from_owned(descriptor.clone()),
+        Ok(
+            zenpixels::PixelViewMut::new(
+                &mut self.strip,
+                width,
+                height,
+                stride,
+                descriptor.clone(),
+            )
+            .expect("strip buffer sized from the codec's own geometry"),
         )
-        .expect("strip buffer sized from the codec's own geometry"))
     }
 
     fn finish(&mut self) -> Result<(), zencodec::decode::SinkError> {
@@ -269,9 +271,13 @@ fn run_cell(path: Path, bytes: &[u8], pref: &[PixelFormat]) -> Result<Cell, Stri
                 .decode()
                 .map_err(|e| format!("{e}"))?;
             let p = out.pixels();
-            let (w, h, stride) = (p.width() as usize, p.height() as usize, p.stride_bytes());
+            let (w, h, stride) = (
+                p.width() as usize,
+                p.height() as usize,
+                p.as_strided().unwrap().1,
+            );
             let bpp = p.format().layout().bytes_per_pixel();
-            let raw = p.as_strided_bytes();
+            let raw = p.as_strided().unwrap().0;
             let packed = (0..h)
                 .flat_map(|y| raw[y * stride..][..w * bpp].to_vec())
                 .collect();

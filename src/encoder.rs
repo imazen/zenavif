@@ -369,6 +369,8 @@ pub struct EncoderConfig {
     pub(crate) svt_film_grain: svtav1::pipeline::FilmGrainConfig,
     pub(crate) quality: f32,
     pub(crate) speed: u8,
+    #[cfg(feature = "zenav1-aom-encode")]
+    pub(crate) aom_disable_restoration: Option<bool>,
     pub(crate) alpha_quality: Option<f32>,
     pub(crate) bit_depth: EncodeBitDepth,
     pub(crate) color_model: EncodeColorModel,
@@ -504,6 +506,8 @@ impl Default for EncoderConfig {
             svt_film_grain: Default::default(),
             quality: 75.0,
             speed: 4,
+            #[cfg(feature = "zenav1-aom-encode")]
+            aom_disable_restoration: None,
             alpha_quality: None,
             bit_depth: EncodeBitDepth::default(),
             color_model: EncodeColorModel::default(),
@@ -956,7 +960,7 @@ impl EncoderConfig {
     /// lossless encodes therefore clamp their speed preset into the
     /// [6, 8] band until the fixed zenrav1e releases (imazen/zenavif#8;
     /// see [`EncoderConfig::speed`]).
-    #[cfg(feature = "encode-imazen")]
+    #[cfg(any(feature = "encode-imazen", feature = "zenav1-svt"))]
     pub fn with_lossless(mut self, lossless: bool) -> Self {
         self.lossless = lossless;
         self
@@ -1417,11 +1421,6 @@ fn build_ravif_encoder(
             .with_lru_on_skip(config.override_lru_on_skip)
             .with_segmentation_complex(config.override_segmentation_complex)
             .with_encode_bottomup(config.override_encode_bottomup);
-        #[cfg(any(
-            feature = "__expert",
-            feature = "two-pass-butteraugli",
-            feature = "two-pass-zensim"
-        ))]
         {
             // The deepest knobs live behind ravif's `__expert` feature
             // (which both two-pass features also enable, without exposing
@@ -1431,11 +1430,11 @@ fn build_ravif_encoder(
             // `#[non_exhaustive]` prohibits struct literal construction
             // outside the defining crate.
             let mut params = ravif::expert::InternalParams::default();
+            params.lrf = config.override_lrf;
             #[cfg(feature = "__expert")]
             {
                 params.partition_range = config.override_partition_range;
                 params.complex_prediction_modes = config.override_complex_prediction_modes;
-                params.lrf = config.override_lrf;
                 params.fast_deblock = config.override_fast_deblock;
             }
             // Closed-loop per-SB quantizer scale map (two-pass drivers).

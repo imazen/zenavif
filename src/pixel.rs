@@ -4,8 +4,8 @@
 use zenpixels::PixelView;
 
 use zenpixels::{
-    AlphaMode, BufferError, ColorSpace, PixelBuf, PixelFormat, PixelType, PixelViewMut, Primaries,
-    SampleLayout, SignalRange, Transfer,
+    AlphaMode, BufferError, ColorSpace, PixelBuf, PixelElement, PixelFormat, PixelViewMut,
+    Primaries, SampleLayout, SignalRange, Transfer,
 };
 
 pub(crate) const fn native_spec(layout: SampleLayout) -> PixelFormat {
@@ -33,7 +33,7 @@ pub(crate) const fn native_spec(layout: SampleLayout) -> PixelFormat {
     PixelFormat::new_const(layout, color)
 }
 
-pub(crate) fn from_pixels<P: PixelType + zenpixels::TypedElement>(
+pub(crate) fn from_pixels<P: PixelElement>(
     data: Vec<P>,
     w: u32,
     h: u32,
@@ -42,7 +42,7 @@ pub(crate) fn from_pixels<P: PixelType + zenpixels::TypedElement>(
 }
 
 #[cfg(feature = "encode")]
-pub(crate) fn try_from_imgref<P: PixelType>(
+pub(crate) fn try_from_imgref<P: PixelElement>(
     image: imgref::ImgRef<'_, P>,
     spec: PixelFormat,
 ) -> crate::error::Result<PixelView<'_>> {
@@ -60,18 +60,18 @@ pub(crate) fn try_from_imgref<P: PixelType>(
     if spec.layout() != P::LAYOUT {
         return Err(invalid());
     }
-    PixelView::new_with_format_cow(
+    PixelView::new(
         bytemuck::cast_slice(image.buf()),
         width,
         height,
         stride,
-        zenpixels::FormatCow::from_owned(spec),
+        spec,
     )
     .map_err(|_| invalid())
 }
 
 #[cfg(all(feature = "encode", test))]
-pub(crate) fn from_imgref<P: PixelType>(
+pub(crate) fn from_imgref<P: PixelElement>(
     image: imgref::ImgRef<'_, P>,
     spec: PixelFormat,
 ) -> PixelView<'_> {
@@ -79,7 +79,7 @@ pub(crate) fn from_imgref<P: PixelType>(
 }
 
 pub(crate) trait PixelBufExt {
-    fn try_as_imgref<P: PixelType>(&self) -> Option<imgref::ImgRef<'_, P>>;
+    fn try_as_imgref<P: PixelElement>(&self) -> Option<imgref::ImgRef<'_, P>>;
     fn retag(self, spec: PixelFormat) -> Self;
     fn convert_to(
         &self,
@@ -88,7 +88,7 @@ pub(crate) trait PixelBufExt {
 }
 
 impl PixelBufExt for PixelBuf {
-    fn try_as_imgref<P: PixelType>(&self) -> Option<imgref::ImgRef<'_, P>> {
+    fn try_as_imgref<P: PixelElement>(&self) -> Option<imgref::ImgRef<'_, P>> {
         self.as_view().as_imgref().ok()
     }
 
@@ -106,10 +106,11 @@ impl PixelBufExt for PixelBuf {
         &self,
         spec: PixelFormat,
     ) -> Result<PixelBuf, whereat::At<zenpixels_convert::ConvertError>> {
-        let buf = zenpixels_convert::ImagePlan::convert_with_peak(
+        let buf = zenpixels_convert::PixelPlan::convert_with_peak(
             &self.as_view(),
             &spec,
-            &zenpixels_convert::ConvertPolicy::default(),
+            &zenpixels_convert::ConvertPolicy::permissive()
+                .with_alpha(zenpixels_convert::AlphaPolicy::DiscardIfOpaque),
             zenpixels::PeakSource::Declared,
         )?;
         // AVIF provenance records the original container carriers even when
@@ -118,16 +119,19 @@ impl PixelBufExt for PixelBuf {
     }
 }
 
-pub(crate) fn as_imgref_mut<'a, P: PixelType>(
+pub(crate) fn as_imgref_mut<'a, P: PixelElement>(
     view: &'a mut PixelViewMut<'_>,
 ) -> Option<imgref::ImgRefMut<'a, P>> {
     let bpp = core::mem::size_of::<P>();
-    let stride = view.stride_bytes();
-    if view.format().layout() != P::LAYOUT || !stride.is_multiple_of(bpp) {
+    if view.format().layout() != P::LAYOUT {
         return None;
     }
     let (w, h) = (view.width() as usize, view.height() as usize);
-    let pixels = bytemuck::try_cast_slice_mut(view.as_strided_bytes_mut()).ok()?;
+    let (bytes, stride) = view.as_strided_mut()?;
+    if !stride.is_multiple_of(bpp) {
+        return None;
+    }
+    let pixels = bytemuck::try_cast_slice_mut(bytes).ok()?;
     Some(imgref::ImgRefMut::new_stride(pixels, w, h, stride / bpp))
 }
 
@@ -177,7 +181,7 @@ pub(crate) fn orient(
 }
 
 #[cfg(all(feature = "encode", test))]
-pub(crate) fn from_native_imgref<P: PixelType>(img: imgref::ImgRef<'_, P>) -> PixelView<'_> {
+pub(crate) fn from_native_imgref<P: PixelElement>(img: imgref::ImgRef<'_, P>) -> PixelView<'_> {
     let mut spec = native_spec(P::LAYOUT);
     match P::LAYOUT.sample() {
         zenpixels::SampleType::U8 => {

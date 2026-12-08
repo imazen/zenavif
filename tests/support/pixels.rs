@@ -1,24 +1,25 @@
 #![allow(dead_code)]
 
-use zenpixels::{AlphaMode, ColorSpace, PixelBuf, PixelFormat, PixelType, PixelView, SampleLayout};
+use zenpixels::{
+    AlphaMode, ColorSpace, PixelBuf, PixelElement, PixelFormat, PixelView, SampleLayout,
+};
 
-pub fn from_imgref<P: PixelType>(img: imgref::ImgRef<'_, P>, spec: PixelFormat) -> PixelView<'_> {
+pub fn from_imgref<P: PixelElement>(
+    img: imgref::ImgRef<'_, P>,
+    spec: PixelFormat,
+) -> PixelView<'_> {
     assert_eq!(spec.layout(), P::LAYOUT);
-    PixelView::new_with_format_cow(
+    PixelView::new(
         bytemuck::cast_slice(img.buf()),
         img.width() as u32,
         img.height() as u32,
         img.stride() * core::mem::size_of::<P>(),
-        zenpixels::FormatCow::from_owned(spec),
+        spec,
     )
     .unwrap()
 }
 
-pub fn from_pixels<P: PixelType + zenpixels::TypedElement>(
-    data: Vec<P>,
-    w: u32,
-    h: u32,
-) -> PixelBuf {
+pub fn from_pixels<P: PixelElement>(data: Vec<P>, w: u32, h: u32) -> PixelBuf {
     let color = if P::LAYOUT.order().is_gray_family() {
         ColorSpace::GRAY_SRGB.with_alpha(if P::LAYOUT.order().has_alpha_slot() {
             AlphaMode::Straight
@@ -34,11 +35,11 @@ pub fn from_pixels<P: PixelType + zenpixels::TypedElement>(
 }
 
 pub trait BufTestExt {
-    fn try_as_imgref<P: PixelType>(&self) -> Option<imgref::ImgRef<'_, P>>;
+    fn try_as_imgref<P: PixelElement>(&self) -> Option<imgref::ImgRef<'_, P>>;
     fn copy_to_contiguous_bytes(&self) -> Vec<u8>;
 }
 impl BufTestExt for PixelBuf {
-    fn try_as_imgref<P: PixelType>(&self) -> Option<imgref::ImgRef<'_, P>> {
+    fn try_as_imgref<P: PixelElement>(&self) -> Option<imgref::ImgRef<'_, P>> {
         self.as_view().as_imgref().ok()
     }
 

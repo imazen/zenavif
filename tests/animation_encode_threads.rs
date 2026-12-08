@@ -11,7 +11,10 @@ impl Stop for ObserveThreads {
     fn check(&self) -> core::result::Result<(), StopReason> {
         if rayon::current_thread_index().is_some() {
             let count = rayon::current_num_threads();
-            let mut seen = self.0.lock().unwrap();
+            let mut seen = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !seen.contains(&count) {
                 seen.push(count);
             }
@@ -48,7 +51,9 @@ fn zenravif_animation_uses_requested_workers_for_color_and_alpha() {
             )
             .unwrap();
             assert_eq!(
-                *observed.lock().unwrap(),
+                *observed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
                 vec![threads],
                 "depth={depth:?}: worker setting did not reach every coding context"
             );

@@ -57,9 +57,13 @@ fn decode_fingerprint(path: &str) -> (u32, u32, u64) {
     let image = decode_with(&data, &config, &Unstoppable)
         .unwrap_or_else(|e| panic!("{path} must still decode under strict parsing: {e}"));
     let p = image.as_view();
-    let (w, h, stride) = (p.width() as usize, p.height() as usize, p.stride_bytes());
+    let (w, h, stride) = (
+        p.width() as usize,
+        p.height() as usize,
+        p.as_strided().unwrap().1,
+    );
     let bpp = p.format().layout().bytes_per_pixel();
-    let b = p.as_strided_bytes();
+    let b = p.as_strided().unwrap().0;
     let packed: Vec<u8> = (0..h)
         .flat_map(|y| b[y * stride..][..w * bpp].to_vec())
         .collect();

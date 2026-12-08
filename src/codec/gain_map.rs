@@ -133,18 +133,20 @@ fn full_display_boost(params: &GainMapMetadata) -> f32 {
 fn measure_cll_linear(pixels: &zenpixels::PixelBuf) -> (u16, u16) {
     const SDR_WHITE_NITS: f32 = 203.0;
     let slice = pixels.as_view();
-    let bytes = slice.as_strided_bytes();
-    let stride = slice.stride_bytes();
     let (w, h) = (slice.width() as usize, slice.height() as usize);
     let mut peak = 0.0f32;
     let mut sum = 0.0f64;
-    for y in 0..h {
-        let row = &bytes[y * stride..][..w * 16];
-        let row_f32: &[f32] = rgb::bytemuck::cast_slice(row);
-        for px in row_f32.as_chunks::<4>().0.iter() {
-            let m = px[0].max(px[1]).max(px[2]).max(0.0);
-            peak = peak.max(m);
-            sum += f64::from(m);
+    for band in slice.bands() {
+        let bytes = band.as_bytes();
+        let stride = band.stride_bytes();
+        for y in 0..band.height() as usize {
+            let row = &bytes[y * stride..][..w * 16];
+            let row_f32: &[f32] = rgb::bytemuck::cast_slice(row);
+            for px in row_f32.as_chunks::<4>().0.iter() {
+                let m = px[0].max(px[1]).max(px[2]).max(0.0);
+                peak = peak.max(m);
+                sum += f64::from(m);
+            }
         }
     }
     let fall = if w * h > 0 {

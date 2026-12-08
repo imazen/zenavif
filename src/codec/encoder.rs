@@ -21,6 +21,7 @@ mod tests;
 /// Single-image AVIF encoder.
 #[cfg(feature = "encode")]
 pub struct AvifEncoder {
+    pub(super) controls: super::operating_point::EncodeControls,
     pub(super) planned_orientation: Option<zencodec::encode::OrientationPlan>,
     pub(super) declaration: Option<zencodec::encode::EncodeDeclaration>,
     pub(super) config: crate::EncoderConfig,
@@ -660,11 +661,13 @@ impl zencodec::encode::RowEncoder for AvifRowEncoder {
         }
         let bpp = self.declaration.pixel_format.layout().bytes_per_pixel();
         let row_bytes = self.declaration.width as usize * bpp;
-        let stride = rows.stride_bytes();
-        let src = rows.as_strided_bytes();
-        for y in 0..rows.height() as usize {
-            self.bytes
-                .extend_from_slice(&src[y * stride..y * stride + row_bytes]);
+        for band in rows.bands() {
+            let stride = band.stride_bytes();
+            let src = band.as_bytes();
+            for y in 0..band.height() as usize {
+                self.bytes
+                    .extend_from_slice(&src[y * stride..y * stride + row_bytes]);
+            }
         }
         self.rows_pushed = next;
         Ok(())
@@ -729,6 +732,11 @@ impl AvifEncoder {
 
         // Propagate HDR color metadata from pixel descriptor to encoder config
         let desc = pixels.format();
+        self.controls.apply(
+            &mut self.config,
+            u64::from(pixels.width()) * u64::from(pixels.height()),
+            desc.layout().order().has_alpha_slot(),
+        )?;
         self.apply_descriptor_color(desc)?;
 
         // For f32 pixels with HDR transfer (PQ/HLG), convert to u16 and use 16-bit

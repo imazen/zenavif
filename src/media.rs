@@ -360,7 +360,7 @@ impl Av1VideoDecoder {
             raw.matrix_coefficients,
             raw.full_range,
         );
-        let container = config.video.and_then(|v| v.color);
+        let container = config.video.as_ref().and_then(|v| v.color);
         let resolved = resolve_color(bitstream, container);
         let roles = plane_roles(subsampling, resolved.matrix_coefficients);
         let formats: Vec<PlaneFormat> = roles
@@ -430,7 +430,7 @@ impl Av1VideoDecoder {
         } else {
             None
         };
-        let pic_layout = interpretation.layout;
+        let pic_layout = interpretation.layout.clone();
         Ok(Frame::new(
             Arc::new(Av1Picture {
                 frame: f,
@@ -651,11 +651,11 @@ impl Picture for Av1Picture {
         Ok(match self.frame.planes() {
             rav1d_safe::Planes::Depth8(p) => Box::new(Planes8 {
                 views: [Some(p.y()), p.u(), p.v()],
-                layout: self.layout,
+                layout: self.layout.clone(),
             }),
             rav1d_safe::Planes::Depth16(p) => Box::new(Planes16 {
                 views: [Some(p.y()), p.u(), p.v()],
-                layout: self.layout,
+                layout: self.layout.clone(),
             }),
         })
     }
@@ -942,6 +942,7 @@ impl Av1DecodeFactory {
             let expected_gbr = if matches!(hint.1, Subsampling::Yuv444) {
                 plan.config
                     .video
+                    .as_ref()
                     .and_then(|v| v.color)
                     .filter(|c| c.matrix_coefficients != 2)
                     .map(|c| c.matrix_coefficients == 0)
@@ -1076,7 +1077,7 @@ impl zencodec_media::registry::VideoDecodeFactory for Av1DecodeFactory {
                 ));
             };
             let Some(required_layouts) =
-                av1c_possible_layouts(hint, config.video.and_then(|v| v.color))
+                av1c_possible_layouts(hint, config.video.as_ref().and_then(|v| v.color))
             else {
                 return Err(zencodec_media::registry::MediaError::Unsupported(
                     UnsupportedMedia::Codec,
@@ -1134,8 +1135,9 @@ mod encode {
 
     use enough::Stop;
     use num_traits::FromPrimitive;
+    use std::borrow::Cow;
     use zencodec::time::{TimeBase, Timestamp};
-    use zencodec_media::frame::Frame;
+    use zencodec_media::frame::{Frame, MappedPlanes};
     use zencodec_media::packet::{Packet, RandomAccess};
     use zencodec_media::session::{
         CodecConfig, ProtocolViolation, Receive, SendStatus, SessionError, VideoEncoder,
@@ -1301,13 +1303,13 @@ mod encode {
         /// frames.
         #[default]
         Zenrav1e,
-        /// zenav1-svt (needs the `zenav1-svt` feature): one packet per
-        /// frame, no lookahead, every frame a key frame
-        /// (`key_frame_interval` must be 1). Its low-delay inter frames can
-        /// be corrupt (libaom and rav1d reject them; imazen/zenav1-svt
-        /// issue 26), so the session does not offer them yet. 8-bit mono,
-        /// 4:2:0 and 4:4:4, 10-bit mono and 4:2:0; 4:2:2 is not ported and
-        /// 12-bit is refused, as by SVT-AV1.
+        /// zenav1-svt (built into `media-encode`): one packet per frame, no
+        /// lookahead, every frame a key frame (`key_frame_interval` must be 1).
+        /// Its low-delay inter frames can be corrupt (libaom and rav1d reject
+        /// them; imazen/zenav1-svt issue 26), so the session does not offer
+        /// them yet. 8-bit mono, 4:2:0 and 4:4:4; 10-bit mono, 4:2:0, and
+        /// 4:4:4 (Ratchet, speed <= 8); 4:2:2 is not ported and 12-bit is
+        /// refused, as by SVT-AV1.
         Zenav1Svt,
     }
 
@@ -1318,7 +1320,6 @@ mod encode {
     enum Backend {
         U8(Box<Context<u8>>),
         U16(Box<Context<u16>>),
-        #[cfg(feature = "zenav1-svt")]
         Svt(Box<svt::SvtSession>),
     }
 
@@ -1486,14 +1487,9 @@ mod encode {
                         (Backend::U16(Box::new(context)), av1c)
                     }
                 }
-                #[cfg(feature = "zenav1-svt")]
                 Av1VideoBackend::Zenav1Svt => {
                     let (session, av1c) = svt::SvtSession::new(s)?;
                     (Backend::Svt(Box::new(session)), av1c)
-                }
-                #[cfg(not(feature = "zenav1-svt"))]
-                Av1VideoBackend::Zenav1Svt => {
-                    return Err(cfg_err("zenav1-svt needs the zenav1-svt feature"));
                 }
             };
             // zenrav1e's record writes chroma_sample_position 0 whatever the
@@ -1548,7 +1544,6 @@ mod encode {
             match &mut self.backend {
                 Backend::U8(c) => c.set_stop(Arc::clone(&stop)),
                 Backend::U16(c) => c.set_stop(Arc::clone(&stop)),
-                #[cfg(feature = "zenav1-svt")]
                 Backend::Svt(svt) => {
                     svt.pipeline.stop = almost_enough::StopToken::new(Arc::clone(&stop));
                 }
@@ -1594,7 +1589,6 @@ mod encode {
                     Backend::U16(c) => c
                         .receive_packet()
                         .map(|p| (p.data, p.input_frameno, p.frame_type)),
-                    #[cfg(feature = "zenav1-svt")]
                     Backend::Svt(svt) => {
                         return Ok(match svt.out.pop_front() {
                             Some(p) => Pulled::Packet(p),
@@ -1698,26 +1692,33 @@ mod encode {
         Encoder(String),
     }
 
-    /// A frame's planes copied tightly packed, after the same checks as
-    /// [`copy_and_send`].
-    #[cfg(feature = "zenav1-svt")]
-    enum Packed {
-        Eight(Vec<Vec<u8>>),
-        Wide(Vec<Vec<u16>>),
+    /// A frame's planes borrowed from its mapping at their own strides, in
+    /// samples, after the same checks as [`copy_and_send`]. A monochrome frame
+    /// fills only the first entry. Falls back to an owned tight copy only when
+    /// a plane is non-contiguous (banded) or misaligned for `u16`.
+    enum Borrowed<'a> {
+        Eight([(Cow<'a, [u8]>, usize); 3]),
+        Wide([(Cow<'a, [u16]>, usize); 3]),
     }
 
-    #[cfg(feature = "zenav1-svt")]
-    fn packed_planes(
-        frame: &Frame,
+    fn borrowed_planes<'a>(
+        mapped: &'a dyn MappedPlanes,
         dims: &[(usize, usize)],
         encoding: SampleEncoding,
-    ) -> Result<Packed, SendError> {
-        let mapped = frame.map().map_err(|_| SendError::Input)?;
+    ) -> Result<Borrowed<'a>, SendError> {
         if mapped.plane_count() != dims.len() {
             return Err(SendError::Input);
         }
-        let mut eight = Vec::new();
-        let mut wide = Vec::new();
+        let mut eight: [(Cow<'a, [u8]>, usize); 3] = [
+            (Cow::Borrowed(&[]), 0),
+            (Cow::Borrowed(&[]), 0),
+            (Cow::Borrowed(&[]), 0),
+        ];
+        let mut wide: [(Cow<'a, [u16]>, usize); 3] = [
+            (Cow::Borrowed(&[]), 0),
+            (Cow::Borrowed(&[]), 0),
+            (Cow::Borrowed(&[]), 0),
+        ];
         for (index, &(w, h)) in dims.iter().enumerate() {
             let plane = mapped.plane(index).ok_or(SendError::Input)?;
             if (plane.width() as usize, plane.height() as usize) != (w, h)
@@ -1725,33 +1726,50 @@ mod encode {
             {
                 return Err(SendError::Input);
             }
-            let (mut p8, mut p16) = (Vec::new(), Vec::new());
-            for y in 0..h {
-                match plane.format().sample() {
-                    zenpixels::SampleType::U8 => {
-                        let r = plane.row_as::<u8>(y as u32).map_err(|_| SendError::Input)?;
-                        p8.extend_from_slice(r.get(..w).ok_or(SendError::Input)?)
+            match plane.format().sample() {
+                zenpixels::SampleType::U8 => {
+                    if let Some((bytes, stride_bytes)) = plane.as_strided() {
+                        eight[index] = (Cow::Borrowed(bytes), stride_bytes);
+                    } else {
+                        let mut tight = Vec::with_capacity(w * h);
+                        for y in 0..h {
+                            let r = plane.row_as::<u8>(y as u32).map_err(|_| SendError::Input)?;
+                            tight.extend_from_slice(r.get(..w).ok_or(SendError::Input)?);
+                        }
+                        eight[index] = (Cow::Owned(tight), w);
                     }
-                    zenpixels::SampleType::U16 => {
-                        let r = plane
-                            .row_as::<u16>(y as u32)
-                            .map_err(|_| SendError::Input)?;
-                        p16.extend_from_slice(r.get(..w).ok_or(SendError::Input)?)
-                    }
-                    _ => return Err(SendError::Input),
                 }
+                zenpixels::SampleType::U16 => {
+                    let borrowed_u16 = plane.as_strided().and_then(|(bytes, stride_bytes)| {
+                        if !stride_bytes.is_multiple_of(2) {
+                            return None;
+                        }
+                        let samples = bytemuck::try_cast_slice::<u8, u16>(bytes).ok()?;
+                        Some((samples, stride_bytes / 2))
+                    });
+                    if let Some((samples, stride)) = borrowed_u16 {
+                        wide[index] = (Cow::Borrowed(samples), stride);
+                    } else {
+                        let mut tight = Vec::with_capacity(w * h);
+                        for y in 0..h {
+                            let r = plane
+                                .row_as::<u16>(y as u32)
+                                .map_err(|_| SendError::Input)?;
+                            tight.extend_from_slice(r.get(..w).ok_or(SendError::Input)?);
+                        }
+                        wide[index] = (Cow::Owned(tight), w);
+                    }
+                }
+                _ => return Err(SendError::Input),
             }
-            eight.push(p8);
-            wide.push(p16);
         }
         Ok(if encoding.code_bits() == 8 {
-            Packed::Eight(eight)
+            Borrowed::Eight(eight)
         } else {
-            Packed::Wide(wide)
+            Borrowed::Wide(wide)
         })
     }
 
-    #[cfg(feature = "zenav1-svt")]
     mod svt {
         use std::collections::VecDeque;
 
@@ -1759,7 +1777,7 @@ mod encode {
         use zencodec_media::packet::Packet;
         use zenpixels::sample::{ChromaSiting, ChromaSubsampling as Subsampling};
 
-        use super::{Av1EncodeSettings, Packed, SendError, cfg_err};
+        use super::{Av1EncodeSettings, Borrowed, SendError, cfg_err};
         use crate::media::Av1SessionError;
 
         /// zenav1-svt, all-intra: each frame is one temporal unit, out at
@@ -1767,7 +1785,6 @@ mod encode {
         pub(super) struct SvtSession {
             pub(super) pipeline: EncodePipeline,
             subsampling: Subsampling,
-            width: usize,
             intra_period: u64,
             sent: u64,
             /// Packets out and not yet received.
@@ -1784,20 +1801,26 @@ mod encode {
                          imazen/zenav1-svt issue 26): key_frame_interval must be 1",
                     ));
                 }
-                match (s.bit_depth, s.subsampling) {
+                let use_ratchet = match (s.bit_depth, s.subsampling) {
                     (_, Subsampling::Yuv422) => {
                         return Err(cfg_err("zenav1-svt has not ported 4:2:2"));
                     }
-                    (8, _) | (10, Subsampling::Mono | Subsampling::Yuv420) => {}
-                    (10, _) => {
-                        return Err(cfg_err("zenav1-svt codes 10-bit mono and 4:2:0 only"));
+                    (8, Subsampling::Mono | Subsampling::Yuv420 | Subsampling::Yuv444)
+                    | (10, Subsampling::Mono | Subsampling::Yuv420) => false,
+                    (10, Subsampling::Yuv444) => {
+                        if s.speed > 8 {
+                            return Err(cfg_err(
+                                "zenav1-svt 10-bit 4:4:4 (Ratchet) supports speed 0..=8 only",
+                            ));
+                        }
+                        true
                     }
                     _ => {
                         return Err(cfg_err(
                             "zenav1-svt codes 8- and 10-bit only, as SVT-AV1 does",
                         ));
                     }
-                }
+                };
                 let fps = f64::from(s.frame_rate.0) / f64::from(s.frame_rate.1);
                 let rc = RcConfig {
                     mode: RcMode::Cqp,
@@ -1811,6 +1834,9 @@ mod encode {
                 let mut pipeline =
                     EncodePipeline::new_with_preset(s.width, s.height, preset, rc, 0, intra_period)
                         .with_image_sequence();
+                if use_ratchet {
+                    pipeline = pipeline.with_reference(svtav1::avif::SvtReference::Ratchet);
+                }
                 pipeline = match s.subsampling {
                     Subsampling::Mono => pipeline,
                     Subsampling::Yuv420 => pipeline.with_chroma_format(Some(ChromaFormat::Yuv420)),
@@ -1844,7 +1870,6 @@ mod encode {
                     Self {
                         pipeline,
                         subsampling: s.subsampling,
-                        width: s.width as usize,
                         intra_period: u64::from(intra_period),
                         sent: 0,
                         out: VecDeque::new(),
@@ -1855,23 +1880,36 @@ mod encode {
 
             /// Encode one frame; its temporal unit and whether it is a key
             /// frame.
-            pub(super) fn encode(&mut self, planes: Packed) -> Result<(Vec<u8>, bool), SendError> {
-                let w = self.width;
+            pub(super) fn encode(
+                &mut self,
+                planes: Borrowed<'_>,
+            ) -> Result<(Vec<u8>, bool), SendError> {
                 let p = &mut self.pipeline;
                 let err = |e: whereat::At<svtav1::pipeline::EncodeError>| {
                     SendError::Encoder(format!("{e:?}"))
                 };
                 let bytes = match (planes, self.subsampling) {
-                    (Packed::Eight(v), Subsampling::Mono) => p.try_encode_frame(&v[0], w),
-                    (Packed::Eight(v), Subsampling::Yuv420) => {
-                        p.try_encode_frame_420(&v[0], &v[1], &v[2], w)
+                    (Borrowed::Eight([(y, ys), ..]), Subsampling::Mono) => {
+                        p.try_encode_frame(&y, ys)
                     }
-                    (Packed::Eight(v), Subsampling::Yuv422) => {
-                        p.try_encode_frame_422(&v[0], &v[1], &v[2], w)
+                    (Borrowed::Eight([(y, ys), (u, us), (v, vs)]), Subsampling::Yuv420) => {
+                        p.try_encode_frame_420_strided(&y, ys, &u, us, &v, vs)
                     }
-                    (Packed::Eight(v), _) => p.try_encode_frame_444(&v[0], &v[1], &v[2], w),
-                    (Packed::Wide(v), Subsampling::Mono) => p.try_encode_frame_hbd(&v[0], w),
-                    (Packed::Wide(v), _) => p.try_encode_frame_420_hbd(&v[0], &v[1], &v[2], w),
+                    (Borrowed::Eight([(y, ys), (u, us), (v, vs)]), Subsampling::Yuv422) => {
+                        p.try_encode_frame_422_strided(&y, ys, &u, us, &v, vs)
+                    }
+                    (Borrowed::Eight([(y, ys), (u, us), (v, vs)]), _) => {
+                        p.try_encode_frame_444_strided(&y, ys, &u, us, &v, vs)
+                    }
+                    (Borrowed::Wide([(y, ys), ..]), Subsampling::Mono) => {
+                        p.try_encode_frame_hbd(&y, ys)
+                    }
+                    (Borrowed::Wide([(y, ys), (u, us), (v, vs)]), Subsampling::Yuv444) => {
+                        p.try_encode_frame_444_hbd_strided(&y, ys, &u, us, &v, vs)
+                    }
+                    (Borrowed::Wide([(y, ys), (u, us), (v, vs)]), _) => {
+                        p.try_encode_frame_420_hbd_strided(&y, ys, &u, us, &v, vs)
+                    }
                 }
                 .map_err(err)?;
                 let key = self.sent.is_multiple_of(self.intra_period);
@@ -1925,7 +1963,6 @@ mod encode {
             if self.ready.is_some() {
                 return Ok(SendStatus::ReceivePending);
             }
-            #[cfg(feature = "zenav1-svt")]
             {
                 let dims = self.plane_dims();
                 let max = self.settings.max_queued_frames;
@@ -1939,15 +1976,12 @@ mod encode {
                             SendError::Encoder(m) => Av1SessionError::Encode(m),
                         })
                     };
-                    let planes = packed_planes(
-                        frame,
-                        &dims,
-                        frame
-                            .interpretation()
-                            .uniform_code_encoding()
-                            .ok_or(SessionError::Codec(Av1SessionError::InputMismatch))?,
-                    )
-                    .map_err(input_err)?;
+                    let encoding = frame
+                        .interpretation()
+                        .uniform_code_encoding()
+                        .ok_or(SessionError::Codec(Av1SessionError::InputMismatch))?;
+                    let mapped = frame.map().map_err(|_| input_err(SendError::Input))?;
+                    let planes = borrowed_planes(&*mapped, &dims, encoding).map_err(input_err)?;
                     let encoded = svt.encode(planes);
                     if let Some(owned) = &self.owned_stop {
                         owned.check()?;
@@ -1994,7 +2028,6 @@ mod encode {
                 Backend::U8(c) => copy_and_send(c, frame, &dims, encoding),
                 Backend::U16(c) => copy_and_send(c, frame, &dims, encoding),
                 // Sent above.
-                #[cfg(feature = "zenav1-svt")]
                 Backend::Svt(_) => Ok(()),
             };
             match sent {
@@ -2046,7 +2079,6 @@ mod encode {
                 match &mut self.backend {
                     Backend::U8(c) => c.flush(),
                     Backend::U16(c) => c.flush(),
-                    #[cfg(feature = "zenav1-svt")]
                     Backend::Svt(svt) => svt.flush().map_err(SessionError::Codec)?,
                 }
                 self.ended = true;
@@ -2207,27 +2239,19 @@ mod encode {
                     (true, Some(1), bound as u32, bound)
                 }
                 Av1VideoBackend::Zenav1Svt => {
-                    #[cfg(not(feature = "zenav1-svt"))]
-                    {
+                    if max_in_flight < 1 {
                         return Err(MediaError::Unsupported(UnsupportedMedia::Codec));
                     }
-                    #[cfg(feature = "zenav1-svt")]
-                    {
-                        if max_in_flight < 1 {
-                            return Err(MediaError::Unsupported(UnsupportedMedia::Codec));
-                        }
-                        let svt_supported = matches!(
-                            (bit_depth, subsampling),
-                            (
-                                8,
-                                Subsampling::Mono | Subsampling::Yuv420 | Subsampling::Yuv444
-                            ) | (10, Subsampling::Mono | Subsampling::Yuv420)
-                        );
-                        if !svt_supported {
-                            return Err(MediaError::Unsupported(UnsupportedMedia::Codec));
-                        }
-                        (false, None, 0, 1)
+                    let svt_supported = match (bit_depth, subsampling) {
+                        (8, Subsampling::Mono | Subsampling::Yuv420 | Subsampling::Yuv444)
+                        | (10, Subsampling::Mono | Subsampling::Yuv420) => true,
+                        (10, Subsampling::Yuv444) => self.speed <= 8,
+                        _ => false,
+                    };
+                    if !svt_supported {
+                        return Err(MediaError::Unsupported(UnsupportedMedia::Codec));
                     }
+                    (false, None, 0, 1)
                 }
             };
             let quantizer = match fidelity {

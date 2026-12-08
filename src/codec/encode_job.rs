@@ -337,6 +337,7 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
         }
         let icc_profile = plan_icc;
         Ok(AvifEncoder {
+            controls: self.config.controls,
             planned_orientation,
             declaration: None,
             orientation,
@@ -464,6 +465,7 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
         };
 
         Ok(AvifAnimationFrameEncoder {
+            controls: self.config.controls,
             config,
             pulse: self.pulse,
             frames: Vec::new(),

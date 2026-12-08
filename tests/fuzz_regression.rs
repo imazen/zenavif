@@ -170,12 +170,12 @@ impl zencodec::decode::DecodeRowSink for ScratchSink {
         let needed = (strip.height as usize).saturating_mul(stride);
         self.buf.clear();
         self.buf.resize(needed, 0);
-        zenpixels::PixelViewMut::new_with_format_cow(
+        zenpixels::PixelViewMut::new(
             &mut self.buf,
             strip.width,
             strip.height,
             stride,
-            zenpixels::FormatCow::from_owned(descriptor.clone()),
+            descriptor.clone(),
         )
         .map_err(|_| zencodec::decode::SinkError::from("scratch buffer rejected"))
     }

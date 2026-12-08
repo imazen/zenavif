@@ -59,6 +59,7 @@ impl BufferedFrame {
 /// All frames must have the same dimensions and pixel format.
 #[cfg(feature = "encode")]
 pub struct AvifAnimationFrameEncoder {
+    pub(super) controls: super::operating_point::EncodeControls,
     pub(super) config: crate::EncoderConfig,
     /// The job's control, polled for cancellation with each call's pulse.
     pub(super) pulse: Option<zencodec::SharedPulse>,
@@ -439,6 +440,13 @@ impl AvifAnimationFrameEncoder {
         if let (Some(w), Some(h), Some(fmt)) =
             (self.canvas_width, self.canvas_height, self.pixel_format)
         {
+            self.controls.apply(
+                &mut self.config,
+                u64::from(w)
+                    .saturating_mul(u64::from(h))
+                    .saturating_mul(u64::from(self.frame_count)),
+                fmt.order().has_alpha_slot(),
+            )?;
             let bpp: u8 = match fmt {
                 zenpixels::SampleLayout::RGB8 => 3,
                 zenpixels::SampleLayout::RGBA8 => 4,

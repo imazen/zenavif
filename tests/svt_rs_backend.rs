@@ -592,12 +592,16 @@ fn svt_rs_direct_mono_partial_sb_preset6_roundtrips() {
 }
 
 #[test]
-fn svt_rs_rejects_default_yuv444_at_encode_time() {
+fn svt_rs_default_yuv444_encodes_without_downsampling() {
     let img = gradient_rgb8(64, 64);
     let config = EncoderConfig::new().backend(Av1Backend::Zenav1Svt); // 4:4:4 default
-    let err = zenavif::encode_rgb8(img.as_ref(), &config, stop())
-        .expect_err("4:4:4 must be rejected, not silently downsampled");
-    assert!(err.to_string().contains("4:2:0"), "got: {err}");
+    let encoded = zenavif::encode_rgb8(img.as_ref(), &config, stop())
+        .expect("8-bit 4:4:4 must encode directly without downsampling");
+    let decoder =
+        zenavif::ManagedAvifDecoder::new(&encoded.avif_file, &zenavif::DecoderConfig::default())
+            .unwrap();
+    let info = decoder.probe_info().unwrap();
+    assert_eq!(info.chroma_sampling, zenavif::ChromaSampling::Cs444);
 }
 
 // --------------------------------------------------------------------
@@ -1169,12 +1173,10 @@ fn svt_rs_validate_scope() {
     // In-scope config validates.
     svt_config().validate().expect("Yuv420 svt-rs validates");
 
-    // Default 4:4:4 rejected.
+    // Default 4:4:4 validates (8-bit mainline and 10-bit Ratchet at speed <= 8).
     let cfg = EncoderConfig::new().backend(Av1Backend::Zenav1Svt);
-    assert!(matches!(
-        cfg.validate(),
-        Err(ValidationError::BackendUnsupportedParam { .. })
-    ));
+    cfg.validate()
+        .expect("default 4:4:4 validates over Zenav1Svt");
 
     // 10-bit validates (issue #33); validate_for_input additionally checks
     // the resolved depth and geometry for the actual input.
@@ -1183,12 +1185,32 @@ fn svt_rs_validate_scope() {
         .validate()
         .expect("Ten validates over Zenav1Svt");
 
-    // RGB color model rejected (Rgb+420 is globally invalid; the
-    // backend check must fire before/alongside it, so use its own path:
-    // Rgb+444 → still rejected for this backend).
+    // 10-bit 4:4:4 (Ratchet) validates at speed <= 8, refuses speed > 8.
+    EncoderConfig::new()
+        .backend(Av1Backend::Zenav1Svt)
+        .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
+        .bit_depth(EncodeBitDepth::Ten)
+        .speed(6)
+        .validate()
+        .expect("10-bit 4:4:4 validates at speed 6");
+    assert!(
+        EncoderConfig::new()
+            .backend(Av1Backend::Zenav1Svt)
+            .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
+            .bit_depth(EncodeBitDepth::Ten)
+            .speed(9)
+            .validate()
+            .is_err()
+    );
+
+    // Rgb + Yuv420 is invalid; lossless Yuv420 is refused.
     let cfg = EncoderConfig::new()
         .backend(Av1Backend::Zenav1Svt)
+        .chroma_subsampling(EncodeChromaSubsampling::Yuv420)
         .color_model(EncodeColorModel::Rgb);
+    assert!(cfg.validate().is_err());
+
+    let cfg = svt_config().with_lossless(true);
     assert!(cfg.validate().is_err());
 
     // Limited range rejected.

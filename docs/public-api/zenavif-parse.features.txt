@@ -15,7 +15,7 @@
 #   inherent methods                            6
 #   struct fields                              45
 #   enum variants                               2
-#   trait roster entries (type × trait)         4
+#   trait roster entries (type × trait)        12
 #   auto-trait-complete types                   3
 #   auto-trait exceptions                       1
 #
@@ -87,11 +87,12 @@ pub fn read_avif<T: alloc::io::read::Read + ?core::marker::Sized>(&mut T) -> Res
 pub fn read_avif_with_config<T: alloc::io::read::Read + ?core::marker::Sized>(&mut T, &DecodeConfig, &dyn enough::Stop) -> Result<AvifData>
 pub fn read_avif_with_options<T: alloc::io::read::Read + ?core::marker::Sized>(&mut T, &ParseOptions) -> Result<AvifData>
 
-## trait impls (3 types)
+## trait impls (4 types)
 
-AnimationConfig: Debug
-AnimationFrame: Debug
-AvifData: Debug, Default
+AnimationConfig: Debug, Forget, Move
+AnimationFrame: Debug, Forget, Move
+AvifData: Debug, Default, Forget, Move
+c_api::avif_data_t: Forget, Move
 
 ## auto traits
 

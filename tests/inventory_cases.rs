@@ -1376,7 +1376,7 @@ fn reports(data: &[u8]) -> Reports {
             r.gain_maps
                 .push((info.supplements.gain_map, info.gain_map.clone()));
             take(&mut r, info);
-            r.sig.push(hash(out.pixels().as_strided_bytes()));
+            r.sig.push(hash(out.pixels().as_strided().unwrap().0));
         }
         Err(e) => r.sig.push(hash(&format!("decode: {e}"))),
     }
@@ -1389,7 +1389,7 @@ fn reports(data: &[u8]) -> Reports {
             take(&mut r, &info);
             for _ in 0..64 {
                 match a.render_next_frame_owned(None) {
-                    Ok(Some(f)) => r.sig.push(hash(f.pixels().as_strided_bytes())),
+                    Ok(Some(f)) => r.sig.push(hash(f.pixels().as_strided().unwrap().0)),
                     Ok(None) => break,
                     Err(e) => {
                         r.sig.push(hash(&format!("frame: {e}")));

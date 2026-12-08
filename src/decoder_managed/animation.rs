@@ -33,7 +33,8 @@ impl ManagedAvifDecoder {
     ///
     /// Color and alpha tracks use separate decoder instances because
     /// inter-predicted frames depend on prior reference frames within
-    /// the same track.
+    /// the same track. Restart an interrupted animation with a new decoder
+    /// after an unwind.
     pub fn decode_animation(&mut self, stop: &(impl Stop + ?Sized)) -> Result<DecodedAnimation> {
         // AnimationDecoder can't reuse our parser (it owns its own),
         // so we implement the loop directly here to avoid a redundant parse.
@@ -67,11 +68,13 @@ impl ManagedAvifDecoder {
                 .frame(i)
                 .map_err(|e| e.map_error(Error::Parse))?;
 
-            let primary_frame = Self::decode_anim_frame(
-                &mut self.decoder,
-                &frame_ref.data,
-                "Failed to decode animation frame",
-            )?;
+            let primary_frame = self.decoder.with_decoder(&enough::Unstoppable, |decoder| {
+                Self::decode_anim_frame(
+                    decoder,
+                    &frame_ref.data,
+                    "Failed to decode animation frame",
+                )
+            })?;
 
             let alpha_frame = match (&mut alpha_decoder, &frame_ref.alpha_data) {
                 (Some(dec), Some(alpha_data)) => Some(Self::decode_anim_frame(
@@ -323,6 +326,7 @@ impl AnimationDecoder {
     }
 
     /// Decode and return the next frame, or `None` if all frames have been decoded.
+    /// Restart playback with a new decoder after an unwind.
     pub fn next_frame(&mut self, stop: &(impl Stop + ?Sized)) -> Result<Option<DecodedFrame>> {
         if self.frame_index >= self.info.frame_count {
             return Ok(None);
@@ -363,11 +367,16 @@ impl AnimationDecoder {
             .frame(self.frame_index)
             .map_err(|e| e.map_error(Error::Parse))?;
 
-        let primary_frame = ManagedAvifDecoder::decode_anim_frame(
-            &mut self.inner.decoder,
-            &frame_ref.data,
-            "Failed to decode animation frame",
-        )?;
+        let primary_frame = self
+            .inner
+            .decoder
+            .with_decoder(&enough::Unstoppable, |decoder| {
+                ManagedAvifDecoder::decode_anim_frame(
+                    decoder,
+                    &frame_ref.data,
+                    "Failed to decode animation frame",
+                )
+            })?;
 
         let alpha_frame = match (&mut self.alpha_decoder, &frame_ref.alpha_data) {
             (Some(dec), Some(alpha_data)) => Some(ManagedAvifDecoder::decode_anim_frame(

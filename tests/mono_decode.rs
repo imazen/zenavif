@@ -34,8 +34,8 @@ fn decode_pref(data: &[u8], preferred: &[PixelFormat]) -> DecodeOutput {
 fn gray8_values(out: &DecodeOutput) -> Vec<u8> {
     let p = out.pixels();
     assert_eq!(p.format().layout(), SampleLayout::GRAY8);
-    let (w, h, stride) = (p.width() as usize, p.height() as usize, p.stride_bytes());
-    let bytes = p.as_strided_bytes();
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    let (bytes, stride) = p.as_strided().unwrap();
     (0..h)
         .flat_map(|y| bytes[y * stride..][..w].to_vec())
         .collect()
@@ -45,8 +45,8 @@ fn gray8_values(out: &DecodeOutput) -> Vec<u8> {
 fn rgb8_r_values(out: &DecodeOutput) -> Vec<u8> {
     let p = out.pixels();
     assert_eq!(p.format().layout(), SampleLayout::RGB8);
-    let (w, h, stride) = (p.width() as usize, p.height() as usize, p.stride_bytes());
-    let bytes = p.as_strided_bytes();
+    let (w, h) = (p.width() as usize, p.height() as usize);
+    let (bytes, stride) = p.as_strided().unwrap();
     let mut v = Vec::with_capacity(w * h);
     for y in 0..h {
         let row = &bytes[y * stride..][..w * 3];
@@ -115,8 +115,8 @@ fn mono_10bit_decodes_native_gray16() {
     assert_eq!(rp.format().layout(), SampleLayout::RGB16);
 
     let (w, h) = (p.width() as usize, p.height() as usize);
-    let (gs, rs) = (p.stride_bytes(), rp.stride_bytes());
-    let (gb, rb) = (p.as_strided_bytes(), rp.as_strided_bytes());
+    let (gb, gs) = p.as_strided().unwrap();
+    let (rb, rs) = rp.as_strided().unwrap();
     for y in 0..h {
         let grow: &[u16] = rgb::bytemuck::cast_slice(&gb[y * gs..][..w * 2]);
         let rrow: &[u16] = rgb::bytemuck::cast_slice(&rb[y * rs..][..w * 6]);

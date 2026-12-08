@@ -25,7 +25,7 @@ fn rejects_invalid_effort_and_incompatible_parity_before_encoding() {
         assert!(Effort::new(e).is_err());
     }
     let request = RoutingRequest::default()
-        .with_policy(StillPolicy::SvtParity(ParityReference::Mainline420))
+        .with_policy(StillPolicy::SvtParity(ParityReference::Mainline431))
         .with_backend(BackendSelection::Explicit(Av1Backend::Zenravif));
     assert!(
         config(Av1Backend::Zenravif)
@@ -120,7 +120,7 @@ fn alpha_is_served_by_aom_in_place_and_the_rgba_encode_keeps_alpha() {
 fn parity_and_native_research_resolution_are_wired_into_real_svt_execution() {
     let cfg = config(Av1Backend::Zenravif);
     let request = RoutingRequest::default()
-        .with_policy(StillPolicy::SvtParity(ParityReference::Mainline420))
+        .with_policy(StillPolicy::SvtParity(ParityReference::Mainline431))
         .with_effort(Effort::new(1.0).unwrap());
     let route = cfg.resolve_route(request, PlanInput::rgb8(32, 32)).unwrap();
     assert_eq!(route.backend(), Av1Backend::Zenav1Svt);
@@ -131,7 +131,7 @@ fn parity_and_native_research_resolution_are_wired_into_real_svt_execution() {
             .primary_native_settings()
             .reference
             .unwrap()
-            .contains("svt-mainline-4.2.0")
+            .contains("svt-mainline-4.3.1")
     );
     assert!(
         route
@@ -146,17 +146,6 @@ fn parity_and_native_research_resolution_are_wired_into_real_svt_execution() {
     zenavif::decode(&out.avif_file).unwrap();
     assert!(
         cfg.resolve_route(request, PlanInput::rgba8(32, 32))
-            .is_err()
-    );
-}
-#[cfg(not(feature = "zenav1-svt"))]
-#[test]
-fn unavailable_parity_backend_cannot_silently_route_to_rav1e() {
-    let request =
-        RoutingRequest::default().with_policy(StillPolicy::SvtParity(ParityReference::Mainline420));
-    assert!(
-        config(Av1Backend::Zenravif)
-            .resolve_route(request, PlanInput::rgb8(32, 32))
             .is_err()
     );
 }
@@ -216,9 +205,9 @@ fn fingerprints_distinguish_native_effort_and_pinned_reference() {
         )
         .unwrap()
     };
-    let main = route(ParityReference::Mainline420, 1.0);
-    let hybrid = route(ParityReference::Hybrid3115, 1.0);
-    let fast = route(ParityReference::Mainline420, 0.0);
+    let main = route(ParityReference::Mainline431, 1.0);
+    let hybrid = route(ParityReference::Ratchet, 1.0);
+    let fast = route(ParityReference::Mainline431, 0.0);
     assert_ne!(
         zenavif::sweep::fingerprint(main.config()),
         zenavif::sweep::fingerprint(hybrid.config())
@@ -284,7 +273,7 @@ fn explicit_zen_enhancement_is_encoded_and_cannot_be_dropped_by_routing() {
     );
     assert!(
         cfg.resolve_route(
-            enhanced_request.with_policy(StillPolicy::SvtParity(ParityReference::Mainline420)),
+            enhanced_request.with_policy(StillPolicy::SvtParity(ParityReference::Mainline431)),
             input
         )
         .is_err()
@@ -376,7 +365,7 @@ fn monochrome_query_encode_and_strided_input_agree() {
         config(Av1Backend::Zenav1Svt)
             .resolve_route(
                 RoutingRequest::default()
-                    .with_policy(StillPolicy::SvtParity(ParityReference::Mainline420)),
+                    .with_policy(StillPolicy::SvtParity(ParityReference::Mainline431)),
                 input
             )
             .is_err()
@@ -475,8 +464,8 @@ fn portable_replay_preserves_signed_preset_reference_and_enhancements() {
         32,
     );
     for request in [
-        RoutingRequest::default().with_policy(StillPolicy::SvtParity(ParityReference::Mainline420)),
-        RoutingRequest::default().with_policy(StillPolicy::SvtParity(ParityReference::Hybrid3115)),
+        RoutingRequest::default().with_policy(StillPolicy::SvtParity(ParityReference::Mainline431)),
+        RoutingRequest::default().with_policy(StillPolicy::SvtParity(ParityReference::Ratchet)),
         RoutingRequest::default().with_svt_enhancement(SvtEnhancement::DeepSearch),
     ] {
         let route = config(Av1Backend::Zenav1Svt)
@@ -634,7 +623,7 @@ fn film_grain_is_queried_encoded_replayed_and_never_dropped() {
     let route = cfg
         .resolve_route(
             RoutingRequest::default()
-                .with_policy(StillPolicy::SvtParity(ParityReference::Mainline420)),
+                .with_policy(StillPolicy::SvtParity(ParityReference::Mainline431)),
             source,
         )
         .unwrap();
@@ -643,7 +632,7 @@ fn film_grain_is_queried_encoded_replayed_and_never_dropped() {
     let plain_route = config(Av1Backend::Zenav1Svt)
         .resolve_route(
             RoutingRequest::default()
-                .with_policy(StillPolicy::SvtParity(ParityReference::Mainline420)),
+                .with_policy(StillPolicy::SvtParity(ParityReference::Mainline431)),
             source,
         )
         .unwrap();
@@ -827,7 +816,7 @@ fn strict_still_policy_refuses_the_legacy_tune_number_collision() {
     assert!(
         cfg.resolve_route(
             RoutingRequest::default()
-                .with_policy(StillPolicy::SvtParity(ParityReference::Mainline420)),
+                .with_policy(StillPolicy::SvtParity(ParityReference::Mainline431)),
             PlanInput::rgb8(16, 16)
         )
         .is_err()

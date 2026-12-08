@@ -179,21 +179,29 @@ fn query_one(
                 source.is_monochrome(),
                 source.plan_input().input_is_16bit,
             )?;
-            let chroma = match candidate.chroma_subsampling {
-                EncodeChromaSubsampling::Yuv420 => svtav1::avif::ChromaSubsampling::Yuv420,
-                EncodeChromaSubsampling::Yuv444 => svtav1::avif::ChromaSubsampling::Yuv444,
+            let chroma = if source.is_monochrome() {
+                svtav1::avif::ChromaSubsampling::Yuv420
+            } else {
+                match candidate.chroma_subsampling {
+                    EncodeChromaSubsampling::Yuv420 => svtav1::avif::ChromaSubsampling::Yuv420,
+                    EncodeChromaSubsampling::Yuv444 => svtav1::avif::ChromaSubsampling::Yuv444,
+                }
             };
+            let preset = candidate.svt_route_preset.unwrap_or_else(|| {
+                svtav1::avif::NativePreset::new(crate::encoder_svt_rs::speed_to_svt_preset(
+                    candidate.speed,
+                ) as i8)
+                .unwrap()
+            });
+            let reference = crate::encoder_svt_rs::effective_svt_reference(&candidate, depth);
             let mut encoder = svtav1::avif::AvifEncoder::new()
                 .with_quality(candidate.quality.clamp(1.0, 100.0))
+                .with_lossless(candidate.lossless)
                 .with_film_grain(candidate.svt_film_grain.clone())
                 .with_bit_depth(depth)
                 .with_chroma_subsampling(chroma)
-                .with_native_preset(candidate.svt_route_preset.unwrap_or_else(|| {
-                    svtav1::avif::NativePreset::new(crate::encoder_svt_rs::speed_to_svt_preset(
-                        candidate.speed,
-                    ) as i8)
-                    .unwrap()
-                }));
+                .with_speed(preset)
+                .with_reference(reference);
             if let Some(policy) = candidate.svt_route_policy {
                 encoder = encoder.with_policy(policy);
             }
@@ -208,6 +216,8 @@ fn query_one(
                     input.height,
                     if source.is_monochrome() {
                         svtav1::avif::StillInputFormat::Monochrome
+                    } else if candidate.chroma_subsampling == EncodeChromaSubsampling::Yuv444 {
+                        svtav1::avif::StillInputFormat::Yuv444
                     } else {
                         svtav1::avif::StillInputFormat::Yuv420
                     },
@@ -216,7 +226,7 @@ fn query_one(
             encoder
                 .resolve_still_policy()
                 .map(|plan| match plan.suitability {
-                    svtav1::avif::StillSuitability::Uncalibrated => {
+                    svtav1::avif::StillSuitability::Uncalibrated | _ => {
                         SuitabilityReport::BackendUncalibrated
                     }
                 })
@@ -301,7 +311,6 @@ pub(crate) fn validate_adapter_controls(
         #[cfg(not(feature = "__expert"))]
         if config.override_partition_range.is_some()
             || config.override_complex_prediction_modes.is_some()
-            || config.override_lrf.is_some()
             || config.override_fast_deblock.is_some()
         {
             return Err(
@@ -330,6 +339,14 @@ pub(crate) fn validate_adapter_controls(
             #[cfg(feature = "zenav1-aom-encode")]
             Av1Backend::Zenav1Aom => {
                 crate::encoder_aom::coded_matrix_coefficients(config, source.is_monochrome())
+            }
+            #[cfg(feature = "zenav1-svt")]
+            Av1Backend::Zenav1Svt => {
+                if source.is_monochrome() {
+                    2
+                } else {
+                    crate::encoder_svt_rs::coded_matrix_coefficients(config)
+                }
             }
             _ => {
                 if source.is_monochrome() {
@@ -383,15 +400,15 @@ impl Effort {
 )]
 pub enum ParityReference {
     #[default]
-    Mainline420,
-    Hybrid3115,
+    Mainline431,
+    Ratchet,
 }
 #[cfg(feature = "zenav1-svt")]
 impl ParityReference {
     pub(crate) fn svt(self) -> svtav1::avif::SvtReference {
         match self {
-            Self::Mainline420 => svtav1::avif::SvtReference::Mainline420,
-            Self::Hybrid3115 => svtav1::avif::SvtReference::Hybrid3115,
+            Self::Mainline431 => svtav1::avif::SvtReference::Mainline431,
+            Self::Ratchet => svtav1::avif::SvtReference::Ratchet,
         }
     }
 }
@@ -741,10 +758,8 @@ impl ResolvedRoute {
         match self.config.backend {
             #[cfg(feature = "zenav1-svt")]
             Av1Backend::Zenav1Svt => {
-                let reference = match self.config.svt_route_policy {
-                    Some(svtav1::avif::EncodingPolicy::SvtParity(reference)) => reference,
-                    _ => svtav1::avif::SvtReference::Hybrid3115,
-                };
+                let depth = self.config.coded_bit_depth_bits(self.input.input_is_16bit);
+                let reference = crate::encoder_svt_rs::effective_svt_reference(&self.config, depth);
                 NativeSettings {
                     control: "svt-native-preset",
                     value: self

@@ -1188,12 +1188,12 @@ mod tests {
                 let stride = strip.width as usize * bpp;
                 let needed = strip.height as usize * stride;
                 self.buf.resize(needed, 0);
-                Ok(PixelViewMut::new_with_format_cow(
+                Ok(PixelViewMut::new(
                     &mut self.buf,
                     strip.width,
                     strip.height,
                     stride,
-                    zenpixels::FormatCow::from_owned(descriptor.clone()),
+                    descriptor.clone(),
                 )
                 .expect("buffer sized correctly"))
             }

@@ -265,11 +265,14 @@ pub(crate) fn speed_to_cpu_used(speed: u8) -> i32 {
 /// rounding, so adjacent qualities can alias — `(100 - q) * 63 / 99` steps by
 /// 0.636 per quality point). Those aliases are exactly what a resolved-state
 /// fingerprint is for.
-#[cfg(feature = "__expert")]
 pub(crate) fn aom_resolved_identity(config: &EncoderConfig) -> (u8, u8) {
     (
         speed_to_cpu_used(config.speed) as u8,
-        quality_to_cq_level(config.quality) as u8,
+        if wants_lossless(config) {
+            0
+        } else {
+            quality_to_cq_level(config.quality) as u8
+        },
     )
 }
 
@@ -461,7 +464,7 @@ pub(crate) fn key_frame_config(
     // ("CDEF has been found to blur images"), loop restoration on. Both
     // are byte-gated upstream at every speed in this combination.
     cfg.enable_cdef = false;
-    cfg.enable_restoration = true;
+    cfg.enable_restoration = !config.aom_disable_restoration.unwrap_or(false);
     // The previous dependency revision did not search either screen tool.
     // Cancellation plumbing must not silently enable additional RD searches.
     cfg.enable_palette = false;
@@ -491,7 +494,7 @@ pub(crate) fn key_frame_config(
 /// (`ColorDescription`), so the request is honoured: the samples are converted
 /// with the full-range recipe AND the sequence header says so, which are the
 /// two halves that have to agree.
-fn wants_full_range(config: &EncoderConfig) -> bool {
+pub(crate) fn wants_full_range(config: &EncoderConfig) -> bool {
     // Identity (GBR) planes ARE the source samples; coding them against the
     // studio swing would quantize them, so identity always carries full range.
     // Lossless implies identity (see `reject_unsupported_config`), hence full range

@@ -62,21 +62,20 @@ rather than guessing).
 
 ## The fingerprint, and what it excludes
 
-`sweep::fingerprint` hashes RESOLVED state: backend, quantizers (color
-+ alpha), lossless, bit depth, color model, subsampling, pixel range,
-alpha mode, qm/vaq/tune/seg_boost/trellis after gates, the speed preset
-plus every speed-derived setting **after overrides** (for both the
-color and alpha quantizer derivations), threads, and all container
-metadata by content.
+`sweep::fingerprint` and the AVIF operating point use the same
+configuration digest. Compare values for the same input and job context.
+Operating points resolve adaptive effort, decode filters, and coded depth
+before hashing. Sweep cells can retain `Auto` depth for reuse across images.
 
-Exclusions (each one byte-proven in `sweep_validate`, per the
-"every exclusion must be proven by encode" rule):
+The digest covers backend-native speed and quantizers, active coding controls,
+color and alpha settings, thread policy, and container metadata, including
+alternate gain-map nclx and ICC. The archived preset representation is retained
+for base cells. Ordinary filter overrides that match the live preset alias
+the default, and explicit expert search overrides and size-dependent RDO
+requests are retained. Color overrides apply to the color stream.
 
-- raw `quality` / `alpha_quality` (mediated by quantizers),
-- `vaq_strength` when VAQ is off — and the whole VAQ knob at
-  strength 1.0 (the structural no-op; see the audit table),
-- `matrix_coefficients` on the zenravif backend,
-- override `Option`s (mediated by the resolved speed-derived values).
+Quantizers mediate the quality inputs. VAQ at strength 1.0 and the standalone
+matrix coefficient hint on Zenravif retain their established aliases.
 
 ## What the harness's first run caught (2026-06-10)
 

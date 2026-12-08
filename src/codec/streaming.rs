@@ -150,7 +150,7 @@ impl AvifStreamingDecoder {
                 .expect("output_buffer was just set")
                 .as_view()
                 .with_origin(&self.strip_origin)
-                .with_hdr(self.strip_hdr);
+                .with_hdr(self.strip_hdr.clone());
             return Ok(Some((y, slice)));
         }
         let slice = self
@@ -159,7 +159,7 @@ impl AvifStreamingDecoder {
             .expect(STRIP_BUFFER_JUST_SET)
             .as_view()
             .with_origin(&self.strip_origin)
-            .with_hdr(self.strip_hdr);
+            .with_hdr(self.strip_hdr.clone());
         Ok(Some((y, slice)))
     }
 }
