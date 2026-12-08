@@ -136,34 +136,10 @@ pub(crate) fn as_imgref_mut<'a, P: PixelElement>(
 }
 
 pub(crate) trait PixelFormatExt {
-    fn transfer(&self) -> Transfer;
-    fn primaries(&self) -> Primaries;
-    fn range(&self) -> SignalRange;
     fn layout_compatible(&self, layout: SampleLayout) -> bool;
 }
 
 impl PixelFormatExt for PixelFormat {
-    fn transfer(&self) -> Transfer {
-        match self.color() {
-            ColorSpace::Rgb { transfer, .. } | ColorSpace::Gray { transfer, .. } => *transfer,
-            _ => Transfer::Unknown,
-        }
-    }
-
-    fn primaries(&self) -> Primaries {
-        match self.color() {
-            ColorSpace::Rgb { primaries, .. } => *primaries,
-            _ => Primaries::Unknown,
-        }
-    }
-
-    fn range(&self) -> SignalRange {
-        match self.color() {
-            ColorSpace::Rgb { range, .. } | ColorSpace::Gray { range, .. } => *range,
-            _ => SignalRange::Full,
-        }
-    }
-
     fn layout_compatible(&self, layout: SampleLayout) -> bool {
         self.layout() == layout
     }

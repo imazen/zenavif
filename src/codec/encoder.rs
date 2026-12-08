@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use crate::pixel::PixelFormatExt as _;
 use rgb::{Rgb, Rgba};
 use whereat::{At, at};
 use zencodec::encode::EncodeOutput;
@@ -194,8 +193,8 @@ impl AvifEncoder {
     fn apply_descriptor_color(&mut self, desc: &PixelFormat) -> Result<(), At<Error>> {
         use zenpixels::{Primaries, Transfer};
 
-        let transfer = desc.transfer();
-        let primaries = desc.primaries();
+        let transfer = desc.transfer().unwrap_or(zenpixels::Transfer::Unknown);
+        let primaries = desc.primaries().unwrap_or(zenpixels::Primaries::Unknown);
 
         // f32 input that isn't PQ/HLG is stored as 8-bit sRGB
         // (`linear_to_srgb_u8`), so the file's transfer is sRGB whatever the
@@ -306,7 +305,7 @@ impl AvifEncoder {
         }
 
         // Map narrow signal range to limited pixel range
-        if desc.range() == zenpixels::SignalRange::Narrow {
+        if desc.range() == Some(zenpixels::SignalRange::Narrow) {
             self.config = self
                 .config
                 .clone()
@@ -743,7 +742,7 @@ impl AvifEncoder {
         // path to preserve HDR data. The default f32 path uses linear_to_srgb_u8()
         // which would silently destroy HDR values.
         let is_hdr_transfer = matches!(
-            desc.transfer(),
+            desc.transfer().unwrap_or(zenpixels::Transfer::Unknown),
             zenpixels::Transfer::Pq | zenpixels::Transfer::Hlg(_)
         );
 

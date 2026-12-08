@@ -2,7 +2,6 @@
 //! and validation, the memory-budget thread fit at finish time, and the
 //! dispatch to the native `encode_animation_*` entry points.
 
-use crate::pixel::PixelFormatExt as _;
 use enough::Stop;
 use rgb::{Rgb, Rgba};
 use whereat::{At, at};
@@ -281,7 +280,7 @@ impl AvifAnimationFrameEncoder {
         let fmt = desc.layout();
         if w == 0
             || h == 0
-            || desc.range() != zenpixels::SignalRange::Full
+            || desc.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full
             || matches!(desc.color().alpha(), zenpixels::AlphaMode::Premultiplied)
             || !matches!(
                 fmt,
@@ -333,10 +332,12 @@ impl AvifAnimationFrameEncoder {
             {
                 config.icc_profile = Some(profile.to_vec());
             }
-            config.color_primaries = config.color_primaries.or(desc.primaries().to_cicp());
+            config.color_primaries = config
+                .color_primaries
+                .or(desc.primaries().and_then(|p| p.to_cicp()));
             config.transfer_characteristics = config
                 .transfer_characteristics
-                .or(desc.transfer().to_cicp());
+                .or(desc.transfer().and_then(|t| t.to_cicp()));
             if config.icc_profile.is_none()
                 && (config.color_primaries.is_none() || config.transfer_characteristics.is_none())
             {

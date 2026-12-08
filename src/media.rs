@@ -1728,37 +1728,12 @@ mod encode {
             }
             match plane.format().sample() {
                 zenpixels::SampleType::U8 => {
-                    if let Some((bytes, stride_bytes)) = plane.as_strided() {
-                        eight[index] = (Cow::Borrowed(bytes), stride_bytes);
-                    } else {
-                        let mut tight = Vec::with_capacity(w * h);
-                        for y in 0..h {
-                            let r = plane.row_as::<u8>(y as u32).map_err(|_| SendError::Input)?;
-                            tight.extend_from_slice(r.get(..w).ok_or(SendError::Input)?);
-                        }
-                        eight[index] = (Cow::Owned(tight), w);
-                    }
+                    eight[index] = plane.to_strided_bytes().map_err(|_| SendError::Input)?;
                 }
                 zenpixels::SampleType::U16 => {
-                    let borrowed_u16 = plane.as_strided().and_then(|(bytes, stride_bytes)| {
-                        if !stride_bytes.is_multiple_of(2) {
-                            return None;
-                        }
-                        let samples = bytemuck::try_cast_slice::<u8, u16>(bytes).ok()?;
-                        Some((samples, stride_bytes / 2))
-                    });
-                    if let Some((samples, stride)) = borrowed_u16 {
-                        wide[index] = (Cow::Borrowed(samples), stride);
-                    } else {
-                        let mut tight = Vec::with_capacity(w * h);
-                        for y in 0..h {
-                            let r = plane
-                                .row_as::<u16>(y as u32)
-                                .map_err(|_| SendError::Input)?;
-                            tight.extend_from_slice(r.get(..w).ok_or(SendError::Input)?);
-                        }
-                        wide[index] = (Cow::Owned(tight), w);
-                    }
+                    wide[index] = plane
+                        .to_strided_samples::<u16>()
+                        .map_err(|_| SendError::Input)?;
                 }
                 _ => return Err(SendError::Input),
             }

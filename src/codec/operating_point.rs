@@ -12,7 +12,6 @@ use zencodec::estimate::{ContentClass, ImageCharacteristics};
 use zencodec::{ImageFormat, UnsupportedOperation};
 
 use super::encode_config::AvifEncoderConfig;
-use crate::pixel::PixelFormatExt as _;
 use crate::{
     Av1Backend, EncodeAlphaMode, EncodeBitDepth, EncodeChromaSubsampling, EncodeColorModel,
     EncodePixelRange, EncoderConfig, Error,
@@ -873,7 +872,7 @@ impl AvifEncoderConfig {
             });
         }
         let hdr = matches!(
-            format.transfer(),
+            format.transfer().unwrap_or(zenpixels::Transfer::Unknown),
             zenpixels::Transfer::Pq | zenpixels::Transfer::Hlg(_)
         );
         let animated = image.frame_count() > 1;
@@ -886,7 +885,7 @@ impl AvifEncoderConfig {
             }
             config.bit_depth = EncodeBitDepth::Ten;
         }
-        if !animated && format.range() == zenpixels::SignalRange::Narrow {
+        if !animated && format.range() == Some(zenpixels::SignalRange::Narrow) {
             config.pixel_range = Some(EncodePixelRange::Limited);
         }
         let requested_tier = requested
@@ -972,7 +971,8 @@ impl AvifEncoderConfig {
                 .validate_still_input(input)
                 .map_err(|error| EncodeParamsError::Codec(Box::new(error)))?;
         } else if config.backend == Av1Backend::Zenav1Aom
-            || format.range() != zenpixels::SignalRange::Full
+            || format.range().unwrap_or(zenpixels::SignalRange::Full)
+                != zenpixels::SignalRange::Full
             || format.color().alpha() == zenpixels::AlphaMode::Premultiplied
             || !matches!(
                 layout,

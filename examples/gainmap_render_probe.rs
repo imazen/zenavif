@@ -6,11 +6,9 @@ use zencodec::gainmap::GainMapSource;
 
 fn peak_linear(pixels: &zenpixels::PixelView<'_>) -> f32 {
     assert_eq!(pixels.format().layout(), zenpixels::SampleLayout::RGBAF32);
-    let (bytes, stride) = pixels.as_strided().expect("contiguous RGBAf32 view");
-    let (w, h) = (pixels.width() as usize, pixels.height() as usize);
     let mut peak = f32::MIN;
-    for y in 0..h {
-        let row: &[f32] = rgb::bytemuck::cast_slice(&bytes[y * stride..][..w * 16]);
+    for y in 0..pixels.height() {
+        let row: &[f32] = pixels.row_samples::<f32>(y).expect("f32 row");
         for px in row.as_chunks::<4>().0.iter() {
             assert!(px.iter().all(|v| v.is_finite()), "non-finite pixel");
             peak = peak.max(px[0].max(px[1]).max(px[2]));

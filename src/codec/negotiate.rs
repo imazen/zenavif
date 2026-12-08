@@ -2,7 +2,6 @@
 //! byte-verified, ICC-signalling-aware gray collapse.
 
 use crate::pixel::PixelBufExt as _;
-use crate::pixel::PixelFormatExt as _;
 use zenpixels::{PixelBuf, PixelFormat, SampleType};
 
 // The `negotiate_gray` tests below reach these colour helpers through `super`.
@@ -78,9 +77,9 @@ fn target_descriptor(native: &PixelFormat, pref: &PixelFormat) -> Option<PixelFo
     let color = if native.layout().order().is_gray_family() && pref.layout().order().is_rgb_family()
     {
         zenpixels::ColorSpace::Rgb {
-            primaries: native.primaries(),
-            transfer: native.transfer(),
-            range: native.range(),
+            primaries: native.primaries().unwrap_or(zenpixels::Primaries::Unknown),
+            transfer: native.transfer().unwrap_or(zenpixels::Transfer::Unknown),
+            range: native.range().unwrap_or(zenpixels::SignalRange::Full),
             alpha: pref.color().alpha(),
             diffuse_white: native.color().diffuse_white(),
         }
@@ -183,9 +182,9 @@ fn try_reduce(pixels: &PixelBuf, target: PixelFormat) -> Option<PixelBuf> {
     let src = pixels.format();
     if src.layout() == zenpixels::SampleLayout::RGB16
         && target.layout() == zenpixels::SampleLayout::RGB8
-        && src.transfer() == zenpixels::Transfer::Unknown
-        && src.primaries() == zenpixels::Primaries::Unknown
-        && src.range() == zenpixels::SignalRange::Full
+        && src.transfer().unwrap_or(zenpixels::Transfer::Unknown) == zenpixels::Transfer::Unknown
+        && src.primaries().unwrap_or(zenpixels::Primaries::Unknown) == zenpixels::Primaries::Unknown
+        && src.range().unwrap_or(zenpixels::SignalRange::Full) == zenpixels::SignalRange::Full
         && !matches!(src.color(), zenpixels::ColorSpace::Icc { .. })
     {
         let spec = PixelFormat::new(target.layout(), src.color().clone()).ok()?;
@@ -330,16 +329,7 @@ fn collapse_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
     let rgb = Cicp::new(cicp.color_primaries, cicp.transfer_characteristics, 0, true);
     let color = rgb.to_color_space(AlphaMode::None).ok()?;
     let fallback_spec = PixelFormat::new(spec.layout(), color).ok()?;
-    let (raw_bytes, raw_stride) = view.as_strided()?;
-    let fallback = zenpixels::PixelView::new(
-        raw_bytes,
-        view.width(),
-        view.height(),
-        raw_stride,
-        &fallback_spec,
-    )
-    .ok()?
-    .with_hdr(view.hdr());
+    let fallback = view.clone().with_format(fallback_spec).ok()?;
     compact_to_buf(&fallback)
         .ok()
         .flatten()
