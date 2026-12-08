@@ -1640,7 +1640,7 @@ fn gain_map_description(with_icc: bool) -> Check {
         let info = presence
             .info()
             .expect("the valid-direction twin returns a description");
-        let params = info.params;
+        let params = &info.params;
         let unsigned = |f: zencodec::gainmap::UnsignedFraction| (f.numerator, f.denominator.get());
         let signed = |f: zencodec::gainmap::SignedFraction| (f.numerator, f.denominator.get());
         assert_eq!(unsigned(params.base_hdr_headroom()), (6, 2));
