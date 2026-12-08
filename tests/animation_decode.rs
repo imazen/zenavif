@@ -8,7 +8,7 @@ mod pixel_support;
 use almost_enough::StopExt;
 use almost_enough::Unstoppable;
 #[allow(unused_imports)]
-use pixel_support::{BufTestExt as _, SpecTestExt as _};
+use pixel_support::BufTestExt as _;
 use std::fs;
 use zenavif::{AnimationDecoder, DecoderConfig, decode_animation, decode_animation_with};
 

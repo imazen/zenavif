@@ -21,7 +21,6 @@
 
 #[path = "support/pixels.rs"]
 mod pixel_support;
-use pixel_support::SpecTestExt as _;
 use std::borrow::Cow;
 use std::panic::AssertUnwindSafe;
 use std::sync::PoisonError;
@@ -468,8 +467,8 @@ fn matrix_axes_are_actually_covered() {
             panic!("{label}: native decode failed — fixture unusable for the matrix");
         };
         let d = out.buffer().format();
-        if !transfers.contains(&d.transfer()) {
-            transfers.push(d.transfer());
+        if let Some(tr) = d.transfer().filter(|tr| !transfers.contains(tr)) {
+            transfers.push(tr);
         }
         depths.insert(d.layout().sample().byte_size());
         if d.layout().order().has_alpha_slot() {
@@ -674,7 +673,7 @@ fn hdr_pq_fixtures_are_tagged_pq_on_every_path() {
             };
             assert_eq!(
                 cell.desc.transfer(),
-                T::Pq,
+                Some(T::Pq),
                 "{fixture} on {}: PQ-encoded samples described as {:?}",
                 path.label(),
                 cell.desc.transfer()

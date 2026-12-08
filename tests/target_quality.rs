@@ -10,7 +10,7 @@ mod pixel_support;
 use almost_enough::{StopToken, Unstoppable};
 use imgref::ImgVec;
 #[allow(unused_imports)]
-use pixel_support::{BufTestExt as _, SpecTestExt as _};
+use pixel_support::BufTestExt as _;
 use rgb::Rgb;
 use zenavif::{EncoderConfig, TargetMetric, TargetOptions, encode_rgb8_with_target};
 

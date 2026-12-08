@@ -15,7 +15,7 @@
 mod pixel_support;
 use enough::Unstoppable;
 #[allow(unused_imports)]
-use pixel_support::{BufTestExt as _, SpecTestExt as _};
+use pixel_support::BufTestExt as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use zenavif::{DecoderConfig, decode_with};

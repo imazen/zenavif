@@ -6,7 +6,7 @@ mod animation_support;
 mod pixel_support;
 use imgref::Img;
 #[allow(unused_imports)]
-use pixel_support::{BufTestExt as _, SpecTestExt as _};
+use pixel_support::BufTestExt as _;
 use rgb::{Rgb, Rgba};
 use zenavif::*;
 

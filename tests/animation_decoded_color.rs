@@ -3,7 +3,7 @@
 #[path = "support/pixels.rs"]
 mod pixel_support;
 #[allow(unused_imports)]
-use pixel_support::{BufTestExt as _, SpecTestExt as _};
+use pixel_support::BufTestExt as _;
 use std::borrow::Cow;
 use zencodec::decode::{AnimationFrameDecoder, DecodeJob, DecoderConfig};
 use zenpixels::{PixelFormat, Primaries, Transfer};
@@ -71,10 +71,10 @@ fn native_and_shared_alpha_animation_describe_the_decoded_samples() {
             for frame in native.frames {
                 assert_eq!(
                     frame.pixels.format().transfer(),
-                    transfer,
+                    Some(transfer),
                     "native depth={depth} tc={tc}"
                 );
-                assert_eq!(frame.pixels.format().primaries(), primaries);
+                assert_eq!(frame.pixels.format().primaries(), Some(primaries));
             }
             let config = zenavif::AvifDecoderConfig::new();
             let mut decoder = config
@@ -84,8 +84,8 @@ fn native_and_shared_alpha_animation_describe_the_decoded_samples() {
             for _ in 0..2 {
                 let frame = decoder.render_next_frame(None).unwrap().unwrap();
                 let pixels = frame.pixels();
-                assert_eq!(pixels.format().transfer(), transfer);
-                assert_eq!(pixels.format().primaries(), primaries);
+                assert_eq!(pixels.format().transfer(), Some(transfer));
+                assert_eq!(pixels.format().primaries(), Some(primaries));
                 assert_eq!(
                     pixels.format().color().to_cicp_lossy(),
                     Some(zenpixels::Cicp::new(cp, tc, 0, true))

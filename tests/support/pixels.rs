@@ -72,23 +72,3 @@ pub const fn native_spec(layout: SampleLayout) -> PixelFormat {
     };
     PixelFormat::new_const(layout, color)
 }
-
-pub trait SpecTestExt {
-    fn transfer(&self) -> zenpixels::Transfer;
-    fn primaries(&self) -> zenpixels::Primaries;
-}
-impl SpecTestExt for PixelFormat {
-    fn transfer(&self) -> zenpixels::Transfer {
-        match self.color() {
-            ColorSpace::Gray { transfer, .. } | ColorSpace::Rgb { transfer, .. } => *transfer,
-            _ => zenpixels::Transfer::Unknown,
-        }
-    }
-
-    fn primaries(&self) -> zenpixels::Primaries {
-        match self.color() {
-            ColorSpace::Rgb { primaries, .. } => *primaries,
-            _ => zenpixels::Primaries::Unknown,
-        }
-    }
-}

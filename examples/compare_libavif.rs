@@ -2,7 +2,7 @@
 mod pixel_support;
 use image::GenericImageView;
 #[allow(unused_imports)]
-use pixel_support::{BufTestExt as _, SpecTestExt as _};
+use pixel_support::BufTestExt as _;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;

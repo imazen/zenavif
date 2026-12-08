@@ -10,7 +10,7 @@ mod independent;
 mod pixel_support;
 use enough::Unstoppable;
 #[allow(unused_imports)]
-use pixel_support::{BufTestExt as _, SpecTestExt as _};
+use pixel_support::BufTestExt as _;
 use zenavif::{DecoderConfig, ManagedAvifDecoder};
 use zencodec::gainmap::GainMapSource;
 
@@ -453,7 +453,7 @@ fn gain_map_render_reconstructs_linear_hdr() {
     assert_eq!(desc.layout(), zenpixels::SampleLayout::RGBAF32);
     assert_eq!(
         desc.transfer(),
-        zenpixels::Transfer::Linear,
+        Some(zenpixels::Transfer::Linear),
         "reconstruction output is linear light (1.0 = SDR white)"
     );
 

@@ -59,7 +59,7 @@ mod pixel_support;
 use almost_enough::{StopToken, Unstoppable};
 use imgref::Img;
 #[allow(unused_imports)]
-use pixel_support::{BufTestExt as _, SpecTestExt as _};
+use pixel_support::BufTestExt as _;
 use rgb::Rgb;
 use zenavif::{
     Av1Backend, EncodeBitDepth, EncodeChromaSubsampling, EncodeColorModel, EncodePixelRange,

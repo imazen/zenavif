@@ -11,7 +11,7 @@
 #[path = "support/pixels.rs"]
 mod pixel_support;
 #[allow(unused_imports)]
-use pixel_support::{BufTestExt as _, SpecTestExt as _};
+use pixel_support::BufTestExt as _;
 use std::borrow::Cow;
 use zencodec::decode::{Decode as _, DecodeJob as _, DecodeOutput, DecoderConfig as _};
 use zenpixels::{ChannelOrder, PixelFormat, SampleLayout};
