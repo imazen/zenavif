@@ -792,7 +792,7 @@ zenmeta = { git = "https://github.com/imazen/zencodec", rev = "693964e95c08f8fa5
 zenflate = { git = "https://github.com/imazen/zenflate", rev = "7270e38faca9cdbae793938fa229d40ac4fe4c39" }
 # Optional research dependencies must also resolve when this crate is used from git.
 zenpredict = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2" }
-zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2" }
+zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "45c9fd3bbe1393a62ae2314a54841a8f479d6771" }
 zenpng = { git = "https://github.com/imazen/zenpng", rev = "f4503a696431177fd38c9300b37b538dc2a0f029" }
 ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "8170c9ece3da60e16eff97752c485b905b53259b" }
 # Coordinated exact animation timing; unify shared types with the native media stack.
@@ -808,7 +808,7 @@ zenpixels-convert-03 = { package = "zenpixels-convert", git = "https://github.co
 # and `Offer` typechecks across the picker boundary. Never re-pin this as a
 # per-manifest git rev: that is what split the ecosystem before. Drop the entry
 # at the zenanalyze-api 0.1.1 publish.
-zenanalyze-api = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2" }
+zenanalyze-api = { git = "https://github.com/imazen/zenanalyze", rev = "45c9fd3bbe1393a62ae2314a54841a8f479d6771" }
 # Workspace member supplies zenavif-serialize 0.2.0 (set_gain_map_alt_icc) to
 # this crate's own registry requirements (the optional `zenav1-svt` dep and
 # the dev-dep) — 0.2.0 is unpublished. Drop at the zenavif-serialize 0.2.0
