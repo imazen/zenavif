@@ -55,20 +55,20 @@ pub const fn native_spec(layout: SampleLayout) -> PixelFormat {
         AlphaMode::None
     };
     let color = if layout.order().is_gray_family() {
-        ColorSpace::Gray {
-            transfer: zenpixels::Transfer::Unknown,
-            range: zenpixels::SignalRange::Full,
+        ColorSpace::gray(
+            zenpixels::Transfer::Unknown,
+            zenpixels::SignalRange::Full,
             alpha,
-            diffuse_white: None,
-        }
+            None,
+        )
     } else {
-        ColorSpace::Rgb {
-            primaries: zenpixels::Primaries::Unknown,
-            transfer: zenpixels::Transfer::Unknown,
-            range: zenpixels::SignalRange::Full,
+        ColorSpace::rgb(
+            zenpixels::Primaries::Unknown,
+            zenpixels::Transfer::Unknown,
+            zenpixels::SignalRange::Full,
             alpha,
-            diffuse_white: None,
-        }
+            None,
+        )
     };
     PixelFormat::new_const(layout, color)
 }

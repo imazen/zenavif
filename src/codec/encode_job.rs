@@ -558,12 +558,12 @@ pub(super) fn resolve_avif_color(
             Some(IccColorSpace::Gray) => 1,
             _ => return Err(unrepresentable("unrecognized AVIF ICC color model")),
         };
-        ColorSpace::Icc {
-            profile: profile.clone(),
-            color_channels: channels,
-            intent: RenderingIntent::RelativeColorimetric,
-            alpha: AlphaMode::None,
-        }
+        ColorSpace::icc(
+            profile.clone(),
+            channels,
+            AlphaMode::None,
+            RenderingIntent::RelativeColorimetric,
+        )
     } else {
         let c = rgb.expect("the job supplied a color claim");
         // Preserve the native public CICP code space, including ancillary

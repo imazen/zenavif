@@ -15,20 +15,15 @@ pub(crate) const fn native_spec(layout: SampleLayout) -> PixelFormat {
         AlphaMode::None
     };
     let color = if layout.order().is_gray_family() {
-        ColorSpace::Gray {
-            transfer: Transfer::Unknown,
-            range: SignalRange::Full,
-            alpha,
-            diffuse_white: None,
-        }
+        ColorSpace::gray(Transfer::Unknown, SignalRange::Full, alpha, None)
     } else {
-        ColorSpace::Rgb {
-            primaries: Primaries::Unknown,
-            transfer: Transfer::Unknown,
-            range: SignalRange::Full,
+        ColorSpace::rgb(
+            Primaries::Unknown,
+            Transfer::Unknown,
+            SignalRange::Full,
             alpha,
-            diffuse_white: None,
-        }
+            None,
+        )
     };
     PixelFormat::new_const(layout, color)
 }

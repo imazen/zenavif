@@ -140,7 +140,6 @@ pub(super) fn orientation_to_avif(orientation: zencodec::Orientation) -> (Option
         Orientation::Rotate90 => (Some(3), None), // 270° CCW = 90° CW
         Orientation::Transverse => (Some(3), Some(0)), // mirror=0, 270° CCW
         Orientation::Rotate270 => (Some(1), None), // 90° CCW = 270° CW
-        _ => (None, None),
     }
 }
 

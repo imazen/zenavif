@@ -369,12 +369,12 @@ fn minimal_valid_rgb_icc() -> std::sync::Arc<[u8]> {
 fn unsupported_declarations_refuse_without_poisoning_startup() {
     use zencodec::encode::{EncodeDeclaration, EncodePlanError};
     let valid = EncodeDeclaration::new(W, H, PixelFormat::RGB8_SRGB);
-    let context = zenpixels::ColorSpace::Icc {
-        profile: minimal_valid_rgb_icc(),
-        color_channels: 3,
-        alpha: zenpixels::AlphaMode::None,
-        intent: zenpixels::RenderingIntent::Perceptual,
-    };
+    let context = zenpixels::ColorSpace::icc(
+        minimal_valid_rgb_icc(),
+        3,
+        zenpixels::AlphaMode::None,
+        zenpixels::RenderingIntent::Perceptual,
+    );
     let unsupported = [
         valid.clone().with_color(context).unwrap(),
         EncodeDeclaration::new(W, H, PixelFormat::RGB16_SRGB),
@@ -470,12 +470,12 @@ fn exact_depth_and_late_color_are_not_silently_ignored() {
     );
     encoder.begin_declared(&valid).unwrap();
     let pixels = source();
-    let color = zenpixels::ColorSpace::Icc {
-        profile: minimal_valid_rgb_icc(),
-        color_channels: 3,
-        alpha: zenpixels::AlphaMode::None,
-        intent: zenpixels::RenderingIntent::Perceptual,
-    };
+    let color = zenpixels::ColorSpace::icc(
+        minimal_valid_rgb_icc(),
+        3,
+        zenpixels::AlphaMode::None,
+        zenpixels::RenderingIntent::Perceptual,
+    );
     let spec = PixelFormat::new(zenpixels::SampleLayout::RGB8, color).unwrap();
     let input = PixelView::new(&pixels, W, H, W as usize * 3, &spec).unwrap();
     let error = encoder.encode(input).unwrap_err();

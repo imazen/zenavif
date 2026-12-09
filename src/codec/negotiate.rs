@@ -76,13 +76,13 @@ fn target_descriptor(native: &PixelFormat, pref: &PixelFormat) -> Option<PixelFo
     }
     let color = if native.layout().order().is_gray_family() && pref.layout().order().is_rgb_family()
     {
-        zenpixels::ColorSpace::Rgb {
-            primaries: native.primaries().unwrap_or(zenpixels::Primaries::Unknown),
-            transfer: native.transfer().unwrap_or(zenpixels::Transfer::Unknown),
-            range: native.range().unwrap_or(zenpixels::SignalRange::Full),
-            alpha: pref.color().alpha(),
-            diffuse_white: native.color().diffuse_white(),
-        }
+        zenpixels::ColorSpace::rgb(
+            native.primaries().unwrap_or(zenpixels::Primaries::Unknown),
+            native.transfer().unwrap_or(zenpixels::Transfer::Unknown),
+            native.range().unwrap_or(zenpixels::SignalRange::Full),
+            pref.color().alpha(),
+            native.color().diffuse_white(),
+        )
     } else {
         native.color().clone().with_alpha(pref.color().alpha())
     };
@@ -219,6 +219,7 @@ fn collapse_untagged_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
         range,
         alpha: AlphaMode::None,
         diffuse_white,
+        ..
     } = spec.color()
     else {
         return None;
@@ -227,12 +228,7 @@ fn collapse_untagged_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
         return None;
     }
     let view = pixels.as_view();
-    let gray_color = ColorSpace::Gray {
-        transfer: *transfer,
-        range: *range,
-        alpha: AlphaMode::None,
-        diffuse_white: *diffuse_white,
-    };
+    let gray_color = ColorSpace::gray(*transfer, *range, AlphaMode::None, *diffuse_white);
     let (w, h) = (pixels.width(), pixels.height());
     let mut out = match spec.layout() {
         SampleLayout::RGB8 => PixelBuf::new(
@@ -503,12 +499,12 @@ mod tests {
             pixels.retag(
                 PixelFormat::new(
                     SampleLayout::RGB8,
-                    ColorSpace::Icc {
+                    ColorSpace::icc(
                         profile,
-                        color_channels: 3,
-                        alpha: zenpixels::AlphaMode::None,
-                        intent: zenpixels::RenderingIntent::Perceptual,
-                    },
+                        3,
+                        zenpixels::AlphaMode::None,
+                        zenpixels::RenderingIntent::Perceptual,
+                    ),
                 )
                 .unwrap(),
             )

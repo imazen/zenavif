@@ -255,13 +255,7 @@ const fn avif_bt2100(
 ) -> PixelFormat {
     PixelFormat::new_const(
         layout,
-        zenpixels::ColorSpace::Rgb {
-            primaries: zenpixels::Primaries::Bt2020,
-            transfer,
-            range,
-            alpha,
-            diffuse_white: None,
-        },
+        zenpixels::ColorSpace::rgb(zenpixels::Primaries::Bt2020, transfer, range, alpha, None),
     )
 }
 
