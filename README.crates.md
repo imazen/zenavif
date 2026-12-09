@@ -1,6 +1,15 @@
 <!-- GENERATED FROM README.md by zenutils gen-readme-crates.sh — DO NOT EDIT. -->
 
-# zenavif
+# <img src="https://raw.githubusercontent.com/imazen/zenavif/main/assets/icon.svg" width="32" height="32" align="absmiddle" alt=""> zenavif
+
+
+<a href="#license--support">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://www.imazen.io/badges/zenavif-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://www.imazen.io/badges/zenavif-light.svg">
+    <img alt="Imazen-Supported zenavif spec plate" src="https://www.imazen.io/badges/zenavif.svg">
+  </picture>
+</a>
 
 Pure Rust AVIF image codec. Decodes and encodes AVIF images using
 [rav1d-safe](https://github.com/imazen/rav1d-safe) (AV1 decoder) and
@@ -33,6 +42,8 @@ once per checkout.
 - Encodes AVIF via [zenravif](https://lib.rs/crates/zenravif) (optional `encode` feature)
 - 100% safe Rust by default. Zero `unsafe` in the decode path.
 - Cooperative cancellation via the [`enough`](https://crates.io/crates/enough) crate
+
+Container inventory is opt-in with `inventory`; see the [metadata integration report](docs/METADATA_INTEGRATION.md) for the feature boundary and validation.
 
 ## Quick start
 
@@ -247,9 +258,19 @@ The encoder matches output bit depth to input type by default:
 - `encode_rgb8` / `encode_rgba8` → 8-bit AV1
 - `encode_rgb16` / `encode_rgba16` → 10-bit AV1
 
-Override with `.bit_depth(EncodeBitDepth::Ten)` if you want 10-bit output
-from 8-bit input (slightly better quality at the cost of larger files and
-wider decoder compatibility requirements).
+Override with `.bit_depth(EncodeBitDepth::Ten)` or
+`.bit_depth(EncodeBitDepth::Twelve)` for explicit 10/12-bit native output,
+including RGB/RGBA animation. Twelve-bit output uses AV1 profile 2; SVT
+still rejects this depth. Packed RGB16 input/output spans 0..65535; the
+encoder scales it to the requested coded precision, including low code bits.
+
+The zencodec animation adapter preserves exact rational frame durations and
+source color interpretation. Admission rejects incompatible dimensions,
+precision/color changes, unknown color without a profile, and cumulative
+resource-limit violations before retaining the new frame. Input frames and
+compressed output remain buffered. Job cancellation remains attached to an
+animation decoder, and borrowed finish cancellation reaches native zenravif
+work. Skipped decode frames count toward limits and retain their source index.
 
 ### Decoder output depth
 
@@ -274,7 +295,7 @@ let image = decode_with(&avif_data, &config, &Unstoppable).unwrap();
 | `encode-imazen` | Encoding with zenrav1e fork extras (QM, lossless) |
 | `zenav1-svt` | EXPERIMENTAL encoding via zenav1-svt (pure Rust SVT-AV1 port; 8- and 10-bit 4:2:0 stills incl. HDR CICP + clli/mdcv; dims arbitrary at any speed on the colour path, and with alpha/gray multiples of 64 below speed 5 else multiples of 8; 10-bit alpha/gray at speed ≥ 7; git-rev pinned) |
 | `zenav1-aom` | EXPERIMENTAL second AV1 KEY-frame **decode** backend via zenav1-aom (`DecodeBackend::Zenav1Aom`; git-rev pinned). `zenav1-aom-decode` is an additive synonym. |
-| `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`; git-rev pinned). KEY-frame / still scope only: 8-bit RGB → 4:2:0 BT.601 limited range, and 8-bit grayscale → monochrome. Animation, alpha, 16-bit input, 10/12-bit output, 4:4:4 and gain maps are each refused by name. |
+| `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`; git-rev pinned). KEY-frame / still scope only: 8-bit RGB → 4:2:0 BT.601 limited range, and 8-bit grayscale → monochrome. Animation, alpha, 16-bit input, 10/12-bit output, 4:4:4 are each refused by name. Gain-map item transport uses the shared still-image muxer. |
 | `unsafe-asm` | Decoding with hand-written assembly via C FFI (fastest, uses unsafe) |
 | `zencodec` | Integration with [zencodec](https://crates.io/crates/zencodec) trait hierarchy |
 
@@ -298,6 +319,76 @@ just download-vectors
 just test-integration
 ```
 
+## Backend + knob auto-tuning (`auto-tune`, off by default)
+
+Given one image, a quality target and an optional time budget, choose the
+AV1 **backend** *and* its knobs — and say what that choice is expected to
+cost.
+
+```rust,ignore
+use zenavif::backend_tuner::{AvifTuning, StubTuner, TuneRequest};
+use zenavif::QualityTarget;
+
+// Measured defaults, no model file. Swap for
+// `AvifTuner::from_bytes(&bake)` when you have a trained bake; nothing
+// below this line changes.
+let tuner = StubTuner::new();
+
+let req = TuneRequest::new(QualityTarget::Zensim(82.0), width, height)
+    .with_time_budget_ms(250.0);
+let tuned = tuner.tune(&rgb8, None /* or Some(&offer) */, &req)?;
+
+// tuned.backend(), tuned.config(), tuned.expected_wall_ms(),
+// tuned.expected_bytes(), tuned.margin(), tuned.source()
+let avif = zenavif::encode_rgb8(img, tuned.config(), stop)?;
+```
+
+**No bundled weights.** Nothing in `backend_tuner` `include_bytes!`s a
+model — the bake is always the caller's. Bundling one would be a separate,
+user-gated proposal.
+
+**Two implementations, one trait, and the answer always says which.**
+`AvifTuner` reads a ZNPR v3 bake; `StubTuner` is a table of measured
+defaults so a consumer can integrate the whole path before a bake exists.
+`AvifTune::source()` reports `Model` or `Stub`, so a log line can never
+misattribute a table lookup to a prediction.
+
+**What the stub actually decides**, and on what evidence:
+
+- **Reach** — at a high target it prefers zenravif. svt-as-configured
+  cannot reach ssim2 90 on **16 of 32** campaign references at any q or
+  speed (6/6 plots, 5/5 screenshots); zenravif misses on 1 of 32.
+- **Time** — under a budget it takes the fastest cell that fits, from the
+  20-row `alpha + beta * MP` table transcribed from the committed speed
+  instrument. At 1 MP and speed 6 that is 66 ms (svt) against 2,971 ms
+  (zenravif).
+
+When the two conflict the **budget wins** — a caller who asked for 100 ms
+must not be handed a 2-second encode because the tuner preferred a
+different backend.
+
+**What it deliberately does *not* set**, because the campaign says a blind
+default would be wrong: `scm=3` (byte-identical to the control at every
+product-reachable speed below 7, and its famous −50% is the median over
+the 31% of cells where it fires), `svttune=3` (largest single main effect
+at −7.69%, but it regresses 8 of 30 images), and the QM window (a real
+win that **inverts on plots** and is categorical, not ordinal). Those are
+per-image decisions — which is what a trained bake is for. Each one has a
+test asserting the stub leaves it alone.
+
+**Knobs are backend-scoped and never conflated.** `tune=still|psycho` is
+rav1e's enum; `svttune=<u8>` is SVT's numeric tune; the QM *window* exists
+only on SVT. A knob on the wrong backend is a load error, and a cell
+declaring SVT knobs on a build without `__expert` is refused rather than
+encoded with the knobs dropped — the failure mode this guards against
+cost the DOE 8,972 cells before anyone noticed
+([zenav1-svt#17](https://github.com/imazen/zenav1-svt/issues/17)).
+
+Bake contract: [`docs/AUTOTUNE_CONTRACT.md`](docs/AUTOTUNE_CONTRACT.md).
+Gates: `tests/backend_tuner_integration.rs` (add `zenav1-svt` to make the
+routing gates bite — with one backend built there is nothing to route
+between).
+
 ## Credits
 
 This project builds on excellent work by others:
@@ -310,8 +401,7 @@ This project builds on excellent work by others:
 
 - **[libavif](https://github.com/AOMediaCodec/libavif)** (BSD-2-Clause) — Reference AVIF implementation used for pixel-level verification and behavioral reference.
 
-## License
-
+## License & Support
 Dual-licensed: [AGPL-3.0](https://github.com/imazen/zenavif/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenavif/blob/main/LICENSE-COMMERCIAL).
 
 I've maintained and developed open-source image server software — and the 40+
@@ -339,28 +429,20 @@ See [LICENSE-COMMERCIAL](https://github.com/imazen/zenavif/blob/main/LICENSE-COM
 
 Developed with AI assistance (Claude, Anthropic). Not all code manually reviewed — review critical paths before production use.
 
-## Image tech I maintain
+## Part of the Imazen Ecosystem
 
 | | |
 |:--|:--|
-| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · **zenavif** · [zenjxl] · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [heic] · [zentiff] · [zenpdf] · [zensvg] · [zenjp2] · [zenraw] · [ultrahdr] |
-| Codec internals | [zenrav1e] · [rav1d-safe] · [zenravif] · [zenavif-parse] · [zenavif-serialize] |
-| Compression | [zenflate] · [zenzop] · [zenzstd] |
-| Processing | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] |
-| Pixels & color | [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] · [zenyuv] |
-| Pipeline & framework | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zentract] |
-| Metrics | [zensim] · [fast-ssim2] · [butteraugli] · [zenmetrics] · [resamplescope-rs] |
-| Pickers & ML | [zenanalyze] · [zenpredict] · [zenpicker] · [zenanalyze-api] |
-| Test corpora | [codec-corpus] · [imazen-26] |
-| Products | [Imageflow] image engine ([.NET][imageflow-dotnet] · [Node][imageflow-node] · [Go][imageflow-go]) · [Imageflow Server] · [ImageResizer] (C#) |
+| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · **zenavif** · [zenjxl] · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [zentiff] · [ultrahdr] |
+| Internals & compression | [rav1d-safe] · [zenavif-parse] · [zenavif-serialize] · [zenav1-svt] · [zenflate] · [zenzstd] · [zenhash] |
+| Processing & color | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] · [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] · [zenyuv] · [lcms] |
+| Pipeline, metrics & ML | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zensim] · [zensim-regress] · [fast-ssim2] · [butteraugli] · [zenanalyze] · [zenpredict] · [zenpicker] · [zenanalyze-api] · [imazen-26] |
+| Rust foundations | [archmage] · [magetypes] · [magemath] · [enough] · [how-far] · [how-far-really] · [whereat] · [zenbench] · [winarm-cpufeatures] · [cargo-copter] · [cargo-read] |
+| Products & catalog | [Imageflow] ([.NET][imageflow-dotnet] · [Node][imageflow-node] · [Go][imageflow-go]) · [Imageflow Server] · [ImageResizer] (C#) · [All 80+ crates & support tiers](https://www.imazen.io/open-source) · [All Products Pack](https://www.imazen.io/pricing) |
 
-<sub>¹ pure-Rust, `#![forbid(unsafe_code)]` codecs, as of 2026</sub>
+<sub>¹ 100% safe, pure-Rust codecs</sub>
 
-### General Rust awesomeness
-
-[zenbench] · [archmage] · [magetypes] · [enough] · [whereat] · [cargo-copter] · [zenutils]
-
-[Open source](https://www.imazen.io/open-source) · [@imazen](https://github.com/imazen) · [@lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith)
+[Imazen Open Source](https://www.imazen.io/open-source) · [All Products Pack ($1+)](https://www.imazen.io/pricing) · [@imazen](https://github.com/imazen) · [@lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith)
 
 [zenjpeg]: https://github.com/imazen/zenjpeg
 [zenpng]: https://github.com/imazen/zenpng
@@ -370,21 +452,15 @@ Developed with AI assistance (Claude, Anthropic). Not all code manually reviewed
 [zenjxl-decoder]: https://github.com/imazen/zenjxl-decoder
 [jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenbitmaps]: https://github.com/imazen/zenbitmaps
-[heic]: https://github.com/imazen/heic
 [zentiff]: https://github.com/imazen/zenextras
-[zenpdf]: https://github.com/imazen/zenextras
-[zensvg]: https://github.com/imazen/zenextras
-[zenjp2]: https://github.com/imazen/zenextras
-[zenraw]: https://github.com/imazen/zenraw
 [ultrahdr]: https://github.com/imazen/ultrahdr
-[zenrav1e]: https://github.com/imazen/zenrav1e
 [rav1d-safe]: https://github.com/imazen/rav1d-safe
-[zenravif]: https://github.com/imazen/cavif-rs
 [zenavif-parse]: https://github.com/imazen/zenavif
 [zenavif-serialize]: https://github.com/imazen/zenavif
+[zenav1-svt]: https://github.com/imazen/zenav1-svt
 [zenflate]: https://github.com/imazen/zenflate
-[zenzop]: https://github.com/imazen/zenzop
 [zenzstd]: https://github.com/imazen/zenzstd
+[zenhash]: https://github.com/imazen/zenhash
 [zenresize]: https://github.com/imazen/zenresize
 [zenquant]: https://github.com/imazen/zenquant
 [zenblend]: https://github.com/imazen/zenblend
@@ -396,31 +472,33 @@ Developed with AI assistance (Claude, Anthropic). Not all code manually reviewed
 [linear-srgb]: https://github.com/imazen/linear-srgb
 [garb]: https://github.com/imazen/garb
 [zenyuv]: https://github.com/imazen/zenjpeg
+[lcms]: https://github.com/imazen/lcms
 [zenpipe]: https://github.com/imazen/zenpipe
 [zencodec]: https://github.com/imazen/zencodec
 [zencodecs]: https://github.com/imazen/zenpipe
 [zenlayout]: https://github.com/imazen/zenpipe
 [zennode]: https://github.com/imazen/zennode
 [zenwasm]: https://github.com/imazen/zenwasm
-[zentract]: https://github.com/imazen/zentract
 [zensim]: https://github.com/imazen/zensim
+[zensim-regress]: https://github.com/imazen/zensim
 [fast-ssim2]: https://github.com/imazen/fast-ssim2
 [butteraugli]: https://github.com/imazen/butteraugli
-[zenmetrics]: https://github.com/imazen/zenmetrics
-[resamplescope-rs]: https://github.com/imazen/resamplescope-rs
 [zenanalyze]: https://github.com/imazen/zenanalyze
 [zenpredict]: https://github.com/imazen/zenanalyze
 [zenpicker]: https://github.com/imazen/zenanalyze
 [zenanalyze-api]: https://github.com/imazen/zenanalyze
-[codec-corpus]: https://github.com/imazen/codec-corpus
 [imazen-26]: https://github.com/imazen/imazen-26
-[zenbench]: https://github.com/imazen/zenbench
 [archmage]: https://github.com/imazen/archmage
 [magetypes]: https://github.com/imazen/archmage
+[magemath]: https://github.com/imazen/archmage
 [enough]: https://github.com/imazen/enough
+[how-far]: https://github.com/imazen/how-far
+[how-far-really]: https://github.com/imazen/how-far
 [whereat]: https://github.com/lilith/whereat
+[zenbench]: https://github.com/imazen/zenbench
+[winarm-cpufeatures]: https://github.com/imazen/winarm-cpufeatures
 [cargo-copter]: https://github.com/imazen/cargo-copter
-[zenutils]: https://github.com/imazen/zenutils
+[cargo-read]: https://github.com/imazen/cargo-read
 [Imageflow]: https://github.com/imazen/imageflow
 [Imageflow Server]: https://github.com/imazen/imageflow-dotnet-server
 [ImageResizer]: https://github.com/imazen/resizer
