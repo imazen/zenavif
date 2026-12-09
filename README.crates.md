@@ -2,37 +2,7 @@
 
 # zenavif
 
-Pure Rust AVIF image codec. Decodes and encodes AVIF images using
-[rav1d-safe](https://github.com/imazen/rav1d-safe) (AV1 decoder) and
-[zenavif-parse](https://crates.io/crates/zenavif-parse) (AVIF container parser).
-
-This repository is a cargo workspace hosting three published crates (the
-container crates were absorbed with full histories on 2026-07-16):
-
-| Crate | Directory | What it does |
-|---|---|---|
-| [zenavif](https://crates.io/crates/zenavif) | repo root | AVIF codec (decode + encode) |
-| [zenavif-parse](https://crates.io/crates/zenavif-parse) | `zenavif-parse/` | AVIF/ISOBMFF container parser (demuxer) |
-| [zenavif-serialize](https://crates.io/crates/zenavif-serialize) | `zenavif-serialize/` | AVIF container serializer (muxer) |
-
-Release tags are crate-prefixed (`zenavif-vX.Y.Z`, `zenavif-parse-vX.Y.Z`,
-`zenavif-serialize-vX.Y.Z`); historical tags from the absorbed repos carry
-their lineage prefixes (`avif-parse-v*`, `mp4parse-v*`). zenavif-parse's
-corpus tests read two git submodules — run `git submodule update --init`
-once per checkout.
-
-## What it does
-
-- Decodes 8/10/12-bit AVIF with all chroma subsampling modes (4:2:0, 4:2:2, 4:4:4, monochrome)
-- Handles alpha channels (straight and premultiplied)
-- Supports full and limited color range, HDR color spaces (BT.2020, P3, etc.)
-- Preserves EXIF, XMP, rotation, mirror, clean aperture, pixel aspect ratio, HDR metadata
-- Decodes animated AVIF sequences with per-frame timing
-- Decodes gain maps (ISO 21496-1) and depth auxiliary images from AVIF containers
-- Encodes AVIF with optional gain map embedding via `GainMapConfig` (requires `encode` feature)
-- Encodes AVIF via [zenravif](https://lib.rs/crates/zenravif) (optional `encode` feature)
-- 100% safe Rust by default. Zero `unsafe` in the decode path.
-- Cooperative cancellation via the [`enough`](https://crates.io/crates/enough) crate
+AVIF image decoding and encoding in Rust, built on [rav1d-safe](https://github.com/imazen/rav1d-safe) and [zenavif-parse](https://crates.io/crates/zenavif-parse). Supports 8/10/12-bit color, alpha, HDR metadata, gain maps, and animated sequences.
 
 ## Quick start
 
@@ -54,6 +24,21 @@ let avif_data = std::fs::read("image.avif").unwrap();
 let image = decode(&avif_data).unwrap();
 println!("{}x{}", image.width(), image.height());
 ```
+
+## What it does
+
+- Decodes 8/10/12-bit AVIF with all chroma subsampling modes (4:2:0, 4:2:2, 4:4:4, monochrome)
+- Handles alpha channels (straight and premultiplied)
+- Supports full and limited color range, HDR color spaces (BT.2020, P3, etc.)
+- Preserves EXIF, XMP, rotation, mirror, clean aperture, pixel aspect ratio, HDR metadata
+- Decodes animated AVIF sequences with per-frame timing
+- Decodes gain maps (ISO 21496-1) and depth auxiliary images from AVIF containers
+- Encodes AVIF with optional gain map embedding via `GainMapConfig` (requires `encode` feature)
+- Encodes AVIF via [zenravif](https://lib.rs/crates/zenravif) (optional `encode` feature)
+- 100% safe Rust by default. Zero `unsafe` in the decode path.
+- Cooperative cancellation via the [`enough`](https://crates.io/crates/enough) crate
+
+Container inventory is opt-in with `inventory`; see the [metadata integration report](docs/METADATA_INTEGRATION.md) for the feature boundary and validation.
 
 ### Getting RGBA8 pixels
 
@@ -247,9 +232,19 @@ The encoder matches output bit depth to input type by default:
 - `encode_rgb8` / `encode_rgba8` → 8-bit AV1
 - `encode_rgb16` / `encode_rgba16` → 10-bit AV1
 
-Override with `.bit_depth(EncodeBitDepth::Ten)` if you want 10-bit output
-from 8-bit input (slightly better quality at the cost of larger files and
-wider decoder compatibility requirements).
+Override with `.bit_depth(EncodeBitDepth::Ten)` or
+`.bit_depth(EncodeBitDepth::Twelve)` for explicit 10/12-bit native output,
+including RGB/RGBA animation. Twelve-bit output uses AV1 profile 2; SVT
+still rejects this depth. Packed RGB16 input/output spans 0..65535; the
+encoder scales it to the requested coded precision, including low code bits.
+
+The zencodec animation adapter preserves exact rational frame durations and
+source color interpretation. Admission rejects incompatible dimensions,
+precision/color changes, unknown color without a profile, and cumulative
+resource-limit violations before retaining the new frame. Input frames and
+compressed output remain buffered. Job cancellation remains attached to an
+animation decoder, and borrowed finish cancellation reaches native zenravif
+work. Skipped decode frames count toward limits and retain their source index.
 
 ### Decoder output depth
 
@@ -274,7 +269,7 @@ let image = decode_with(&avif_data, &config, &Unstoppable).unwrap();
 | `encode-imazen` | Encoding with zenrav1e fork extras (QM, lossless) |
 | `zenav1-svt` | EXPERIMENTAL encoding via zenav1-svt (pure Rust SVT-AV1 port; 8- and 10-bit 4:2:0 stills incl. HDR CICP + clli/mdcv; dims arbitrary at any speed on the colour path, and with alpha/gray multiples of 64 below speed 5 else multiples of 8; 10-bit alpha/gray at speed ≥ 7; git-rev pinned) |
 | `zenav1-aom` | EXPERIMENTAL second AV1 KEY-frame **decode** backend via zenav1-aom (`DecodeBackend::Zenav1Aom`; git-rev pinned). `zenav1-aom-decode` is an additive synonym. |
-| `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`; git-rev pinned). KEY-frame / still scope only: 8-bit RGB → 4:2:0 BT.601 limited range, and 8-bit grayscale → monochrome. Animation, alpha, 16-bit input, 10/12-bit output, 4:4:4 and gain maps are each refused by name. |
+| `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`; git-rev pinned). KEY-frame / still scope only: 8-bit RGB → 4:2:0 BT.601 limited range, and 8-bit grayscale → monochrome. Animation, alpha, 16-bit input, 10/12-bit output, 4:4:4 are each refused by name. Gain-map item transport uses the shared still-image muxer. |
 | `unsafe-asm` | Decoding with hand-written assembly via C FFI (fastest, uses unsafe) |
 | `zencodec` | Integration with [zencodec](https://crates.io/crates/zencodec) trait hierarchy |
 
@@ -297,6 +292,80 @@ cargo test
 just download-vectors
 just test-integration
 ```
+
+## Backend + knob auto-tuning (`auto-tune`, off by default)
+
+Given one image, a quality target and an optional time budget, choose the
+AV1 **backend** *and* its knobs — and say what that choice is expected to
+cost.
+
+```rust,ignore
+use zenavif::backend_tuner::{AvifTuning, StubTuner, TuneRequest};
+use zenavif::QualityTarget;
+
+// Measured defaults, no model file. Swap for
+// `AvifTuner::from_bytes(&bake)` when you have a trained bake; nothing
+// below this line changes.
+let tuner = StubTuner::new();
+
+let req = TuneRequest::new(QualityTarget::Zensim(82.0), width, height)
+    .with_time_budget_ms(250.0);
+let tuned = tuner.tune(&rgb8, None /* or Some(&offer) */, &req)?;
+
+// tuned.backend(), tuned.config(), tuned.expected_wall_ms(),
+// tuned.expected_bytes(), tuned.margin(), tuned.source()
+let avif = zenavif::encode_rgb8(img, tuned.config(), stop)?;
+```
+
+**No bundled weights.** Nothing in `backend_tuner` `include_bytes!`s a
+model — the bake is always the caller's. Bundling one would be a separate,
+user-gated proposal.
+
+**Two implementations, one trait, and the answer always says which.**
+`AvifTuner` reads a ZNPR v3 bake; `StubTuner` is a table of measured
+defaults so a consumer can integrate the whole path before a bake exists.
+`AvifTune::source()` reports `Model` or `Stub`, so a log line can never
+misattribute a table lookup to a prediction.
+
+**What the stub actually decides**, and on what evidence:
+
+- **Reach** — at a high target it prefers zenravif. svt-as-configured
+  cannot reach ssim2 90 on **16 of 32** campaign references at any q or
+  speed (6/6 plots, 5/5 screenshots); zenravif misses on 1 of 32.
+- **Time** — under a budget it takes the fastest cell that fits, from the
+  20-row `alpha + beta * MP` table transcribed from the committed speed
+  instrument. At 1 MP and speed 6 that is 66 ms (svt) against 2,971 ms
+  (zenravif).
+
+When the two conflict the **budget wins** — a caller who asked for 100 ms
+must not be handed a 2-second encode because the tuner preferred a
+different backend.
+
+**What it deliberately does *not* set**, because the campaign says a blind
+default would be wrong: `scm=3` (byte-identical to the control at every
+product-reachable speed below 7, and its famous −50% is the median over
+the 31% of cells where it fires), `svttune=3` (largest single main effect
+at −7.69%, but it regresses 8 of 30 images), and the QM window (a real
+win that **inverts on plots** and is categorical, not ordinal). Those are
+per-image decisions — which is what a trained bake is for. Each one has a
+test asserting the stub leaves it alone.
+
+**Knobs are backend-scoped and never conflated.** `tune=still|psycho` is
+rav1e's enum; `svttune=<u8>` is SVT's numeric tune; the QM *window* exists
+only on SVT. A knob on the wrong backend is a load error, and a cell
+declaring SVT knobs on a build without `__expert` is refused rather than
+encoded with the knobs dropped — the failure mode this guards against
+cost the DOE 8,972 cells before anyone noticed
+([zenav1-svt#17](https://github.com/imazen/zenav1-svt/issues/17)).
+
+Bake contract: [`docs/AUTOTUNE_CONTRACT.md`](docs/AUTOTUNE_CONTRACT.md).
+Gates: `tests/backend_tuner_integration.rs` (add `zenav1-svt` to make the
+routing gates bite — with one backend built there is nothing to route
+between).
+
+## Workspace & release tags
+
+This repository is a Cargo workspace hosting [zenavif](https://crates.io/crates/zenavif) (repo root), [zenavif-parse](https://crates.io/crates/zenavif-parse) (`zenavif-parse/`), and [zenavif-serialize](https://crates.io/crates/zenavif-serialize) (`zenavif-serialize/`). The container crates were absorbed with full histories on 2026-07-16; release tags are crate-prefixed (`zenavif-vX.Y.Z`, `zenavif-parse-vX.Y.Z`, `zenavif-serialize-vX.Y.Z`), and historical tags retain their `avif-parse-v*` / `mp4parse-v*` lineage prefixes. Run `git submodule update --init` once per checkout for `zenavif-parse`'s corpus tests.
 
 ## Credits
 

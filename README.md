@@ -1,38 +1,6 @@
 # zenavif [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenavif/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/zenavif/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenavif?style=flat-square)](https://crates.io/crates/zenavif) [![lib.rs](https://img.shields.io/crates/v/zenavif?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenavif) [![docs.rs](https://img.shields.io/docsrs/zenavif?style=flat-square)](https://docs.rs/zenavif) [![MSRV](https://img.shields.io/badge/MSRV-1.93-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field) [![license](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue?style=flat-square)](#license)
 
-Pure Rust AVIF image codec. Decodes and encodes AVIF images using
-[rav1d-safe](https://github.com/imazen/rav1d-safe) (AV1 decoder) and
-[zenavif-parse](https://crates.io/crates/zenavif-parse) (AVIF container parser).
-
-This repository is a cargo workspace hosting three published crates (the
-container crates were absorbed with full histories on 2026-07-16):
-
-| Crate | Directory | What it does |
-|---|---|---|
-| [zenavif](https://crates.io/crates/zenavif) | repo root | AVIF codec (decode + encode) |
-| [zenavif-parse](https://crates.io/crates/zenavif-parse) | `zenavif-parse/` | AVIF/ISOBMFF container parser (demuxer) |
-| [zenavif-serialize](https://crates.io/crates/zenavif-serialize) | `zenavif-serialize/` | AVIF container serializer (muxer) |
-
-Release tags are crate-prefixed (`zenavif-vX.Y.Z`, `zenavif-parse-vX.Y.Z`,
-`zenavif-serialize-vX.Y.Z`); historical tags from the absorbed repos carry
-their lineage prefixes (`avif-parse-v*`, `mp4parse-v*`). zenavif-parse's
-corpus tests read two git submodules — run `git submodule update --init`
-once per checkout.
-
-## What it does
-
-- Decodes 8/10/12-bit AVIF with all chroma subsampling modes (4:2:0, 4:2:2, 4:4:4, monochrome)
-- Handles alpha channels (straight and premultiplied)
-- Supports full and limited color range, HDR color spaces (BT.2020, P3, etc.)
-- Preserves EXIF, XMP, rotation, mirror, clean aperture, pixel aspect ratio, HDR metadata
-- Decodes animated AVIF sequences with per-frame timing
-- Decodes gain maps (ISO 21496-1) and depth auxiliary images from AVIF containers
-- Encodes AVIF with optional gain map embedding via `GainMapConfig` (requires `encode` feature)
-- Encodes AVIF via [zenravif](https://lib.rs/crates/zenravif) (optional `encode` feature)
-- 100% safe Rust by default. Zero `unsafe` in the decode path.
-- Cooperative cancellation via the [`enough`](https://crates.io/crates/enough) crate
-
-Container inventory is opt-in with `inventory`; see the [metadata integration report](docs/METADATA_INTEGRATION.md) for the feature boundary and validation.
+AVIF image decoding and encoding in Rust, built on [rav1d-safe](https://github.com/imazen/rav1d-safe) and [zenavif-parse](https://crates.io/crates/zenavif-parse). Supports 8/10/12-bit color, alpha, HDR metadata, gain maps, and animated sequences.
 
 ## Quick start
 
@@ -54,6 +22,21 @@ let avif_data = std::fs::read("image.avif").unwrap();
 let image = decode(&avif_data).unwrap();
 println!("{}x{}", image.width(), image.height());
 ```
+
+## What it does
+
+- Decodes 8/10/12-bit AVIF with all chroma subsampling modes (4:2:0, 4:2:2, 4:4:4, monochrome)
+- Handles alpha channels (straight and premultiplied)
+- Supports full and limited color range, HDR color spaces (BT.2020, P3, etc.)
+- Preserves EXIF, XMP, rotation, mirror, clean aperture, pixel aspect ratio, HDR metadata
+- Decodes animated AVIF sequences with per-frame timing
+- Decodes gain maps (ISO 21496-1) and depth auxiliary images from AVIF containers
+- Encodes AVIF with optional gain map embedding via `GainMapConfig` (requires `encode` feature)
+- Encodes AVIF via [zenravif](https://lib.rs/crates/zenravif) (optional `encode` feature)
+- 100% safe Rust by default. Zero `unsafe` in the decode path.
+- Cooperative cancellation via the [`enough`](https://crates.io/crates/enough) crate
+
+Container inventory is opt-in with `inventory`; see the [metadata integration report](docs/METADATA_INTEGRATION.md) for the feature boundary and validation.
 
 ### Getting RGBA8 pixels
 
@@ -398,6 +381,10 @@ Bake contract: [`docs/AUTOTUNE_CONTRACT.md`](docs/AUTOTUNE_CONTRACT.md).
 Gates: `tests/backend_tuner_integration.rs` (add `zenav1-svt` to make the
 routing gates bite — with one backend built there is nothing to route
 between).
+
+## Workspace & release tags
+
+This repository is a Cargo workspace hosting [zenavif](https://crates.io/crates/zenavif) (repo root), [zenavif-parse](https://crates.io/crates/zenavif-parse) (`zenavif-parse/`), and [zenavif-serialize](https://crates.io/crates/zenavif-serialize) (`zenavif-serialize/`). The container crates were absorbed with full histories on 2026-07-16; release tags are crate-prefixed (`zenavif-vX.Y.Z`, `zenavif-parse-vX.Y.Z`, `zenavif-serialize-vX.Y.Z`), and historical tags retain their `avif-parse-v*` / `mp4parse-v*` lineage prefixes. Run `git submodule update --init` once per checkout for `zenavif-parse`'s corpus tests.
 
 ## Credits
 

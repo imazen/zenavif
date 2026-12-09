@@ -437,7 +437,7 @@ fn peak_linear(pixels: &zenpixels::PixelView<'_>) -> f32 {
 }
 
 /// zenavif reconstructs (`reconstructs_hdr()` is true): `ReconstructHdr`
-/// applies the gain map via ultrahdr-core. Output is linear f32 RGBA
+/// applies the gain map via zenpixels-convert. Output is linear f32 RGBA
 /// (1.0 = SDR white), CLL is measured from the reconstructed pixels, and
 /// the gain-map components are still surfaced for transcode use.
 #[test]

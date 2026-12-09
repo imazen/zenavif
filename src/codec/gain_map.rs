@@ -1,5 +1,5 @@
 //! Gain maps: ISO 21496-1 metadata to [`zencodec::GainMapInfo`] /
-//! [`zencodec::GainMapPresence`] conversion, the ultrahdr-core
+//! [`zencodec::GainMapPresence`] conversion, the `zenpixels-convert`
 //! [`ReconstructHdr`](zencodec::GainMapRender::ReconstructHdr) apply shared by
 //! the buffered and streaming paths, and the MaxCLL/MaxFALL measurement of the
 //! reconstructed linear pixels.
@@ -79,46 +79,171 @@ pub(super) fn reconstruct_hdr_pixels(
         ))
     })?;
     let params = &metadata.params;
+    stop.check().map_err(|r| at!(Error::Cancelled(r)))?;
     let (gpx, gw, gh, gch) =
         crate::decode_av1::decode_av1_obu_with_config(&gm.gain_map_data, decode_config)?;
-    let gainmap = ultrahdr_core::GainMap {
-        width: gw,
-        height: gh,
-        channels: gch,
-        data: gpx,
+    let gm_layout = match gch {
+        1 => zenpixels::SampleLayout::GRAY8,
+        3 => zenpixels::SampleLayout::RGB8,
+        _ => {
+            return Err(at!(Error::Malformed("invalid gain-map channel count")));
+        }
     };
-    // None = full reconstruction at the gain map's encoded maximum
-    // headroom; Some(h) renders for a display with h× SDR-white
-    // capability (clamped inside ultrahdr-core's weight calculation).
-    let boost = target_headroom.unwrap_or_else(|| full_display_boost(params));
-    let hdr = ultrahdr_core::gainmap::apply_gainmap(
-        &pixels,
-        &gainmap,
-        params,
-        boost,
-        ultrahdr_core::HdrOutputFormat::LinearFloat,
-        stop,
+    let gm_spec = zenpixels::PixelFormat::new_const(
+        gm_layout,
+        zenpixels::ColorSpace::untagged(gch, zenpixels::AlphaMode::None),
+    );
+    let gm_buf = zenpixels::PixelBuf::from_bytes(gpx, gw, gh, gm_spec)
+        .map_err(|_| at!(Error::Malformed("invalid gain-map pixel buffer")))?;
+    let alternate_color = resolve_alternate_color(&metadata)?;
+    let base_origin = pixels.origin().clone();
+    let base_hdr = pixels.hdr();
+    let base_pixels = normalize_base_color_for_gainmap(pixels);
+    let dual = zenpixels::GainMapView::new(
+        base_pixels
+            .as_view()
+            .with_orientation(zenpixels::Orientation::Identity),
+        gm_buf
+            .as_view()
+            .with_orientation(zenpixels::Orientation::Identity),
+        params.clone(),
+        alternate_color,
     )
-    .map_err(|_e| {
-        at!(Error::Malformed(
-            "gain-map apply failed (see ultrahdr-core validation rules)"
-        ))
-    })?;
-    let spec = hdr
-        .format()
+    .map_err(|_| at!(Error::Malformed("invalid gain-map layers")))?;
+    // None = exact full alternate reconstruction; Some(boost) renders for a
+    // display with boost× SDR-white capability (log2 stops).
+    let target = match target_headroom {
+        Some(boost) => zenpixels_convert::gainmap::GainMapTarget::HeadroomStops(
+            zenpixels_convert::gainmap::display_boost_to_headroom_stops(boost),
+        ),
+        None => zenpixels_convert::gainmap::GainMapTarget::AlternateRendition,
+    };
+    let base_config = zenpixels_convert::gainmap::GainMapApplyConfig::alternate_rendition()
+        .with_target(target)
+        .with_orientation(zenpixels_convert::gainmap::GainMapOrientation::RequireIdentity);
+    let applier =
+        zenpixels_convert::gainmap::GainMapApplier::for_gain_map_view(&dual, &base_config)
+            .map_err(|_| at!(Error::Malformed("gain-map apply setup failed")))?;
+    let dst_color = applier
+        .destination_format()
+        .color()
         .clone()
-        .with_alpha(zenpixels::AlphaMode::Opaque)
-        .map_err(|_| at!(Error::Malformed("invalid gain-map output alpha")))?;
+        .with_alpha(zenpixels::AlphaMode::Opaque);
+    let dst_format = zenpixels::PixelFormat::new(zenpixels::SampleLayout::RGBAF32, dst_color)
+        .map_err(|_| at!(Error::Malformed("invalid gain-map output format")))?;
+    let config = base_config.with_destination_format(dst_format);
+    let hdr = zenpixels_convert::gainmap::apply_gain_map_view_with(&dual, &config, None)
+        .map_err(|_| at!(Error::Malformed("gain-map apply failed")))?;
+    stop.check().map_err(|r| at!(Error::Cancelled(r)))?;
     let cll = measure_cll_linear(&hdr);
-    let mut metadata = pixels.hdr();
-    metadata.content_light_level = Some(zenpixels::ContentLightLevel::new(cll.0, cll.1));
-    let hdr = hdr
-        .retag(spec)
-        .with_origin(pixels.origin().clone())
-        .with_hdr(metadata);
+    let mut hdr_meta = base_hdr;
+    hdr_meta.content_light_level = Some(zenpixels::ContentLightLevel::new(cll.0, cll.1));
+    let hdr = hdr.with_origin(base_origin).with_hdr(hdr_meta);
     Ok((hdr, cll))
 }
 
+fn normalize_base_color_for_gainmap(pixels: zenpixels::PixelBuf) -> zenpixels::PixelBuf {
+    use zenpixels::{ColorSpace, PixelFormat, Primaries, SignalRange, Transfer};
+    let layout = pixels.format().layout();
+    let alpha = pixels.format().color().alpha();
+    let replacement = match pixels.format().color() {
+        ColorSpace::Rgb {
+            primaries,
+            transfer,
+            ..
+        } if *primaries != Primaries::Unknown && *transfer != Transfer::Unknown => return pixels,
+        ColorSpace::Rgb {
+            primaries,
+            transfer,
+            ..
+        } => {
+            let p = if *primaries == Primaries::Unknown {
+                Primaries::Bt709
+            } else {
+                *primaries
+            };
+            let t = if *transfer == Transfer::Unknown {
+                Transfer::Srgb
+            } else {
+                *transfer
+            };
+            ColorSpace::rgb(p, t, SignalRange::Full, alpha, None)
+        }
+        ColorSpace::Icc { profile, .. } => {
+            let derived = super::color::derived_cicp_from_icc(profile);
+            let p = derived
+                .and_then(|c| Primaries::from_cicp(c.color_primaries))
+                .filter(|&p| p != Primaries::Unknown)
+                .unwrap_or(Primaries::Bt709);
+            let t = derived
+                .and_then(|c| Transfer::from_cicp(c.transfer_characteristics))
+                .filter(|&t| t != Transfer::Unknown)
+                .unwrap_or(Transfer::Srgb);
+            ColorSpace::rgb(p, t, SignalRange::Full, alpha, None)
+        }
+        _ => ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Srgb,
+            SignalRange::Full,
+            alpha,
+            None,
+        ),
+    };
+    if let Ok(spec) = PixelFormat::new(layout, replacement) {
+        pixels.retag(spec)
+    } else {
+        pixels
+    }
+}
+
+fn resolve_alternate_color(info: &GainMapInfo) -> Result<Option<zenpixels::ColorSpace>, At<Error>> {
+    use zenpixels::{AlphaMode, ColorSpace, Primaries, SignalRange, Transfer};
+    let alternate = if let Some(profile) = &info.alternate_icc {
+        let derived = super::color::derived_cicp_from_icc(profile);
+        if let Some(c) = derived
+            && let Some(p) = Primaries::from_cicp(c.color_primaries)
+            && p != Primaries::Unknown
+        {
+            let t = Transfer::from_cicp(c.transfer_characteristics)
+                .filter(|&t| t != Transfer::Unknown)
+                .unwrap_or(Transfer::Srgb);
+            Some(ColorSpace::rgb(
+                p,
+                t,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ))
+        } else {
+            ColorSpace::from_icc(
+                profile.clone(),
+                AlphaMode::None,
+                zenpixels::RenderingIntent::RelativeColorimetric,
+            )
+            .ok()
+        }
+    } else {
+        info.alternate_cicp.and_then(|cicp| {
+            Some(ColorSpace::rgb(
+                Primaries::from_cicp(cicp.color_primaries)?,
+                Transfer::from_cicp(cicp.transfer_characteristics)?,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ))
+        })
+    };
+    if info.params.application_space() == zenpixels::GainMapColorSpace::Alternate
+        && alternate.is_none()
+    {
+        return Err(at!(Error::Unsupported(
+            "ReconstructHdr requires alternate color space metadata when application_space is Alternate",
+        )));
+    }
+    Ok(alternate)
+}
+
+#[cfg(test)]
 fn full_display_boost(params: &GainMapMetadata) -> f32 {
     params
         .base_hdr_headroom()

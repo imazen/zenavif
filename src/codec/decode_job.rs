@@ -46,7 +46,7 @@ pub struct AvifDecodeJob {
     /// Gain-map rendition intent (zencodec 0.1.21). `Components` decodes
     /// the gain-map AV1 payload into a
     /// [`zencodec::decode::DecodedGainMap`]; `ReconstructHdr` additionally
-    /// applies it (ultrahdr-core) producing linear f32 HDR pixels — see
+    /// applies it (`zenpixels-convert::gainmap`) producing linear f32 HDR pixels — see
     /// `with_gain_map_render`. Default `BaseOnly`.
     pub(super) gain_map_render: zencodec::decode::GainMapRender,
     /// How to handle the image's stored orientation (`irot`/`imir`).
@@ -190,7 +190,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
     }
 
     /// `ReconstructHdr` applies the gain map to the SDR base via
-    /// ultrahdr-core (`DecodeCapabilities::reconstructs_hdr()` is `true`):
+    /// `zenpixels-convert::gainmap` (`DecodeCapabilities::reconstructs_hdr()` is `true`):
     /// the output is linear f32 RGBA (1.0 = SDR white / 203 nits) in the
     /// base image's primaries, MaxCLL/MaxFALL measured from the
     /// reconstructed pixels, and the gain-map components still surfaced

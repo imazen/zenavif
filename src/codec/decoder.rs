@@ -103,7 +103,7 @@ impl AvifDecoder<'_> {
         // ICC/transfer may carry onto linear f32).
         let pixels = attach_source_color_context(pixels, &native_info);
         // HDR reconstruction (GainMapRender::ReconstructHdr): apply the
-        // gain map to the SDR base via ultrahdr-core, BEFORE orientation
+        // gain map to the SDR base via zenpixels-convert, BEFORE orientation
         // bake (base and gain map share stored orientation) and before
         // SDR format negotiation (the output is linear f32 RGBA, 1.0 =
         // SDR white / 203 nits). MaxCLL/MaxFALL are MEASURED from the
@@ -159,7 +159,7 @@ impl AvifDecoder<'_> {
         }
         // Gain-map rendition intent. Components decodes the gain-map AV1
         // payload into a DecodedGainMap; ReconstructHdr ADDITIONALLY
-        // applies it to the base via ultrahdr-core (above) — the output
+        // applies it to the base via zenpixels-convert (above) — the output
         // pixels are linear f32 RGBA with 1.0 = SDR white, and the
         // components are still surfaced for transcode use. Unknown
         // future modes are refused, never mis-rendered.
