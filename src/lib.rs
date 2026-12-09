@@ -1,6 +1,6 @@
 //! # zenavif
 //!
-//! Pure Rust AVIF image codec powered by [rav1d-safe](https://github.com/memorysafety/rav1d)
+//! Pure Rust AVIF image codec powered by [rav1d-safe](https://github.com/imazen/rav1d-safe)
 //! and [zenravif](https://lib.rs/crates/zenravif).
 //!
 //! Decodes and encodes AVIF images using the pure Rust rav1d AV1 decoder

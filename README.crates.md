@@ -49,7 +49,7 @@ Container inventory is opt-in with `inventory`; see the [metadata integration re
 
 ```toml
 [dependencies]
-zenavif = "0.1.7"               # decode only (pure-Rust, safe)
+zenavif = "0.2.0"               # decode only (pure-Rust, safe)
 # zenavif = { version = "0.1.7", features = ["encode"] }   # add AVIF encoding
 ```
 
