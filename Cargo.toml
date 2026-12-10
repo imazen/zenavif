@@ -98,8 +98,9 @@ rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8",
 # 7d73e89b carries rav1d-safe#536 (import archmage::incant on non-x86_64
 # targets, fixing ARM64 and i686 builds) plus i686 test comparison fixes.
 # 165444d4 updates rav1d-safe deps (enough 0.4.5, zenbench 0.1.11, zenutils-apidoc 0.1.1) on top of 7d73e89b.
-# 1c1377c4 bumps rav1d-safe archmage to 0.9.33.
-rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "1c1377c44136770483af55770088a68f54bc87cd", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+# 1c1377c4 bumps rav1d-safe archmage to 0.9.33; all of the above ships in the
+# published rav1d-safe 0.7.0 (tag v0.7.0 = 875900ed).
+rav1d-safe = { version = "0.7.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 # zenav1-aom pure-Rust AV1 KEY-frame decoder — second decode backend (feature
 # `zenav1-aom`). Git-rev pinned to imazen/zenav1-aom main (crate unpublished;
 # intra decode is conformance-clean vs libaom v3.14.1 at this rev). This rev
@@ -375,7 +376,7 @@ zenanalyze = { version = "0.2.0", optional = true, features = ["experimental"] }
 # the `Offer` types did not interconvert (zenpipe hit exactly this: E0308).
 # A registry version + one workspace-root [patch.crates-io] is the form that
 # actually unifies, because the patch rewrites every edge at once.
-zenanalyze-api = { version = "0.1.0", optional = true }
+zenanalyze-api = { version = "0.1.1", optional = true }
 serde_json = { version = "1.0.150", default-features = false, features = ["std", "float_roundtrip"], optional = true }
 almost-enough = { version = "0.4.5", default-features = false }
 # zencodec trait integration is always built (the `codec` module implementing
@@ -388,9 +389,9 @@ zenpixels-convert = { version = ">=0.6.0, <0.7.0", default-features = false, fea
 linear-srgb = { version = "0.7.1" }
 # AV1 video sessions (`media` feature): the zencodec-media VideoDecoder over
 # rav1d-safe and, with `media-encode`, the VideoEncoder over zenrav1e.
-# zencodec-media is unpublished and pinned to the zenpixels 0.6 cohort. The
+# zencodec-media 0.1.0 is the published zenpixels 0.6 cohort. The
 # zenrav1e rev is the one zenravif pins, so the graph holds one zenrav1e.
-zencodec-media = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e", optional = true }
+zencodec-media = { version = "0.1.0", optional = true }
 zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "9057c4bacf1d8a23974e32de09fd4446a1cc525a", default-features = false, features = ["stop"], optional = true }
 num-traits = { version = "0.2.19", default-features = false, optional = true }
 
@@ -398,12 +399,12 @@ num-traits = { version = "0.2.19", default-features = false, optional = true }
 zenpng = "0.2.0"
 # Independent conversion oracle for tests and comparison tools only.
 yuv = "0.8.17"
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
+zencodec-io = "0.1.0"
 anyhow = "1"
 # check_inventory: the structural-inventory conformance check.
 zencodec-testkit = ">=0.2.0, <0.4.0"
 # check_video_{decoder,encoder}_contract for the `media` sessions.
-zencodec-media-testkit = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
+zencodec-media-testkit = "0.1.0"
 sha2 = "0.11.0"
 zensim-target = { git = "https://github.com/imazen/zensimx", rev = "273eff30f32db2ab47ac0f72ba82bbda3516afe9", default-features = false, features = ["native-probe"] }
 # Exact predictor owner required by zensim::BakeScorer; the optional auto-tune
@@ -778,36 +779,21 @@ name = "decode_backend_bench"
 required-features = ["encode", "zenav1-aom"]
 
 [patch.crates-io]
-# Keep standalone consumers on the same optional-control family.
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-media = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-media-testkit = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-# Optional research dependencies must also resolve when this crate is used from git.
+# zencodec 0.2 / zencodec-io / zencodec-media / zenmeta / zenpng / zenanalyze /
+# zenanalyze-api are published and resolve from crates.io. What remains here
+# is unpublished:
+#
+# Optional research predictor: zenpredict 0.3.0 changed `Predictor::new` to
+# return `Result`; auto-tune (publish-blocked) still targets the 0.2 API.
 zenpredict = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2" }
-zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "d21abbdd718ca7c9624eec32af57998bce28b91b" }
-zenpng = { git = "https://github.com/imazen/zenpng", rev = "5abbf4a873c3b1a6c6463e92d35be234e3ce876f" }
 # Research dependencies still require the earlier pixel API.
 zenpixels-03 = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
 zenpixels-convert-03 = { package = "zenpixels-convert", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-# The zenanalyze-api additions this crate's graph needs (FeatureProvider,
-# Select::Names) are on `main` but not yet on crates.io. ONE patch, here at the
-# workspace root, rewrites every registry edge — including the ones inside
-# zenpicker / zenpredict — so the whole graph resolves a single zenanalyze-api
-# and `Offer` typechecks across the picker boundary. Never re-pin this as a
-# per-manifest git rev: that is what split the ecosystem before. Drop the entry
-# at the zenanalyze-api 0.1.1 publish.
-zenanalyze-api = { git = "https://github.com/imazen/zenanalyze", rev = "d21abbdd718ca7c9624eec32af57998bce28b91b" }
 # Workspace member supplies zenavif-serialize 0.2.0 (set_gain_map_alt_icc) to
 # this crate's own registry requirements (the optional `zenav1-svt` dep and
 # the dev-dep) — 0.2.0 is unpublished. Drop at the zenavif-serialize 0.2.0
 # publish.
 zenavif-serialize = { path = "zenavif-serialize" }
-
-# The registry serializer edge in zenravif is unified by the workspace patch above.
-# Keep the still traits and media sessions on the same zenpixels 0.6 cohort.
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
 
 [patch."https://github.com/imazen/zenavif"]
 zenavif-serialize = { path = "zenavif-serialize" }

@@ -166,7 +166,8 @@ checksum = "ab90f361db038ba3135da12c938c328fb43a012992101879e3d6ebccb4d7eba8"
 [[package]]
 name = "zencodec"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dab4e272f3da44a1570399832108007da33b25651b5ede25f52aaeb0cd4b8848"
 dependencies = [
  "bytemuck",
  "enough",
@@ -179,7 +180,8 @@ dependencies = [
 [[package]]
 name = "zencodec-io"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ef31d8edd15035b1fcf0d870854494c27589dea86f5d135dd4217c7f4186d45"
 dependencies = [
  "enough",
  "how-far",
@@ -190,7 +192,8 @@ dependencies = [
 [[package]]
 name = "zencodec-media"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adca1745ad8fdc7c1622ebd76a70e9d37bd0d50cbfc5cb2aecab93e84dd21403"
 dependencies = [
  "enough",
  "spin",
@@ -228,23 +231,3 @@ dependencies = [
  "bytemuck",
  "whereat",
 ]
-
-[[patch.unused]]
-name = "zencodec-coroutine"
-version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
-
-[[patch.unused]]
-name = "zencodec-media-testkit"
-version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
-
-[[patch.unused]]
-name = "zencodec-testkit"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
-
-[[patch.unused]]
-name = "zenmeta"
-version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"

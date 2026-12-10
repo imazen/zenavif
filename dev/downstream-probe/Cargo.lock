@@ -702,7 +702,8 @@ dependencies = [
 [[package]]
 name = "rav1d-disjoint-mut"
 version = "0.4.0"
-source = "git+https://github.com/imazen/rav1d-safe?rev=1c1377c44136770483af55770088a68f54bc87cd#1c1377c44136770483af55770088a68f54bc87cd"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3cbd2760c57ac46ac60694819d029ab8c909698b8b3a43905e77f366680339a7"
 dependencies = [
  "aligned",
  "loom",
@@ -713,7 +714,8 @@ dependencies = [
 [[package]]
 name = "rav1d-safe"
 version = "0.7.0"
-source = "git+https://github.com/imazen/rav1d-safe?rev=1c1377c44136770483af55770088a68f54bc87cd#1c1377c44136770483af55770088a68f54bc87cd"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b43cdfd13a50bd907cc346a1d619cc7c17f8e213ed4c34c69626611837e00c60"
 dependencies = [
  "aligned",
  "archmage",
@@ -1278,7 +1280,8 @@ dependencies = [
 [[package]]
 name = "zencodec"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dab4e272f3da44a1570399832108007da33b25651b5ede25f52aaeb0cd4b8848"
 dependencies = [
  "bytemuck",
  "enough",
@@ -1291,7 +1294,8 @@ dependencies = [
 [[package]]
 name = "zencodec-io"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ef31d8edd15035b1fcf0d870854494c27589dea86f5d135dd4217c7f4186d45"
 dependencies = [
  "enough",
  "how-far",
@@ -1302,7 +1306,8 @@ dependencies = [
 [[package]]
 name = "zencodec-media"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adca1745ad8fdc7c1622ebd76a70e9d37bd0d50cbfc5cb2aecab93e84dd21403"
 dependencies = [
  "enough",
  "spin",
@@ -1324,7 +1329,8 @@ dependencies = [
 [[package]]
 name = "zenmeta"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f48f9eb3cc5b843c3fdb6186e3fb06b4f08f602c94a7d6d5d1fff0c971afe0f7"
 dependencies = [
  "zencodec",
  "zenpixels",
@@ -1463,48 +1469,3 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[patch.unused]]
-name = "zenanalyze"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zenanalyze?rev=d21abbdd718ca7c9624eec32af57998bce28b91b#d21abbdd718ca7c9624eec32af57998bce28b91b"
-
-[[patch.unused]]
-name = "zenanalyze-api"
-version = "0.1.1"
-source = "git+https://github.com/imazen/zenanalyze?rev=d21abbdd718ca7c9624eec32af57998bce28b91b#d21abbdd718ca7c9624eec32af57998bce28b91b"
-
-[[patch.unused]]
-name = "zencodec-coroutine"
-version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
-
-[[patch.unused]]
-name = "zencodec-media-testkit"
-version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
-
-[[patch.unused]]
-name = "zencodec-testkit"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=dbc1ff0f96491b59d3877a25bd92e0abc662046e#dbc1ff0f96491b59d3877a25bd92e0abc662046e"
-
-[[patch.unused]]
-name = "zenpixels"
-version = "0.3.1"
-source = "git+https://github.com/imazen/zenpixels?rev=fa836abf72afe9826e866dc25712b7c800323962#fa836abf72afe9826e866dc25712b7c800323962"
-
-[[patch.unused]]
-name = "zenpixels-convert"
-version = "0.3.1"
-source = "git+https://github.com/imazen/zenpixels?rev=fa836abf72afe9826e866dc25712b7c800323962#fa836abf72afe9826e866dc25712b7c800323962"
-
-[[patch.unused]]
-name = "zenpng"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zenpng?rev=5abbf4a873c3b1a6c6463e92d35be234e3ce876f#5abbf4a873c3b1a6c6463e92d35be234e3ce876f"
-
-[[patch.unused]]
-name = "zenpredict"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zenanalyze?rev=9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2#9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2"

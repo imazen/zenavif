@@ -13,18 +13,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 zencodec = { version = ">=0.2.0, <0.4.0", default-features = false }
 zenmp4 = { path = ".." }
-zencodec-media = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-
-[patch.crates-io]
-# Keep standalone consumers on the same optional-control family.
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-coroutine = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-media = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-media-testkit = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
+zencodec-media = { version = "0.1.0" }
+zencodec-io = { version = "0.1.0" }
 
 [[bin]]
 name = "fuzz_mp4"

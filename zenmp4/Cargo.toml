@@ -9,17 +9,17 @@ categories = ["multimedia::video", "parser-implementations"]
 keywords = ["mp4", "isobmff", "av1", "container", "sans-io"]
 repository = "https://github.com/imazen/zenavif"
 include = ["/src/**", "/README.md", "/LICENSE*"]
-# zencodec-media is unpublished.
+# zenmp4 is not yet ready for its first crates.io release.
 publish = false
 
 [dependencies]
 zencodec = { version = ">=0.2.0, <0.4.0", default-features = false }
-zencodec-media = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
+zencodec-media = { version = "0.1.0" }
 zenpixels = { version = ">=0.6.0, <0.7.0", default-features = false }
 
 [dev-dependencies]
-zencodec-media-testkit = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
+zencodec-media-testkit = { version = "0.1.0" }
+zencodec-io = { version = "0.1.0" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -34,7 +34,7 @@ fn frame(index: i64) -> Frame {
         .into_iter()
         .zip(formats)
         .map(|((width, height), format)| {
-            PlaneBuf::from_vec(
+            PlaneBuf::from_samples(
                 vec![128u8; width as usize * height as usize],
                 width,
                 height,

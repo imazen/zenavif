@@ -25,27 +25,8 @@ zenpixels = ">=0.6.0, <0.7.0"
 path = ".."
 features = ["inventory"]
 
-[patch.crates-io]
-# Keep standalone consumers on the same optional-control family.
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-coroutine = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-media = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zencodec-media-testkit = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
-# Research dependencies still require the earlier pixel API.
-zenpixels-03 = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-zenpixels-convert-03 = { package = "zenpixels-convert", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-# fuzz/ is its own workspace root, so the root [patch] does not reach it.
-# zenavif-parse needs no mirror: zenavif's dep on it is a path dep into the
-# workspace (zenavif-parse/), which resolves transitively from here.
-# Mirror of the root rav1d-safe git pin (0.6.0-staged; zenavif#30 wedge fix +
-# the #524 loop-filter H-window fix + #536 non-x86_64 incant import). Keep it
-# in lockstep with the root manifest's `rev` — the reasoning for the current
-# one lives there. Drop at the rav1d-safe 0.6.0/0.7.0 release.
-rav1d-safe = { git = "https://github.com/imazen/rav1d-safe", rev = "1c1377c44136770483af55770088a68f54bc87cd" }
-# Mirror of the root zencodec pin.
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
+# fuzz/ is its own workspace root, so the root [patch] does not reach it; every
+# dependency now resolves from crates.io or the workspace paths.
 
 [[bin]]
 name = "fuzz_decode"

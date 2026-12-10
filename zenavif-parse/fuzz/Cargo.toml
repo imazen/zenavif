@@ -32,7 +32,3 @@ path = "fuzz_targets/fuzz_parse_limited.rs"
 test = false
 doc = false
 bench = false
-
-# This standalone workspace inherits no parent patches.
-[patch.crates-io]
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "dbc1ff0f96491b59d3877a25bd92e0abc662046e" }
