@@ -52,7 +52,13 @@ jobs:
         uses: actions/cache@v5
         with:
           path: tests/vectors
-          key: avif-test-vectors-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh') }}
+          key: avif-test-vectors-v2-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh', 'tests/vectors/zenavif/*.avif', 'tests/vectors/libavif/*.avif') }}
+        # The cache holds download-only vectors; committed fixtures always come
+        # from the checkout (a stale macOS cache once shadowed re-authored ICC
+        # fixtures and failed color_context_decode on that runner only).
+      - name: Restore committed fixtures over the vector cache
+        shell: bash
+        run: git checkout -- tests/vectors/zenavif tests/vectors/libavif
       - name: Download test vectors
         if: steps.vectors-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -304,7 +310,13 @@ jobs:
         uses: actions/cache@v5
         with:
           path: tests/vectors
-          key: avif-test-vectors-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh') }}
+          key: avif-test-vectors-v2-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh', 'tests/vectors/zenavif/*.avif', 'tests/vectors/libavif/*.avif') }}
+        # The cache holds download-only vectors; committed fixtures always come
+        # from the checkout (a stale macOS cache once shadowed re-authored ICC
+        # fixtures and failed color_context_decode on that runner only).
+      - name: Restore committed fixtures over the vector cache
+        shell: bash
+        run: git checkout -- tests/vectors/zenavif tests/vectors/libavif
       - name: Download test vectors
         if: steps.vectors-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -352,7 +364,13 @@ jobs:
         uses: actions/cache@v5
         with:
           path: tests/vectors
-          key: avif-test-vectors-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh') }}
+          key: avif-test-vectors-v2-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh', 'tests/vectors/zenavif/*.avif', 'tests/vectors/libavif/*.avif') }}
+        # The cache holds download-only vectors; committed fixtures always come
+        # from the checkout (a stale macOS cache once shadowed re-authored ICC
+        # fixtures and failed color_context_decode on that runner only).
+      - name: Restore committed fixtures over the vector cache
+        shell: bash
+        run: git checkout -- tests/vectors/zenavif tests/vectors/libavif
       - name: Download test vectors
         if: steps.vectors-cache.outputs.cache-hit != 'true'
         shell: bash
@@ -418,7 +436,13 @@ jobs:
         uses: actions/cache@v5
         with:
           path: tests/vectors
-          key: avif-test-vectors-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh') }}
+          key: avif-test-vectors-v2-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh', 'tests/vectors/zenavif/*.avif', 'tests/vectors/libavif/*.avif') }}
+        # The cache holds download-only vectors; committed fixtures always come
+        # from the checkout (a stale macOS cache once shadowed re-authored ICC
+        # fixtures and failed color_context_decode on that runner only).
+      - name: Restore committed fixtures over the vector cache
+        shell: bash
+        run: git checkout -- tests/vectors/zenavif tests/vectors/libavif
       - name: Download test vectors
         if: steps.vectors-cache.outputs.cache-hit != 'true'
         shell: bash
