@@ -24,6 +24,14 @@
 
 - `StopToken` is re-exported at the crate root with the `encode` feature.
 
+- Lossless is honoured exactly or refused in every build. Without `encode-imazen`, a lossless request used to be coded lossy by zenravif (explicit or as the automatic fallback) and by zenav1-aom (whose lossless path was compiled out), while `validate()` passed and fingerprints recorded a lossy encode. zenravif now refuses lossless without `encode-imazen`; zenav1-aom codes it (RGB identity, 4:4:4) or refuses it by name in every build.
+
+- zenav1-aom narrows 16-bit identity samples and alpha to the nearest code, like every other backend and the decoder; lossless 12-bit encodes decode bit-identically on zenav1-aom and zenravif (was 1 code off by truncation).
+
+- Explicit zenav1-svt animation refuses zenravif-only controls (QM, VAQ, still-image tune, seg boost, filter/tx/partition overrides, trellis, superblock scale maps) instead of ignoring them; zenravif animation refuses the unwired palette and fast-tier preferences, as stills do. `tests/control_ownership.rs` pins every owned control against every foreign backend and entry point.
+
+- `EncoderConfig::sb_q_scale_value` is available with `two-pass-zensim` alone, matching its setter. `backend_router::SvtFilmGrainConfig` re-exports zenav1-svt's stable `avif::FilmGrainConfig` path (same type).
+
 - The deprecated `Av1Backend::Svtav1` variant and `SvtRs` constant are hidden from the docs; `Zenav1Svt` is the one SVT backend.
 
 - Resolve the published zenpixels 0.6 cohort from crates.io: zencodec 0.2.0, zencodec-io 0.1.0, zencodec-media 0.1.0, zenmeta 0.1.0, rav1d-safe 0.7.0, zenpng 0.2.0, zenanalyze 0.2.0 and zenanalyze-api 0.1.1 (and the zencodec testkits), replacing git pins. Downstream consumers now need only the unpublished `zenavif-serialize` patch.
@@ -42,7 +50,7 @@
 
 ### zenavif-parse
 
-- README: plain-language introduction and a Production Supply Chain section (also for zenavif-serialize).
+- README: plain-language introduction and a Production Supply Chain section (also for zenavif-serialize). The zencodec section now says the gain-map conversions are always available (the `zencodec` feature is a no-op), names the real types (`TryFrom` into `zencodec::gainmap::GainMapMetadata`, `From` back) and pins zencodec 0.2; the C FFI is attributed to `c_api`, not `eager`.
 
 - Erase recursive container reader types behind a private `Read + Offset` interface, retaining input limits, offsets and public reader signatures (`5e4630af`). [Measured size, throughput and qualification](benchmarks/dispatch_and_size_2026-11-23.md).
 

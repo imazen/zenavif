@@ -253,24 +253,26 @@ let parser = AvifParser::from_bytes_with_config(&bytes, &config, &stopper)?;
 // once cancelled, parsing returns Err(Error::Stopped(..)).
 ```
 
-### zencodec integration (feature = "zencodec")
+### zencodec integration
 
-The `zencodec` feature enables bidirectional `From` conversions between
-`GainMapMetadata` / `GainMapChannel` and their `zencodec::GainMapParams` /
-`zencodec::GainMapChannel` counterparts:
+Gain-map metadata converts to and from zencodec's types in every build
+(the `zencodec` cargo feature is a no-op kept for existing manifests):
 
 ```toml
 [dependencies]
-zenavif-parse = { version = "0.7", features = ["zencodec"] }
-zencodec = "0.1"
+zenavif-parse = "0.7"
+zencodec = "0.2"
 ```
 
 ```rust
-// zenavif-parse rationals → zencodec f64 domain
-let params: zencodec::GainMapParams = zencodec::GainMapParams::from(&metadata);
+use zenavif_parse::GainMapMetadata;
+
+// zenavif-parse rationals → zencodec f64 domain (fails on a zero denominator
+// or parameters zencodec rejects)
+let params = zencodec::gainmap::GainMapMetadata::try_from(&metadata)?;
 
 // zencodec f64 domain → zenavif-parse rationals (continued-fraction encoding)
-let metadata: zenavif_parse::GainMapMetadata = zenavif_parse::GainMapMetadata::from(&params);
+let metadata = GainMapMetadata::from(&params);
 ```
 
 Rational fractions are encoded using the continued-fraction algorithm, matching
@@ -278,7 +280,7 @@ libultrahdr's canonical form.
 
 ### Legacy API (feature = "eager")
 
-The original `read_avif()` / `AvifData` API and C FFI are behind the `eager` feature flag, off by default.
+The original `read_avif()` / `AvifData` API is behind the `eager` feature flag, off by default. The C FFI (`c_api`, which implies `eager`) is the only code in the crate that uses `unsafe`.
 
 ```toml
 [dependencies]

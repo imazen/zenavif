@@ -297,7 +297,6 @@ pub(crate) fn reject_unsupported_config(config: &EncoderConfig) -> Result<()> {
         }
     }
 
-    #[cfg(feature = "encode-imazen")]
     if config.lossless {
         // Lossless IS wired now — `--cq-level 0` is coded-lossless upstream
         // (base_qindex 0, Walsh-Hadamard), byte-identical to real aomenc
@@ -502,20 +501,11 @@ pub(crate) fn wants_full_range(config: &EncoderConfig) -> bool {
     wants_identity(config) || matches!(config.pixel_range, Some(EncodePixelRange::Full))
 }
 
-/// Whether the caller asked for mathematically lossless output.
-///
-/// `EncoderConfig::lossless` is behind `encode-imazen`, so this is the one
-/// place that knows it; everything else asks this.
+/// Whether the caller asked for mathematically lossless output. AOM's
+/// coded-lossless path is its own (`cq_level` 0) and needs no zenravif
+/// feature, so the request is honoured in every build.
 fn wants_lossless(config: &EncoderConfig) -> bool {
-    #[cfg(feature = "encode-imazen")]
-    {
-        config.lossless
-    }
-    #[cfg(not(feature = "encode-imazen"))]
-    {
-        let _ = config;
-        false
-    }
+    config.lossless
 }
 
 /// Whether this encode uses the identity (GBR) "matrix" — i.e. no colour
@@ -772,13 +762,16 @@ fn color_planes(
                 }
             }
             ColorSource::Rgb16(buf, stride) => {
-                let down = 16 - u32::from(bit_depth);
+                // Nearest code (`convert::scale_from_u16`), the rule every
+                // other backend and the decoder's widening invert: a lossless
+                // identity encode decodes bit-identically across backends.
+                let down = |c: u16| crate::convert::scale_from_u16(c, bit_depth);
                 for row in 0..height {
                     for x in 0..width {
                         let px = buf[row * stride + x];
-                        y[row * width + x] = px.g >> down;
-                        u[row * width + x] = px.b >> down;
-                        v[row * width + x] = px.r >> down;
+                        y[row * width + x] = down(px.g);
+                        u[row * width + x] = down(px.b);
+                        v[row * width + x] = down(px.r);
                     }
                 }
             }
@@ -802,13 +795,16 @@ fn color_planes(
                 }
             }
             ColorSource::Rgba16(buf, stride) => {
-                let down = 16 - u32::from(bit_depth);
+                // Nearest code (`convert::scale_from_u16`), the rule every
+                // other backend and the decoder's widening invert: a lossless
+                // identity encode decodes bit-identically across backends.
+                let down = |c: u16| crate::convert::scale_from_u16(c, bit_depth);
                 for row in 0..height {
                     for x in 0..width {
                         let px = buf[row * stride + x];
-                        y[row * width + x] = px.g >> down;
-                        u[row * width + x] = px.b >> down;
-                        v[row * width + x] = px.r >> down;
+                        y[row * width + x] = down(px.g);
+                        u[row * width + x] = down(px.b);
+                        v[row * width + x] = down(px.r);
                     }
                 }
             }
@@ -1171,10 +1167,13 @@ pub(crate) fn encode_rgba16_aom(
     let height = img.height();
     reject_empty(width, height)?;
 
-    let down = 16 - u32::from(bit_depth);
+    // Nearest code, as the colour planes and every other backend.
     let mut alpha = Vec::with_capacity(width * height);
     for row in img.rows() {
-        alpha.extend(row.iter().map(|px| px.a >> down));
+        alpha.extend(
+            row.iter()
+                .map(|px| crate::convert::scale_from_u16(px.a, bit_depth)),
+        );
     }
     finish_color_with_alpha(
         ColorSource::Rgba16(img.buf(), img.stride()),

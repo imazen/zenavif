@@ -1016,9 +1016,12 @@ impl EncoderConfig {
         self
     }
 
-    /// Enable/disable mathematically lossless encoding (imazen/rav1e fork).
+    /// Enable/disable mathematically lossless encoding. Default: disabled.
     ///
-    /// Sets quantizer to 0. Default: disabled.
+    /// Honoured exactly or refused, never coded lossy: zenav1-svt and
+    /// zenav1-aom code lossless from RGB identity planes
+    /// (`.color_model(EncodeColorModel::Rgb)`, 4:4:4); zenravif needs the
+    /// `encode-imazen` feature and refuses lossless without it.
     ///
     /// Note: the zenrav1e release the dep chain currently resolves does
     /// not reach qindex 0 (zenrav1e#9 — output is near-lossless, |delta|
@@ -1226,7 +1229,7 @@ impl EncoderConfig {
 
     /// The stored per-superblock quantizer scale map (see
     /// [`Self::with_sb_q_scale`]).
-    #[cfg(feature = "two-pass-butteraugli")]
+    #[cfg(any(feature = "two-pass-butteraugli", feature = "two-pass-zensim"))]
     pub fn sb_q_scale_value(&self) -> Option<&[f32]> {
         self.sb_q_scale.as_deref()
     }
@@ -1372,11 +1375,23 @@ pub(crate) fn reject_aom_backend(config: &EncoderConfig, entry: &'static str) ->
     Ok(())
 }
 
+/// zenravif's lossless mode lives in its `imazen` feature: without
+/// `encode-imazen` a lossless request would be coded lossy, so it is refused.
+pub(crate) fn zenravif_lossless_error(config: &EncoderConfig) -> Option<&'static str> {
+    (cfg!(not(feature = "encode-imazen"))
+        && config.backend == Av1Backend::Zenravif
+        && config.lossless)
+        .then_some("zenravif lossless requires the `encode-imazen` cargo feature")
+}
+
 fn build_ravif_encoder(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     input_is_16bit: bool,
 ) -> Result<ravif::Encoder<'_>> {
+    if let Some(reason) = zenravif_lossless_error(config) {
+        return Err(at!(Error::Unsupported(reason)));
+    }
     let mut enc = ravif::Encoder::new()
         .with_quality(config.quality)
         // `speed_effective`, not `speed`: lossless clamps into the
@@ -2292,6 +2307,7 @@ fn encode_animation_rgb8_inner<F: AnimationInput<RGB8>>(
     }
     reject_svt_rs_backend(config, "animation encoding")?;
     crate::backend_router::reject_foreign_svt_controls(config)
+        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(false) > 8 {
         let converted = map_animation_frames(frames, |f| {
@@ -2422,6 +2438,7 @@ fn encode_animation_rgba8_inner<F: AnimationInput<RGBA8>>(
     }
     reject_svt_rs_backend(config, "animation encoding")?;
     crate::backend_router::reject_foreign_svt_controls(config)
+        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(false) > 8 {
         let converted = map_animation_frames(frames, |f| {
@@ -2574,6 +2591,7 @@ fn encode_animation_rgb16_inner<F: AnimationInput<RGB16>>(
     }
     reject_svt_rs_backend(config, "animation encoding")?;
     crate::backend_router::reject_foreign_svt_controls(config)
+        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(true) == 8 {
         let converted = map_animation_frames(frames, |f| {
@@ -2718,6 +2736,7 @@ fn encode_animation_rgba16_inner<F: AnimationInput<RGBA16>>(
     }
     reject_svt_rs_backend(config, "animation encoding")?;
     crate::backend_router::reject_foreign_svt_controls(config)
+        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(true) == 8 {
         let converted = map_animation_frames(frames, |f| {

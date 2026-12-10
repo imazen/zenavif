@@ -15,7 +15,7 @@ use crate::{Av1Backend, EncoderConfig, PlanInput};
 pub use svtav1::avif::ZenEnhancement as SvtEnhancement;
 
 #[cfg(feature = "zenav1-svt")]
-pub use svtav1::pipeline::FilmGrainConfig as SvtFilmGrainConfig;
+pub use svtav1::avif::FilmGrainConfig as SvtFilmGrainConfig;
 #[cfg(feature = "zenav1-svt")]
 pub use svtav1::pipeline::FilmGrainParams as SvtFilmGrainTable;
 
@@ -404,26 +404,17 @@ pub(crate) fn reject_foreign_svt_controls(config: &EncoderConfig) -> Result<(), 
     Ok(())
 }
 
-/// Settings that an adapter cannot represent must not be accepted by a query
-/// or silently ignored by a public pixel entry point.
-pub(crate) fn validate_adapter_controls(
-    config: &EncoderConfig,
-    source: StillInput,
-) -> Result<(), String> {
-    if config.gain_map.is_none()
-        && (config.gain_map_alt_colr.is_some() || config.gain_map_alt_icc.is_some())
-    {
-        return Err("alternate gain-map color metadata requires a gain map".into());
-    }
-    reject_foreign_svt_controls(config)?;
+/// zenravif-only settings must never be silently dropped by another backend,
+/// and preferences no backend consumes yet must not look enabled: shared by
+/// the still adapter check and every animation entry point.
+pub(crate) fn reject_foreign_zenravif_controls(config: &EncoderConfig) -> Result<(), &'static str> {
     #[cfg(feature = "encode-imazen")]
     {
         // These preferences are stored but have no consumer in the pinned
         // zenravif adapter. Do not present them as enabled encoding tools.
         if config.palette_preference.is_some() || config.fast_tier_budgets.is_some() {
             return Err(
-                "palette preferences and fast-tier budgets are not wired in the pinned adapter"
-                    .into(),
+                "palette preferences and fast-tier budgets are not wired in the pinned adapter",
             );
         }
         if config.backend != Av1Backend::Zenravif
@@ -444,24 +435,37 @@ pub(crate) fn validate_adapter_controls(
                 || config.override_fast_deblock.is_some()
                 || config.trellis.is_some())
         {
-            return Err(
-                "explicit zenravif coding controls cannot migrate to another backend".into(),
-            );
+            return Err("explicit zenravif coding controls cannot migrate to another backend");
         }
         #[cfg(not(feature = "__expert"))]
         if config.override_partition_range.is_some()
             || config.override_complex_prediction_modes.is_some()
             || config.override_fast_deblock.is_some()
         {
-            return Err(
-                "these expert controls require the __expert feature to reach the encoder".into(),
-            );
+            return Err("these expert controls require the __expert feature to reach the encoder");
         }
     }
     #[cfg(any(feature = "two-pass-butteraugli", feature = "two-pass-zensim"))]
     if config.backend != Av1Backend::Zenravif && config.sb_q_scale.is_some() {
-        return Err("superblock scale maps require zenravif".into());
+        return Err("superblock scale maps require zenravif");
     }
+    let _ = config;
+    Ok(())
+}
+
+/// Settings that an adapter cannot represent must not be accepted by a query
+/// or silently ignored by a public pixel entry point.
+pub(crate) fn validate_adapter_controls(
+    config: &EncoderConfig,
+    source: StillInput,
+) -> Result<(), String> {
+    if config.gain_map.is_none()
+        && (config.gain_map_alt_colr.is_some() || config.gain_map_alt_icc.is_some())
+    {
+        return Err("alternate gain-map color metadata requires a gain map".into());
+    }
+    reject_foreign_svt_controls(config)?;
+    reject_foreign_zenravif_controls(config)?;
     if matches!(
         config.backend,
         Av1Backend::Zenav1Svt | Av1Backend::Zenav1Aom

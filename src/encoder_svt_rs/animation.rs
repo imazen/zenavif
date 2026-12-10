@@ -93,6 +93,7 @@ pub(crate) fn svt_animation_gate(config: &EncoderConfig) -> core::result::Result
     if config.gain_map.is_some() {
         return Err("gain maps are supported for still images only");
     }
+    crate::backend_router::reject_foreign_zenravif_controls(config)?;
     Ok(())
 }
 

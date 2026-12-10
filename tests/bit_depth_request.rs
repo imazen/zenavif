@@ -193,10 +193,7 @@ fn twelve_bit_still_requests_preserve_low_sample_bits_in_rgb_and_alpha() {
         })
         .collect();
     let rgb: Vec<_> = rgba.iter().map(|p| Rgb::new(p.r, p.g, p.b)).collect();
-    // Nearest-code narrowing is zenravif's 16-bit contract; the AOM identity
-    // path truncates (pinned by `aom_roundtrip_loss`).
     let config = cfg(EncodeBitDepth::Twelve)
-        .backend(zenavif::Av1Backend::Zenravif)
         .with_lossless(true)
         .color_model(zenavif::EncodeColorModel::Rgb);
     let rgb = ImgVec::new(rgb, w, h);

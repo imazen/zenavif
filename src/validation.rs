@@ -400,6 +400,13 @@ impl crate::EncoderConfig {
     }
 
     fn validate_backend_and_color(&self) -> Result<(), ValidationError> {
+        if let Some(detail) = crate::encoder::zenravif_lossless_error(self) {
+            return Err(ValidationError::BackendUnsupportedParam {
+                backend: "Av1Backend::Zenravif",
+                param: "lossless",
+                detail,
+            });
+        }
         // `SvtParams::chroma_q` is a stimulus-defining research knob: a cell
         // that asks for it and ships without it would be mislabelled, so it
         // is refused (not ignored, as the other SvtParams are) off the svt

@@ -635,15 +635,11 @@ impl EncoderConfig {
         }
     }
 
+    /// What the caller asked for, in every build: a backend that cannot code
+    /// lossless refuses it (zenravif without `encode-imazen` does, by name)
+    /// rather than this reporting a lossy identity for a lossless encode.
     pub(crate) fn lossless_effective(&self) -> bool {
-        #[cfg(feature = "encode-imazen")]
-        {
-            self.lossless
-        }
-        #[cfg(not(feature = "encode-imazen"))]
-        {
-            false
-        }
+        self.lossless
     }
 
     pub(crate) fn seg_boost_effective(&self) -> f64 {

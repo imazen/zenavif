@@ -4,6 +4,9 @@
 
 #![cfg(feature = "encode")]
 
+#[path = "support/pixels.rs"]
+mod pixel_support;
+
 use almost_enough::{StopToken, Unstoppable};
 use imgref::Img;
 use rgb::{Rgb, Rgba};
@@ -123,6 +126,9 @@ fn svt_only_controls_keep_an_automatic_request_on_svt() {
     assert!(err.to_string().contains("Zenav1Svt"), "{err}");
 }
 
+/// Only zenravif codes YCbCr lossless, and only with `encode-imazen`; other
+/// builds refuse it (`tests/lossless_contract.rs`).
+#[cfg(feature = "encode-imazen")]
 #[test]
 fn source_lossless_ycbcr_falls_back_to_a_lossless_backend() {
     let img = rgb8(16, 16);
@@ -237,4 +243,61 @@ fn aom_refuses_premultiplied_alpha_instead_of_coding_it_straight() {
     assert!(zenavif::encode_rgba8(img.as_ref(), &premultiplied, stop()).is_err());
     let straight = EncoderConfig::new().backend(Av1Backend::Zenav1Aom);
     zenavif::encode_rgba8(img.as_ref(), &straight, stop()).unwrap();
+}
+
+/// Lossless 12-bit identity encodes from 16-bit input narrow to the nearest
+/// code on every backend, so AOM and zenravif decode bit-identically (colour
+/// and alpha), and the automatic choice decodes the same pixels.
+#[cfg(all(feature = "zenav1-aom-encode", feature = "encode-imazen"))]
+#[test]
+fn lossless_twelve_bit_is_bit_identical_across_backends() {
+    use crate::pixel_support::BufTestExt as _;
+    use zenavif::EncodeColorModel;
+    let (w, h) = (17usize, 13usize);
+    let rgba: Vec<Rgba<u16>> = (0..w * h)
+        .map(|i| {
+            Rgba::new(
+                (i * 173 + 32769) as u16,
+                (i * 113 + 16387) as u16,
+                (i * 239 + 123) as u16,
+                (i * 37 + 49151) as u16,
+            )
+        })
+        .collect();
+    let rgb: Vec<Rgb<u16>> = rgba.iter().map(|p| Rgb::new(p.r, p.g, p.b)).collect();
+    let base = EncoderConfig::new()
+        .bit_depth(EncodeBitDepth::Twelve)
+        .with_lossless(true)
+        .color_model(EncodeColorModel::Rgb)
+        .chroma_subsampling(EncodeChromaSubsampling::Yuv444);
+    let with = |b: Option<Av1Backend>| match b {
+        Some(b) => base.clone().backend(b),
+        None => base.clone(),
+    };
+    let decode_rgb = |b| {
+        let e = zenavif::encode_rgb16(Img::new(rgb.as_slice(), w, h), &with(b), stop()).unwrap();
+        let d = zenavif::decode(&e.avif_file).unwrap();
+        d.try_as_imgref::<Rgb<u16>>()
+            .expect("16-bit RGB")
+            .pixels()
+            .collect::<Vec<_>>()
+    };
+    let decode_rgba = |b| {
+        let e = zenavif::encode_rgba16(Img::new(rgba.as_slice(), w, h), &with(b), stop()).unwrap();
+        let d = zenavif::decode(&e.avif_file).unwrap();
+        d.try_as_imgref::<Rgba<u16>>()
+            .expect("16-bit RGBA")
+            .pixels()
+            .collect::<Vec<_>>()
+    };
+    let aom = Some(Av1Backend::Zenav1Aom);
+    let ravif = Some(Av1Backend::Zenravif);
+    assert_eq!(decode_rgb(aom), decode_rgb(ravif), "RGB colour");
+    assert_eq!(decode_rgb(None), decode_rgb(ravif), "automatic RGB");
+    assert_eq!(
+        decode_rgba(aom),
+        decode_rgba(ravif),
+        "RGBA colour and alpha"
+    );
+    assert_eq!(decode_rgba(None), decode_rgba(ravif), "automatic RGBA");
 }

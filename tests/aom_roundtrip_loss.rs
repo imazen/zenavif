@@ -173,6 +173,14 @@ fn measure_rgb8(src: ImgRef<'_, Rgb<u8>>, avif: &[u8], label: &str) -> Loss {
     }
 }
 
+/// A 16-bit sample in `depth`-bit code units: the nearest code, the encoder's
+/// narrowing rule (`convert::scale_from_u16`), which inverts the decoder's
+/// bit-replicated widening exactly.
+fn code(v: u16, depth: u32) -> u32 {
+    let max = (1u32 << depth) - 1;
+    (u32::from(v) * max + 32767) / 65535
+}
+
 /// Compare a decoded 16-bit RGB result against the 16-bit source, reported in
 /// the CODED depth's units so the number is comparable across depths.
 fn measure_rgb16(src: ImgRef<'_, Rgb<u16>>, avif: &[u8], depth: u32, label: &str) -> Loss {
@@ -180,11 +188,10 @@ fn measure_rgb16(src: ImgRef<'_, Rgb<u16>>, avif: &[u8], depth: u32, label: &str
     let got = dec
         .try_as_imgref::<Rgb<u16>>()
         .unwrap_or_else(|| panic!("{label}: expected 16-bit RGB back"));
-    let sh = 16 - depth;
     let (mut max, mut sum) = (0u32, 0u64);
     for (a, b) in src.pixels().zip(got.pixels()) {
         for (s, d) in [(a.r, b.r), (a.g, b.g), (a.b, b.b)] {
-            let e = u32::from((s >> sh).abs_diff(d >> sh));
+            let e = code(s, depth).abs_diff(code(d, depth));
             max = max.max(e);
             sum += u64::from(e);
         }
@@ -219,11 +226,10 @@ fn measure_rgba(
             }
         }
     } else if let Some(got) = dec.try_as_imgref::<Rgba<u16>>() {
-        let sh = 16 - depth;
         n = (got.width() * got.height() * 3) as f64;
         for (a, b) in src16.pixels().zip(got.pixels()) {
             for (s, d) in [(a.r, b.r), (a.g, b.g), (a.b, b.b)] {
-                let e = u32::from((s >> sh).abs_diff(d >> sh));
+                let e = code(s, depth).abs_diff(code(d, depth));
                 max = max.max(e);
                 sum += u64::from(e);
             }
