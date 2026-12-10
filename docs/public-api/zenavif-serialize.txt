@@ -17,7 +17,7 @@
 #   inherent methods                           78
 #   struct fields                              49
 #   enum variants                              32
-#   trait roster entries (type × trait)       130
+#   trait roster entries (type × trait)        86
 #   auto-trait-complete types                  21
 #   auto-trait exceptions                       1
 #
@@ -226,28 +226,28 @@ pub type Result<T> = core::result::Result<T, whereat::at::At<SerializeError>>
 ## trait impls (23 types)
 
 (bool, bool): From<ChromaSubsampling>
-AmveBox: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-Av1CBox: Clone, Copy, Debug, Default, Forget, Move
-Aviffy: Default, Forget, Move
-CclvBox: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-ChromaSubsampling: Clone, Copy, Debug, Eq, Forget, From<(bool, bool)>, Move, PartialEq
-ClapBox: Clone, Copy, Debug, Forget, Move, PartialEq
-ClliBox: Clone, Copy, Debug, Forget, Move, PartialEq
-ColrBox: Clone, Copy, Debug, Default, Forget, Move, PartialEq
-ColrIccBox: Clone, Debug, Forget, Move
-ImirBox: Clone, Copy, Debug, Forget, Move, PartialEq
-IrotBox: Clone, Copy, Debug, Forget, Move, PartialEq
-MdcvBox: Clone, Copy, Debug, Forget, Move, PartialEq
-PaspBox: Clone, Copy, Debug, Forget, Move, PartialEq
-SerializeError: Debug, Display, Error, Forget, From<core::io::error::Error>, Move
-animated::AnimFrame<'a>: Clone, Forget, Move
-animated::AnimatedImage: Default, Forget, Move
-animated::CropRect: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-animated::RepetitionCount: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-constants::ColorPrimaries: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-constants::MatrixCoefficients: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-constants::TransferCharacteristics: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-grid::GridImage: Default, Forget, Move
+AmveBox: Clone, Copy, Debug, Eq, PartialEq
+Av1CBox: Clone, Copy, Debug, Default
+Aviffy: Default
+CclvBox: Clone, Copy, Debug, Default, Eq, PartialEq
+ChromaSubsampling: Clone, Copy, Debug, Eq, From<(bool, bool)>, PartialEq
+ClapBox: Clone, Copy, Debug, PartialEq
+ClliBox: Clone, Copy, Debug, PartialEq
+ColrBox: Clone, Copy, Debug, Default, PartialEq
+ColrIccBox: Clone, Debug
+ImirBox: Clone, Copy, Debug, PartialEq
+IrotBox: Clone, Copy, Debug, PartialEq
+MdcvBox: Clone, Copy, Debug, PartialEq
+PaspBox: Clone, Copy, Debug, PartialEq
+SerializeError: Debug, Display, Error, From<core::io::error::Error>
+animated::AnimFrame<'a>: Clone
+animated::AnimatedImage: Default
+animated::CropRect: Clone, Copy, Debug, Eq, PartialEq
+animated::RepetitionCount: Clone, Copy, Debug, Eq, PartialEq
+constants::ColorPrimaries: Clone, Copy, Debug, Eq, PartialEq
+constants::MatrixCoefficients: Clone, Copy, Debug, Eq, PartialEq
+constants::TransferCharacteristics: Clone, Copy, Debug, Eq, PartialEq
+grid::GridImage: Default
 
 ## auto traits
 

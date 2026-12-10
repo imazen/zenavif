@@ -241,6 +241,8 @@ pub use image::{
     ImageInfo, ImageMirror, ImageRotation, MasteringDisplayColourVolume, MatrixCoefficients,
     PixelAspectRatio, TransferCharacteristics,
 };
+#[cfg(feature = "zenav1-svt")]
+pub use svt_params::{SvtTune, SvtTuning};
 pub use validation::ValidationError;
 pub use zenpixels::PixelBuf;
 

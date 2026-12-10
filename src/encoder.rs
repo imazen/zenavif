@@ -260,7 +260,10 @@ pub struct MasteringDisplayConfig {
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub enum Av1Backend {
-    /// zenrav1e (rav1e fork) — default, production-proven.
+    /// zenravif over zenrav1e (rav1e fork). The long-standing backend:
+    /// 8/10/12-bit RGB/RGBA stills and animation, the `encode-imazen` tuning
+    /// controls, and the superblock maps the two-pass loops drive. Select it
+    /// The default backend.
     #[default]
     Zenravif,
     /// zenav1-svt — the retired first draft of the pure-Rust SVT-AV1 port
@@ -277,18 +280,18 @@ pub enum Av1Backend {
                 backend; EncoderConfig::validate() rejects it — use Av1Backend::Zenav1Svt"
     )]
     Svtav1,
-    /// zenav1-svt (pure Rust SVT-AV1 port) — EXPERIMENTAL, behind the
-    /// `zenav1-svt` cargo feature (default off).
+    /// zenav1-svt (pure Rust SVT-AV1 port), built with the `encode` feature.
     ///
-    /// Encodes 8/10-bit 4:2:0 stills, with Cs400 alpha or grayscale at
-    /// every public speed. Odd dimensions and partial superblocks are
-    /// supported on all three paths; the container retains the true size.
-    /// Upstream C parity and coded-lossless reconstruction are measured by
-    /// its scoped gates. This adapter's quality dial retains QP >= 1;
-    /// explicit lossless remains separate work. RGB/RGBA animation uses
-    /// independently coded sync samples at both supported depths.
-    /// [`EncoderConfig::validate`] rejects the variant when the feature
-    /// is off, and rejects configs outside the supported scope when on.
+    /// Encodes 8/10-bit 4:2:0 and 4:4:4 stills, Cs400 alpha or grayscale at
+    /// every public speed, and source-lossless 8-bit RGB/RGBA (GBR identity
+    /// at 4:4:4). Odd dimensions and partial superblocks are supported; the
+    /// container retains the true size. RGB/RGBA animation uses
+    /// independently coded sync samples at both supported depths. Tune it
+    /// with [`EncoderConfig::with_svt_tuning`]. It codes no 12-bit color:
+    /// select [`Av1Backend::Zenravif`] or [`Av1Backend::Zenav1Aom`] for that.
+    /// 10-bit 4:4:4 needs wrapper speed <= 6, and lossless needs the RGB
+    /// identity model at 4:4:4; 4:4:4 animation is not wired.
+    /// [`EncoderConfig::validate`] rejects configs outside this scope.
     Zenav1Svt,
     /// zenav1-aom (pure Rust libaom port) — EXPERIMENTAL, behind the
     /// `zenav1-aom-encode` cargo feature (default off).
@@ -583,6 +586,27 @@ impl EncoderConfig {
         self
     }
 
+    /// Tune the [`Av1Backend::Zenav1Svt`] encoder: rate-distortion
+    /// target, sharpness, variance boost, quantization matrices, screen
+    /// content and AC bias. See [`crate::SvtTuning`].
+    ///
+    /// Replaces any earlier tuning. A non-default tuning is SVT-specific:
+    /// selecting another backend with it set is refused rather than silently
+    /// dropped.
+    #[cfg(feature = "zenav1-svt")]
+    #[must_use]
+    pub fn with_svt_tuning(mut self, tuning: crate::svt_params::SvtTuning) -> Self {
+        tuning.apply_to(&mut self.svt);
+        self
+    }
+
+    /// The SVT tuning this config encodes with.
+    #[cfg(feature = "zenav1-svt")]
+    #[must_use]
+    pub fn svt_tuning(&self) -> crate::svt_params::SvtTuning {
+        crate::svt_params::SvtTuning::from_params(&self.svt)
+    }
+
     /// Create a new encoder configuration with default settings
     ///
     /// Defaults: quality 75, speed 4, auto bit depth, YCbCr color model
@@ -592,9 +616,11 @@ impl EncoderConfig {
 
     /// Select the AV1 encoder backend.
     ///
-    /// `Av1Backend::Zenravif` (the default) is always available;
-    /// `Av1Backend::Zenav1Svt` needs the `zenav1-svt` cargo feature (and
-    /// supports 8-bit 4:2:0 stills only — see the variant docs); the
+    /// `Av1Backend::Zenravif` is the default. `Av1Backend::Zenav1Svt` is
+    /// built with `encode` too; `Av1Backend::Zenav1Aom` needs the
+    /// `zenav1-aom-encode` cargo feature. The backend is a contract, not a
+    /// hint: a request it cannot code is an error, never served by another
+    /// backend (use [`crate::backend_router`] for capability fallback). The
     /// deprecated `Svtav1` variant is rejected by
     /// [`validate`](Self::validate).
     pub fn backend(mut self, backend: Av1Backend) -> Self {

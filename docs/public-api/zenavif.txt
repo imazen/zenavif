@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif.txt 361 lines (supported surface) | zenavif.features.txt 878 added (features: aom-backend,auto-tune,avx512,encode,encode-asm,encode-imazen,encode-mono,encode-svt-rs,encode-threading,inventory,media,media-encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,unsafe-asm,zenav1-aom,zenav1-aom-decode,zenav1-aom-encode,zenav1-svt) | zenavif.internal.txt 270 lines (68 hidden + 356 excluded-feature)
+# files: zenavif.txt 358 lines (supported surface) | zenavif.features.txt 905 added (features: aom-backend,auto-tune,avx512,encode,encode-asm,encode-imazen,encode-mono,encode-svt-rs,encode-threading,inventory,media,media-encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,unsafe-asm,zenav1-aom,zenav1-aom-decode,zenav1-aom-encode,zenav1-svt) | zenavif.internal.txt 272 lines (70 hidden + 332 excluded-feature)
 
 ## summary
 #
@@ -18,7 +18,7 @@
 #   struct fields                             109
 #   enum variants                              53
 #   re-exports                                 15
-#   trait roster entries (type × trait)       173
+#   trait roster entries (type × trait)       109
 #   auto-trait-complete types                  24
 #   auto-trait exceptions                       8
 #
@@ -348,41 +348,38 @@ pub fn decode_av1_obu_yuv_with(&[u8], DecodeBackend, &DecoderConfig, &impl enoug
 pub fn decode_with(&[u8], &DecoderConfig, &impl enough::Stop + ?core::marker::Sized) -> Result<zenpixels::pixel::buf::PixelBuf>
 pub type Result<T, E> = core::result::Result<T, E>
 
-## trait impls (34 types)
+## trait impls (31 types)
 
-AnimationDecoder: Forget, Move
-AvifAnimationFrameDecoder: Forget, Move, zencodec::traits::decoder::AnimationFrameDecoder
-AvifDecodeJob: Forget, Move, zencodec::traits::decoding::DecodeJob<'a>
-AvifDecoderConfig: Clone, Debug, Default, Forget, Move, zencodec::traits::decoding::DecoderConfig
-AvifDepthMap: Clone, Debug, Forget, Move
-AvifGainMap: Clone, Debug, Forget, Move
+AvifAnimationFrameDecoder: zencodec::traits::decoder::AnimationFrameDecoder
+AvifDecodeJob: zencodec::traits::decoding::DecodeJob<'a>
+AvifDecoderConfig: Clone, Debug, Default, zencodec::traits::decoding::DecoderConfig
+AvifDepthMap: Clone, Debug
+AvifGainMap: Clone, Debug
 AvifZenDecoder<'_>: zencodec::traits::decoder::Decode
-AvifZenDecoder<'a>: Forget, Move
-ChromaSampling: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-ColorPrimaries: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-ColorRange: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-DecodeBackend: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-DecodedAnimation: Debug, Forget, Move
-DecodedAnimationInfo: Clone, Debug, Forget, Move
-DecodedFrame: Debug, Forget, Move
-DecodedYuv: Clone, Debug, Forget, Move
-DecoderConfig: Clone, Debug, Default, Forget, Move
-Error: Debug, Display, Error, Forget, From<enough::reason::StopReason>, From<zenavif_parse::Error>, From<zencodec::capabilities::UnsupportedOperation>, Move, zencodec::error::CategorizedError
-ImageInfo: Clone, Debug, Default, Forget, Move
-ManagedAvifDecoder: Forget, Move
-MatrixCoefficients: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-TransferCharacteristics: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-ValidationError: Clone, Debug, Display, Error, Forget, Move
-detect::AvifProbe: Clone, Debug, Forget, Move, zencodec::detect::SourceEncodingDetails
-detect::ChromaSampling: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-detect::Confidence: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-detect::ProbeError: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq
-detect::QualityEstimate: Clone, Debug, Forget, Move
-detect::Recommendation: Clone, Debug, Eq, Forget, Move, PartialEq
-heuristics::DecodeEstimate: Clone, Copy, Debug, Forget, Move
-heuristics::EncodeEstimate: Clone, Copy, Debug, Forget, Move
-heuristics::EstimateArm: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-heuristics::ThreadingInfo: Clone, Copy, Debug, Forget, Move
+ChromaSampling: Clone, Copy, Debug, Eq, PartialEq
+ColorPrimaries: Clone, Copy, Debug, Default, Eq, PartialEq
+ColorRange: Clone, Copy, Debug, Default, Eq, PartialEq
+DecodeBackend: Clone, Copy, Debug, Eq, PartialEq
+DecodedAnimation: Debug
+DecodedAnimationInfo: Clone, Debug
+DecodedFrame: Debug
+DecodedYuv: Clone, Debug
+DecoderConfig: Clone, Debug, Default
+Error: Debug, Display, Error, From<enough::reason::StopReason>, From<zenavif_parse::Error>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
+ImageInfo: Clone, Debug, Default
+MatrixCoefficients: Clone, Copy, Debug, Default, Eq, PartialEq
+TransferCharacteristics: Clone, Copy, Debug, Default, Eq, PartialEq
+ValidationError: Clone, Debug, Display, Error
+detect::AvifProbe: Clone, Debug, zencodec::detect::SourceEncodingDetails
+detect::ChromaSampling: Clone, Copy, Debug, Eq, PartialEq
+detect::Confidence: Clone, Copy, Debug, Eq, PartialEq
+detect::ProbeError: Clone, Debug, Display, Eq, Error, PartialEq
+detect::QualityEstimate: Clone, Debug
+detect::Recommendation: Clone, Debug, Eq, PartialEq
+heuristics::DecodeEstimate: Clone, Copy, Debug
+heuristics::EncodeEstimate: Clone, Copy, Debug
+heuristics::EstimateArm: Clone, Copy, Debug, Default, Eq, PartialEq
+heuristics::ThreadingInfo: Clone, Copy, Debug
 whereat::at::At<zencodec::error::CodecError>: From<Error>
 
 ## auto traits

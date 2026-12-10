@@ -4,7 +4,17 @@
 
 ### QUEUED BREAKING CHANGES
 
+- **zenavif-parse:** `Error` is `#[non_exhaustive]`; add a wildcard arm to exhaustive matches.
+
 ### zenavif
+
+- Add `SvtTuning` and `SvtTune` with `EncoderConfig::with_svt_tuning` / `svt_tuning`: SVT rate-distortion target (PSNR, SSIM, MS-SSIM, visual quality, or the upstream still-image recipe), sharpness, variance boost, quantization matrices, screen-content tools and AC bias, clamped to the encoder's range. A non-default tuning is refused on other backends. `Av1Backend::Zenravif` remains the default. The zencodec adapter gains `AvifCustomParams::with_svt_tune` beside `with_svt_sharpness`.
+
+- Resolve the published zenpixels 0.6 cohort from crates.io: zencodec 0.2.0, zencodec-io 0.1.0, zencodec-media 0.1.0, zenmeta 0.1.0, rav1d-safe 0.7.0, zenpng 0.2.0, zenanalyze 0.2.0 and zenanalyze-api 0.1.1 (and the zencodec testkits), replacing git pins. Downstream consumers now need only the unpublished `zenavif-serialize` patch.
+
+- `zenav1-svt` is a synonym of `encode`, which always builds both encoders; feature docs now say so.
+
+- CI: committed fixtures can no longer be shadowed by a stale `tests/vectors` cache (the macOS-only `color_context_decode` failure on the 0.6 migration).
 
 - Native pixel buffers/views now use zenpixels/zenpixels-convert 0.6 (`15c63d81`) with zencodec family `c01e2aa8`. Consumers must share that pixel identity; native frame, color and cancellation behavior is retained. Root, fuzz and standalone consumer pins match.
 

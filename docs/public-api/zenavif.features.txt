@@ -10,19 +10,19 @@
 ## summary
 #
 #   pub modules                                11
-#   pub types (struct/enum/trait/alias)       102
-#   pub consts/statics                         59
+#   pub types (struct/enum/trait/alias)       104
+#   pub consts/statics                         60
 #   free functions                             52
-#   inherent methods                          246
+#   inherent methods                          265
 #   struct fields                             250
-#   enum variants                              97
+#   enum variants                             102
 #   re-exports                                  7
-#   trait roster entries (type × trait)       470
-#   auto-trait-complete types                  69
+#   trait roster entries (type × trait)       328
+#   auto-trait-complete types                  71
 #   auto-trait exceptions                       9
 #
 # per-module pub lines:
-#   (root)                          415
+#   (root)                          442
 #   backend_router                   80
 #   backend_tuner                   132
 #   fast_heads                       29
@@ -34,7 +34,7 @@
 #   two_pass_zensim                  60
 #   zensim_c                         23
 
-## items (790 lines)
+## items (817 lines)
 
 pub use FRAME_HINTS_LIVE
 pub use SPATIAL_HINTS_LIVE
@@ -467,6 +467,12 @@ pub PartitionBudget::Max32
 pub PartitionBudget::Ship
 pub enum QualityTarget
 pub QualityTarget::Zensim(f32)
+#[non_exhaustive] pub enum SvtTune
+pub SvtTune::MsSsim
+pub SvtTune::Psnr
+pub SvtTune::Ssim
+pub SvtTune::StillImage
+pub SvtTune::VisualQuality
 #[non_exhaustive] pub enum TargetMetric
 pub TargetMetric::Ssim2(f64)
 pub TargetMetric::Zensim(f64)
@@ -526,6 +532,7 @@ pub const fn AvifCustomParams::pixel_range(&self) -> core::option::Option<Encode
 pub const fn AvifCustomParams::speed(&self) -> core::option::Option<u8>
 pub const fn AvifCustomParams::still_image_tuning(&self) -> core::option::Option<bool>
 pub const fn AvifCustomParams::svt_sharpness(&self) -> core::option::Option<i8>
+pub const fn AvifCustomParams::svt_tune(&self) -> core::option::Option<SvtTune>
 pub const fn AvifCustomParams::threads(&self) -> core::option::Option<usize>
 pub fn AvifCustomParams::with_alpha_mode(self, EncodeAlphaMode) -> Self
 pub fn AvifCustomParams::with_backend(self, Av1Backend) -> Self
@@ -538,6 +545,7 @@ pub fn AvifCustomParams::with_pixel_range(self, EncodePixelRange) -> Self
 pub fn AvifCustomParams::with_speed(self, u8) -> Self
 pub fn AvifCustomParams::with_still_image_tuning(self, bool) -> Self
 pub fn AvifCustomParams::with_svt_sharpness(self, i8) -> Self
+pub fn AvifCustomParams::with_svt_tune(self, SvtTune) -> Self
 pub fn AvifCustomParams::with_threads(self, usize) -> Self
 pub fn AvifDecodeJob::inventory(&self, &[u8]) -> core::result::Result<zencodec::inventory::Inventory, whereat::at::At<zencodec::error::CodecError>>
 pub struct AvifDecoder
@@ -643,6 +651,7 @@ pub fn EncoderConfig::sb_q_scale_value(&self) -> core::option::Option<&[f32]>
 pub fn EncoderConfig::speed(self, u8) -> Self
 pub fn EncoderConfig::speed_value(&self) -> u8
 pub fn EncoderConfig::still_image_preset(self) -> Self
+pub fn EncoderConfig::svt_tuning(&self) -> SvtTuning
 pub fn EncoderConfig::threads(self, core::option::Option<usize>) -> Self
 pub fn EncoderConfig::transfer_characteristics(self, u8) -> Self
 pub fn EncoderConfig::with_cdef(self, core::option::Option<bool>) -> Self
@@ -662,6 +671,7 @@ pub fn EncoderConfig::with_segmentation_complex(self, core::option::Option<bool>
 pub fn EncoderConfig::with_sgr_full(self, core::option::Option<bool>) -> Self
 pub fn EncoderConfig::with_still_image_tuning(self, bool) -> Self
 pub fn EncoderConfig::with_svt_film_grain(self, svtav1_encoder::film_grain_config::FilmGrainConfig) -> Self
+pub fn EncoderConfig::with_svt_tuning(self, SvtTuning) -> Self
 pub fn EncoderConfig::with_trellis(self, core::option::Option<bool>) -> Self
 pub fn EncoderConfig::with_vaq(self, bool, f64) -> Self
 pub fn EncoderConfig::xmp(self, alloc::vec::Vec<u8>) -> Self
@@ -710,6 +720,23 @@ pub SpeedDerived::segmentation_complex: bool
 pub SpeedDerived::sgr_complexity_full: bool
 pub SpeedDerived::tx_domain_rate: bool
 pub struct StubTuner [also: backend_tuner, backend_tuner::stub]
+#[non_exhaustive] pub struct SvtTuning
+pub fn SvtTuning::ac_bias(self, f32) -> Self
+pub fn SvtTuning::ac_bias_value(&self) -> f32
+pub fn SvtTuning::new() -> Self
+pub fn SvtTuning::quantization_matrices(self, core::option::Option<(u8, u8)>) -> Self
+pub fn SvtTuning::quantization_matrices_value(&self) -> core::option::Option<(u8, u8)>
+pub fn SvtTuning::screen_content(self, core::option::Option<bool>) -> Self
+pub fn SvtTuning::screen_content_value(&self) -> core::option::Option<bool>
+pub fn SvtTuning::sharpness(self, u8) -> Self
+pub fn SvtTuning::sharpness_value(&self) -> u8
+pub fn SvtTuning::still_image() -> Self
+pub fn SvtTuning::tune(self, SvtTune) -> Self
+pub fn SvtTuning::tune_value(&self) -> SvtTune
+pub fn SvtTuning::variance_boost(self, core::option::Option<u8>) -> Self
+pub fn SvtTuning::variance_boost_value(&self) -> core::option::Option<u8>
+pub fn SvtTuning::variance_octile(self, u8) -> Self
+pub fn SvtTuning::variance_octile_value(&self) -> u8
 pub struct TargetOptions
 pub TargetOptions::max_encodes: u8
 pub TargetOptions::max_quality: f32
@@ -829,88 +856,88 @@ pub fn quality_for_quantizer(u8) -> f32
 
 ## trait impls (78 types)
 
-AnimationFrame: Clone, Forget, Move
-AnimationFrame16: Clone, Forget, Move
-AnimationFrameRgba: Clone, Forget, Move
-AnimationFrameRgba16: Clone, Forget, Move
-AutoTuneError: Debug, Display, Error, Forget, Move
-AutoTuneOptions: Clone, Debug, Default, Forget, Move
-Av1Backend: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-AvifAnimationFrameEncoder: Forget, Move, zencodec::traits::encoder::AnimationFrameEncoder
-AvifCustomParams: Clone, Debug, Default, Eq, Forget, Move, PartialEq, zencodec::operating_point::CustomCodecParams
-AvifDecoder: Forget, Move
-AvifEncodeJob: Forget, Move, zencodec::traits::encoding::EncodeJob
-AvifEncoder: Forget, Move, zencodec::traits::encoder::Encoder
-AvifEncoderConfig: Clone, Debug, Default, Forget, Move, zencodec::traits::encoding::EncoderConfig
-AvifRowEncoder: Forget, Move, zencodec::traits::encoder::RowEncoder
-EncodeAlphaMode: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-EncodeBitDepth: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-EncodeChromaSubsampling: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-EncodeColorModel: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-EncodePixelRange: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-EncodePlan: Clone, Debug, Forget, Move, PartialEq
-EncodedAnimation: Clone, Forget, Move
-EncodedImage: Clone, Debug, Forget, Move
-EncoderConfig: Clone, Debug, Default, Forget, Move
-GainMapConfig: Clone, Debug, Forget, Move, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-MasteringDisplayConfig: Clone, Copy, Debug, Forget, Move, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-PlanInput: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-QualityTarget: Clone, Copy, Debug, Forget, Move, PartialEq
-SpeedDerived: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-TargetMetric: Clone, Copy, Debug, Forget, Move, PartialEq
-TargetOptions: Clone, Copy, Debug, Default, Forget, Move
-TargetedEncode: Debug, Forget, Move
-TilesResolution: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-TimedAnimationFrame<P>: Clone, Forget, Move
-backend_router::BackendSelection: Clone, Copy, Debug, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-backend_router::BackendSupportReport: Clone, Debug, Forget, Move
-backend_router::Effort: Clone, Copy, Debug, Forget, Move, PartialEq
-backend_router::NativeSettings: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-backend_router::ParityReference: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-backend_router::ResolvedRoute: Clone, Debug, Forget, Move
-backend_router::RouteCalibration: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-backend_router::RouteError: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq
-backend_router::RouteReason: Clone, Copy, Debug, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-backend_router::RoutingRequest: Clone, Copy, Debug, Default, Forget, Move
-backend_router::StillInput: Clone, Copy, Debug, Eq, Forget, From<PlanInput>, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-backend_router::StillPolicy: Clone, Copy, Debug, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-backend_router::SuitabilityReport: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-backend_tuner::AllowedBackends: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-backend_tuner::AvifTune: Clone, Debug, Forget, Move
-backend_tuner::AvifTuner: Forget, Move, backend_tuner::AvifTuning
-backend_tuner::TuneRequest: Clone, Debug, Forget, Move
-backend_tuner::TuneSource: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-backend_tuner::contract::TuneCell: Clone, Debug, Forget, Move, PartialEq
-backend_tuner::contract::TuneContract: Clone, Debug, Forget, Move
-backend_tuner::contract::TuneHead: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-backend_tuner::contract::TuneLayout: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-backend_tuner::stub::StubTuner: Clone, Copy, Debug, Default, Forget, Move, backend_tuner::AvifTuning
-backend_tuner::stub::WallTimeModel: Clone, Copy, Debug, Forget, Move, PartialEq
-fast_heads::FastTierBudgets: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-fast_heads::PartitionBudget: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-fast_heads::TxBudget: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-media::Av1DecodeFactory: Clone, Debug, Default, Forget, Move, zencodec_media::registry::VideoDecodeFactory
-media::Av1EncodeFactory: Clone, Debug, Default, Forget, Move, zencodec_media::registry::VideoEncodeFactory
-media::Av1EncodeSettings: Clone, Debug, Forget, Move
-media::Av1SessionError: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq
-media::Av1VideoBackend: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
-media::Av1VideoDecoder: Debug, Forget, Move, zencodec_media::session::VideoDecoder
-media::Av1VideoEncoder: Debug, Forget, Move, zencodec_media::session::VideoEncoder
-palette_gate::PalettePreference: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-two_pass::TwoPassEncode: Debug, Forget, Move
-two_pass::TwoPassMetric: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-two_pass::TwoPassOptions: Clone, Debug, Default, Forget, Move
-two_pass_zensim::LatticePolicy: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-two_pass_zensim::TwoShotOptions: Clone, Debug, Default, Forget, Move
-two_pass_zensim::TwoShotResult: Debug, Forget, Move
-two_pass_zensim::ZensimLoopOptions: Clone, Debug, Default, Forget, Move
-two_pass_zensim::ZensimLoopResult: Debug, Forget, Move
-zensim_c::AttributionSteer: Forget, Move
-zensim_c::ZensimC: Default, Forget, Move
+AnimationFrame: Clone
+AnimationFrame16: Clone
+AnimationFrameRgba: Clone
+AnimationFrameRgba16: Clone
+AutoTuneError: Debug, Display, Error
+AutoTuneOptions: Clone, Debug, Default
+Av1Backend: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+AvifAnimationFrameEncoder: zencodec::traits::encoder::AnimationFrameEncoder
+AvifCustomParams: Clone, Debug, Default, Eq, PartialEq, zencodec::operating_point::CustomCodecParams
+AvifEncodeJob: zencodec::traits::encoding::EncodeJob
+AvifEncoder: zencodec::traits::encoder::Encoder
+AvifEncoderConfig: Clone, Debug, Default, zencodec::traits::encoding::EncoderConfig
+AvifRowEncoder: zencodec::traits::encoder::RowEncoder
+EncodeAlphaMode: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+EncodeBitDepth: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+EncodeChromaSubsampling: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+EncodeColorModel: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+EncodePixelRange: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+EncodePlan: Clone, Debug, PartialEq
+EncodedAnimation: Clone
+EncodedImage: Clone, Debug
+EncoderConfig: Clone, Debug, Default
+GainMapConfig: Clone, Debug, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+MasteringDisplayConfig: Clone, Copy, Debug, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+PlanInput: Clone, Copy, Debug, Eq, PartialEq
+QualityTarget: Clone, Copy, Debug, PartialEq
+SpeedDerived: Clone, Copy, Debug, Eq, PartialEq
+SvtTune: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+SvtTuning: Clone, Copy, Debug, Default, PartialEq
+TargetMetric: Clone, Copy, Debug, PartialEq
+TargetOptions: Clone, Copy, Debug, Default
+TargetedEncode: Debug
+TilesResolution: Clone, Copy, Debug, Eq, PartialEq
+TimedAnimationFrame<P>: Clone
+backend_router::BackendSelection: Clone, Copy, Debug, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+backend_router::BackendSupportReport: Clone, Debug
+backend_router::Effort: Clone, Copy, Debug, PartialEq
+backend_router::NativeSettings: Clone, Copy, Debug, Eq, PartialEq
+backend_router::ParityReference: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+backend_router::ResolvedRoute: Clone, Debug
+backend_router::RouteCalibration: Clone, Copy, Debug, Eq, PartialEq
+backend_router::RouteError: Clone, Debug, Display, Eq, Error, PartialEq
+backend_router::RouteReason: Clone, Copy, Debug, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+backend_router::RoutingRequest: Clone, Copy, Debug, Default
+backend_router::StillInput: Clone, Copy, Debug, Eq, From<PlanInput>, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+backend_router::StillPolicy: Clone, Copy, Debug, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+backend_router::SuitabilityReport: Clone, Copy, Debug, Eq, PartialEq
+backend_tuner::AllowedBackends: Clone, Copy, Debug, Default, Eq, PartialEq
+backend_tuner::AvifTune: Clone, Debug
+backend_tuner::AvifTuner: backend_tuner::AvifTuning
+backend_tuner::TuneRequest: Clone, Debug
+backend_tuner::TuneSource: Clone, Copy, Debug, Eq, PartialEq
+backend_tuner::contract::TuneCell: Clone, Debug, PartialEq
+backend_tuner::contract::TuneContract: Clone, Debug
+backend_tuner::contract::TuneHead: Clone, Copy, Debug, Eq, PartialEq
+backend_tuner::contract::TuneLayout: Clone, Copy, Debug, Default, Eq, PartialEq
+backend_tuner::stub::StubTuner: Clone, Copy, Debug, Default, backend_tuner::AvifTuning
+backend_tuner::stub::WallTimeModel: Clone, Copy, Debug, PartialEq
+fast_heads::FastTierBudgets: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+fast_heads::PartitionBudget: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+fast_heads::TxBudget: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+media::Av1DecodeFactory: Clone, Debug, Default, zencodec_media::registry::VideoDecodeFactory
+media::Av1EncodeFactory: Clone, Debug, Default, zencodec_media::registry::VideoEncodeFactory
+media::Av1EncodeSettings: Clone, Debug
+media::Av1SessionError: Clone, Debug, Display, Eq, Error, PartialEq
+media::Av1VideoBackend: Clone, Copy, Debug, Default, Eq, Hash, PartialEq
+media::Av1VideoDecoder: Debug, zencodec_media::session::VideoDecoder
+media::Av1VideoEncoder: Debug, zencodec_media::session::VideoEncoder
+palette_gate::PalettePreference: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+two_pass::TwoPassEncode: Debug
+two_pass::TwoPassMetric: Clone, Copy, Debug, Default, Eq, PartialEq
+two_pass::TwoPassOptions: Clone, Debug, Default
+two_pass_zensim::LatticePolicy: Clone, Copy, Debug, Default, Eq, PartialEq
+two_pass_zensim::TwoShotOptions: Clone, Debug, Default
+two_pass_zensim::TwoShotResult: Debug
+two_pass_zensim::ZensimLoopOptions: Clone, Debug, Default
+two_pass_zensim::ZensimLoopResult: Debug
+zensim_c::ZensimC: Default
 
 ## auto traits
 
-69 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+71 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 AvifAnimationFrameEncoder: !RefUnwindSafe !UnwindSafe
 AvifEncodeJob: !RefUnwindSafe !UnwindSafe
 AvifEncoder: !RefUnwindSafe !UnwindSafe

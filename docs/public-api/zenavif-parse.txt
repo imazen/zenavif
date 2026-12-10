@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif-parse.txt 260 lines (supported surface) | zenavif-parse.features.txt 67 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 39 lines (39 hidden + 0 excluded-feature)
+# files: zenavif-parse.txt 258 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 39 lines (39 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -18,7 +18,7 @@
 #   struct fields                             113
 #   enum variants                              10
 #   re-exports                                  3
-#   trait roster entries (type × trait)       199
+#   trait roster entries (type × trait)       137
 #   auto-trait-complete types                  30
 #   auto-trait exceptions                       1
 #
@@ -38,7 +38,7 @@ pub ColorInformation::Nclx::color_primaries: u16
 pub ColorInformation::Nclx::full_range: bool
 pub ColorInformation::Nclx::matrix_coefficients: u16
 pub ColorInformation::Nclx::transfer_characteristics: u16
-pub enum Error
+#[non_exhaustive] pub enum Error
 pub Error::InvalidData(&'static str)
 pub Error::Io(core::io::error::Error)
 pub Error::NoMoov
@@ -250,41 +250,39 @@ pub PixelAspectRatio::h_spacing: u32
 pub PixelAspectRatio::v_spacing: u32
 pub type Result<T, E> = core::result::Result<T, E>
 
-## trait impls (36 types)
+## trait impls (34 types)
 
 (bool, bool): From<ChromaSubsampling>
-AV1Config: Clone, Debug, Eq, Forget, Move, PartialEq
-AV1LayeredImageIndexing: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-AV1Metadata: Clone, Debug, Forget, Move
-AmbientViewingEnvironment: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-AnimationFrameTiming: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-AnimationHdrMetadata: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-AnimationInfo: Clone, Copy, Debug, Forget, Move
-AnimationSpatialMetadata: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-AvifDepthMap: Clone, Debug, Forget, Move
-AvifGainMap: Clone, Debug, Forget, Move
-AvifParser<'data>: Forget, Move
-ChromaSubsampling: Clone, Copy, Debug, Eq, Forget, From<(bool, bool)>, Move, PartialEq
-CleanAperture: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-ColorInformation: Clone, Debug, Eq, Forget, Move, PartialEq
-ContentColourVolume: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-ContentLightLevel: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-DecodeConfig: Clone, Debug, Default, Forget, Move
-Error: Debug, Display, Error, Forget, From<alloc::collections::TryReserveError>, From<alloc::string::FromUtf8Error>, From<bitreader::BitReaderError>, From<core::io::error::Error>, From<core::num::error::TryFromIntError>, From<enough::reason::StopReason>, Move, zencodec::error::CategorizedError
+AV1Config: Clone, Debug, Eq, PartialEq
+AV1LayeredImageIndexing: Clone, Copy, Debug, Eq, PartialEq
+AV1Metadata: Clone, Debug
+AmbientViewingEnvironment: Clone, Copy, Debug, Eq, PartialEq
+AnimationFrameTiming: Clone, Copy, Debug, Eq, PartialEq
+AnimationHdrMetadata: Clone, Copy, Debug, Default, Eq, PartialEq
+AnimationInfo: Clone, Copy, Debug
+AnimationSpatialMetadata: Clone, Copy, Debug, Default, Eq, PartialEq
+AvifDepthMap: Clone, Debug
+AvifGainMap: Clone, Debug
+ChromaSubsampling: Clone, Copy, Debug, Eq, From<(bool, bool)>, PartialEq
+CleanAperture: Clone, Copy, Debug, Eq, PartialEq
+ColorInformation: Clone, Debug, Eq, PartialEq
+ContentColourVolume: Clone, Copy, Debug, Eq, PartialEq
+ContentLightLevel: Clone, Copy, Debug, Eq, PartialEq
+DecodeConfig: Clone, Debug, Default
+Error: Debug, Display, Error, From<alloc::collections::TryReserveError>, From<alloc::string::FromUtf8Error>, From<bitreader::BitReaderError>, From<core::io::error::Error>, From<core::num::error::TryFromIntError>, From<enough::reason::StopReason>, zencodec::error::CategorizedError
 FrameIterator<'_>: ExactSizeIterator
-FrameIterator<'a>: Forget, Iterator, Move
-FrameRef<'a>: Forget, Move
-GainMapChannel: Clone, Copy, Debug, Eq, Forget, From<&zenpixels::color::GainMapComponent>, Move, PartialEq
-GainMapMetadata: Clone, Debug, Eq, Forget, From<&zenpixels::color::GainMapMetadata>, Move, PartialEq
-GridConfig: Clone, Debug, Forget, Move, PartialEq
-ImageMirror: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-ImageRotation: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-ImageSpatialExtents: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-LayerSelector: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-MasteringDisplayColourVolume: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-OperatingPointSelector: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-ParseOptions: Clone, Copy, Debug, Default, Forget, Move
-PixelAspectRatio: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+FrameIterator<'a>: Iterator
+GainMapChannel: Clone, Copy, Debug, Eq, From<&zenpixels::color::GainMapComponent>, PartialEq
+GainMapMetadata: Clone, Debug, Eq, From<&zenpixels::color::GainMapMetadata>, PartialEq
+GridConfig: Clone, Debug, PartialEq
+ImageMirror: Clone, Copy, Debug, Eq, PartialEq
+ImageRotation: Clone, Copy, Debug, Eq, PartialEq
+ImageSpatialExtents: Clone, Copy, Debug, Eq, PartialEq
+LayerSelector: Clone, Copy, Debug, Eq, PartialEq
+MasteringDisplayColourVolume: Clone, Copy, Debug, Eq, PartialEq
+OperatingPointSelector: Clone, Copy, Debug, Eq, PartialEq
+ParseOptions: Clone, Copy, Debug, Default
+PixelAspectRatio: Clone, Copy, Debug, Eq, PartialEq
 core::io::error::Error: From<Error>
 zenpixels::color::GainMapComponent: TryFrom<&GainMapChannel>
 zenpixels::color::GainMapMetadata: TryFrom<&GainMapMetadata>

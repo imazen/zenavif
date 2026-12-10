@@ -23,7 +23,7 @@ AVIF image decoding and encoding in Rust, built on [rav1d-safe](https://github.c
 ```toml
 [dependencies]
 zenavif = "0.2.0"               # decode only (pure-Rust, safe)
-# zenavif = { version = "0.1.7", features = ["encode"] }   # add AVIF encoding
+# zenavif = { version = "0.2.0", features = ["encode"] }   # add AVIF encoding
 ```
 
 `decode` returns a [`PixelBuffer`](https://docs.rs/zenpixels) (re-exported as
@@ -48,7 +48,7 @@ println!("{}x{}", image.width(), image.height());
 - Decodes animated AVIF sequences with per-frame timing
 - Decodes gain maps (ISO 21496-1) and depth auxiliary images from AVIF containers
 - Encodes AVIF with optional gain map embedding via `GainMapConfig` (requires `encode` feature)
-- Encodes AVIF via [zenravif](https://lib.rs/crates/zenravif) (optional `encode` feature)
+- Encodes AVIF with [zenravif](https://lib.rs/crates/zenravif) or the pure-Rust SVT-AV1 port [zenav1-svt](https://github.com/imazen/zenav1-svt) (optional `encode` feature)
 - 100% safe Rust by default. Zero `unsafe` in the decode path.
 - Cooperative cancellation via the [`enough`](https://crates.io/crates/enough) crate
 
@@ -169,12 +169,38 @@ let encoded = encode_with(&image, &config, StopToken::new(Unstoppable)).unwrap()
 std::fs::write("output.avif", &encoded.avif_file).unwrap();
 ```
 
+### Choosing and tuning the encoder backend
+
+`encode` builds two AV1 encoders. **zenravif** (`Av1Backend::Zenravif`) is
+the default and covers 8/10/12-bit color and the `encode-imazen` controls
+below. **zenav1-svt** (`Av1Backend::Zenav1Svt`) codes 8/10-bit 4:2:0 and 4:4:4
+stills, alpha, grayscale, source-lossless 8-bit RGB/RGBA and 4:2:0 animation. A backend is a contract:
+a request it cannot code is an error, never silently served by the other one.
+
+```rust,ignore
+use zenavif::{Av1Backend, EncoderConfig, SvtTune, SvtTuning};
+
+// SVT's still-image recipe (tune IQ: QM, variance boost, sharpness 7).
+let still = EncoderConfig::new()
+    .backend(Av1Backend::Zenav1Svt)
+    .quality(80.0)
+    .with_svt_tuning(SvtTuning::still_image());
+
+// Or pick individual SVT controls.
+let custom = EncoderConfig::new().backend(Av1Backend::Zenav1Svt).with_svt_tuning(
+    SvtTuning::new().tune(SvtTune::Ssim).sharpness(4).variance_boost(Some(3)),
+);
+```
+
 `encode_with` takes a decoded `&PixelBuffer`. If you have raw pixels in hand,
 use `encode_rgb8` / `encode_rgba8` / `encode_rgb16` / `encode_rgba16`, which take
 an `imgref::ImgRef` of the matching `rgb` pixel type (e.g.
 `encode_rgb8(img, &config, StopToken::new(Unstoppable))`).
 
 ## Encoder configuration guide
+
+The rest of this guide measures and tunes the default **zenravif** backend;
+zenav1-svt's speed dial maps onto SVT presets and is tuned with `SvtTuning`.
 
 ### Speed vs quality tradeoffs
 
@@ -269,8 +295,9 @@ The encoder matches output bit depth to input type by default:
 
 Override with `.bit_depth(EncodeBitDepth::Ten)` or
 `.bit_depth(EncodeBitDepth::Twelve)` for explicit 10/12-bit native output,
-including RGB/RGBA animation. Twelve-bit output uses AV1 profile 2; SVT
-still rejects this depth. Packed RGB16 input/output spans 0..65535; the
+including RGB/RGBA animation. Twelve-bit output uses AV1 profile 2 and needs
+`Av1Backend::Zenravif` (the default) or `Av1Backend::Zenav1Aom`; zenav1-svt
+rejects it. Packed RGB16 input/output spans 0..65535; the
 encoder scales it to the requested coded precision, including low code bits.
 
 The zencodec animation adapter preserves exact rational frame durations and
@@ -298,15 +325,14 @@ let image = decode_with(&avif_data, &config, &Unstoppable).unwrap();
 | Feature | Description |
 |---|---|
 | *(default)* | Pure Rust decode via rav1d-safe. No unsafe code. |
-| `encode` | AVIF encoding via zenravif (pure Rust) |
+| `encode` | AVIF encoding: zenravif (default backend) and zenav1-svt, pure Rust |
 | `encode-asm` | Encoding with hand-written assembly (fastest, uses unsafe) |
 | `encode-threading` | Multi-threaded encoding |
-| `encode-imazen` | Encoding with zenrav1e fork extras (QM, lossless) |
-| `zenav1-svt` | EXPERIMENTAL encoding via zenav1-svt (pure Rust SVT-AV1 port; 8- and 10-bit 4:2:0 stills incl. HDR CICP + clli/mdcv; dims arbitrary at any speed on the colour path, and with alpha/gray multiples of 64 below speed 5 else multiples of 8; 10-bit alpha/gray at speed ≥ 7; git-rev pinned) |
+| `encode-imazen` | zenravif extras (QM, VAQ, still-image tune, lossless) |
+| `zenav1-svt` | Synonym of `encode` (zenav1-svt is always built with it); kept for existing manifests |
 | `zenav1-aom` | EXPERIMENTAL second AV1 KEY-frame **decode** backend via zenav1-aom (`DecodeBackend::Zenav1Aom`; git-rev pinned). `zenav1-aom-decode` is an additive synonym. |
-| `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`; git-rev pinned). KEY-frame / still scope only: 8-bit RGB → 4:2:0 BT.601 limited range, and 8-bit grayscale → monochrome. Animation, alpha, 16-bit input, 10/12-bit output, 4:4:4 are each refused by name. Gain-map item transport uses the shared still-image muxer. |
+| `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`; git-rev pinned). KEY-frame / still scope only: RGB/RGBA → 4:2:0 or 4:4:4 at 8, 10 or 12 bits, GBR identity at 4:4:4, alpha, and grayscale → monochrome. Animation and 4:2:2 are refused by name. |
 | `unsafe-asm` | Decoding with hand-written assembly via C FFI (fastest, uses unsafe) |
-| `zencodec` | Integration with [zencodec](https://crates.io/crates/zencodec) trait hierarchy |
 
 ## Building
 

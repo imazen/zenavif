@@ -43,6 +43,8 @@ pub struct AvifCustomParams {
     // template. Float bits keep dynamic parameter equality reflexive.
     #[cfg(feature = "zenav1-svt")]
     svt_sharpness: Option<i8>,
+    #[cfg(feature = "zenav1-svt")]
+    svt_tune: Option<crate::SvtTune>,
     replay: Option<ReplayQuality>,
 }
 
@@ -148,6 +150,13 @@ impl AvifCustomParams {
         with_svt_sharpness,
         i8,
         "Set SVT loop filter sharpness (0–7)."
+    );
+    #[cfg(feature = "zenav1-svt")]
+    native_field!(
+        svt_tune,
+        with_svt_tune,
+        crate::SvtTune,
+        "Select the SVT rate-distortion target."
     );
 }
 
@@ -527,6 +536,16 @@ impl AvifEncoderConfig {
                 });
             }
             inner.svt.sharpness = sharpness;
+        }
+        #[cfg(feature = "zenav1-svt")]
+        if let Some(tune) = custom.svt_tune {
+            if inner.backend != Av1Backend::Zenav1Svt {
+                return Err(EncodeParamsError::UnsupportedKnob {
+                    axis: ResolutionAxis::Custom,
+                    detail: "SVT tune requires the SVT encoder",
+                });
+            }
+            inner.svt_tuning().tune(tune).apply_to(&mut inner.svt);
         }
         #[cfg(feature = "encode-imazen")]
         {
@@ -920,6 +939,9 @@ impl AvifEncoderConfig {
             #[cfg(feature = "zenav1-svt")]
             svt_sharpness: (config.backend == Av1Backend::Zenav1Svt)
                 .then_some(config.svt.sharpness),
+            #[cfg(feature = "zenav1-svt")]
+            svt_tune: (config.backend == Av1Backend::Zenav1Svt)
+                .then(|| config.svt_tuning().tune_value()),
             replay: Some(ReplayQuality {
                 color: config.quality.to_bits(),
                 reported_quality: self.trait_quality.unwrap_or(config.quality).to_bits(),
