@@ -469,6 +469,10 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
     }
 
     fn try_with_effort(mut self, effort: Effort) -> Result<Self, EffortError> {
+        if matches!(effort, Effort::CodecSpecific(_)) && self.inner.backend_is_automatic() {
+            // A native preset names the preferred automatic encoder's dial.
+            self.inner.backend_explicit = true;
+        }
         effort_speed(&self.inner, effort, None)?;
         self.controls.effort = Some(effort);
         self.speed_pinned = false;

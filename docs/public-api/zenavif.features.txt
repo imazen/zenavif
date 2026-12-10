@@ -13,16 +13,16 @@
 #   pub types (struct/enum/trait/alias)       104
 #   pub consts/statics                         60
 #   free functions                             52
-#   inherent methods                          265
+#   inherent methods                          268
 #   struct fields                             250
-#   enum variants                             102
-#   re-exports                                  7
-#   trait roster entries (type × trait)       328
+#   enum variants                             101
+#   re-exports                                  8
+#   trait roster entries (type × trait)       329
 #   auto-trait-complete types                  71
 #   auto-trait exceptions                       9
 #
 # per-module pub lines:
-#   (root)                          442
+#   (root)                          445
 #   backend_router                   80
 #   backend_tuner                   132
 #   fast_heads                       29
@@ -34,10 +34,11 @@
 #   two_pass_zensim                  60
 #   zensim_c                         23
 
-## items (817 lines)
+## items (820 lines)
 
 pub use FRAME_HINTS_LIVE
 pub use SPATIAL_HINTS_LIVE
+pub use StopToken
 pub mod backend_router
 pub use backend_router::SvtEnhancement
 pub use backend_router::SvtFilmGrainConfig
@@ -427,11 +428,9 @@ pub AutoTuneError::ModelNotBaked
 pub AutoTuneError::NoCellAllowed
 pub AutoTuneError::TargetOutOfRange(f32)
 #[non_exhaustive] pub enum Av1Backend
-pub Av1Backend::Svtav1
 pub Av1Backend::Zenav1Aom
 pub Av1Backend::Zenav1Svt
 pub Av1Backend::Zenravif
-pub const Av1Backend::SvtRs: Self
 pub DecodeBackend::Rav1dFfi
 pub DecodeBackend::Zenav1Aom
 pub const DecodeBackend::AomRs: Self
@@ -533,6 +532,7 @@ pub const fn AvifCustomParams::speed(&self) -> core::option::Option<u8>
 pub const fn AvifCustomParams::still_image_tuning(&self) -> core::option::Option<bool>
 pub const fn AvifCustomParams::svt_sharpness(&self) -> core::option::Option<i8>
 pub const fn AvifCustomParams::svt_tune(&self) -> core::option::Option<SvtTune>
+pub const fn AvifCustomParams::svt_tuning(&self) -> core::option::Option<SvtTuning>
 pub const fn AvifCustomParams::threads(&self) -> core::option::Option<usize>
 pub fn AvifCustomParams::with_alpha_mode(self, EncodeAlphaMode) -> Self
 pub fn AvifCustomParams::with_backend(self, Av1Backend) -> Self
@@ -546,6 +546,7 @@ pub fn AvifCustomParams::with_speed(self, u8) -> Self
 pub fn AvifCustomParams::with_still_image_tuning(self, bool) -> Self
 pub fn AvifCustomParams::with_svt_sharpness(self, i8) -> Self
 pub fn AvifCustomParams::with_svt_tune(self, SvtTune) -> Self
+pub fn AvifCustomParams::with_svt_tuning(self, SvtTuning) -> Self
 pub fn AvifCustomParams::with_threads(self, usize) -> Self
 pub fn AvifDecodeJob::inventory(&self, &[u8]) -> core::result::Result<zencodec::inventory::Inventory, whereat::at::At<zencodec::error::CodecError>>
 pub struct AvifDecoder
@@ -630,12 +631,14 @@ pub struct EncoderConfig
 pub fn EncoderConfig::alpha_color_mode(self, EncodeAlphaMode) -> Self
 pub fn EncoderConfig::alpha_quality(self, f32) -> Self
 pub fn EncoderConfig::backend(self, Av1Backend) -> Self
+pub fn EncoderConfig::backend_is_automatic(&self) -> bool
 pub fn EncoderConfig::bit_depth(self, EncodeBitDepth) -> Self
 pub fn EncoderConfig::chroma_subsampling(self, EncodeChromaSubsampling) -> Self
 pub fn EncoderConfig::color_model(self, EncodeColorModel) -> Self
 pub fn EncoderConfig::color_primaries(self, u8) -> Self
 pub fn EncoderConfig::content_light_level(self, u16, u16) -> Self
 pub fn EncoderConfig::exif(self, alloc::vec::Vec<u8>) -> Self
+pub fn EncoderConfig::explicit_backend(&self) -> core::option::Option<Av1Backend>
 pub fn EncoderConfig::fast_tier_budgets_value(&self) -> core::option::Option<fast_heads::FastTierBudgets>
 pub fn EncoderConfig::icc_profile(self, alloc::vec::Vec<u8>) -> Self
 pub fn EncoderConfig::mastering_display(self, MasteringDisplayConfig) -> Self
@@ -728,8 +731,8 @@ pub fn SvtTuning::quantization_matrices(self, core::option::Option<(u8, u8)>) ->
 pub fn SvtTuning::quantization_matrices_value(&self) -> core::option::Option<(u8, u8)>
 pub fn SvtTuning::screen_content(self, core::option::Option<bool>) -> Self
 pub fn SvtTuning::screen_content_value(&self) -> core::option::Option<bool>
-pub fn SvtTuning::sharpness(self, u8) -> Self
-pub fn SvtTuning::sharpness_value(&self) -> u8
+pub fn SvtTuning::sharpness(self, i8) -> Self
+pub fn SvtTuning::sharpness_value(&self) -> i8
 pub fn SvtTuning::still_image() -> Self
 pub fn SvtTuning::tune(self, SvtTune) -> Self
 pub fn SvtTuning::tune_value(&self) -> SvtTune
@@ -884,7 +887,7 @@ PlanInput: Clone, Copy, Debug, Eq, PartialEq
 QualityTarget: Clone, Copy, Debug, PartialEq
 SpeedDerived: Clone, Copy, Debug, Eq, PartialEq
 SvtTune: Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
-SvtTuning: Clone, Copy, Debug, Default, PartialEq
+SvtTuning: Clone, Copy, Debug, Default, Eq, PartialEq
 TargetMetric: Clone, Copy, Debug, PartialEq
 TargetOptions: Clone, Copy, Debug, Default
 TargetedEncode: Debug

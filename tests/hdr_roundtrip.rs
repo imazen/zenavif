@@ -127,7 +127,9 @@ fn decode_all(avif: &[u8]) -> (PixelBuf, zenavif::ImageInfo) {
 #[test]
 fn pq10_metadata_survives_encode_decode() {
     let img = make_hdr16();
-    let encoded = encode_rgb16(img.as_ref(), &pq10_config(), stop()).expect("PQ10 encode");
+    // The MC=0 assertion below is zenravif's identity-path contract.
+    let config = pq10_config().backend(zenavif::Av1Backend::Zenravif);
+    let encoded = encode_rgb16(img.as_ref(), &config, stop()).expect("PQ10 encode");
 
     let (_pixels, info) = decode_all(&encoded.avif_file);
 

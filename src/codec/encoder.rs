@@ -731,12 +731,37 @@ impl AvifEncoder {
 
         // Propagate HDR color metadata from pixel descriptor to encoder config
         let desc = pixels.format();
+        // Color first: it is backend-independent and the backend query reads it.
+        self.apply_descriptor_color(desc)?;
+        if self.config.backend_is_automatic() {
+            // Resolve the backend for this exact input before the effort and
+            // decode controls, whose meaning depends on it.
+            let hdr = matches!(
+                desc.transfer().unwrap_or(zenpixels::Transfer::Unknown),
+                zenpixels::Transfer::Pq | zenpixels::Transfer::Hlg(_)
+            );
+            if let Some(effort) = self.controls.effort {
+                let _ = super::operating_point::apply_effort_to(
+                    &mut self.config,
+                    effort,
+                    Some(u64::from(pixels.width()) * u64::from(pixels.height())),
+                );
+            }
+            let input = super::operating_point::still_input_for(
+                desc.layout(),
+                hdr,
+                pixels.width(),
+                pixels.height(),
+            );
+            let backend = crate::backend_router::resolve_still_backend(&self.config, input).backend;
+            self.config.backend = backend;
+            self.config.backend_explicit = true;
+        }
         self.controls.apply(
             &mut self.config,
             u64::from(pixels.width()) * u64::from(pixels.height()),
             desc.layout().order().has_alpha_slot(),
         )?;
-        self.apply_descriptor_color(desc)?;
 
         // For f32 pixels with HDR transfer (PQ/HLG), convert to u16 and use 16-bit
         // path to preserve HDR data. The default f32 path uses linear_to_srgb_u8()

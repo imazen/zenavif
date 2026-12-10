@@ -107,6 +107,129 @@ const FALLBACK_ORDER: [Av1Backend; 3] = [
     Av1Backend::Zenravif,
 ];
 
+/// Backends an automatic request may use, in preference order. Animation
+/// has no AOM path (its seam codes one key frame).
+pub(crate) fn automatic_candidates(animation: bool) -> impl Iterator<Item = Av1Backend> {
+    FALLBACK_ORDER.into_iter().filter(move |b| match b {
+        Av1Backend::Zenav1Svt => cfg!(feature = "zenav1-svt"),
+        Av1Backend::Zenav1Aom => cfg!(feature = "zenav1-aom-encode") && !animation,
+        _ => true,
+    })
+}
+
+/// The backend whose refusal an automatic request reports when no backend
+/// supports it: SVT when SVT-only controls are set (its reason is the useful
+/// one), otherwise zenravif, the historical default.
+pub(crate) fn automatic_owner(config: &EncoderConfig) -> Av1Backend {
+    #[cfg(feature = "zenav1-svt")]
+    if config.svt != crate::svt_params::SvtParams::default()
+        || config.svt_film_grain != SvtFilmGrainConfig::default()
+        || !config.svt_route_enhancements.is_empty()
+        || config.svt_route_policy.is_some()
+        || config.svt_route_preset.is_some()
+    {
+        return Av1Backend::Zenav1Svt;
+    }
+    let _ = config;
+    Av1Backend::Zenravif
+}
+
+fn resolved_to(config: &EncoderConfig, backend: Av1Backend) -> EncoderConfig {
+    let mut resolved = config.clone();
+    resolved.backend = backend;
+    resolved.backend_explicit = true;
+    resolved
+}
+
+/// Resolve an automatic backend for one still input before any work starts:
+/// the first of [`FALLBACK_ORDER`] whose encoder and AVIF adapter accept the
+/// unchanged request. An explicit backend is returned untouched (strict).
+/// When nothing accepts it, the [`automatic_owner`] is kept so the encode
+/// reports that backend's refusal.
+pub(crate) fn resolve_still_backend(
+    config: &EncoderConfig,
+    source: StillInput,
+) -> std::borrow::Cow<'_, EncoderConfig> {
+    if config.backend_explicit {
+        return std::borrow::Cow::Borrowed(config);
+    }
+    let chosen = automatic_candidates(false)
+        .find(|&b| query_one(config, source, b).is_ok())
+        .unwrap_or_else(|| automatic_owner(config));
+    std::borrow::Cow::Owned(resolved_to(config, chosen))
+}
+
+/// Shape of an animation request, for automatic backend resolution.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AnimationShape {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) input_is_16bit: bool,
+    pub(crate) input_has_alpha: bool,
+}
+
+/// Whether `backend` can code this animation; the same gates the SVT
+/// animation encoder applies before frame work.
+pub(crate) fn query_animation(
+    config: &EncoderConfig,
+    shape: AnimationShape,
+    backend: Av1Backend,
+) -> Result<(), String> {
+    match backend {
+        #[cfg(feature = "zenav1-svt")]
+        Av1Backend::Zenav1Svt => {
+            let candidate = resolved_to(config, backend);
+            crate::encoder_svt_rs::svt_animation_gate(&candidate).map_err(String::from)?;
+            let frame = StillInput::from(PlanInput {
+                width: shape.width,
+                height: shape.height,
+                input_is_16bit: shape.input_is_16bit,
+                input_has_alpha: shape.input_has_alpha,
+            });
+            query_one(config, frame, backend).map(|_| ())
+        }
+        Av1Backend::Zenravif => {
+            let candidate = resolved_to(config, backend);
+            reject_foreign_svt_controls(&candidate)?;
+            candidate.validate().map_err(|e| e.to_string())
+        }
+        _ => Err("this backend has no animation encoder".into()),
+    }
+}
+
+/// [`resolve_still_backend`] for animation: SVT, then zenravif.
+pub(crate) fn resolve_animation_backend(
+    config: &EncoderConfig,
+    shape: Option<AnimationShape>,
+) -> std::borrow::Cow<'_, EncoderConfig> {
+    if config.backend_explicit {
+        return std::borrow::Cow::Borrowed(config);
+    }
+    let chosen = shape
+        .and_then(|shape| {
+            automatic_candidates(true).find(|&b| query_animation(config, shape, b).is_ok())
+        })
+        .unwrap_or_else(|| automatic_owner(config));
+    std::borrow::Cow::Owned(resolved_to(config, chosen))
+}
+
+/// Encoders calibrated on zenravif's speed and quality ladder (target
+/// quality, two-pass, auto-tune) resolve an automatic request to zenravif.
+#[cfg(any(
+    feature = "target-quality",
+    feature = "two-pass-butteraugli",
+    feature = "two-pass-zensim"
+))]
+pub(crate) fn resolve_zenravif_tools(
+    config: &EncoderConfig,
+) -> std::borrow::Cow<'_, EncoderConfig> {
+    if config.backend_explicit {
+        std::borrow::Cow::Borrowed(config)
+    } else {
+        std::borrow::Cow::Owned(resolved_to(config, Av1Backend::Zenravif))
+    }
+}
+
 /// Query all three backends without changing the requested pixel format,
 /// precision, range, alpha or coding settings. An unavailable Cargo feature
 /// produces a refusal instead of disappearing from the report.
@@ -238,6 +361,11 @@ fn query_one(
             {
                 return Err(reason.into());
             }
+            if input.input_has_alpha
+                && let Some(reason) = crate::encoder_aom::premultiplied_alpha_error(&candidate)
+            {
+                return Err(reason.into());
+            }
             crate::encoder_aom::key_frame_config(
                 &candidate,
                 input.width as usize,
@@ -253,6 +381,29 @@ fn query_one(
     }
 }
 
+/// SVT-only settings must never be silently dropped by another backend:
+/// shared by the still adapter check and the direct animation entry points.
+pub(crate) fn reject_foreign_svt_controls(config: &EncoderConfig) -> Result<(), &'static str> {
+    #[cfg(any(feature = "zenav1-svt", feature = "__expert"))]
+    if config.backend != Av1Backend::Zenav1Svt
+        && config.svt != crate::svt_params::SvtParams::default()
+    {
+        return Err("explicit SVT coding controls require zenav1-svt");
+    }
+    #[cfg(feature = "zenav1-svt")]
+    if config.backend != Av1Backend::Zenav1Svt
+        && config.svt_film_grain != SvtFilmGrainConfig::default()
+    {
+        return Err("explicit SVT film-grain controls cannot migrate to another backend");
+    }
+    #[cfg(feature = "zenav1-svt")]
+    if config.backend != Av1Backend::Zenav1Svt && !config.svt_route_enhancements.is_empty() {
+        return Err("explicit SVT enhancements cannot migrate to another backend");
+    }
+    let _ = config;
+    Ok(())
+}
+
 /// Settings that an adapter cannot represent must not be accepted by a query
 /// or silently ignored by a public pixel entry point.
 pub(crate) fn validate_adapter_controls(
@@ -264,18 +415,7 @@ pub(crate) fn validate_adapter_controls(
     {
         return Err("alternate gain-map color metadata requires a gain map".into());
     }
-    #[cfg(any(feature = "zenav1-svt", feature = "__expert"))]
-    if config.backend != Av1Backend::Zenav1Svt
-        && config.svt != crate::svt_params::SvtParams::default()
-    {
-        return Err("explicit SVT coding controls require zenav1-svt".into());
-    }
-    #[cfg(feature = "zenav1-svt")]
-    if config.backend != Av1Backend::Zenav1Svt
-        && config.svt_film_grain != SvtFilmGrainConfig::default()
-    {
-        return Err("explicit SVT film-grain controls cannot migrate to another backend".into());
-    }
+    reject_foreign_svt_controls(config)?;
     #[cfg(feature = "encode-imazen")]
     {
         // These preferences are stored but have no consumer in the pinned
@@ -627,8 +767,13 @@ impl ResolvedRoute {
 
 impl EncoderConfig {
     /// Validate the actual pixel entry point against the same checks as routing.
+    ///
+    /// An automatic backend (see [`EncoderConfig::backend`]) passes when the
+    /// backend it would resolve to accepts the input.
     pub fn validate_still_input(&self, input: impl Into<StillInput>) -> Result<(), RouteError> {
-        query_one(self, input.into(), self.backend)
+        let input = input.into();
+        let resolved = resolve_still_backend(self, input);
+        query_one(&resolved, input, resolved.backend)
             .map(|_| ())
             .map_err(RouteError)
     }

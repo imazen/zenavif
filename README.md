@@ -171,11 +171,19 @@ std::fs::write("output.avif", &encoded.avif_file).unwrap();
 
 ### Choosing and tuning the encoder backend
 
-`encode` builds two AV1 encoders. **zenravif** (`Av1Backend::Zenravif`) is
-the default and covers 8/10/12-bit color and the `encode-imazen` controls
-below. **zenav1-svt** (`Av1Backend::Zenav1Svt`) codes 8/10-bit 4:2:0 and 4:4:4
-stills, alpha, grayscale, source-lossless 8-bit RGB/RGBA and 4:2:0 animation. A backend is a contract:
-a request it cannot code is an error, never silently served by the other one.
+`encode` builds two AV1 encoders. **zenav1-svt** (`Av1Backend::Zenav1Svt`)
+codes 8/10-bit 4:2:0 and 4:4:4 stills, alpha, grayscale, source-lossless 8-bit
+RGB/RGBA and 4:2:0 animation. **zenravif** (`Av1Backend::Zenravif`) covers
+8/10/12-bit color, 4:4:4 animation and the `encode-imazen` controls below.
+
+Until you call `.backend(..)`, the backend is chosen per request: zenav1-svt
+when it can code the request, otherwise zenav1-aom (with `zenav1-aom-encode`),
+otherwise zenravif. The choice is made before any encoding and is part of the
+encode's identity (fingerprints and replayed routes record the backend that
+ran). SVT-only settings such as `with_svt_tuning` keep a request on zenav1-svt.
+Once you call `.backend(..)` the backend is a contract: a request it cannot
+code is an error, never silently served by another one. Pin
+`.backend(Av1Backend::Zenravif)` to keep the bytes earlier releases produced.
 
 ```rust,ignore
 use zenavif::{Av1Backend, EncoderConfig, SvtTune, SvtTuning};
@@ -325,7 +333,7 @@ let image = decode_with(&avif_data, &config, &Unstoppable).unwrap();
 | Feature | Description |
 |---|---|
 | *(default)* | Pure Rust decode via rav1d-safe. No unsafe code. |
-| `encode` | AVIF encoding: zenravif (default backend) and zenav1-svt, pure Rust |
+| `encode` | AVIF encoding: zenav1-svt (preferred automatically) and zenravif, pure Rust |
 | `encode-asm` | Encoding with hand-written assembly (fastest, uses unsafe) |
 | `encode-threading` | Multi-threaded encoding |
 | `encode-imazen` | zenravif extras (QM, VAQ, still-image tune, lossless) |
@@ -423,6 +431,20 @@ Bake contract: [`docs/AUTOTUNE_CONTRACT.md`](docs/AUTOTUNE_CONTRACT.md).
 Gates: `tests/backend_tuner_integration.rs` (add `zenav1-svt` to make the
 routing gates bite — with one backend built there is nothing to route
 between).
+
+## Production Supply Chain
+
+The crates a production build pulls in, by feature. The `*-asm` features additionally opt into hand-written assembly.
+
+| Crate | When | Purpose |
+|---|---|---|
+| `rav1d-safe` | always | AV1 decoding (safe-Rust port of dav1d) |
+| `zenavif-parse`, `zencodec`, `zenpixels`, `zenpixels-convert`, `linear-srgb` | always | Imazen: AVIF container parsing, codec interfaces, pixel buffers and color conversion |
+| `enough`, `almost-enough`, `whereat` | always | Imazen: cooperative cancellation and error locations |
+| `archmage`, `magetypes`, `safe_unaligned_simd` | always (internal) | Imazen: safe SIMD dispatch; not part of the public API |
+| `imgref`, `rgb`, `bytemuck`, `thiserror`, `log` | always | image views, pixel types, safe casts, error types, logging |
+| `zenav1-svt`, `zenravif`, `zenavif-serialize`, `zenmeta` | `encode` | Imazen: the two AV1 encoders, AVIF writing, metadata |
+| `zenav1-aom` | `zenav1-aom*` | Imazen: experimental AOM decode/encode backend |
 
 ## Workspace & release tags
 

@@ -1007,6 +1007,16 @@ fn finish_color(
     )
 }
 
+/// This seam codes straight alpha only: it neither premultiplies nor signals
+/// premultiplied alpha, so a premultiplied request is refused rather than
+/// silently coded as straight. Shared with the support query.
+pub(crate) fn premultiplied_alpha_error(config: &EncoderConfig) -> Option<&'static str> {
+    (config.alpha_color_mode == crate::EncodeAlphaMode::Premultiplied).then_some(
+        "Av1Backend::Zenav1Aom codes straight alpha only; premultiplied alpha is not \
+         implemented (use Av1Backend::Zenravif or Av1Backend::Zenav1Svt)",
+    )
+}
+
 /// Encode a straight (non-premultiplied) alpha plane as the Cs400 monochrome
 /// auxiliary item an AVIF `auxl` alpha reference points at.
 ///
@@ -1111,6 +1121,9 @@ pub(crate) fn encode_rgba8_aom(
     use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
     reject_unsupported_config(config)?;
+    if let Some(reason) = premultiplied_alpha_error(config) {
+        return Err(at!(Error::Unsupported(reason)));
+    }
     let bit_depth = resolve_aom_depth(config, false, false)?;
     let width = img.width();
     let height = img.height();
@@ -1150,6 +1163,9 @@ pub(crate) fn encode_rgba16_aom(
     use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
     reject_unsupported_config(config)?;
+    if let Some(reason) = premultiplied_alpha_error(config) {
+        return Err(at!(Error::Unsupported(reason)));
+    }
     let bit_depth = resolve_aom_depth(config, true, false)?;
     let width = img.width();
     let height = img.height();

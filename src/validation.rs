@@ -142,6 +142,17 @@ pub enum ValidationError {
         detail: &'static str,
     },
 
+    /// The selected backend's own configuration check refused the request.
+    /// The reason is the backend's sentence, owned, so repeated refusals
+    /// (support queries, capability fallback) allocate nothing permanent.
+    #[error("{backend} refuses this configuration: {reason}")]
+    BackendRefused {
+        /// The requested backend.
+        backend: &'static str,
+        /// The backend's reason.
+        reason: String,
+    },
+
     // --- DecoderConfig ---
     /// Decoder `frame_size_limit` cannot use a sentinel reserved by
     /// the validator. The current decoder treats `0` as "no limit"
@@ -209,7 +220,46 @@ impl crate::EncoderConfig {
     /// clamp out-of-range values silently. Use this method when you
     /// want hard rejection (batch jobs, calibration sweeps, public
     /// HTTP endpoints) instead of silent clamping.
+    ///
+    /// An automatic backend (no [`crate::EncoderConfig::backend`] call)
+    /// validates when any backend it may resolve to accepts the config; the
+    /// error otherwise is that of the backend the encode would report.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_automatic(Self::validate_selected)
+    }
+
+    /// Validate against each automatic candidate until one accepts.
+    fn validate_automatic(
+        &self,
+        check: impl Fn(&Self) -> Result<(), ValidationError>,
+    ) -> Result<(), ValidationError> {
+        if self.backend_explicit {
+            return check(self);
+        }
+        let owner = crate::backend_router::automatic_owner(self);
+        let mut owner_error = None;
+        for backend in crate::backend_router::automatic_candidates(false) {
+            let mut candidate = self.clone();
+            candidate.backend = backend;
+            candidate.backend_explicit = true;
+            match check(&candidate) {
+                Ok(()) => return Ok(()),
+                Err(e) if backend == owner => owner_error = Some(e),
+                Err(_) => {}
+            }
+        }
+        match owner_error {
+            Some(e) => Err(e),
+            None => {
+                let mut candidate = self.clone();
+                candidate.backend = owner;
+                candidate.backend_explicit = true;
+                check(&candidate)
+            }
+        }
+    }
+
+    pub(crate) fn validate_selected(&self) -> Result<(), ValidationError> {
         self.validate_quality_fields()?;
         self.validate_speed_and_threads()?;
         self.validate_transforms()?;
@@ -229,11 +279,20 @@ impl crate::EncoderConfig {
     /// entry points always encode identity-matrix RGB planes, and AV1
     /// has no defined 4:2:0 subsampling for identity — the encoder
     /// rejects the pair at encode time; this rejects it up front.
+    ///
+    /// An automatic backend validates when any candidate accepts the input.
     pub fn validate_for_input(
         &self,
         input: crate::encode_plan::PlanInput,
     ) -> Result<(), ValidationError> {
-        self.validate()?;
+        self.validate_automatic(|c| c.validate_for_input_selected(input))
+    }
+
+    pub(crate) fn validate_for_input_selected(
+        &self,
+        input: crate::encode_plan::PlanInput,
+    ) -> Result<(), ValidationError> {
+        self.validate_selected()?;
         // zenravif's 16-bit path is the identity-RGB (GBR) encode, which
         // has no 4:2:0. The zenav1-svt backend converts 16-bit input to
         // 10-bit YCbCr 4:2:0 instead, so the pair is exactly its shape.
@@ -457,14 +516,10 @@ impl crate::EncoderConfig {
         // own gate, so the promise above is now true by construction rather
         // than by review.
         crate::encoder_aom::reject_unsupported_config(self).map_err(|e| {
-            ValidationError::BackendUnsupportedParam {
+            ValidationError::BackendRefused {
                 backend: "Av1Backend::Zenav1Aom",
-                param: "configuration",
-                // `&'static str` field, and the encode path's reason is a
-                // runtime String — leak it so the query reports the SAME
-                // sentence the encode path would. Bounded: the reason set is
-                // finite and this runs once per rejected validate().
-                detail: Box::leak(format!("{e}").into_boxed_str()),
+                // The query reports the SAME sentence the encode path would.
+                reason: e.to_string(),
             }
         })?;
         // Depth: 8, 10 and 12 all encode on the colour path. Only a value the

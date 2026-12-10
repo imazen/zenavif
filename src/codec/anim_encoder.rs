@@ -441,6 +441,31 @@ impl AvifAnimationFrameEncoder {
         if let (Some(w), Some(h), Some(fmt)) =
             (self.canvas_width, self.canvas_height, self.pixel_format)
         {
+            if self.config.backend_is_automatic() {
+                // Resolve before effort, whose meaning depends on the backend.
+                if let Some(effort) = self.controls.effort {
+                    let _ = super::operating_point::apply_effort_to(
+                        &mut self.config,
+                        effort,
+                        Some(
+                            u64::from(w)
+                                .saturating_mul(u64::from(h))
+                                .saturating_mul(u64::from(self.frame_count)),
+                        ),
+                    );
+                }
+                let shape = crate::backend_router::AnimationShape {
+                    width: w,
+                    height: h,
+                    input_is_16bit: fmt.sample() == zenpixels::SampleType::U16,
+                    input_has_alpha: fmt.order().has_alpha_slot(),
+                };
+                let backend =
+                    crate::backend_router::resolve_animation_backend(&self.config, Some(shape))
+                        .backend;
+                self.config.backend = backend;
+                self.config.backend_explicit = true;
+            }
             self.controls.apply(
                 &mut self.config,
                 u64::from(w)

@@ -110,6 +110,12 @@ from commit `c36b822`**, the pre-break release-prep point (CI green there).
   paths refuse files whose transparency they cannot honor (imazen/zenavif#40).
 
 ### Changed (BREAKING)
+- **`Error` is now `#[non_exhaustive]`.** A `match` on `zenavif_parse::Error`
+  outside this crate needs a wildcard arm (`_ => …`) so future variants are
+  not breaking. Most callers only display the error or check one variant with
+  `matches!`, which needs no change. To migrate, add the arm, or match on
+  `err.error().category()` (the `CategorizedError` taxonomy) when you route
+  errors by kind.
 - **Error results now carry a `whereat` source location.** The public
   `Result<T, E = Error>` alias is now `Result<T, E = whereat::At<Error>>`, so
   every error returned from the parser records the file:line where it

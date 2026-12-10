@@ -3456,8 +3456,13 @@ mod tests {
         assert!(config_from_cell_id("s4-cdef1x", 50.0).is_err());
         // Signed alpha delta parses (the '-' inside a token).
         let cfg = config_from_cell_id("s6-aqd-25", 60.0).expect("signed delta");
-        let probe_cfg = KnobProbe::AlphaQualityDelta(-25.0)
-            .apply(EncoderConfig::new().quality(60.0).speed(6).threads(Some(1)));
+        let probe_cfg = KnobProbe::AlphaQualityDelta(-25.0).apply(
+            EncoderConfig::new()
+                .backend(crate::Av1Backend::Zenravif)
+                .quality(60.0)
+                .speed(6)
+                .threads(Some(1)),
+        );
         assert_eq!(fingerprint(&cfg), fingerprint(&probe_cfg));
     }
 

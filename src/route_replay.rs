@@ -12,14 +12,15 @@ macro_rules! stored_config {
         struct StoredConfig { $( $(#[$cfg])* $(#[serde(with = $adapter)])? $name: $ty, )* }
         impl From<EncoderConfig> for StoredConfig {
             fn from(value: EncoderConfig) -> Self {
-                let EncoderConfig { $( $(#[$cfg])* $name, )* } = value;
+                // A stored route has a resolved backend; replay keeps it strict.
+                let EncoderConfig { $( $(#[$cfg])* $name, )* backend_explicit: _ } = value;
                 Self { $( $(#[$cfg])* $name, )* }
             }
         }
         impl From<StoredConfig> for EncoderConfig {
             fn from(value: StoredConfig) -> Self {
                 let StoredConfig { $( $(#[$cfg])* $name, )* } = value;
-                Self { $( $(#[$cfg])* $name, )* }
+                Self { $( $(#[$cfg])* $name, )* backend_explicit: true }
             }
         }
     }

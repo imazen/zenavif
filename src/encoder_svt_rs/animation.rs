@@ -12,12 +12,14 @@ pub(crate) fn encode_animation_rgb8<F: AnimationInput<RGB8>>(
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    call_stop: Option<&dyn almost_enough::Stop>,
 ) -> Result<crate::EncodedAnimation> {
     encode_frames(
         frames,
         timescale,
         config,
         stop,
+        call_stop,
         |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
         false,
         |f, mode, token| encode_rgb8_frame(f.pixels(), config, token, mode),
@@ -29,12 +31,14 @@ pub(crate) fn encode_animation_rgba8<F: AnimationInput<RGBA8>>(
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    call_stop: Option<&dyn almost_enough::Stop>,
 ) -> Result<crate::EncodedAnimation> {
     encode_frames(
         frames,
         timescale,
         config,
         stop,
+        call_stop,
         |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
         false,
         |f, mode, token| encode_rgba8_frame(f.pixels(), config, token, mode),
@@ -46,12 +50,14 @@ pub(crate) fn encode_animation_rgb16<F: AnimationInput<RGB16>>(
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    call_stop: Option<&dyn almost_enough::Stop>,
 ) -> Result<crate::EncodedAnimation> {
     encode_frames(
         frames,
         timescale,
         config,
         stop,
+        call_stop,
         |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
         true,
         |f, mode, token| encode_rgb16_frame(f.pixels(), config, token, mode),
@@ -63,39 +69,50 @@ pub(crate) fn encode_animation_rgba16<F: AnimationInput<RGBA16>>(
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    call_stop: Option<&dyn almost_enough::Stop>,
 ) -> Result<crate::EncodedAnimation> {
     encode_frames(
         frames,
         timescale,
         config,
         stop,
+        call_stop,
         |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
         true,
         |f, mode, token| encode_rgba16_frame(f.pixels(), config, token, mode),
     )
 }
 
+/// Animation-only refusals, shared by the encoder, automatic backend
+/// resolution and the zencodec receipt so admission never disagrees with
+/// execution.
+pub(crate) fn svt_animation_gate(config: &EncoderConfig) -> core::result::Result<(), &'static str> {
+    if config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 {
+        return Err("SVT 4:4:4 is wired for still images only; animation remains 4:2:0");
+    }
+    if config.gain_map.is_some() {
+        return Err("gain maps are supported for still images only");
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal frame driver: owned and borrowed stops are separate contracts"
+)]
 fn encode_frames<F>(
     frames: &[F],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    call_stop: Option<&dyn almost_enough::Stop>,
     layout: impl Fn(&F) -> (usize, usize, u32),
     input_is_16bit: bool,
     encode: impl Fn(&F, FrameMode, almost_enough::StopToken) -> Result<CodedSvtFrame>,
 ) -> Result<crate::EncodedAnimation> {
     stop.check().map_err(|e| at!(Error::from(e)))?;
     reject_unsupported_config(config, input_is_16bit)?;
-    if config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 {
-        return Err(at!(Error::Unsupported(
-            "SVT 4:4:4 is wired for still images only; animation remains 4:2:0"
-        )));
-    }
-    if config.gain_map.is_some() {
-        return Err(at!(Error::Unsupported(
-            "gain maps are supported for still images only"
-        )));
-    }
+    svt_animation_gate(config).map_err(|reason| at!(Error::Unsupported(reason)))?;
     let first = frames
         .first()
         .ok_or_else(|| at!(Error::Encode("animation needs at least one frame".into())))?;
@@ -131,10 +148,21 @@ fn encode_frames<F>(
     coded
         .try_reserve_exact(frames.len())
         .map_err(|_| at!(Error::OutOfMemory))?;
-    for frame in frames {
+    // The finish-time borrowed stop cannot enter the owned per-frame token
+    // ('static), so it is polled between frames: a stop lands within one
+    // frame's encode.
+    let check_all = || -> Result<()> {
         stop.check().map_err(|e| at!(Error::from(e)))?;
+        if let Some(call_stop) = call_stop {
+            call_stop.check().map_err(|e| at!(Error::from(e)))?;
+        }
+        Ok(())
+    };
+    for frame in frames {
+        check_all()?;
         coded.push(encode(frame, mode, stop.clone())?);
     }
+    check_all()?;
     let first = &coded[0];
     let color_seq = sequence_header(&first.color)?;
     let alpha_seq = first.alpha.as_deref().map(sequence_header).transpose()?;

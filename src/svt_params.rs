@@ -85,10 +85,10 @@ pub struct SvtParams {
     pub min_qm_level: u8,
     /// `--qm-max`, 0..=15 (15 = identity).
     pub max_qm_level: u8,
-    /// `--sharpness`. **Categorical, not a linear dial** — both backends'
-    /// image tunes force 7, and the underlying behaviour is a set of discrete
-    /// switches rather than a smooth ramp. The port clamps to 0..=7 at use,
-    /// so negatives are indistinguishable from 0.
+    /// `--sharpness`, -7..=7. **Categorical, not a linear dial** — both
+    /// backends' image tunes force 7, and the underlying behaviour is a set of
+    /// discrete switches rather than a smooth ramp. Negative values bias the
+    /// loop filter toward smoothing, as in C SVT-AV1.
     pub sharpness: i8,
     /// `--scm`: `None` derives the screen-content mode from the preset (the
     /// default); `Some(3)` forces the anti-alias-aware detector on at any
@@ -119,7 +119,24 @@ pub struct SvtParams {
     /// (where it could not be applied) — never silently dropped.
     #[cfg_attr(feature = "routing-replay", serde(default))]
     pub chroma_q: Option<(i8, i8)>,
+    /// Which tuning fields the caller set explicitly through [`SvtTuning`]
+    /// (`EXPLICIT_*` bits). A reference with its own defaults (Ratchet) must
+    /// still honor an explicit request for the Mainline value, such as
+    /// "variance boost off" or "sharpness 0". Fields assigned directly on
+    /// this expert struct count as explicit when they differ from Mainline.
+    #[cfg_attr(feature = "routing-replay", serde(default))]
+    pub(crate) explicit: u16,
 }
+
+pub(crate) const EXPLICIT_TUNE: u16 = 1 << 0;
+pub(crate) const EXPLICIT_BOOST: u16 = 1 << 1;
+pub(crate) const EXPLICIT_BOOST_STRENGTH: u16 = 1 << 2;
+pub(crate) const EXPLICIT_OCTILE: u16 = 1 << 3;
+pub(crate) const EXPLICIT_QM: u16 = 1 << 4;
+pub(crate) const EXPLICIT_QM_LEVELS: u16 = 1 << 5;
+pub(crate) const EXPLICIT_SHARPNESS: u16 = 1 << 6;
+pub(crate) const EXPLICIT_SCREEN: u16 = 1 << 7;
+pub(crate) const EXPLICIT_AC_BIAS: u16 = 1 << 8;
 
 impl Default for SvtParams {
     fn default() -> Self {
@@ -138,6 +155,7 @@ impl Default for SvtParams {
             tile_cols_log2: 0,
             tile_rows_log2: 0,
             chroma_q: None,
+            explicit: 0,
         }
     }
 }
@@ -188,6 +206,11 @@ impl SvtParams {
             + u8::from(self.chroma_q != d.chroma_q)
     }
 
+    /// Whether the caller explicitly set a tuning field (`EXPLICIT_*`).
+    pub(crate) fn is_explicit(&self, bit: u16) -> bool {
+        self.explicit & bit != 0
+    }
+
     /// Clamp the two fields the port guards with `debug_assert` only.
     ///
     /// `variance_boost_strength` indexes a `[f64; 5]` and `variance_octile`
@@ -202,7 +225,7 @@ impl SvtParams {
         self.min_qm_level = self.min_qm_level.min(15);
         self.max_qm_level = self.max_qm_level.min(15);
         self.max_tx_size = if self.max_tx_size == 32 { 32 } else { 64 };
-        self.sharpness = self.sharpness.clamp(0, 7);
+        self.sharpness = self.sharpness.clamp(-7, 7);
         self
     }
 
@@ -320,6 +343,10 @@ pub struct SvtTuning {
     params: SvtParams,
 }
 
+// The only float, `ac_bias`, is always finite: the setter and `from_params`
+// map non-finite values to 0.0, so equality is reflexive.
+impl Eq for SvtTuning {}
+
 impl Default for SvtTuning {
     fn default() -> Self {
         Self::new()
@@ -335,7 +362,10 @@ impl SvtTuning {
         }
     }
 
-    /// The upstream still-image recipe: [`SvtTune::StillImage`].
+    /// The upstream still-image recipe: [`SvtTune::StillImage`]. This is the
+    /// SVT counterpart of zenravif's `EncoderConfig::still_image_preset` (with
+    /// `encode-imazen`);
+    /// each applies only to its own backend.
     #[must_use]
     pub fn still_image() -> Self {
         Self::new().tune(SvtTune::StillImage)
@@ -345,14 +375,17 @@ impl SvtTuning {
     #[must_use]
     pub fn tune(mut self, tune: SvtTune) -> Self {
         self.params.tune = tune.code();
+        self.params.explicit |= EXPLICIT_TUNE;
         self
     }
 
-    /// Loop-filter sharpness, 0..=7 (clamped). Behaves as a set of discrete
-    /// switches rather than a smooth dial.
+    /// Loop-filter sharpness, -7..=7 (clamped), as in SVT-AV1's
+    /// `--sharpness`. Behaves as a set of discrete switches rather than a
+    /// smooth dial; negative values favor smoothing.
     #[must_use]
-    pub fn sharpness(mut self, sharpness: u8) -> Self {
-        self.params.sharpness = sharpness.min(7) as i8;
+    pub fn sharpness(mut self, sharpness: i8) -> Self {
+        self.params.sharpness = sharpness.clamp(-7, 7);
+        self.params.explicit |= EXPLICIT_SHARPNESS;
         self
     }
 
@@ -362,8 +395,10 @@ impl SvtTuning {
     #[must_use]
     pub fn variance_boost(mut self, strength: Option<u8>) -> Self {
         self.params.enable_variance_boost = strength.is_some();
+        self.params.explicit |= EXPLICIT_BOOST;
         if let Some(strength) = strength {
             self.params.variance_boost_strength = strength.clamp(1, 4);
+            self.params.explicit |= EXPLICIT_BOOST_STRENGTH;
         }
         self
     }
@@ -373,6 +408,7 @@ impl SvtTuning {
     #[must_use]
     pub fn variance_octile(mut self, octile: u8) -> Self {
         self.params.variance_octile = octile.clamp(1, 8);
+        self.params.explicit |= EXPLICIT_OCTILE;
         self
     }
 
@@ -382,10 +418,12 @@ impl SvtTuning {
     #[must_use]
     pub fn quantization_matrices(mut self, levels: Option<(u8, u8)>) -> Self {
         self.params.enable_qm = levels.is_some();
+        self.params.explicit |= EXPLICIT_QM;
         if let Some((a, b)) = levels {
             let (a, b) = (a.min(15), b.min(15));
             self.params.min_qm_level = a.min(b);
             self.params.max_qm_level = a.max(b);
+            self.params.explicit |= EXPLICIT_QM_LEVELS;
         }
         self
     }
@@ -396,6 +434,7 @@ impl SvtTuning {
     #[must_use]
     pub fn screen_content(mut self, mode: Option<bool>) -> Self {
         self.params.force_screen_content_mode = mode.map(|on| if on { 3 } else { 0 });
+        self.params.explicit |= EXPLICIT_SCREEN;
         self
     }
 
@@ -408,6 +447,7 @@ impl SvtTuning {
         } else {
             0.0
         };
+        self.params.explicit |= EXPLICIT_AC_BIAS;
         self
     }
 
@@ -419,8 +459,8 @@ impl SvtTuning {
 
     /// The loop-filter sharpness.
     #[must_use]
-    pub fn sharpness_value(&self) -> u8 {
-        self.params.sharpness.clamp(0, 7) as u8
+    pub fn sharpness_value(&self) -> i8 {
+        self.params.sharpness.clamp(-7, 7)
     }
 
     /// The variance-boost strength, or `None` when off.
@@ -471,6 +511,7 @@ impl SvtTuning {
         params.sharpness = t.sharpness;
         params.force_screen_content_mode = t.force_screen_content_mode;
         params.ac_bias = t.ac_bias;
+        params.explicit = t.explicit;
     }
 
     /// The tuning fields of `params`.
@@ -485,7 +526,12 @@ impl SvtTuning {
         tuning.params.max_qm_level = params.max_qm_level;
         tuning.params.sharpness = params.sharpness;
         tuning.params.force_screen_content_mode = params.force_screen_content_mode;
-        tuning.params.ac_bias = params.ac_bias;
+        tuning.params.ac_bias = if params.ac_bias.is_finite() {
+            params.ac_bias.clamp(0.0, 8.0)
+        } else {
+            0.0
+        };
+        tuning.params.explicit = params.explicit;
         tuning
     }
 }
@@ -508,7 +554,7 @@ mod svt_tuning_tests {
     #[test]
     fn setters_clamp_into_the_encoder_range() {
         let t = SvtTuning::new()
-            .sharpness(200)
+            .sharpness(100)
             .variance_boost(Some(9))
             .variance_octile(0)
             .quantization_matrices(Some((40, 3)))

@@ -11,15 +11,16 @@
 #
 #   pub modules                                 8
 #   pub types (struct/enum/trait/alias)        12
+#   pub consts/statics                          1
 #   free functions                             29
 #   inherent methods                           86
 #   struct fields                              46
-#   enum variants                              28
+#   enum variants                              29
 #   trait roster entries (type × trait)        95
 #   auto-trait-complete types                  12
 #
 # per-module pub lines:
-#   (root)                           18
+#   (root)                           20
 #   backend_router                    5
 #   backend_tuner                     1
 #   expert                           34
@@ -33,11 +34,12 @@
 #   yuv_convert_libyuv_autovec        1
 #   yuv_convert_libyuv_simd           1
 
-## items (209 lines)
+## items (211 lines)
 
 #[non_exhaustive] pub enum sweep::KnobProbe
 #[non_exhaustive] pub struct expert::InternalParams
 #[non_exhaustive] pub struct expert::SvtParams
+pub const Av1Backend::SvtRs: Self
 pub enum sweep::QualityGrid
 pub enum yuv_convert::ChromaSubsampling
 pub enum yuv_convert::YuvMatrix
@@ -170,6 +172,7 @@ pub struct sweep::SweepAxes
 pub struct sweep::SweepBuilder
 pub struct sweep::SweepCell
 pub struct sweep::SweepPlan
+pub Av1Backend::Svtav1
 pub expert::InternalParams::complex_prediction_modes: core::option::Option<bool>
 pub expert::InternalParams::fast_deblock: core::option::Option<bool>
 pub expert::InternalParams::lrf: core::option::Option<bool>

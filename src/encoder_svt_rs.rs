@@ -40,6 +40,7 @@
 mod animation;
 pub(crate) use animation::{
     encode_animation_rgb8, encode_animation_rgb16, encode_animation_rgba8, encode_animation_rgba16,
+    svt_animation_gate,
 };
 
 use crate::Result;
@@ -234,49 +235,72 @@ fn apply_svt_params(
 }
 
 /// Shared query/encode HDR fork configuration for a selected `SvtReference`.
-fn resolved_svt_hdr(
+///
+/// Mainline takes every tuning field. A reference with its own defaults
+/// (Ratchet) keeps them except for fields the caller set explicitly
+/// ([`crate::svt_params::SvtTuning`] records that intent, so an explicit
+/// "off" or "0" survives) or changed from the Mainline value. Each field is
+/// applied on its own: setting only the variance-boost octile must not turn
+/// Ratchet's variance boost off.
+pub(crate) fn resolved_svt_hdr(
     config: &EncoderConfig,
     reference: svtav1::avif::SvtReference,
 ) -> svtav1::pipeline::HdrForkConfig {
+    use crate::svt_params::{
+        EXPLICIT_AC_BIAS, EXPLICIT_BOOST, EXPLICIT_BOOST_STRENGTH, EXPLICIT_OCTILE, EXPLICIT_QM,
+        EXPLICIT_QM_LEVELS, EXPLICIT_SCREEN, EXPLICIT_SHARPNESS, EXPLICIT_TUNE,
+    };
     let d = crate::svt_params::SvtParams::default();
     let p = config.svt_params_resolved();
     match reference {
         svtav1::avif::SvtReference::Ratchet => {
             let mut hdr = svtav1::pipeline::HdrForkConfig::ratchet();
-            if p != d {
-                if p.tune != d.tune {
-                    hdr.tune = p.tune;
-                }
-                if p.enable_variance_boost != d.enable_variance_boost
-                    || p.variance_boost_strength != d.variance_boost_strength
-                    || p.variance_octile != d.variance_octile
-                {
-                    hdr.enable_variance_boost = p.enable_variance_boost;
-                    hdr.variance_boost_strength = p.variance_boost_strength;
-                    hdr.variance_octile = p.variance_octile;
-                }
-                if p.enable_qm != d.enable_qm
-                    || p.min_qm_level != d.min_qm_level
-                    || p.max_qm_level != d.max_qm_level
-                {
-                    hdr.enable_qm = p.enable_qm;
-                    hdr.min_qm_level = p.min_qm_level;
-                    hdr.max_qm_level = p.max_qm_level;
-                    hdr.min_chroma_qm_level = p.min_qm_level;
-                    hdr.max_chroma_qm_level = p.max_qm_level;
-                }
-                if p.sharpness != d.sharpness {
-                    hdr.sharpness = p.sharpness;
-                }
-                if p.force_screen_content_mode != d.force_screen_content_mode {
-                    hdr.screen_content_mode = p.force_screen_content_mode;
-                }
-                if p.ac_bias != d.ac_bias {
-                    hdr.ac_bias = p.ac_bias;
-                }
-                if p.max_tx_size != d.max_tx_size {
-                    hdr.max_tx_size = p.max_tx_size;
-                }
+            let set = |bit: u16, differs: bool| p.is_explicit(bit) || differs;
+            if set(EXPLICIT_TUNE, p.tune != d.tune) {
+                hdr.tune = p.tune;
+            }
+            if set(
+                EXPLICIT_BOOST,
+                p.enable_variance_boost != d.enable_variance_boost,
+            ) {
+                hdr.enable_variance_boost = p.enable_variance_boost;
+            }
+            if set(
+                EXPLICIT_BOOST_STRENGTH,
+                p.variance_boost_strength != d.variance_boost_strength,
+            ) {
+                hdr.variance_boost_strength = p.variance_boost_strength;
+            }
+            if set(EXPLICIT_OCTILE, p.variance_octile != d.variance_octile) {
+                hdr.variance_octile = p.variance_octile;
+            }
+            if set(EXPLICIT_QM, p.enable_qm != d.enable_qm) {
+                hdr.enable_qm = p.enable_qm;
+            }
+            if set(
+                EXPLICIT_QM_LEVELS,
+                p.min_qm_level != d.min_qm_level || p.max_qm_level != d.max_qm_level,
+            ) {
+                hdr.min_qm_level = p.min_qm_level;
+                hdr.max_qm_level = p.max_qm_level;
+                hdr.min_chroma_qm_level = p.min_qm_level;
+                hdr.max_chroma_qm_level = p.max_qm_level;
+            }
+            if set(EXPLICIT_SHARPNESS, p.sharpness != d.sharpness) {
+                hdr.sharpness = p.sharpness;
+            }
+            if set(
+                EXPLICIT_SCREEN,
+                p.force_screen_content_mode != d.force_screen_content_mode,
+            ) {
+                hdr.screen_content_mode = p.force_screen_content_mode;
+            }
+            #[allow(clippy::float_cmp)] // literal default, never computed
+            if set(EXPLICIT_AC_BIAS, p.ac_bias != d.ac_bias) {
+                hdr.ac_bias = p.ac_bias;
+            }
+            if p.max_tx_size != d.max_tx_size {
+                hdr.max_tx_size = p.max_tx_size;
             }
             hdr
         }
@@ -1607,5 +1631,94 @@ mod tests {
         assert_eq!(pipeline.hdr, before, "default SvtParams must be inert");
         assert_eq!(pipeline.hdr, svtav1::pipeline::HdrForkConfig::mainline());
         assert_eq!((pipeline.tile_cols_log2, pipeline.tile_rows_log2), (0, 0));
+    }
+}
+
+/// Sol P1 #1: explicit tuning survives a reference with its own defaults.
+#[cfg(test)]
+mod ratchet_override_tests {
+    use super::{effective_svt_reference, resolved_svt_hdr};
+    use crate::svt_params::SvtTuning;
+    use crate::{Av1Backend, EncodeBitDepth, EncodeChromaSubsampling, EncoderConfig};
+    use svtav1::avif::SvtReference;
+    use svtav1::pipeline::HdrForkConfig;
+
+    /// 10-bit 4:4:4 at speed 4 selects Ratchet.
+    fn ratchet(tuning: SvtTuning) -> EncoderConfig {
+        EncoderConfig::new()
+            .backend(Av1Backend::Zenav1Svt)
+            .bit_depth(EncodeBitDepth::Ten)
+            .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
+            .speed(4)
+            .with_svt_tuning(tuning)
+    }
+
+    #[test]
+    fn explicit_mainline_values_override_ratchet_defaults() {
+        let native = HdrForkConfig::ratchet();
+        // Preconditions: Ratchet's defaults differ from the values set below.
+        assert!(native.enable_variance_boost && native.enable_qm);
+        assert_eq!(native.sharpness, 1);
+        assert!(native.ac_bias > 0.0);
+
+        let untuned = ratchet(SvtTuning::new());
+        assert_eq!(effective_svt_reference(&untuned, 10), SvtReference::Ratchet);
+        let hdr = resolved_svt_hdr(&untuned, SvtReference::Ratchet);
+        assert!(
+            hdr.enable_variance_boost && hdr.enable_qm,
+            "untuned keeps Ratchet"
+        );
+
+        let off = ratchet(
+            SvtTuning::new()
+                .variance_boost(None)
+                .quantization_matrices(None)
+                .sharpness(0)
+                .ac_bias(0.0),
+        );
+        let hdr = resolved_svt_hdr(&off, SvtReference::Ratchet);
+        assert!(!hdr.enable_variance_boost, "explicit boost off");
+        assert!(!hdr.enable_qm, "explicit QM off");
+        assert_eq!(hdr.sharpness, 0, "explicit sharpness 0");
+        assert_eq!(hdr.ac_bias.to_bits(), 0f64.to_bits(), "explicit AC bias 0");
+    }
+
+    #[test]
+    fn octile_alone_keeps_ratchet_boost_and_its_own_identity() {
+        let octile = ratchet(SvtTuning::new().variance_octile(6));
+        let hdr = resolved_svt_hdr(&octile, SvtReference::Ratchet);
+        assert!(
+            hdr.enable_variance_boost,
+            "octile alone must not disable boost"
+        );
+        assert_eq!(hdr.variance_octile, 6);
+        let fp = crate::encode_fingerprint::fingerprint;
+        assert_ne!(fp(&octile), fp(&ratchet(SvtTuning::new())));
+        assert_ne!(
+            fp(&octile),
+            fp(&ratchet(SvtTuning::new().variance_boost(None)))
+        );
+    }
+
+    #[test]
+    fn mainline_identities_ignore_intent_bits() {
+        // Explicitly asking for the Mainline value codes the same bytes on
+        // Mainline, so it must share the untuned identity.
+        let mainline = |t| {
+            EncoderConfig::new()
+                .backend(Av1Backend::Zenav1Svt)
+                .with_svt_tuning(t)
+        };
+        let fp = crate::encode_fingerprint::fingerprint;
+        assert_eq!(
+            fp(&mainline(
+                SvtTuning::new().sharpness(0).variance_boost(None)
+            )),
+            fp(&mainline(SvtTuning::new()))
+        );
+        assert_ne!(
+            fp(&mainline(SvtTuning::new().sharpness(-3))),
+            fp(&mainline(SvtTuning::new()))
+        );
     }
 }

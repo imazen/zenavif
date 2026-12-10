@@ -1,6 +1,8 @@
 # zenavif-parse [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenavif/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/zenavif/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenavif-parse?style=flat-square)](https://crates.io/crates/zenavif-parse) [![lib.rs](https://img.shields.io/crates/v/zenavif-parse?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenavif-parse) [![docs.rs](https://img.shields.io/docsrs/zenavif-parse?style=flat-square)](https://docs.rs/zenavif-parse) [![MSRV](https://img.shields.io/badge/MSRV-1.93-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field) [![license](https://img.shields.io/crates/l/zenavif-parse?style=flat-square)](#license)
 
-AVIF container parser (ISOBMFF/MIAF demuxer) that extracts AV1 payloads, alpha channels, grid tiles, and animation frames from AVIF files. Written entirely in safe Rust with fallible allocations throughout.
+Reads AVIF files and hands back the compressed image data inside them: the main picture, its transparency, tiled grids, and animation frames. It does not decode pixels; pair it with an AV1 decoder.
+
+The parser is safe Rust with fallible allocations throughout, so a malformed or hostile file returns an error instead of panicking or exhausting memory. Only the opt-in `c_api` feature contains unsafe code.
 
 This is a fork of [kornelski/avif-parse](https://github.com/kornelski/avif-parse), which itself descends from the mp4parse project (Ralph Giles, Matthew Gregan, Alfredo Yang, Jon Bauman), used in Firefox. The upstream crate is battle-tested against untrusted data; this fork adds animation, grid images, and a zero-copy API for our specific use case.
 
@@ -289,6 +291,17 @@ use zenavif_parse::read_avif;
 let data = read_avif(&mut reader)?;
 decode_av1(&data.primary_item)?;
 ```
+
+## Production Supply Chain
+
+zenavif-parse is maintained by Imazen. Every dependency below is always pulled in; none of the crate's features adds another.
+
+| Crate | Purpose |
+|---|---|
+| `zencodec`, `enough`, `whereat` | Imazen: shared codec metadata types, cooperative cancellation, error locations |
+| `bitreader`, `byteorder`, `leb128` | reading bit fields, big-endian integers and AV1 variable-length sizes |
+| `fallible_collections`, `arrayvec` | allocation that returns an error instead of aborting; fixed-capacity vectors |
+| `log` | optional diagnostic logging (silent unless the application installs a logger) |
 
 ## Upstream contributions welcome
 

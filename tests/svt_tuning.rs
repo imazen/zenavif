@@ -91,3 +91,75 @@ fn svt_tuning_is_refused_on_zenravif() {
         .expect_err("SVT tuning must not be silently dropped by zenravif");
     assert!(err.to_string().contains("SVT"), "{err}");
 }
+
+mod zencodec_adapter {
+    use zenavif::{AvifCustomParams, AvifEncoderConfig, EncodeChromaSubsampling, SvtTuning};
+    use zencodec::encode::{Effort, EncodeParams, EncoderConfig as _};
+    use zencodec::estimate::ImageCharacteristics;
+    use zenpixels::PixelFormat;
+
+    fn svt(chroma: EncodeChromaSubsampling) -> AvifEncoderConfig {
+        let mut config = AvifEncoderConfig::new();
+        *config.inner_mut() = config
+            .inner()
+            .clone()
+            .backend(zenavif::Av1Backend::Zenav1Svt)
+            .chroma_subsampling(chroma);
+        config
+    }
+
+    /// Sol P1 #3: a receipt never admits an animation the encoder refuses.
+    #[test]
+    fn svt_444_animation_is_refused_at_the_receipt() {
+        let image = ImageCharacteristics::new(32, 32, PixelFormat::RGB8_SRGB).with_frame_count(3);
+        assert!(
+            svt(EncodeChromaSubsampling::Yuv444)
+                .try_resolve_operating_point(&image)
+                .is_err()
+        );
+        svt(EncodeChromaSubsampling::Yuv420)
+            .try_resolve_operating_point(&image)
+            .unwrap();
+    }
+
+    /// Sol P1 #4: native presets without a wrapper-speed spelling (M8) resolve.
+    #[test]
+    fn native_svt_presets_without_wrapper_speeds_resolve() {
+        let image = ImageCharacteristics::new(64, 48, PixelFormat::RGB8_SRGB);
+        for native in [2, 5, 8] {
+            let params = EncodeParams::new().with_effort(Effort::codec_specific(native));
+            let point = svt(EncodeChromaSubsampling::Yuv420)
+                .try_resolve_operating_point_with(&params, &image)
+                .unwrap();
+            assert_eq!(point.effective_native_effort(), Some(native));
+        }
+    }
+
+    /// Sol P1 #4: the receipt records the whole SVT tuning, so replay on a
+    /// fresh template reproduces the resolved identity.
+    #[test]
+    fn replay_on_a_fresh_template_restores_the_full_tuning() {
+        let image = ImageCharacteristics::new(64, 48, PixelFormat::RGB8_SRGB);
+        let tuning = SvtTuning::new()
+            .quantization_matrices(Some((4, 9)))
+            .variance_boost(Some(3))
+            .screen_content(Some(true))
+            .ac_bias(1.5)
+            .sharpness(-2);
+        let mut tuned = svt(EncodeChromaSubsampling::Yuv420);
+        *tuned.inner_mut() = tuned.inner().clone().with_svt_tuning(tuning);
+        let params = EncodeParams::new();
+        let point = tuned
+            .try_resolve_operating_point_with(&params, &image)
+            .unwrap();
+        let custom = point
+            .resolved_custom_as::<AvifCustomParams>()
+            .expect("AVIF receipt");
+        assert_eq!(custom.svt_tuning(), Some(tuning));
+        let replay = point.apply_to_params(&params);
+        let fresh = AvifEncoderConfig::new()
+            .try_resolve_operating_point_with(&replay, &image)
+            .unwrap();
+        assert_eq!(fresh.resolved_fingerprint(), point.resolved_fingerprint());
+    }
+}

@@ -41,6 +41,16 @@ fn config() -> AvifEncoderConfig {
     config
 }
 
+/// For assertions calibrated on zenravif's native speed dial and decode tiers.
+fn zenravif_config() -> AvifEncoderConfig {
+    let mut config = config();
+    *config.inner_mut() = config
+        .inner()
+        .clone()
+        .backend(zenavif::Av1Backend::Zenravif);
+    config
+}
+
 fn encode(config: &AvifEncoderConfig, params: &EncodeParams, pixels: PixelView<'_>) -> Vec<u8> {
     params
         .apply(config.clone())
@@ -61,7 +71,7 @@ fn witness(name: &str, data: &[u8]) {
 
 #[test]
 fn effort_levels_are_native_and_adaptive_uses_image_size() {
-    let config = config();
+    let config = zenravif_config();
     let support = config.supported_efforts();
     assert_eq!(support.native_range(), Some([10, 1]));
     assert_eq!(support.steps().len(), 10);
@@ -134,7 +144,7 @@ impl CustomCodecParams for Foreign {
 
 #[test]
 fn conflict_policies_and_alpha_are_checked_atomically() {
-    let config = config();
+    let config = zenravif_config();
     let image = ImageCharacteristics::new(W, H, PixelFormat::RGBA8_SRGB);
     let params = EncodeParams::new()
         .with_effort(Effort::codec_specific(8))
@@ -236,7 +246,7 @@ fn conflict_policies_and_alpha_are_checked_atomically() {
 #[cfg(feature = "encode-imazen")]
 #[test]
 fn decode_tiers_change_bitstreams_and_replay_through_every_entry_point() {
-    let config = config();
+    let config = zenravif_config();
     let image = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
     let rgb = sample(3);
     let pixels = PixelView::from_bytes(&rgb, W, H, &formats::RGB8_SRGB).unwrap();
@@ -500,7 +510,7 @@ fn adaptive_point_replays_across_row_boundaries() {
 fn measured_costs_apply_to_the_calibrated_photo_shape() {
     use zencodec::estimate::ContentClass;
 
-    let config = config();
+    let config = zenravif_config();
     let params = EncodeParams::new()
         .with_fidelity(Fidelity::codec_quality(40.0))
         .with_effort(Effort::codec_specific(5))

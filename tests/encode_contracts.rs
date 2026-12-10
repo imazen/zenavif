@@ -180,7 +180,10 @@ fn validate_rejects_dead_and_contradictory_combos() {
 
     // The 16-bit entry points force the identity matrix, so 4:2:0 is
     // invalid for them even with the YCbCr color model configured.
-    let ycc420 = EncoderConfig::new().chroma_subsampling(EncodeChromaSubsampling::Yuv420);
+    // (zenravif's 16-bit path; SVT and AOM code 16-bit input as YCbCr 4:2:0.)
+    let ycc420 = EncoderConfig::new()
+        .backend(Av1Backend::Zenravif)
+        .chroma_subsampling(EncodeChromaSubsampling::Yuv420);
     assert!(ycc420.validate().is_ok());
     assert!(
         ycc420

@@ -344,7 +344,27 @@ fn hash_svt(h: &mut Fnv, config: &EncoderConfig) {
     }
     h.u8(qp);
     h.u8(alpha_qp);
-    let mut resolved = config.svt_params_resolved().resolved(qp);
+    // Hash what the encoder runs: the selected reference's defaults with the
+    // caller's explicit overrides, then the tune rewrite. For Mainline this is
+    // exactly the clamped params, so Mainline identities are unchanged.
+    let reference =
+        crate::encoder_svt_rs::effective_svt_reference(config, config.coded_bit_depth_bits(false));
+    let hdr = crate::encoder_svt_rs::resolved_svt_hdr(config, reference);
+    let mut actual = config.svt_params_resolved();
+    actual.tune = hdr.tune;
+    actual.enable_variance_boost = hdr.enable_variance_boost;
+    actual.variance_boost_strength = hdr.variance_boost_strength;
+    actual.variance_octile = hdr.variance_octile;
+    actual.enable_qm = hdr.enable_qm;
+    actual.min_qm_level = hdr.min_qm_level;
+    actual.max_qm_level = hdr.max_qm_level;
+    actual.sharpness = hdr.sharpness;
+    actual.force_screen_content_mode = hdr.screen_content_mode;
+    actual.ac_bias = hdr.ac_bias;
+    actual.max_tx_size = hdr.max_tx_size;
+    // Intent bits are not coding state; identical encodes share an identity.
+    actual.explicit = 0;
+    let mut resolved = actual.resolved(qp);
     let defaults = crate::svt_params::SvtParams::default();
     if !resolved.enable_variance_boost {
         resolved.variance_boost_strength = defaults.variance_boost_strength;

@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif.txt 358 lines (supported surface) | zenavif.features.txt 905 added (features: aom-backend,auto-tune,avx512,encode,encode-asm,encode-imazen,encode-mono,encode-svt-rs,encode-threading,inventory,media,media-encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,unsafe-asm,zenav1-aom,zenav1-aom-decode,zenav1-aom-encode,zenav1-svt) | zenavif.internal.txt 272 lines (70 hidden + 332 excluded-feature)
+# files: zenavif.txt 361 lines (supported surface) | zenavif.features.txt 908 added (features: aom-backend,auto-tune,avx512,encode,encode-asm,encode-imazen,encode-mono,encode-svt-rs,encode-threading,inventory,media,media-encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,unsafe-asm,zenav1-aom,zenav1-aom-decode,zenav1-aom-encode,zenav1-svt) | zenavif.internal.txt 274 lines (73 hidden + 332 excluded-feature)
 
 ## summary
 #
@@ -15,19 +15,19 @@
 #   pub consts/statics                         44
 #   free functions                             15
 #   inherent methods                           47
-#   struct fields                             109
-#   enum variants                              53
+#   struct fields                             111
+#   enum variants                              54
 #   re-exports                                 15
 #   trait roster entries (type × trait)       109
 #   auto-trait-complete types                  24
 #   auto-trait exceptions                       8
 #
 # per-module pub lines:
-#   (root)                          248
+#   (root)                          251
 #   detect                           42
 #   heuristics                       29
 
-## items (318 lines)
+## items (321 lines)
 
 pub mod zenavif
 pub use AnimationFrameTiming
@@ -151,6 +151,9 @@ pub Error::UnsupportedOperation(zencodec::capabilities::UnsupportedOperation)
 pub ValidationError::AlphaQualityOutOfRange
 pub ValidationError::AlphaQualityOutOfRange::valid: core::ops::range::RangeInclusive<f32>
 pub ValidationError::AlphaQualityOutOfRange::value: f32
+pub ValidationError::BackendRefused
+pub ValidationError::BackendRefused::backend: &'static str
+pub ValidationError::BackendRefused::reason: alloc::string::String
 pub ValidationError::BackendUnavailable
 pub ValidationError::BackendUnavailable::backend: &'static str
 pub ValidationError::BackendUnavailable::feature: &'static str

@@ -224,6 +224,8 @@ pub fn encode_rgb8_two_pass(
     options: &TwoPassOptions,
     stop: almost_enough::StopToken,
 ) -> Result<TwoPassEncode> {
+    // Calibrated on zenravif's quality and speed ladder.
+    let config = &*crate::backend_router::resolve_zenravif_tools(config);
     if !ravif::FRAME_HINTS_LIVE {
         return Err(at!(Error::Encode(
             "two-pass-butteraugli: zenravif's FrameHints passthrough is release-gated off \
