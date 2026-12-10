@@ -437,7 +437,7 @@ archmage = { version = "0.9.33", features = ["std", "testable_dispatch"] }
 env_logger = { version = "0.11.10", default-features = false }
 png = "0.18.0"
 image = "0.25.10"
-zenbench = { version = "0.1.11", features = ["criterion-compat"] }
+zenbench = { version = "0.1.12", features = ["criterion-compat"] }
 fast-ssim2 = { version = "0.8.0", features = ["imgref"] }
 # Butteraugli scoring for the svt-rs quality-step probe (issue #19
 # revalidation); same version as the optional two-pass dep.

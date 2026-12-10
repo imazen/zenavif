@@ -8,7 +8,7 @@
 
 - Native pixel buffers/views now use zenpixels/zenpixels-convert 0.6 (`15c63d81`) with zencodec family `c01e2aa8`. Consumers must share that pixel identity; native frame, color and cancellation behavior is retained. Root, fuzz and standalone consumer pins match.
 
-- Reuse checked YUV row workspace across strips and store adjacent chroma interpolation outputs together; retain exact pixels and public signatures. Keep the scoped cancellation watcher native-only so threadless Wasm uses boundary checks (`052de2d3`).
+- Reuse checked YUV row workspace across strips and store adjacent chroma interpolation outputs together; retain exact pixels and public signatures. Keep the scoped cancellation watcher native-only so threadless Wasm uses boundary checks (`5e4630af`).
 
 ### zenmp4
 
@@ -16,7 +16,7 @@
 
 ### zenavif-parse
 
-- Erase recursive container reader types behind a private `Read + Offset` interface, retaining input limits, offsets and public reader signatures (`052de2d3`). [Measured size, throughput and qualification](benchmarks/dispatch_and_size_2026-11-23.md).
+- Erase recursive container reader types behind a private `Read + Offset` interface, retaining input limits, offsets and public reader signatures (`5e4630af`). [Measured size, throughput and qualification](benchmarks/dispatch_and_size_2026-11-23.md).
 
 ## Target-quality (unreleased)
 
@@ -36,19 +36,19 @@
   `with_max_queued_frames` builder without changing its soft-trigger behavior.
   Native lookahead may exceed this threshold. Hard admission bounds remain open.
 
-- Align native zenravif to `52bb0243` (root-selected serializer, `ca4bfaf4`) for the coordinated serializer source
-  (`c9892824`, `521d4823`). Eleven native encode/animation controls and strict
+- Align native zenravif to `52bb0243` (root-selected serializer, `04afa62e`) for the coordinated serializer source
+  (`584fef6b`, `ee814d13`). Eleven native encode/animation controls and strict
   library Clippy pass; see `benchmarks/serializer_consumer_2026-10-29.md`.
 
 - Match zencodec `a7c2a6ca`'s optional borrowed Pulse contracts for AV1
   media sessions, incremental decoding and zenmp4 demux/mux work
-  (`421de7b9`, `0af13c06`). These calls and the existing animation methods
+  (`7001cc2c`, `5297a3e0`). These calls and the existing animation methods
   accept `Option<&dyn zencodec::Pulse>`. `None` adds no per-call control;
   forwarding preserves absence, and encode/decode jobs keep their
   `SharedPulse` and native owned cancellation views. Native progress
   reporting is unchanged. zenmp4 no longer depends on `enough` directly.
-  Native media/incremental controls and strict Clippy pass on `dee1a361`;
-  paired-parser serializer controls pass on fixture correction `e5760d1c`.
+  Native media/incremental controls and strict Clippy pass on `59fa4f53`;
+  paired-parser serializer controls pass on fixture correction `16046d49`.
   Root pins/lock use core `feb09f9f`, pixels `283655c5` and Ultra HDR `7e9d296c`.
   Downstream/fuzz locks and wider feature/platform coverage remain unqualified.
   See `benchmarks/optional_pulse_2026-10-29.md`.
@@ -220,9 +220,9 @@
 
 ## SVT research knob + pin bump (unreleased, 2026-09-24)
 
-- Added `__expert` `SvtParams::chroma_q: Option<(i8, i8)>` (`02b62dff`): fixed per-plane U/V chroma delta-q on `Av1Backend::Zenav1Svt`, routed to zenav1-svt's `ChromaQOverride`, for decorrelated-plane research stimuli. Refused (never ignored) off the svt backend, outside -64..=63, under SvtParity, for monochrome input and without `__expert`. Measured on smooth two-plane chroma texture at q60: U+48 raises Cb MSE 2.48 -> 5.67 with Cr flat; V+48 raises Cr MSE 2.16 -> 4.84 with Cb flat; (0, 0) is byte-identical to no override.
-- Fixed the sweep fingerprint and cell-id grammar for `SvtParams::chroma_q` (`4d999037`): cells differing only in the override hashed alike, so the planner and zenmetrics' dedup would have merged distinct encodes. It is now hashed when set, and `-cq<i8>.<i8>` round-trips.
-- Bumped the zenav1-svt pin `25708931` -> `2255a342` (`c58fb0ac`): 280 upstream commits, including the `lpf_vertical_6` SIMD overread fix the bump surfaced (a panic at 100x37 speed 4 in `svt_rs_partial_sb_roundtrip_at_low_presets`). Still-control validation now judges the coded bit depth (the port's enhancement envelopes are depth-scoped). `backend_router::native_extensions_remain_eligible`, red on the last main CI run, passes; `codec_hdr_units` still fails exactly as on main.
+- Added `__expert` `SvtParams::chroma_q: Option<(i8, i8)>` (`3ba1de01`): fixed per-plane U/V chroma delta-q on `Av1Backend::Zenav1Svt`, routed to zenav1-svt's `ChromaQOverride`, for decorrelated-plane research stimuli. Refused (never ignored) off the svt backend, outside -64..=63, under SvtParity, for monochrome input and without `__expert`. Measured on smooth two-plane chroma texture at q60: U+48 raises Cb MSE 2.48 -> 5.67 with Cr flat; V+48 raises Cr MSE 2.16 -> 4.84 with Cb flat; (0, 0) is byte-identical to no override.
+- Fixed the sweep fingerprint and cell-id grammar for `SvtParams::chroma_q` (`f4350916`): cells differing only in the override hashed alike, so the planner and zenmetrics' dedup would have merged distinct encodes. It is now hashed when set, and `-cq<i8>.<i8>` round-trips.
+- Bumped the zenav1-svt pin `25708931` -> `2255a342` (`ce075616`): 280 upstream commits, including the `lpf_vertical_6` SIMD overread fix the bump surfaced (a panic at 100x37 speed 4 in `svt_rs_partial_sb_roundtrip_at_low_presets`). Still-control validation now judges the coded bit depth (the port's enhancement envelopes are depth-scoped). `backend_router::native_extensions_remain_eligible`, red on the last main CI run, passes; `codec_hdr_units` still fails exactly as on main.
 
 ## API/support follow-up (unreleased, 2026-09-08)
 
@@ -230,7 +230,7 @@
 - Wired SVT film-grain controls through support queries, primary-color encoding and replay; retained explicit enhancement/reference identity.
 - Fixed AOM Gray8 studio-range conversion, represented transfer-code preservation and independent ICC+nclx serialization.
 - Reject unsupported adapter controls; retain palette/fast-tier research helpers while automatic picking attaches only active settings.
-- Integrated main through `a26343da`; aligned research/replay SHA-256 dependencies and preserved the scoring width-refusal regression with an explicitly malformed fixture after the owner fixed automatic extraction.
+- Integrated main through `134cccd5`; aligned research/replay SHA-256 dependencies and preserved the scoring width-refusal regression with an explicitly malformed fixture after the owner fixed automatic extraction.
 
 
 All notable changes to zenavif are documented here. zenavif is an AVIF encoder
@@ -298,7 +298,7 @@ the [zenrav1e](https://github.com/imazen/zenrav1e) encoder (our fork of
 
 ### Dependency compatibility
 
-- Admit archmage/magetypes 0.9.31-beta.1 in the current-main tool graph while retaining compatible stable requirements (`fdebc9b1`). Strict default library lint and 111 library tests pass; one existing ignored test remains unchanged.
+- Admit archmage/magetypes 0.9.31-beta.1 in the current-main tool graph while retaining compatible stable requirements (`b77820fc`). Strict default library lint and 111 library tests pass; one existing ignored test remains unchanged.
 
 ### Changed
 
@@ -334,7 +334,7 @@ the [zenrav1e](https://github.com/imazen/zenrav1e) encoder (our fork of
   unsupported/input/part errors and preserve cancellation on malformed input.
 - Retain PR 61's auxiliary-track self-reference parser fix; validate metadata
   across all three AV1 encoders and both decoders.
-- Registry audit confirms pre-existing breaks at `85dd0d2b`: animation struct
+- Registry audit confirms pre-existing breaks at `41f6aaf0`: animation struct
   fields, non-exhaustive encoder enums, `EncodeBitDepth::Auto` discriminant and
   nine codec-trait error types. See [the report](docs/METADATA_INTEGRATION.md).
 
@@ -456,7 +456,7 @@ the [zenrav1e](https://github.com/imazen/zenrav1e) encoder (our fork of
   `AllowedBackends`, `AvifTune`, `AvifTuner`, `AvifTuning`, `StubTuner`,
   `TuneRequest`, `TuneSource`, and the `backend_tuner` module
   (`TuneContract`, `TuneCell`, `TuneHead`, `stub::WallTimeModel`).
-  Purely additive; no existing signature changed. (`04fa3093`)
+  Purely additive; no existing signature changed. (`702e999c`)
 - Wall-time table transcribed from the committed speed instrument
   (`speed_alpha_beta.tsv`, sha256 `c7f63157…`), 20 `(backend, speed)`
   `alpha + beta*MP` rows. A test reproduces the backend campaign's own
@@ -471,7 +471,7 @@ the [zenrav1e](https://github.com/imazen/zenrav1e) encoder (our fork of
 - Bake contract documented at `docs/AUTOTUNE_CONTRACT.md`.
 - 21 unit tests + 7 integration gates with real encodes, `av1C` decode
   read-back, and the model path driven end to end by a hand-baked
-  contract-carrying ZNPR. (`cdfe7b46`)
+  contract-carrying ZNPR. (`1d9c1ccf`)
 - Adds `zenpredict-bake` as a dev-dependency (the canonical ZNPR
   serializer, for the test bake).
 
@@ -532,7 +532,7 @@ the [zenrav1e](https://github.com/imazen/zenrav1e) encoder (our fork of
   zenav1-aom work land together without a publish round-trip, which is a call for
   the owner, not a drive-by edit.
 
-  **UPDATE 2026-09-02 — the AV1 half of this is now done** (`85af725`). Both
+  **UPDATE 2026-09-02 — the AV1 half of this is now done** (`619bbe3`). Both
   backend deps are git-rev pins again, so `../zenav1-aom` and `../zenav1-svt`
   are no longer needed to resolve this repo, and the new CI job
   `resolve-standalone` keeps them that way (it clones only `../zenanalyze`,
@@ -689,7 +689,7 @@ the [zenrav1e](https://github.com/imazen/zenrav1e) encoder (our fork of
     the Cs400 mono path (nothing upstream measures mono partial SBs below
     preset 6). New gate `svt_rs_partial_sb_roundtrip_at_low_presets` (96x96 /
     65x72 / 100x37 x speeds 1-4 = presets 0/1/3/4; measured 49.3-50.9 dB vs a
-    38 dB floor) — extended in `20e158e6` with a direct-pipeline arm where
+    38 dB floor) — extended in `c66050fc` with a direct-pipeline arm where
     rav1d-safe and aom-rs must BYTE-AGREE on all three planes (53.1-55.2 dB
     luma across the same 12 cells), because a single-decoder PSNR floor cannot
     tell a correctly-coded edge superblock from one that decoder merely
@@ -711,10 +711,10 @@ the [zenrav1e](https://github.com/imazen/zenrav1e) encoder (our fork of
   Cargo.toml dep comment is rewritten to match (there is no rev to bump: CI
   clones the sibling from `origin/main`).
 
-  Commits: `4560ceaf` (the seam + gates, closes #41), `6e8694a1` (a `style:
+  Commits: `7ee071bd` (the seam + gates, closes #41), `eac0def0` (a `style:
   cargo fmt` of `examples/zensim_cq_rd.rs` — the Format job had been red on
-  main since `e50a983` independently of this work, and was blocking every
-  push), `e421d5c2` (BACKEND_SUPPORT_MATRIX + README sync), `20e158e6` (the
+  main since `3e9c0a3` independently of this work, and was blocking every
+  push), `aa7acbcd` (BACKEND_SUPPORT_MATRIX + README sync), `c66050fc` (the
   cross-decoder arm above).
 
 - **2026-08-28 — lockfile `zenav1-svt` entries: restored, then un-restored.**
@@ -890,7 +890,7 @@ write-path returns + gain-map interop additions, already on main).
 
 ### Removed
 
-- **Breaking (`df77ce00`):** remove the unused `Error::ColorConversion(yuv::YuvError)` variant
+- **Breaking (`36ac462b`):** remove the unused `Error::ColorConversion(yuv::YuvError)` variant
   and `From<yuv::YuvError>` implementation. Both decoders already use in-house
   conversion kernels. The upstream `yuv` crate is now a dev-dependency only;
   range translation and high-bit-depth plane forwarding use native decoder
@@ -926,7 +926,7 @@ refuses to assemble) and were already stale on `main` before this change. No CI
 job runs `api-doc`, so nothing gates on them. The API delta is: one new
 `EncodeBitDepth` variant plus four `#[non_exhaustive]` attributes — verified by
 diffing every `pub fn` / `pub struct` / `pub enum` / `pub const` signature in
-`src/encoder.rs` against `ec6728b`, which comes back **empty**, and by
+`src/encoder.rs` against `dbe019d`, which comes back **empty**, and by
 `dev/downstream-probe` compiling against the result.
 
 **Deliberately NOT cleared from the queue:** the deprecated feature aliases
@@ -986,7 +986,7 @@ after both decoders switched to the in-house kernels.
 
 ### Fixed — `validate_for_input` accepted alpha the aom seam refuses (zenavif#44)
 
-`8395e86` fixed one instance of a class — `validate_aom_scope` missing the
+`8ccae77` fixed one instance of a class — `validate_aom_scope` missing the
 encode path's lossless refusal. zenavif#44 found the second, in
 `validate_for_input` rather than `validate`: an **alpha** input validated and
 then failed at `encode_rgba8`, because the aom seam does not build the Cs400
@@ -1008,7 +1008,7 @@ must pass. Mutation-verified — neutering the new arm turns that test red.
 
 ### Verified — the 7-platform Test matrix COMPLETED, for the first time
 
-Run 33710032112 on `820947a`: **15/15 jobs green**, `Fuzz` and `link-u corpus`
+Run 33710032112 on `f429452`: **15/15 jobs green**, `Fuzz` and `link-u corpus`
 green on the same commit. Worth recording because the matrix had never finished
 before — consecutive pushes kept superseding it under
 `cancel-in-progress`, so every "green" before this was a partial.
@@ -1157,7 +1157,7 @@ validate()"` in `validate_agrees_with_the_encode_path`. 16-bit **RGBA** takes
 over the 16-bit refusal case, because alpha genuinely is still refused.
 
 **8-bit output is unchanged, MEASURED** (`benchmarks/aom_bd8_identity_2026-09-03.*`):
-a `git archive` of `ec6728b` and this tree each drive the same emitter over 60
+a `git archive` of `dbe019d` and this tree each drive the same emitter over 60
 cells (6 geometries x 5 quality/speed pairs x gradient/flat) and the results are
 **60/60 byte-identical** by length and hash. Anti-vacuity: a full-range mutation
 on the same harness moves 60/60. `aom_bd8_output_is_unchanged_by_the_hbd_wiring`
@@ -1279,7 +1279,7 @@ why none of them is the seam's to pick unilaterally.
   real downstream consumer during adversarial review, fixed with the mirror
   `BackendUnsupportedParam { param: "lossless" }` check, and gated in
   `validate_agrees_with_the_encode_path` (proved able to fail: reverting the
-  validation hunk reds it). (8395e86)
+  validation hunk reds it). (8ccae77)
 
 ### Added — a third AV1 encode backend: `Av1Backend::Zenav1Aom` (`zenav1-aom-encode`)
 
@@ -1583,7 +1583,7 @@ why none of them is the seam's to pick unilaterally.
   claim is proved by the build, not asserted. A scratch downstream consumer
   built against this tree with the old spellings compiles, emits one
   deprecation warning per alias, and round-trips to the same values.
-  (`144bda27`)
+  (`01d49dc8`)
 
 - **Features `encode-svt-rs` -> `zenav1-svt` and `aom-backend` ->
   `zenav1-aom`**, same reasoning. Cargo has no `#[deprecated]` for features,
@@ -1597,7 +1597,7 @@ why none of them is the seam's to pick unilaterally.
   `zenav1-aom,encode,encode-imazen,zenav1-svt,target-quality` and under
   `aom-backend,encode,encode-imazen,encode-svt-rs,target-quality` enumerate a
   byte-identical 448-test set, and the tests gated on the *new* feature names
-  are present in the *old*-spelling build. (`144bda27`)
+  are present in the *old*-spelling build. (`01d49dc8`)
 
 - **Retired the dead `svtav1-rs` / `aom-rs` crate names from current-state
   docs** — 124 lines of rustdoc, doc files, `Cargo.toml` comments, example
@@ -1609,9 +1609,9 @@ why none of them is the seam's to pick unilaterally.
   structure changed, and no test asserted on those strings. `CHANGELOG.md`,
   `benchmarks/` (records of what shipped and what was measured under the old
   names), the generated `docs/public-api/`, and the two rustdoc lines that
-  explain the rename itself were deliberately left as written. (`97c94947`)
+  explain the rename itself were deliberately left as written. (`a82506b6`)
 
-- **Corrected six over-replacements from that sweep** (`3c5a47b9`). Replacing
+- **Corrected six over-replacements from that sweep** (`57f99410`). Replacing
   `svtav1-rs` / `aom-rs` everywhere also hit places where those strings named
   something other than a crate: the **real** origin branch `svtav1-rs-backend`
   (cited by `CLAUDE.md`, `docs/BACKEND_SUPPORT_MATRIX.md` and
@@ -1635,13 +1635,13 @@ why none of them is the seam's to pick unilaterally.
   `#[deprecated]`), and `DecodeBackend::Rav1dSafe` / `Rav1dFfi`, which match
   their crates. The `svtav1` dependency alias and the `src/encoder_svt_rs.rs`
   / `tests/svt_rs_backend.rs` file names are internal and unchanged.
-  (`144bda27`)
+  (`01d49dc8`)
 
 
 ### Fixed (main did not compile with `encode` on any platform)
 
 - **`EncoderConfig.svt` named a type that only exists behind `__expert`.**
-  `dd61d45` added the field plus `with_svt_params` / `svt_params`, all spelled
+  `1543177` added the field plus `with_svt_params` / `svt_params`, all spelled
   `crate::expert::SvtParams`, but `pub mod expert` is
   `#[cfg(feature = "__expert")]` and **nothing in CI enables `__expert`**. Every
   build that compiles `mod encoder` — that is, every `--features encode*`,
@@ -1663,12 +1663,12 @@ why none of them is the seam's to pick unilaterally.
   wording already in their own docs; neither existed in any *building*
   non-`__expert` configuration, so nothing that worked was removed. No public
   API added. `apply_svt_params` and the sweep planner now share a `pub(crate)`
-  `EncoderConfig::svt_params_resolved()`. (`2a1f24f`)
+  `EncoderConfig::svt_params_resolved()`. (`a194ed5`)
 
 - **`cargo fmt` on `src/sweep.rs`**, which had left the `Format` job red since
-  `bcd7978`. Verified formatting-only before committing: the two revisions are
+  `46a5bde`. Verified formatting-only before committing: the two revisions are
   identical once whitespace is stripped and rustfmt's added trailing commas are
-  normalised away. (`30c8ca1`)
+  normalised away. (`02d7ff4`)
 
 ### Changed (both AV1 backends: sibling path deps → git-rev pins)
 
@@ -1736,7 +1736,7 @@ why none of them is the seam's to pick unilaterally.
   speed >= 5 and multiples of 8. The feature comment was also still claiming
   8-bit only and "bitstream identity vs C-SVT is NOT yet asserted", both long
   since false. Corrected against the code, with the gate named as the source of
-  truth. (`c284f99`) The *behaviour* was never wrong and stays pinned by
+  truth. (`abfe38b`) The *behaviour* was never wrong and stays pinned by
   `svt_rs_partial_sb_roundtrip_at_low_presets` and
   `svt_rs_mono_partial_sb_still_refused_below_preset_6`; only the prose drifted.
 
@@ -1771,13 +1771,13 @@ why none of them is the seam's to pick unilaterally.
   identified by a commit rather than by whatever was checked out in
   `../zenav1-svt` — see the dep change above. `benchmarks/README.md` gains an
   "AV1 backend datasets" table, which it did not have for any backend dataset.
-  (`e088692`)
+  (`4343da0`)
 
 ### Added (backend spike measurements rescued from a stale branch)
 
 - **`benchmarks/av1_backends_spike_2026-05-23.md` + the three
   `backends_*_2026-05-23.tsv` matrices**, lifted from
-  `origin/abandoned/spike-av1-backends-2026-05-23` (`669de3c`) (`41f3f28`), the one branch
+  `origin/abandoned/spike-av1-backends-2026-05-23` (`d0e5b3b`) (`99a276a`), the one branch
   in the repo carrying measurements that exist nowhere on `main`: 150 vectors x
   4-5 decode backends on Linux (ffmpeg 4.4 / libdav1d 0.9.2) and Windows 11
   (ffmpeg 7.1.1), with the finding that hardware AV1 decoders land within ±20%
@@ -1859,7 +1859,7 @@ why none of them is the seam's to pick unilaterally.
   is not.
 - **PRs #11 and #10** (`feat(picker)`, both from 2026-05-04) are fully
   superseded: `git cherry` marks every commit already upstream and all 10 blobs
-  are byte-identical to `main`, which took them as `b2a0c48` and `f9fd1a3`.
+  are byte-identical to `main`, which took them as `9b9b990` and `f6eb39b`.
   Their green checks are 1584 commits stale. Recommended for closing as merged;
   left open here.
 
@@ -1913,7 +1913,7 @@ why none of them is the seam's to pick unilaterally.
 
 ### QUEUED BREAKING CHANGES
 
-- `df77ce00`: removed unused `Error::ColorConversion(yuv::YuvError)` and its `From` implementation; upstream `yuv` is test-only.
+- `36ac462b`: removed unused `Error::ColorConversion(yuv::YuvError)` and its `From` implementation; upstream `yuv` is test-only.
 <!-- LANDED 2026-09-03 in the 0.1.8 -> 0.2.0 bump, and removed from this queue:
      `EncodeBitDepth::Twelve` + `#[non_exhaustive]`; `#[non_exhaustive]` on
      `Av1Backend` / `DecodeBackend` / `TargetMetric` (plus
@@ -1961,7 +1961,7 @@ why none of them is the seam's to pick unilaterally.
   It is mutation-verified: against `=0.8.15` it fails naming the exact row,
   while its odd-height companion still passes (odd heights were never
   affected). It runs unconditionally, unlike the code it guards.
-- **Third-party lockfile refreshed within the existing requirements** (`ac849ce`).
+- **Third-party lockfile refreshed within the existing requirements** (`87f300d`).
   `Cargo.lock` only — no manifest requirement moved. 55 third-party packages
   advanced, notably `libc` 0.2.186 → 0.2.189, `cc` 1.2.64 → 1.4.4, `zerocopy`
   0.8.52 → 0.8.56, `thiserror` 2.0.18 → 2.0.20, `bytemuck` 1.25.0 → 1.25.2,
@@ -2005,7 +2005,7 @@ why none of them is the seam's to pick unilaterally.
   **How the reason got lost, recorded here so it is not lost twice.** The
   `.lenient(true)` was originally justified in place by the comment *"Use
   lenient parsing to handle files with non-critical validation issues"*.
-  Commit `0a6606a` ("switch to zenavif-parse with zero-copy AvifParser")
+  Commit `c82f0b0` ("switch to zenavif-parse with zero-copy AvifParser")
   replaced that comment with an unrelated note about zero-copy borrowing
   **while keeping the `.lenient(true)` itself**. The behaviour outlived its
   justification, and every later reader saw an unexplained opt-out. What it
@@ -2038,9 +2038,9 @@ why none of them is the seam's to pick unilaterally.
   The six `examples/` that still parse leniently now say why in place
   (diagnostic tools and sweep harnesses want malformed files to load);
   `tests/cross_backend_decode.rs` was switched to strict, since every container
-  it parses was produced by our own encoder moments earlier. (`e63fbcd`,
-  rationale wording corrected in `fca0a31`; the lost justification was dropped
-  in `0a6606a`.)
+  it parses was produced by our own encoder moments earlier. (`ea738f5`,
+  rationale wording corrected in `246e035`; the lost justification was dropped
+  in `c82f0b0`.)
 - **`zencodec` / `zenpixels` / `zenpixels-convert` requirements now span the
   published minor and the next one**, across all four workspace manifests:
   root `zencodec >=0.1.26, <0.3.0`, `zenpixels >=0.2.16, <0.4.0`,
@@ -2624,7 +2624,7 @@ why none of them is the seam's to pick unilaterally.
   Harness `scripts/rd_gap/chain_speed_ladder.sh` + `analyze_speed_ladder.py`;
   `docs/SPEED_LADDER.md` + `benchmarks/rd_gap_speed_ladder_2026-07-04.tsv`;
   label store +9,776 fast-tier rows (speedladder-2026-07-04 sources)
-  (5aacaca1, f4924263).
+  (1ed1b916, a7fe55dc).
 - **`examples/hang_stress.rs` — the zenavif#30 futex-hang repro/stress loop**
   (encode→decode→butteraugli→encode, `fast`/`full`/`decode`/`butter` modes).
   Found the root cause of the two-pass conformance hang: a rav1d-safe
@@ -2646,15 +2646,15 @@ why none of them is the seam's to pick unilaterally.
 - **HDR contract tests + conformance evidence**: 10-bit PQ/HLG encode→decode
   roundtrips assert CICP echo, clli/mdcv (verbatim G,B,R wire order), re-encode
   chain preservation, and measured pixel-fidelity bounds
-  (`tests/hdr_roundtrip.rs`, 5720e260); 21-cell aomdec + rav1d-safe md5
+  (`tests/hdr_roundtrip.rs`, adb45274); 21-cell aomdec + rav1d-safe md5
   cross-decoder grid, all clean/agreeing, incl. a 12-bit cell
-  (`benchmarks/hdr_conformance_2026-07-03.tsv`, ebc8f525). `examples/ivf_raw`
+  (`benchmarks/hdr_conformance_2026-07-03.tsv`, 4b2e5c95). `examples/ivf_raw`
   now dumps 10/12-bit raw (2-byte LE, aomdec-compatible).
 - **Gain-map render evidence**: `examples/gainmap_render_probe` — ReconstructHdr
   envelope verified on 4 SDR-base vectors × 3 headrooms; HDR-base (10-bit)
-  reconstruction is an honest documented refusal (dfc878e5).
+  reconstruction is an honest documented refusal (9acccb5e).
 - `docs/HDR_GAINMAP_STATUS.md`: verified capability tables, measured roundtrip
-  gaps, release gates (66ee0be5; finalized 302be267).
+  gaps, release gates (643f1029; finalized 74f07e62).
 - `EncoderConfig::with_gain_map_alt_color` / `with_gain_map_alt_icc` +
   payload-derived gain-map `av1C` (subsampling/monochrome from the AV1
   sequence header; declared dims/depth validated against it — a mismatched
@@ -2666,7 +2666,7 @@ why none of them is the seam's to pick unilaterally.
   avifgainmaputil printmetadata identical 4/4 vs the original vectors
   (needed the zenavif-serialize tmap-brand/altr/ispe/pixi + seq_profile
   fixes and zenravif GainMapData carriers, all landed on their mains)
-  (302be267).
+  (74f07e62).
 
 - **Float YUV→RGB output is now byte-identical across arch, SIMD tier, and
   image width.** The 4:2:0/4:2:2 float kernels computed three subtly
@@ -2704,7 +2704,7 @@ why none of them is the seam's to pick unilaterally.
   2026-07-12; they are now declared with `required-features = ["encode"]`.
 
 - **Vector/corpus tests no longer silently skip** (no-graceful-skips
-  policy, c1533f48): libavif-vector loaders fail loud (CI provisions the
+  policy, d91c76e2): libavif-vector loaders fail loud (CI provisions the
   vectors; locally `just download-vectors`), and the codec-corpus animation
   roundtrip — whose `../codec-corpus` path never resolved, so it silently
   no-oped everywhere since inception — now really runs, with corpus-less
@@ -2733,7 +2733,7 @@ why none of them is the seam's to pick unilaterally.
 - rd_gap harness: per-worker result appends are now flock-serialized (drvfs
   append races silently dropped 315/576 rows on cache-hit-fast runs) and the
   per-cell WORK dir defaults to local disk (drvfs transiently EIOs whole
-  worker batches under WSL memory reclaim) (6884b7b, 17c428a).
+  worker batches under WSL memory reclaim) (f55271f, 366415b).
 
 - `two-pass-butteraugli` feature: `encode_rgb8_two_pass` — butteraugli-
   diffmap-guided second pass (spatial closed loop; libaom `tune=butteraugli`
@@ -2742,7 +2742,7 @@ why none of them is the seam's to pick unilaterally.
   evaluate-first verdict (aom's own tune: −2.4..−3.5% median butteraugli-3n
   BD on photos, ssim2 neutral-to-better) + mechanism + dep-bump checklist in
   `docs/DIFFMAP_TWO_PASS.md`; A/B harness `scripts/rd_gap/zenavif_2p_cell.sh`
-  + `run_2p_ab.sh` + `examples/two_pass_cell.rs` (2e8e9912).
+  + `run_2p_ab.sh` + `examples/two_pass_cell.rs` (897fdbd6).
 - Size-decay NON-TUNE isolation A/B: driver
   `scripts/rd_gap/sizedecay_nontune_arms.sh` (9 arms over the quality-keyed
   ravif SpeedTweaks gates + Tune::Psnr + composites, per-armed-cell
@@ -2982,7 +2982,7 @@ why none of them is the seam's to pick unilaterally.
   that AVIF is light on memory (encode ~40 B/px, decode ~18 B/px), and the
   alpha (+7 B/px, +30 % time) and 10-bit (×1.55 mem, +40 % time) deltas.
   Times are single-thread CPU; divide by thread count for wall latency.
-  (7d00689)
+  (e97a6d9)
 
 ### Added (sweep planner — dense-sweep program)
 - **SCALAR ladder densification** for `zenpicker-train --scalar-axes` heads
@@ -3304,7 +3304,7 @@ why none of them is the seam's to pick unilaterally.
   Tests in `tests/gainmap_decode.rs` (the stale always-on extras test was
   re-pointed at the opt-in Components contract; vectors via
   `just download-vectors`).
-- zencodec 0.1.21 color-emit integration: `resolve_avif_color` drives the still and animation encode paths through `resolve_color_emit` (single source of truth); resolved CICP lowers to nclx on all three axes; AVIF declares CICP sole-safe (nclx is reader-authoritative per MIAF/HEIF), so a redundant ICC is dropped like JXL. Deps bumped to published zencodec 0.1.21 / zenpixels 0.2.11 / zenpixels-convert 0.2.12. Also aligns the zenanalyze/zenpredict path-dep reqs to the drifted 0.2.0 siblings, fixing the nightly Fuzz job's resolution failure (b3be82a6).
+- zencodec 0.1.21 color-emit integration: `resolve_avif_color` drives the still and animation encode paths through `resolve_color_emit` (single source of truth); resolved CICP lowers to nclx on all three axes; AVIF declares CICP sole-safe (nclx is reader-authoritative per MIAF/HEIF), so a redundant ICC is dropped like JXL. Deps bumped to published zencodec 0.1.21 / zenpixels 0.2.11 / zenpixels-convert 0.2.12. Also aligns the zenanalyze/zenpredict path-dep reqs to the drifted 0.2.0 siblings, fixing the nightly Fuzz job's resolution failure (0932160c).
 
 ### Changed
 - YUV420→RGB8 bilinear chroma upsampling now uses a direct truncating cast
@@ -3441,12 +3441,12 @@ why none of them is the seam's to pick unilaterally.
   spec 6.8.11 conformance and rav1d primary-frame decode at quality=100.
   Previously zensim collapsed from ~76 at q=95 (QM=on) to ~49 at q=100, and
   the whole q≥60 range was 11–22 zensim points worse with QM on. See
-  imazen/zenrav1e#7. (0e7cefc, zenrav1e@30d37fc)
+  imazen/zenrav1e#7. (b08bbb4, zenrav1e@30d37fc)
 
 ### Changed
 - Bump minimum `zenravif` dependency to 0.1.2 (which requires zenrav1e 0.1.4)
   to pull in the QM and lossless-conformance fixes. The temporary q≥96 QM
-  guard from 0e7cefc is removed — the fix lives upstream now.
+  guard from b08bbb4 is removed — the fix lives upstream now.
 
 ## [0.1.5] - 2026-04-17
 
@@ -3454,48 +3454,48 @@ why none of them is the seam's to pick unilaterally.
 - Encoder `Auto` bit depth now matches input type: 8-bit input produces 8-bit
   AV1 and 16-bit input produces 10-bit AV1. Previously `Auto` always selected
   10-bit, which surprised callers decoding 8-bit sources back out as `Rgb16`
-  (9bf934c).
+  (59e59c0).
 - `DecoderConfig::prefer_8bit(bool)` (default `false`) for callers who want to
   downscale 10/12-bit AV1 to 8-bit RGB when decoding files produced by other
-  encoders that default to higher bit depths (9bf934c).
+  encoders that default to higher bit depths (59e59c0).
 - `RGBX8_SRGB` and `BGRX8_SRGB` pixel descriptors are now accepted by the
   encode dispatch. The padding byte is stripped before encoding and BGRX
   additionally swaps B/R channels; output is byte-identical to encoding the
-  equivalent packed RGB8 (d9863f1).
+  equivalent packed RGB8 (ad5b0f8).
 - Encoder configuration guide in `README.md` covering speed/quality tradeoffs,
   quality parameter mapping, QM behaviour, and bit depth selection, with all
-  numbers sourced from the committed sweep data on CID22-512 (a483b4a).
+  numbers sourced from the committed sweep data on CID22-512 (cc7cd0d).
 - Committed fine-grained encode sweep (q5-q100 step 5, speeds 1/2/4/6, QM
   on/off) under `benchmarks/` and a broader combinatorial sweep covering
-  100 configurations, both measured with zensim-regress (53fff28, ef5cb08).
+  100 configurations, both measured with zensim-regress (eb600e4, 168daed).
 - `.workongoing` added to `.gitignore` for the main-with-lockfile agent
-  workflow (d9863f1).
+  workflow (ad5b0f8).
 
 ### Changed
 - Default encoder profile for `[profile.test]` is now `opt-level = 2` so
   tests exercise optimised codec paths without requiring `--release`
-  (9bf934c).
+  (59e59c0).
 - Bumped `fast-ssim2` to `0.8.0`; `0.7.2` and `0.7.3` were yanked upstream
   after an accidental semver break from `yuvxyb` re-exports, which `0.8.0`
-  removes (ef0500d).
+  removes (910f70f).
 - Minor documentation alignment between the zennode feature table in
-  `README.md` and `Cargo.toml` (4b3a1df).
+  `README.md` and `Cargo.toml` (7c0e57e).
 - Bump zencodec to 0.1.19
 
 ### Fixed
 - `EncoderConfig::with_lossless()` and `with_lossless_mode()` (from the
   zencodec trait) now propagate `lossless = true` into the inner encoder
   config, so rav1e's lossless mode is actually engaged when requested via
-  the trait API (ef5cb08).
+  the trait API (168daed).
 - Quantization matrices (QM) are now auto-disabled when lossless encoding
   is selected. QM is still enabled by default for lossy quality levels
   (q5-q95), where it saves 9-13% on file size at speeds 4 and above with
   negligible quality impact, but combining QM with a quantizer of zero
-  produced corrupt output (ef5cb08).
+  produced corrupt output (168daed).
 - `ColorAuthority::Cicp` is now set when the decoded image carries no ICC
   profile, reflecting the AVIF/MIAF precedence of `ICC > nclx > AV1 SPS
   CICP`. When no `colr` box is present, CICP (populated from nclx or SPS
-  fallback) is the authoritative colour description (7d6b4e6, #3).
+  fallback) is the authoritative colour description (b51f18d, #3).
 - `examples/encode_sweep.rs` — committed harness that regenerates the
   per-image TSVs under `benchmarks/`. CLI accepts `--image`, `--speeds`,
   `--qualities` (list or `START..=END:STEP`), `--qm {off,on,both}`, and
@@ -3509,51 +3509,51 @@ why none of them is the seam's to pick unilaterally.
 ### Added
 - Generic SIMD YUV420-to-RGB8 path with autoversion dispatch covering NEON
   and WebAssembly in addition to x86, and 4:2:2 / 4:4:4 variants, built on
-  the magetypes generic SIMD abstraction (0089d18, 0b7b333).
+  the magetypes generic SIMD abstraction (957516d, fa0aff9).
 - Fuzz dictionary for AVIF and a nightly fuzz workflow that runs a short
-  smoke fuzz on every push and a longer nightly run (b367344, ee107a7).
+  smoke fuzz on every push and a longer nightly run (98726b4, 14483b5).
 - Regression seed capturing the CDEF tile race fixed in rav1d-safe, so the
-  race can never silently regress through the AVIF decode path (6d18489).
+  race can never silently regress through the AVIF decode path (178f83a).
 
 ### Changed
 - Replaced the platform-specific YUV-to-RGB SIMD implementations with a
   single magetypes-based generic dispatch. The x86-specific paths were
   collapsed into the generic implementation without measurable regression
-  (0b7b333).
-- Bumped `zencodec` to `0.1.13` (cfc1f7b).
+  (fa0aff9).
+- Bumped `zencodec` to `0.1.13` (7f0a2d7).
 - Committed `fuzz/Cargo.lock` for reproducible fuzz builds; `profraw` files
   and other tooling noise are now gitignored and excluded from published
-  packages (193cbd0, ec244d8, 91912b7).
+  packages (773b75a, ec244d8, ba55c33).
 
 ### Fixed
 - Reverted the `max_frame_delay = 1` workaround added for a rav1d-safe CDEF
   threading race once the underlying race was fixed in rav1d-safe itself.
   The workaround served its purpose while the upstream fix was being
-  developed (e089793, 1d1f838).
+  developed (d132075, e5615e2).
 
 ## [0.1.3] - Earlier
 
 ### Fixed
 - Gated the `StopExt` import behind the `encode` feature so builds with
-  `default-features = false` remain clean (812b817).
+  `default-features = false` remain clean (68e1ff9).
 
 ### Changed
 - Bumped `zenavif-parse` to `0.6.0` and switched to the published `From`
-  impl for gain map conversion (933db7a).
+  impl for gain map conversion (b5601db).
 - Set correct minimum versions for `zenflate` and `linear-srgb`, and moved
-  `linear-srgb` to a semver spec (d48d69b, a1c1131, 210c255).
+  `linear-srgb` to a semver spec (052b580, a1c1131, 2caf7d3).
 
 ## [0.1.1] - Earlier
 
 ### Changed
 - Switched `rav1d-safe` from a git revision to the published `0.5.3`
-  release on crates.io (55d009a).
-- Removed local path overrides that broke CI (20500cd).
+  release on crates.io (9be65a5).
+- Removed local path overrides that broke CI (cf6b955).
 
 ### Fixed
 - Temporarily pinned `rav1d-safe` to a git revision containing the
   aarch64 panic fixes while the fix was making its way through a release
-  (01c02d0).
+  (9fdcf4b).
 
 
 ## Checked orientation representation (unreleased review)

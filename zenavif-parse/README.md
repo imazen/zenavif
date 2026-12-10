@@ -10,7 +10,7 @@ Since 2026-07-16 the crate is developed in the [imazen/zenavif](https://github.c
 
 ```toml
 [dependencies]
-zenavif-parse = "0.6"
+zenavif-parse = "0.7"
 ```
 
 ```rust
@@ -259,7 +259,7 @@ The `zencodec` feature enables bidirectional `From` conversions between
 
 ```toml
 [dependencies]
-zenavif-parse = { version = "0.6", features = ["zencodec"] }
+zenavif-parse = { version = "0.7", features = ["zencodec"] }
 zencodec = "0.1"
 ```
 
@@ -280,7 +280,7 @@ The original `read_avif()` / `AvifData` API and C FFI are behind the `eager` fea
 
 ```toml
 [dependencies]
-zenavif-parse = { version = "0.6", features = ["eager"] }
+zenavif-parse = { version = "0.7", features = ["eager"] }
 ```
 
 ```rust

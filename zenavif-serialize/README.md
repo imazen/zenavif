@@ -10,7 +10,7 @@ Since 2026-07-16 the crate is developed in the [imazen/zenavif](https://github.c
 
 ```toml
 [dependencies]
-zenavif-serialize = "0.1.4"
+zenavif-serialize = "0.2.0"
 ```
 
 Compress your pixels with an AV1 encoder first, then wrap the single-keyframe bitstream in one call:
