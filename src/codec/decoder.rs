@@ -9,7 +9,7 @@ use enough::Stop;
 use whereat::{At, at};
 use zencodec::decode::DecodeOutput;
 use zencodec::{CodecError, ResourceLimits};
-use zenpixels::PixelDescriptor;
+use zenpixels::PixelFormat;
 
 use super::color::{attach_source_color_context, icc_allows_native_gray, set_cicp_on_pixels};
 use super::gain_map::{convert_gain_map_info, reconstruct_hdr_pixels};
@@ -24,11 +24,11 @@ pub struct AvifDecoder<'a> {
     /// The job's control, polled for cancellation.
     pub(super) pulse: Option<zencodec::SharedPulse>,
     pub(super) data: Cow<'a, [u8]>,
-    pub(super) preferred: Vec<PixelDescriptor>,
+    pub(super) preferred: Vec<PixelFormat>,
     pub(super) limits: ResourceLimits,
     pub(super) policy: Option<zencodec::decode::DecodePolicy>,
     pub(super) extract_gain_map: bool,
-    pub(super) gain_map_render: zencodec::GainMapRender,
+    pub(super) gain_map_render: zencodec::decode::GainMapRender,
     /// How to handle the image's stored orientation (`irot`/`imir`).
     /// Default [`OrientationHint::Preserve`](zencodec::OrientationHint::Preserve).
     pub(super) orientation: zencodec::OrientationHint,
@@ -81,7 +81,7 @@ impl AvifDecoder<'_> {
         let mono_source = native_info.monochrome && !native_info.has_alpha;
         let reconstructing = matches!(
             self.gain_map_render,
-            zencodec::GainMapRender::ReconstructHdr { .. }
+            zencodec::decode::GainMapRender::ReconstructHdr { .. }
         ) && native_info.gain_map.is_some();
         if mono_source
             && !reconstructing
@@ -103,14 +103,14 @@ impl AvifDecoder<'_> {
         // ICC/transfer may carry onto linear f32).
         let pixels = attach_source_color_context(pixels, &native_info);
         // HDR reconstruction (GainMapRender::ReconstructHdr): apply the
-        // gain map to the SDR base via ultrahdr-core, BEFORE orientation
+        // gain map to the SDR base via zenpixels-convert, BEFORE orientation
         // bake (base and gain map share stored orientation) and before
         // SDR format negotiation (the output is linear f32 RGBA, 1.0 =
         // SDR white / 203 nits). MaxCLL/MaxFALL are MEASURED from the
         // reconstructed pixels per the zencodec contract.
         let mut reconstructed_cll: Option<(u16, u16)> = None;
         let reconstruct_target = match self.gain_map_render {
-            zencodec::GainMapRender::ReconstructHdr { target_headroom }
+            zencodec::decode::GainMapRender::ReconstructHdr { target_headroom }
                 if native_info.gain_map.is_some() =>
             {
                 Some(target_headroom)
@@ -134,7 +134,7 @@ impl AvifDecoder<'_> {
         // intrinsic tag + stored dims. `convert_native_info` already reports the
         // preserve view, so only the bake path rewrites it.
         let (pixels, _orientation, _w, _h) =
-            bake_orientation(pixels, &native_info, self.orientation);
+            bake_orientation(pixels, &native_info, self.orientation)?;
         let mut info = apply_reported_orientation(
             convert_native_info(&native_info),
             &native_info,
@@ -159,14 +159,14 @@ impl AvifDecoder<'_> {
         }
         // Gain-map rendition intent. Components decodes the gain-map AV1
         // payload into a DecodedGainMap; ReconstructHdr ADDITIONALLY
-        // applies it to the base via ultrahdr-core (above) — the output
+        // applies it to the base via zenpixels-convert (above) — the output
         // pixels are linear f32 RGBA with 1.0 = SDR white, and the
         // components are still surfaced for transcode use. Unknown
         // future modes are refused, never mis-rendered.
         let surface_components = match self.gain_map_render {
-            zencodec::GainMapRender::BaseOnly => false,
-            zencodec::GainMapRender::Components
-            | zencodec::GainMapRender::ReconstructHdr { .. } => true,
+            zencodec::decode::GainMapRender::BaseOnly => false,
+            zencodec::decode::GainMapRender::Components
+            | zencodec::decode::GainMapRender::ReconstructHdr { .. } => true,
             _ => {
                 return Err(at!(Error::InvalidParameters(
                     "unrecognized GainMapRender mode".into()
@@ -186,21 +186,25 @@ impl AvifDecoder<'_> {
             if surface_components {
                 let (px, gw, gh, channels) =
                     crate::decode_av1::decode_av1_obu_with_config(&gm.gain_map_data, &self.config)?;
-                let desc = if channels == 1 {
-                    PixelDescriptor::GRAY8_SRGB
+                let layout = if channels == 1 {
+                    zenpixels::SampleLayout::GRAY8
                 } else {
-                    PixelDescriptor::RGB8_SRGB
+                    zenpixels::SampleLayout::RGB8
                 };
-                let pixels = zenpixels::PixelBuffer::from_vec(px, gw, gh, desc).map_err(|_| {
+                let desc = PixelFormat::new(
+                    layout,
+                    zenpixels::ColorSpace::untagged(channels, zenpixels::AlphaMode::None),
+                )
+                .map_err(|_| at!(Error::Malformed("invalid gain-map pixel format")))?;
+                let pixels = zenpixels::PixelBuf::from_bytes(px, gw, gh, desc).map_err(|_| {
                     at!(Error::Decode {
                         code: -1,
                         msg: "gain-map pixel buffer creation failed",
                     })
                 })?;
-                output = output.with_extras(zencodec::decode::DecodedGainMap::new(
-                    pixels,
-                    metadata.clone(),
-                ));
+                let gain = zencodec::decode::DecodedGainMap::try_new(pixels, metadata.clone())
+                    .map_err(|_| at!(Error::Malformed("invalid gain-map pixels")))?;
+                output = output.with_extras(gain);
             }
             let source = zencodec::gainmap::GainMapSource::new(
                 gm.gain_map_data,
@@ -232,8 +236,6 @@ mod tests {
     use rgb::Rgb;
     #[cfg(feature = "encode")]
     use zencodec::ImageFormat;
-    #[cfg(feature = "encode")]
-    use zenpixels::PixelSlice;
 
     #[cfg(feature = "encode")]
     #[test]
@@ -279,7 +281,7 @@ mod tests {
         let limits = ResourceLimits::none().with_threading(zencodec::ThreadingPolicy::Sequential);
         let encoder = config.job().with_limits(limits).encoder().unwrap();
         let encoded = encoder
-            .encode(PixelSlice::from(img.as_ref()).erase())
+            .encode(crate::pixel::from_native_imgref(img.as_ref()))
             .unwrap();
         assert!(!encoded.is_empty());
 

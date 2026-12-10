@@ -18,8 +18,8 @@
 # The `[patch.crates-io]` table below is NOT optional and is NOT new in 0.2.0:
 # `[patch]` tables in a dependency's own manifest are ignored, so the parent's
 # root patch table does not reach a consumer. Any consumer of zenavif needs
-# these entries until zenavif-serialize 0.2.0, zenanalyze-api 0.1.1 and the
-# zencodec / zenpixels releases carrying the pinned APIs publish.
+# these entries until zenavif-serialize 0.2.0 publishes (zencodec 0.2,
+# zencodec-media 0.1, zenpixels 0.6 and zenanalyze-api 0.1.1 are published).
 [package]
 name = "zenavif-downstream-probe"
 version = "0.0.0"
@@ -34,40 +34,33 @@ default-run = "zenavif-downstream-probe"
 
 [features]
 queue-audit = ["zenavif/media-encode", "dep:zencodec", "dep:zencodec-media", "dep:zenpixels", "dep:zenrav1e"]
+color-qualify = ["dep:zencodec", "dep:zenpixels", "dep:zenpixels-convert", "dep:zenavif-serialize"]
+icc-db = ["color-qualify", "zenpixels-convert/icc-db"]
 
 [[bin]]
 name = "queue_audit"
 path = "src/bin/queue_audit.rs"
 required-features = ["queue-audit"]
 
+[[bin]]
+name = "color_gray"
+path = "src/bin/color_gray.rs"
+required-features = ["color-qualify"]
+
 [dependencies]
 zencodec = { version = ">=0.2.0, <0.4.0", optional = true }
-zencodec-media = { git = "https://github.com/imazen/zencodec", rev = "1816b4d082234c04c3805411b437b8396040f522", optional = true }
-zenpixels = { version = ">=0.3.1, <0.4.0", optional = true }
+zencodec-media = { version = "0.1.0", optional = true }
+zenpixels = { version = ">=0.6.0, <0.7.0", optional = true }
+zenpixels-convert = { version = ">=0.6.0, <0.7.0", default-features = false, optional = true }
+zenavif-serialize = { path = "../../zenavif-serialize", optional = true }
 zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "9057c4bacf1d8a23974e32de09fd4446a1cc525a", default-features = false, optional = true }
-zenavif = { path = "../..", features = ["encode", "zenav1-aom-encode"] }
+zenavif = { path = "../..", features = ["encode"] }
 imgref = "1.12.3"
 rgb = "0.8.53"
 almost-enough = { version = "0.4.5", features = ["alloc"] }
 
 [patch.crates-io]
-# Keep standalone consumers on the same optional-control family.
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "1816b4d082234c04c3805411b437b8396040f522" }
-zencodec-coroutine = { git = "https://github.com/imazen/zencodec", rev = "1816b4d082234c04c3805411b437b8396040f522" }
-zencodec-media = { git = "https://github.com/imazen/zencodec", rev = "1816b4d082234c04c3805411b437b8396040f522" }
-zencodec-media-testkit = { git = "https://github.com/imazen/zencodec", rev = "1816b4d082234c04c3805411b437b8396040f522" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "1816b4d082234c04c3805411b437b8396040f522" }
-zenflate = { git = "https://github.com/imazen/zenflate", rev = "7270e38faca9cdbae793938fa229d40ac4fe4c39" }
-zenpredict = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2" }
-zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2" }
-zenpng = { git = "https://github.com/imazen/zenpng", rev = "381abd7fc9c753f14d0bd28b4cdd6d36bb1687cf" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "c67bee41f54427ef8015a815b11c6167d6d480af" }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-zenanalyze-api = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2" }
 zenavif-serialize = { path = "../../zenavif-serialize" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "1816b4d082234c04c3805411b437b8396040f522" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "1816b4d082234c04c3805411b437b8396040f522" }
 
 [patch."https://github.com/imazen/zenavif"]
 zenavif-serialize = { path = "../../zenavif-serialize" }

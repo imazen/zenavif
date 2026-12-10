@@ -11,6 +11,10 @@ use imgref::Img;
 use rgb::Rgb;
 use zenavif::{EncoderConfig, encode_rgb8};
 
+#[cfg(feature = "__expert")]
+#[path = "support/icc_profiles.rs"]
+mod profiles;
+
 fn stop() -> StopToken {
     StopToken::new(Unstoppable)
 }
@@ -325,5 +329,61 @@ fn gain_map_metadata_across_all_av1_backends() {
                 }
             }
         }
+    }
+}
+
+#[cfg(feature = "__expert")]
+#[test]
+fn gain_map_alternate_color_is_part_of_both_fingerprints() {
+    use zenavif::{AvifEncoderConfig, EncodeBitDepth, sweep::fingerprint};
+    use zencodec::{encode::EncoderConfig as _, estimate::ImageCharacteristics};
+
+    let (payload, w, h, depth) = make_real_gain_map();
+    let base = EncoderConfig::new()
+        .quality(80.0)
+        .speed(10)
+        .threads(Some(1))
+        .bit_depth(EncodeBitDepth::Eight)
+        .with_gain_map(payload, w, h, depth, make_test_tmap_metadata());
+    let image = make_rgb8_image();
+    let characteristics = ImageCharacteristics::new(16, 16, zenpixels::PixelFormat::RGB8_SRGB);
+    let mut fingerprints = std::collections::HashSet::new();
+    let mut outputs = std::collections::HashSet::new();
+    for (name, native) in [
+        ("base", base.clone()),
+        ("nclx", base.clone().with_gain_map_alt_color(9, 16, 9, true)),
+        (
+            "nclx-range",
+            base.clone().with_gain_map_alt_color(9, 16, 9, false),
+        ),
+        (
+            "icc-srgb",
+            base.clone().with_gain_map_alt_icc(profiles::SRGB.to_vec()),
+        ),
+        (
+            "icc-custom",
+            base.with_gain_map_alt_icc(profiles::UNIDENTIFIED_RGB.to_vec()),
+        ),
+    ] {
+        let mut config = AvifEncoderConfig::new();
+        *config.inner_mut() = native;
+        let digest = fingerprint(config.inner());
+        assert!(fingerprints.insert(digest), "{name}");
+        assert_eq!(
+            config
+                .try_resolve_operating_point(&characteristics)
+                .unwrap()
+                .resolved_fingerprint(),
+            Some(digest),
+            "{name}",
+        );
+
+        let encoded = encode_rgb8(image.as_ref(), config.inner(), stop()).unwrap();
+        if let Some(out) = std::env::var_os("AVIF_METADATA_OUTPUT") {
+            let dir = std::path::PathBuf::from(out);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.avif")), &encoded.avif_file).unwrap();
+        }
+        assert!(outputs.insert(encoded.avif_file), "{name}");
     }
 }

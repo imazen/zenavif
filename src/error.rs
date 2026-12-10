@@ -159,20 +159,18 @@ pub(crate) fn error_from_rav1d(e: rav1d_safe::Error, context: &'static str) -> E
 /// can route on the category (HTTP status, retry policy, logging) without
 /// naming this enum. `zencodec` is a hard dependency of this crate, so the
 /// impl is unconditional.
-impl zencodec::CategorizedError for Error {
+impl zencodec::errors::CategorizedError for Error {
     fn codec_name(&self) -> Option<&'static str> {
         Some("zenavif")
     }
 
     fn category(&self) -> zencodec::ErrorCategory {
         use zencodec::ErrorCategory as C;
-        use zencodec::ImageError as Img;
-        use zencodec::InternalKind as Internal;
-        use zencodec::InvalidKind as Invalid;
-        use zencodec::LimitKind as L;
-        use zencodec::RequestError as Req;
-        use zencodec::ResourceError as Res;
-        use zencodec::UnsupportedImageKind as UImg;
+        use zencodec::errors::{
+            CodecIoKind, ImageError as Img, InternalKind as Internal, InvalidKind as Invalid,
+            LimitKind as L, RequestError as Req, ResourceError as Res,
+            UnsupportedImageKind as UImg,
+        };
         match self {
             // Delegate to the container parser's own taxonomy — the whole
             // point of zenavif-parse adopting `CategorizedError`: a
@@ -216,7 +214,7 @@ impl zencodec::CategorizedError for Error {
             // implementation (no `std::io::ErrorKind` to extract), so this
             // is the portable no-`std` `opaque()` form — same choice
             // zenavif-parse makes for its own `Io` arm.
-            Self::Io(_) => C::Io(zencodec::CodecIoKind::opaque()),
+            Self::Io(_) => C::Io(CodecIoKind::opaque()),
 
             // The format is handled, but the image/bitstream (or a
             // caller-requested transform over it) uses a combination this
@@ -281,10 +279,10 @@ pub type Result<T, E = whereat::At<Error>> = core::result::Result<T, E>;
 #[cfg(test)]
 mod error_category_tests {
     use super::Error;
-    use zencodec::{
-        CategorizedError, ErrorCategory as C, ImageError as Img, InternalKind as Internal,
-        InvalidKind as Invalid, LimitKind as L, RequestError as Req, ResourceError as Res,
-        UnsupportedImageKind as UImg,
+    use zencodec::errors::{
+        CategorizedError, CodecIoKind, ErrorCategory as C, ImageError as Img,
+        InternalKind as Internal, InvalidKind as Invalid, LimitKind as L, RequestError as Req,
+        ResourceError as Res, UnsupportedImageKind as UImg,
     };
 
     #[test]
@@ -338,7 +336,7 @@ mod error_category_tests {
         // dedicated Io category, not Internal.
         assert_eq!(
             Error::Io("sink write failed".into()).category(),
-            C::Io(zencodec::CodecIoKind::opaque())
+            C::Io(CodecIoKind::opaque())
         );
 
         // Format handled, feature not (yet) implemented.

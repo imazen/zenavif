@@ -11,46 +11,14 @@
   </picture>
 </a>
 
-Pure Rust AVIF image codec. Decodes and encodes AVIF images using
-[rav1d-safe](https://github.com/imazen/rav1d-safe) (AV1 decoder) and
-[zenavif-parse](https://crates.io/crates/zenavif-parse) (AVIF container parser).
-
-This repository is a cargo workspace hosting three published crates (the
-container crates were absorbed with full histories on 2026-07-16):
-
-| Crate | Directory | What it does |
-|---|---|---|
-| [zenavif](https://crates.io/crates/zenavif) | repo root | AVIF codec (decode + encode) |
-| [zenavif-parse](https://crates.io/crates/zenavif-parse) | `zenavif-parse/` | AVIF/ISOBMFF container parser (demuxer) |
-| [zenavif-serialize](https://crates.io/crates/zenavif-serialize) | `zenavif-serialize/` | AVIF container serializer (muxer) |
-
-Release tags are crate-prefixed (`zenavif-vX.Y.Z`, `zenavif-parse-vX.Y.Z`,
-`zenavif-serialize-vX.Y.Z`); historical tags from the absorbed repos carry
-their lineage prefixes (`avif-parse-v*`, `mp4parse-v*`). zenavif-parse's
-corpus tests read two git submodules — run `git submodule update --init`
-once per checkout.
-
-## What it does
-
-- Decodes 8/10/12-bit AVIF with all chroma subsampling modes (4:2:0, 4:2:2, 4:4:4, monochrome)
-- Handles alpha channels (straight and premultiplied)
-- Supports full and limited color range, HDR color spaces (BT.2020, P3, etc.)
-- Preserves EXIF, XMP, rotation, mirror, clean aperture, pixel aspect ratio, HDR metadata
-- Decodes animated AVIF sequences with per-frame timing
-- Decodes gain maps (ISO 21496-1) and depth auxiliary images from AVIF containers
-- Encodes AVIF with optional gain map embedding via `GainMapConfig` (requires `encode` feature)
-- Encodes AVIF via [zenravif](https://lib.rs/crates/zenravif) (optional `encode` feature)
-- 100% safe Rust by default. Zero `unsafe` in the decode path.
-- Cooperative cancellation via the [`enough`](https://crates.io/crates/enough) crate
-
-Container inventory is opt-in with `inventory`; see the [metadata integration report](docs/METADATA_INTEGRATION.md) for the feature boundary and validation.
+AVIF image decoding and encoding in Rust, built on [rav1d-safe](https://github.com/imazen/rav1d-safe) and [zenavif-parse](https://crates.io/crates/zenavif-parse). Supports 8/10/12-bit color, alpha, HDR metadata, gain maps, and animated sequences.
 
 ## Quick start
 
 ```toml
 [dependencies]
 zenavif = "0.2.0"               # decode only (pure-Rust, safe)
-# zenavif = { version = "0.1.7", features = ["encode"] }   # add AVIF encoding
+# zenavif = { version = "0.2.0", features = ["encode"] }   # add AVIF encoding
 ```
 
 `decode` returns a [`PixelBuffer`](https://docs.rs/zenpixels) (re-exported as
@@ -65,6 +33,21 @@ let avif_data = std::fs::read("image.avif").unwrap();
 let image = decode(&avif_data).unwrap();
 println!("{}x{}", image.width(), image.height());
 ```
+
+## What it does
+
+- Decodes 8/10/12-bit AVIF with all chroma subsampling modes (4:2:0, 4:2:2, 4:4:4, monochrome)
+- Handles alpha channels (straight and premultiplied)
+- Supports full and limited color range, HDR color spaces (BT.2020, P3, etc.)
+- Preserves EXIF, XMP, rotation, mirror, clean aperture, pixel aspect ratio, HDR metadata
+- Decodes animated AVIF sequences with per-frame timing
+- Decodes gain maps (ISO 21496-1) and depth auxiliary images from AVIF containers
+- Encodes AVIF with optional gain map embedding via `GainMapConfig` (requires `encode` feature)
+- Encodes AVIF with [zenravif](https://lib.rs/crates/zenravif) or the pure-Rust SVT-AV1 port [zenav1-svt](https://github.com/imazen/zenav1-svt) (optional `encode` feature)
+- 100% safe Rust by default. Zero `unsafe` in the decode path.
+- Cooperative cancellation via the [`enough`](https://crates.io/crates/enough) crate
+
+Container inventory is opt-in with `inventory`; see the [metadata integration report](docs/METADATA_INTEGRATION.md) for the feature boundary and validation.
 
 ### Getting RGBA8 pixels
 
@@ -181,12 +164,46 @@ let encoded = encode_with(&image, &config, StopToken::new(Unstoppable)).unwrap()
 std::fs::write("output.avif", &encoded.avif_file).unwrap();
 ```
 
+### Choosing and tuning the encoder backend
+
+`encode` builds two AV1 encoders. **zenav1-svt** (`Av1Backend::Zenav1Svt`)
+codes 8/10-bit 4:2:0 and 4:4:4 stills, alpha, grayscale, source-lossless 8-bit
+RGB/RGBA and 4:2:0 animation. **zenravif** (`Av1Backend::Zenravif`) covers
+8/10/12-bit color, 4:4:4 animation and the `encode-imazen` controls below.
+
+Until you call `.backend(..)`, the backend is chosen per request: zenav1-svt
+when it can code the request, otherwise zenav1-aom (with `zenav1-aom-encode`),
+otherwise zenravif. The choice is made before any encoding and is part of the
+encode's identity (fingerprints and replayed routes record the backend that
+ran). SVT-only settings such as `with_svt_tuning` keep a request on zenav1-svt.
+Once you call `.backend(..)` the backend is a contract: a request it cannot
+code is an error, never silently served by another one. Pin
+`.backend(Av1Backend::Zenravif)` to keep the bytes earlier releases produced.
+
+```rust,ignore
+use zenavif::{Av1Backend, EncoderConfig, SvtTune, SvtTuning};
+
+// SVT's still-image recipe (tune IQ: QM, variance boost, sharpness 7).
+let still = EncoderConfig::new()
+    .backend(Av1Backend::Zenav1Svt)
+    .quality(80.0)
+    .with_svt_tuning(SvtTuning::still_image());
+
+// Or pick individual SVT controls.
+let custom = EncoderConfig::new().backend(Av1Backend::Zenav1Svt).with_svt_tuning(
+    SvtTuning::new().tune(SvtTune::Ssim).sharpness(4).variance_boost(Some(3)),
+);
+```
+
 `encode_with` takes a decoded `&PixelBuffer`. If you have raw pixels in hand,
 use `encode_rgb8` / `encode_rgba8` / `encode_rgb16` / `encode_rgba16`, which take
 an `imgref::ImgRef` of the matching `rgb` pixel type (e.g.
 `encode_rgb8(img, &config, StopToken::new(Unstoppable))`).
 
 ## Encoder configuration guide
+
+The rest of this guide measures and tunes the default **zenravif** backend;
+zenav1-svt's speed dial maps onto SVT presets and is tuned with `SvtTuning`.
 
 ### Speed vs quality tradeoffs
 
@@ -260,8 +277,9 @@ The encoder matches output bit depth to input type by default:
 
 Override with `.bit_depth(EncodeBitDepth::Ten)` or
 `.bit_depth(EncodeBitDepth::Twelve)` for explicit 10/12-bit native output,
-including RGB/RGBA animation. Twelve-bit output uses AV1 profile 2; SVT
-still rejects this depth. Packed RGB16 input/output spans 0..65535; the
+including RGB/RGBA animation. Twelve-bit output uses AV1 profile 2 and needs
+`Av1Backend::Zenravif` (the default) or `Av1Backend::Zenav1Aom`; zenav1-svt
+rejects it. Packed RGB16 input/output spans 0..65535; the
 encoder scales it to the requested coded precision, including low code bits.
 
 The zencodec animation adapter preserves exact rational frame durations and
@@ -289,15 +307,14 @@ let image = decode_with(&avif_data, &config, &Unstoppable).unwrap();
 | Feature | Description |
 |---|---|
 | *(default)* | Pure Rust decode via rav1d-safe. No unsafe code. |
-| `encode` | AVIF encoding via zenravif (pure Rust) |
+| `encode` | AVIF encoding: zenav1-svt (preferred automatically) and zenravif, pure Rust |
 | `encode-asm` | Encoding with hand-written assembly (fastest, uses unsafe) |
 | `encode-threading` | Multi-threaded encoding |
-| `encode-imazen` | Encoding with zenrav1e fork extras (QM, lossless) |
-| `zenav1-svt` | EXPERIMENTAL encoding via zenav1-svt (pure Rust SVT-AV1 port; 8- and 10-bit 4:2:0 stills incl. HDR CICP + clli/mdcv; dims arbitrary at any speed on the colour path, and with alpha/gray multiples of 64 below speed 5 else multiples of 8; 10-bit alpha/gray at speed ≥ 7; git-rev pinned) |
+| `encode-imazen` | zenravif extras (QM, VAQ, still-image tune, lossless) |
+| `zenav1-svt` | Synonym of `encode` (zenav1-svt is always built with it); kept for existing manifests |
 | `zenav1-aom` | EXPERIMENTAL second AV1 KEY-frame **decode** backend via zenav1-aom (`DecodeBackend::Zenav1Aom`; git-rev pinned). `zenav1-aom-decode` is an additive synonym. |
-| `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`; git-rev pinned). KEY-frame / still scope only: 8-bit RGB → 4:2:0 BT.601 limited range, and 8-bit grayscale → monochrome. Animation, alpha, 16-bit input, 10/12-bit output, 4:4:4 are each refused by name. Gain-map item transport uses the shared still-image muxer. |
+| `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`; git-rev pinned). KEY-frame / still scope only: RGB/RGBA → 4:2:0 or 4:4:4 at 8, 10 or 12 bits, GBR identity at 4:4:4, alpha, and grayscale → monochrome. Animation and 4:2:2 are refused by name. |
 | `unsafe-asm` | Decoding with hand-written assembly via C FFI (fastest, uses unsafe) |
-| `zencodec` | Integration with [zencodec](https://crates.io/crates/zencodec) trait hierarchy |
 
 ## Building
 
@@ -388,6 +405,24 @@ Bake contract: [`docs/AUTOTUNE_CONTRACT.md`](docs/AUTOTUNE_CONTRACT.md).
 Gates: `tests/backend_tuner_integration.rs` (add `zenav1-svt` to make the
 routing gates bite — with one backend built there is nothing to route
 between).
+
+## Production Supply Chain
+
+The crates a production build pulls in, by feature. The `*-asm` features additionally opt into hand-written assembly.
+
+| Crate | When | Purpose |
+|---|---|---|
+| `rav1d-safe` | always | AV1 decoding (safe-Rust port of dav1d) |
+| `zenavif-parse`, `zencodec`, `zenpixels`, `zenpixels-convert`, `linear-srgb` | always | Imazen: AVIF container parsing, codec interfaces, pixel buffers and color conversion |
+| `enough`, `almost-enough`, `whereat` | always | Imazen: cooperative cancellation and error locations |
+| `archmage`, `magetypes`, `safe_unaligned_simd` | always (internal) | Imazen: safe SIMD dispatch; not part of the public API |
+| `imgref`, `rgb`, `bytemuck`, `thiserror`, `log` | always | image views, pixel types, safe casts, error types, logging |
+| `zenav1-svt`, `zenravif`, `zenavif-serialize`, `zenmeta` | `encode` | Imazen: the two AV1 encoders, AVIF writing, metadata |
+| `zenav1-aom` | `zenav1-aom*` | Imazen: experimental AOM decode/encode backend |
+
+## Workspace & release tags
+
+This repository is a Cargo workspace hosting [zenavif](https://crates.io/crates/zenavif) (repo root), [zenavif-parse](https://crates.io/crates/zenavif-parse) (`zenavif-parse/`), and [zenavif-serialize](https://crates.io/crates/zenavif-serialize) (`zenavif-serialize/`). The container crates were absorbed with full histories on 2026-07-16; release tags are crate-prefixed (`zenavif-vX.Y.Z`, `zenavif-parse-vX.Y.Z`, `zenavif-serialize-vX.Y.Z`), and historical tags retain their `avif-parse-v*` / `mp4parse-v*` lineage prefixes. Run `git submodule update --init` once per checkout for `zenavif-parse`'s corpus tests.
 
 ## Credits
 

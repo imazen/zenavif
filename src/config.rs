@@ -126,6 +126,7 @@ impl DecoderConfig {
     ///
     /// Setting to `0` would force scalar-only decode; `0b0111` (7) would allow
     /// up to SSE4.1 but disable AVX2.
+    #[doc(hidden)]
     pub fn cpu_flags_mask(mut self, mask: u32) -> Self {
         self.cpu_flags_mask = mask;
         self

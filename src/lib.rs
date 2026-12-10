@@ -89,6 +89,8 @@ mod decoder_managed;
 /// AVIF quality estimation and re-encoding recommendations.
 pub mod detect;
 #[cfg(feature = "encode")]
+mod encode_fingerprint;
+#[cfg(feature = "encode")]
 mod encode_plan;
 #[cfg(feature = "encode")]
 mod encoder;
@@ -100,14 +102,19 @@ mod error;
 #[cfg(feature = "media")]
 pub mod media;
 /// Deterministic zenanalyze palette gate (FEATURE_HINTS §E rule 1).
+#[doc(hidden)]
 #[cfg(feature = "encode")]
 pub mod palette_gate;
+mod pixel;
+#[doc(hidden)]
 #[cfg(feature = "encode")]
 pub use palette_gate::PalettePreference;
 /// Per-image fast-tier budget heads (FEATURE_HINTS §E heads 2+3 — the
 /// FAST_TIER_PARITY P2 tx/partition budget rules).
+#[doc(hidden)]
 #[cfg(feature = "encode")]
 pub mod fast_heads;
+#[doc(hidden)]
 #[cfg(feature = "encode")]
 pub use fast_heads::{FastTierBudgets, PartitionBudget, TxBudget};
 #[cfg(feature = "__expert")]
@@ -117,6 +124,7 @@ pub mod heuristics;
 mod image;
 /// q0-prediction head for target-quality mode (starting-quality seed for
 /// the ssim2-targeted search; fitted constants, fast_heads pattern).
+#[doc(hidden)]
 #[cfg(feature = "auto-tune")]
 pub mod q0_head;
 #[cfg(feature = "_dev")]
@@ -149,21 +157,28 @@ mod sb_pool;
 pub mod two_pass;
 /// Generation-C zensim scoring (`ZensimProfile::C`) and its attribution
 /// steering map — the 944-feature regime `Zensim::compute` cannot produce.
+#[doc(hidden)]
 #[cfg(feature = "target-quality")]
 pub mod zensim_c;
+#[doc(hidden)]
 #[cfg(feature = "two-pass-butteraugli")]
-pub use two_pass::{
-    FRAME_HINTS_LIVE, TwoPassEncode, TwoPassMetric, TwoPassOptions, encode_rgb8_two_pass,
-};
+pub use two_pass::FRAME_HINTS_LIVE;
+#[cfg(feature = "two-pass-butteraugli")]
+pub use two_pass::{TwoPassEncode, TwoPassMetric, TwoPassOptions, encode_rgb8_two_pass};
 /// zensim-diffmap-driven closed loop (global score correction + spatial
 /// per-superblock quantizer scaling from one metric call per pass).
 #[cfg(feature = "two-pass-zensim")]
 pub mod two_pass_zensim;
 #[cfg(feature = "two-pass-zensim")]
 pub use two_pass_zensim::{
-    LatticePolicy, SPATIAL_HINTS_LIVE, TwoShotOptions, TwoShotResult, ZensimLoopOptions,
-    ZensimLoopResult, anchor_quality_for_zensim, anchor_quantizer_for_zensim,
-    anchor_zensim_for_quantizer, encode_rgb8_zensim_loop, encode_rgb8_zensim_two_shot,
+    LatticePolicy, TwoShotOptions, TwoShotResult, ZensimLoopOptions, ZensimLoopResult,
+    encode_rgb8_zensim_loop, encode_rgb8_zensim_two_shot,
+};
+#[doc(hidden)]
+#[cfg(feature = "two-pass-zensim")]
+pub use two_pass_zensim::{
+    SPATIAL_HINTS_LIVE, anchor_quality_for_zensim, anchor_quantizer_for_zensim,
+    anchor_zensim_for_quantizer,
 };
 mod validation;
 #[cfg(feature = "_dev")]
@@ -192,16 +207,27 @@ pub(crate) mod yuv_convert_libyuv_simd;
 // pub mod zennode_defs;
 
 #[cfg(feature = "encode")]
+use crate::pixel::PixelBufExt as _;
+#[cfg(feature = "encode")]
+use crate::pixel::PixelFormatExt as _;
+#[cfg(feature = "encode")]
 use whereat::at;
 
 pub use codec::{
     AvifAnimationFrameDecoder, AvifDecodeJob, AvifDecoder as AvifZenDecoder, AvifDecoderConfig,
 };
 #[cfg(feature = "encode")]
-pub use codec::{AvifAnimationFrameEncoder, AvifEncodeJob, AvifEncoder, AvifEncoderConfig};
+pub use codec::{
+    AvifAnimationFrameEncoder, AvifCustomParams, AvifEncodeJob, AvifEncoder, AvifEncoderConfig,
+    AvifRowEncoder,
+};
 pub use config::DecoderConfig;
 pub use decode_av1::decode_av1_obu;
 // DECODE-BENCH FORK: raw-OBU decode-to-YUV seam + second backend (zenav1-aom).
+/// The owned cancellation token the encode entry points take
+/// (`StopToken::new(Unstoppable)` when not needed).
+#[cfg(feature = "encode")]
+pub use almost_enough::StopToken;
 pub use decode_av1::{DecodeBackend, DecodedYuv, decode_av1_obu_yuv, decode_av1_obu_yuv_with};
 #[cfg(feature = "unsafe-asm")]
 pub use decoder::AvifDecoder;
@@ -231,8 +257,10 @@ pub use image::{
     ImageInfo, ImageMirror, ImageRotation, MasteringDisplayColourVolume, MatrixCoefficients,
     PixelAspectRatio, TransferCharacteristics,
 };
+#[cfg(feature = "zenav1-svt")]
+pub use svt_params::{SvtTune, SvtTuning};
 pub use validation::ValidationError;
-pub use zenpixels::PixelBuffer;
+pub use zenpixels::PixelBuf;
 
 /// Decode an AVIF image with default settings
 ///
@@ -245,7 +273,7 @@ pub use zenpixels::PixelBuffer;
 /// let avif_data = std::fs::read("image.avif").unwrap();
 /// let image = zenavif::decode(&avif_data).unwrap();
 /// ```
-pub fn decode(data: &[u8]) -> Result<PixelBuffer> {
+pub fn decode(data: &[u8]) -> Result<PixelBuf> {
     decode_with(data, &DecoderConfig::default(), &Unstoppable)
 }
 
@@ -271,7 +299,7 @@ pub fn decode_with(
     data: &[u8],
     config: &DecoderConfig,
     stop: &(impl Stop + ?Sized),
-) -> Result<PixelBuffer> {
+) -> Result<PixelBuf> {
     #[cfg(feature = "unsafe-asm")]
     {
         let mut decoder = AvifDecoder::new(data, config)?;
@@ -330,7 +358,7 @@ pub fn decode_animation_with(
 /// std::fs::write("output.avif", &encoded.avif_file).unwrap();
 /// ```
 #[cfg(feature = "encode")]
-pub fn encode(image: &PixelBuffer) -> Result<EncodedImage> {
+pub fn encode(image: &PixelBuf) -> Result<EncodedImage> {
     encode_with(
         image,
         &EncoderConfig::default(),
@@ -345,16 +373,14 @@ pub fn encode(image: &PixelBuffer) -> Result<EncodedImage> {
 /// for grayscale (and any other unhandled) inputs.
 #[cfg(feature = "encode")]
 pub fn encode_with(
-    image: &PixelBuffer,
+    image: &PixelBuf,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedImage> {
-    use zenpixels::PixelDescriptor;
-
-    let desc = image.descriptor();
+    let desc = image.format();
 
     // `layout_compatible` is necessary but NOT sufficient for a typed view:
-    // `PixelBuffer::try_as_imgref` additionally requires the row stride to be
+    // `PixelView::try_as_imgref` additionally requires the row stride to be
     // a whole number of pixels. A caller-supplied buffer whose stride is not
     // divisible by the pixel size (externally allocated frames, sub-region
     // views onto an odd-stride parent) passes the first check and fails the
@@ -366,7 +392,7 @@ pub fn encode_with(
                     "pixel buffer row stride is {} bytes, which is not a whole number of \
                      {}-byte {} pixels; re-pack the buffer with a stride divisible by the \
                      pixel size before encoding",
-                    image.stride(),
+                    image.as_strided().map_or(0, |(_, s)| s),
                     core::mem::size_of::<$t>(),
                     stringify!($t),
                 )))
@@ -374,13 +400,13 @@ pub fn encode_with(
         };
     }
 
-    if desc.layout_compatible(PixelDescriptor::RGB8) {
+    if desc.layout_compatible(zenpixels::SampleLayout::RGB8) {
         encode_rgb8(view_as!(rgb::Rgb<u8>), config, stop)
-    } else if desc.layout_compatible(PixelDescriptor::RGBA8) {
+    } else if desc.layout_compatible(zenpixels::SampleLayout::RGBA8) {
         encode_rgba8(view_as!(rgb::Rgba<u8>), config, stop)
-    } else if desc.layout_compatible(PixelDescriptor::RGB16) {
+    } else if desc.layout_compatible(zenpixels::SampleLayout::RGB16) {
         encode_rgb16(view_as!(rgb::Rgb<u16>), config, stop)
-    } else if desc.layout_compatible(PixelDescriptor::RGBA16) {
+    } else if desc.layout_compatible(zenpixels::SampleLayout::RGBA16) {
         encode_rgba16(view_as!(rgb::Rgba<u16>), config, stop)
     } else {
         Err(at!(Error::UnsupportedOperation(

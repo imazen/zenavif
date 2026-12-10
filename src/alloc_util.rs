@@ -54,11 +54,11 @@ pub(crate) enum AllocPref {
     Infallible,
 }
 
-impl From<zencodec::AllocPreference> for AllocPref {
-    fn from(pref: zencodec::AllocPreference) -> Self {
+impl From<zencodec::resources::AllocPreference> for AllocPref {
+    fn from(pref: zencodec::resources::AllocPreference) -> Self {
         match pref {
-            zencodec::AllocPreference::Fallible => AllocPref::Fallible,
-            zencodec::AllocPreference::Infallible => AllocPref::Infallible,
+            zencodec::resources::AllocPreference::Fallible => AllocPref::Fallible,
+            zencodec::resources::AllocPreference::Infallible => AllocPref::Infallible,
             // `CodecDefault` and any future `#[non_exhaustive]` variant keep the
             // codec's own per-site defaults.
             _ => AllocPref::CodecDefault,
@@ -262,15 +262,15 @@ mod tests {
     #[test]
     fn from_zencodec_alloc_preference_maps_all_modes() {
         assert_eq!(
-            AllocPref::from(zencodec::AllocPreference::Fallible),
+            AllocPref::from(zencodec::resources::AllocPreference::Fallible),
             AllocPref::Fallible
         );
         assert_eq!(
-            AllocPref::from(zencodec::AllocPreference::Infallible),
+            AllocPref::from(zencodec::resources::AllocPreference::Infallible),
             AllocPref::Infallible
         );
         assert_eq!(
-            AllocPref::from(zencodec::AllocPreference::CodecDefault),
+            AllocPref::from(zencodec::resources::AllocPreference::CodecDefault),
             AllocPref::CodecDefault
         );
     }

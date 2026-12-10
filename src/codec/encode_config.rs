@@ -7,14 +7,25 @@ use rgb::{Rgb, Rgba};
 use whereat::At;
 use zencodec::encode::EncodeOutput;
 use zencodec::{CodecError, ImageFormat, ResourceLimits};
-use zenpixels::{PixelDescriptor, PixelSlice};
+use zenpixels::PixelFormat;
 
 use super::encode_job::AvifEncodeJob;
+use super::operating_point::{EncodeControls, decode_options, effort_options, effort_speed};
+use zencodec::encode::{
+    DecodeComplexity, DecodeComplexityError, DecodeComplexityOption, Effort, EffortError,
+    EffortSupport, EncodeParams, EncodeParamsError, OperatingPoint,
+};
+use zencodec::estimate::ImageCharacteristics;
 
 /// AVIF encoder configuration implementing [`zencodec::encode::EncoderConfig`].
 ///
 /// Wraps [`crate::EncoderConfig`] and tracks universal quality/effort/lossless
-/// settings for the trait interface.
+/// settings for the trait interface. Shared `EncodeParams` can select a
+/// backend-native or size-adaptive effort, constrain decode filters, or set
+/// independent alpha quality. Decode tier discovery reflects the configured
+/// backend and coding tools. Constrained Zenravif tiers require
+/// `encode-imazen` and an image without a separately coded lossy alpha track
+/// or a pre-encoded gain map.
 ///
 /// # Examples
 ///
@@ -33,9 +44,12 @@ pub struct AvifEncoderConfig {
     /// Trait-level effort (0-10 signed scale). Inverted to AVIF speed.
     trait_effort: Option<i32>,
     /// Trait-level calibrated quality (0.0-100.0).
-    trait_quality: Option<f32>,
+    pub(super) trait_quality: Option<f32>,
+    pub(super) quality_pinned: bool,
     /// Whether lossless is explicitly enabled.
-    lossless: bool,
+    pub(super) lossless: bool,
+    pub(super) controls: EncodeControls,
+    pub(super) speed_pinned: bool,
 }
 
 #[cfg(feature = "encode")]
@@ -47,7 +61,10 @@ impl AvifEncoderConfig {
             inner: crate::EncoderConfig::new(),
             trait_effort: None,
             trait_quality: None,
+            quality_pinned: false,
             lossless: false,
+            controls: EncodeControls::default(),
+            speed_pinned: false,
         }
     }
 
@@ -66,6 +83,8 @@ impl AvifEncoderConfig {
     #[must_use]
     pub fn with_quality(mut self, quality: f32) -> Self {
         self.inner = self.inner.quality(quality);
+        self.quality_pinned = true;
+        self.trait_quality = None;
         self
     }
 
@@ -73,6 +92,8 @@ impl AvifEncoderConfig {
     #[must_use]
     pub fn with_effort_u32(mut self, effort: u32) -> Self {
         self.inner = self.inner.speed(effort.min(10) as u8);
+        self.speed_pinned = true;
+        self.controls.effort = None;
         self
     }
 
@@ -122,10 +143,10 @@ impl AvifEncoderConfig {
         img: imgref::ImgRef<'_, Rgb<u8>>,
     ) -> Result<EncodeOutput, At<CodecError>> {
         use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
-        self.clone()
-            .job()
-            .encoder()?
-            .encode(PixelSlice::from(img).erase())
+        self.clone().job().encoder()?.encode(
+            crate::pixel::try_from_imgref(img, PixelFormat::RGB8_SRGB)
+                .map_err(zencodec::CodecError::of)?,
+        )
     }
 
     /// Convenience: encode RGBA8 pixels with this config.
@@ -134,10 +155,10 @@ impl AvifEncoderConfig {
         img: imgref::ImgRef<'_, Rgba<u8>>,
     ) -> Result<EncodeOutput, At<CodecError>> {
         use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
-        self.clone()
-            .job()
-            .encoder()?
-            .encode(PixelSlice::from(img).erase())
+        self.clone().job().encoder()?.encode(
+            crate::pixel::try_from_imgref(img, PixelFormat::RGBA8_SRGB)
+                .map_err(zencodec::CodecError::of)?,
+        )
     }
 
     /// Convenience: encode Gray8 pixels with this config.
@@ -146,10 +167,10 @@ impl AvifEncoderConfig {
         img: imgref::ImgRef<'_, rgb::Gray<u8>>,
     ) -> Result<EncodeOutput, At<CodecError>> {
         use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
-        self.clone()
-            .job()
-            .encoder()?
-            .encode(PixelSlice::from(img).erase())
+        self.clone().job().encoder()?.encode(
+            crate::pixel::try_from_imgref(img, PixelFormat::GRAY8_SRGB)
+                .map_err(zencodec::CodecError::of)?,
+        )
     }
 
     /// Convenience: encode RGB f32 pixels with this config.
@@ -158,10 +179,10 @@ impl AvifEncoderConfig {
         img: imgref::ImgRef<'_, Rgb<f32>>,
     ) -> Result<EncodeOutput, At<CodecError>> {
         use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
-        self.clone()
-            .job()
-            .encoder()?
-            .encode(PixelSlice::from(img).erase())
+        self.clone().job().encoder()?.encode(
+            crate::pixel::try_from_imgref(img, PixelFormat::RGBF32_LINEAR)
+                .map_err(zencodec::CodecError::of)?,
+        )
     }
 
     /// Convenience: encode RGBA f32 pixels with this config.
@@ -170,10 +191,10 @@ impl AvifEncoderConfig {
         img: imgref::ImgRef<'_, Rgba<f32>>,
     ) -> Result<EncodeOutput, At<CodecError>> {
         use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
-        self.clone()
-            .job()
-            .encoder()?
-            .encode(PixelSlice::from(img).erase())
+        self.clone().job().encoder()?.encode(
+            crate::pixel::try_from_imgref(img, PixelFormat::RGBAF32_LINEAR)
+                .map_err(zencodec::CodecError::of)?,
+        )
     }
 
     /// Convenience: encode Gray f32 pixels with this config.
@@ -182,10 +203,39 @@ impl AvifEncoderConfig {
         img: imgref::ImgRef<'_, rgb::Gray<f32>>,
     ) -> Result<EncodeOutput, At<CodecError>> {
         use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
-        self.clone()
-            .job()
-            .encoder()?
-            .encode(PixelSlice::from(img).erase())
+        self.clone().job().encoder()?.encode(
+            crate::pixel::try_from_imgref(img, PixelFormat::GRAYF32_LINEAR)
+                .map_err(zencodec::CodecError::of)?,
+        )
+    }
+
+    /// Set generic quality on a 0..=100 scale, calibrated to AVIF quality.
+    #[must_use]
+    pub fn with_generic_quality(mut self, quality: f32) -> Self {
+        let clamped = quality.clamp(0.0, 100.0);
+        self.trait_quality = Some(clamped);
+        self.quality_pinned = false;
+        let native = calibrated_avif_quality(clamped);
+        self.inner = self.inner.quality(native);
+        self
+    }
+
+    /// Configured generic quality, if set.
+    #[must_use]
+    pub fn generic_quality(&self) -> Option<f32> {
+        self.trait_quality
+    }
+
+    /// Enable or disable lossless encoding.
+    #[must_use]
+    pub fn with_lossless(self, lossless: bool) -> Self {
+        self.with_lossless_mode(lossless)
+    }
+
+    /// Whether lossless encoding is enabled.
+    #[must_use]
+    pub fn is_lossless(&self) -> Option<bool> {
+        Some(self.lossless)
     }
 }
 
@@ -197,69 +247,104 @@ impl Default for AvifEncoderConfig {
 }
 
 #[cfg(feature = "encode")]
-static ENCODE_DESCRIPTORS: &[PixelDescriptor] = &[
+const fn avif_bt2100(
+    layout: zenpixels::SampleLayout,
+    transfer: zenpixels::Transfer,
+    range: zenpixels::SignalRange,
+    alpha: zenpixels::AlphaMode,
+) -> PixelFormat {
+    PixelFormat::new_const(
+        layout,
+        zenpixels::ColorSpace::rgb(zenpixels::Primaries::Bt2020, transfer, range, alpha, None),
+    )
+}
+
+#[cfg(feature = "encode")]
+static ENCODE_DESCRIPTORS: &[PixelFormat] = &[
     // SDR
-    PixelDescriptor::RGB8_SRGB,
-    PixelDescriptor::RGBA8_SRGB,
-    PixelDescriptor::BGRA8_SRGB,
-    PixelDescriptor::RGBX8_SRGB,
-    PixelDescriptor::BGRX8_SRGB,
-    PixelDescriptor::GRAY8_SRGB,
-    PixelDescriptor::RGBF32_LINEAR,
-    PixelDescriptor::RGBAF32_LINEAR,
-    PixelDescriptor::GRAYF32_LINEAR,
+    PixelFormat::RGB8_SRGB,
+    PixelFormat::RGBA8_SRGB,
+    PixelFormat::BGRA8_SRGB,
+    PixelFormat::RGBX8_SRGB,
+    PixelFormat::BGRX8_SRGB,
+    PixelFormat::GRAY8_SRGB,
+    PixelFormat::RGBF32_LINEAR,
+    PixelFormat::RGBAF32_LINEAR,
+    PixelFormat::GRAYF32_LINEAR,
     // f32 PQ BT.2020 (HDR)
-    PixelDescriptor::RGBF32_LINEAR
-        .with_transfer(zenpixels::TransferFunction::Pq)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020),
-    PixelDescriptor::RGBAF32_LINEAR
-        .with_transfer(zenpixels::TransferFunction::Pq)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBF32,
+        zenpixels::Transfer::Pq,
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::None,
+    ),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBAF32,
+        zenpixels::Transfer::Pq,
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::Straight,
+    ),
     // f32 HLG BT.2020 (HDR)
-    PixelDescriptor::RGBF32_LINEAR
-        .with_transfer(zenpixels::TransferFunction::Hlg)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020),
-    PixelDescriptor::RGBAF32_LINEAR
-        .with_transfer(zenpixels::TransferFunction::Hlg)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBF32,
+        zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene),
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::None,
+    ),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBAF32,
+        zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene),
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::Straight,
+    ),
     // HDR — 16-bit with PQ/HLG transfer and BT.2020 primaries
-    PixelDescriptor::RGB16_SRGB,
-    PixelDescriptor::RGBA16_SRGB,
+    PixelFormat::RGB16_SRGB,
+    PixelFormat::RGBA16_SRGB,
     // 16-bit PQ BT.2020
-    PixelDescriptor::RGB16_SRGB
-        .with_transfer(zenpixels::TransferFunction::Pq)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020),
-    PixelDescriptor::RGBA16_SRGB
-        .with_transfer(zenpixels::TransferFunction::Pq)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020),
+    PixelFormat::RGB16_BT2100_PQ,
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBA16,
+        zenpixels::Transfer::Pq,
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::Straight,
+    ),
     // 16-bit HLG BT.2020
-    PixelDescriptor::RGB16_SRGB
-        .with_transfer(zenpixels::TransferFunction::Hlg)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020),
-    PixelDescriptor::RGBA16_SRGB
-        .with_transfer(zenpixels::TransferFunction::Hlg)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020),
+    PixelFormat::RGB16_BT2100_HLG_SCENE,
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBA16,
+        zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene),
+        zenpixels::SignalRange::Full,
+        zenpixels::AlphaMode::Straight,
+    ),
     // 16-bit Display P3 sRGB transfer
-    PixelDescriptor::RGB16_SRGB.with_primaries(zenpixels::ColorPrimaries::DisplayP3),
-    PixelDescriptor::RGBA16_SRGB.with_primaries(zenpixels::ColorPrimaries::DisplayP3),
+    PixelFormat::RGB16_DISPLAY_P3,
+    PixelFormat::RGBA16_DISPLAY_P3,
     // 16-bit PQ BT.2020 narrow range (broadcast HDR10)
-    PixelDescriptor::RGB16_SRGB
-        .with_transfer(zenpixels::TransferFunction::Pq)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020)
-        .with_signal_range(zenpixels::SignalRange::Narrow),
-    PixelDescriptor::RGBA16_SRGB
-        .with_transfer(zenpixels::TransferFunction::Pq)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020)
-        .with_signal_range(zenpixels::SignalRange::Narrow),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGB16,
+        zenpixels::Transfer::Pq,
+        zenpixels::SignalRange::Narrow,
+        zenpixels::AlphaMode::None,
+    ),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBA16,
+        zenpixels::Transfer::Pq,
+        zenpixels::SignalRange::Narrow,
+        zenpixels::AlphaMode::Straight,
+    ),
     // 16-bit HLG BT.2020 narrow range (broadcast HLG)
-    PixelDescriptor::RGB16_SRGB
-        .with_transfer(zenpixels::TransferFunction::Hlg)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020)
-        .with_signal_range(zenpixels::SignalRange::Narrow),
-    PixelDescriptor::RGBA16_SRGB
-        .with_transfer(zenpixels::TransferFunction::Hlg)
-        .with_primaries(zenpixels::ColorPrimaries::Bt2020)
-        .with_signal_range(zenpixels::SignalRange::Narrow),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGB16,
+        zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene),
+        zenpixels::SignalRange::Narrow,
+        zenpixels::AlphaMode::None,
+    ),
+    avif_bt2100(
+        zenpixels::SampleLayout::RGBA16,
+        zenpixels::Transfer::Hlg(zenpixels::HlgMode::Scene),
+        zenpixels::SignalRange::Narrow,
+        zenpixels::AlphaMode::Straight,
+    ),
 ];
 
 #[cfg(feature = "encode")]
@@ -359,7 +444,7 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
         ImageFormat::Avif
     }
 
-    fn supported_descriptors() -> &'static [PixelDescriptor] {
+    fn supported_pixel_formats() -> &'static [PixelFormat] {
         ENCODE_DESCRIPTORS
     }
 
@@ -370,6 +455,8 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
     fn with_generic_effort(mut self, effort: i32) -> Self {
         let clamped = effort.clamp(0, 10);
         self.trait_effort = Some(clamped);
+        self.speed_pinned = true;
+        self.controls.effort = None;
         // Invert: effort 0 = fastest (speed 10), effort 10 = slowest (speed 1)
         // rav1e requires speed in 1..=10, so clamp the result
         let speed = (10 - clamped).clamp(1, 10) as u8;
@@ -381,24 +468,75 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
         self.trait_effort
     }
 
-    fn with_generic_quality(mut self, quality: f32) -> Self {
-        let clamped = quality.clamp(0.0, 100.0);
-        self.trait_quality = Some(clamped);
-        let native = calibrated_avif_quality(clamped);
-        self.inner = self.inner.quality(native);
-        self
+    fn try_with_effort(mut self, effort: Effort) -> Result<Self, EffortError> {
+        if matches!(effort, Effort::CodecSpecific(_)) && self.inner.backend_is_automatic() {
+            // A native preset names the preferred automatic encoder's dial.
+            self.inner.backend_explicit = true;
+        }
+        effort_speed(&self.inner, effort, None)?;
+        self.controls.effort = Some(effort);
+        self.speed_pinned = false;
+        Ok(self)
     }
 
-    fn generic_quality(&self) -> Option<f32> {
-        self.trait_quality
+    fn effort(&self) -> Option<Effort> {
+        self.controls.effort
     }
 
-    fn with_lossless(self, lossless: bool) -> Self {
-        self.with_lossless_mode(lossless)
+    fn supported_efforts(&self) -> EffortSupport {
+        effort_options(&self.inner)
     }
 
-    fn is_lossless(&self) -> Option<bool> {
-        Some(self.lossless)
+    fn try_with_decode_complexity(
+        mut self,
+        tier: DecodeComplexity,
+    ) -> Result<Self, DecodeComplexityError> {
+        if !self
+            .supported_decode_complexities()
+            .iter()
+            .any(|o| o.matches(tier))
+        {
+            return Err(DecodeComplexityError::Unsupported);
+        }
+        self.controls.decode = Some(tier);
+        Ok(self)
+    }
+
+    fn decode_complexity(&self) -> Option<DecodeComplexity> {
+        self.controls.decode
+    }
+
+    fn supported_decode_complexities(&self) -> std::borrow::Cow<'static, [DecodeComplexityOption]> {
+        let mut config = self.inner.clone();
+        if let Some(effort) = self.controls.effort
+            && let Ok(speed) = effort_speed(&config, effort, None)
+        {
+            config.speed = speed;
+        }
+        decode_options(
+            &config,
+            matches!(self.controls.effort, Some(Effort::Adaptive(_))),
+        )
+    }
+
+    fn try_with_params(self, params: &EncodeParams) -> Result<Self, EncodeParamsError> {
+        self.apply_params(params).map(|(config, _)| config)
+    }
+
+    fn try_resolve_operating_point(
+        &self,
+        image: &ImageCharacteristics,
+    ) -> Result<OperatingPoint, EncodeParamsError> {
+        self.resolve_point(image, None, Vec::new())
+    }
+
+    fn try_resolve_operating_point_with(
+        &self,
+        params: &EncodeParams,
+        image: &ImageCharacteristics,
+    ) -> Result<OperatingPoint, EncodeParamsError> {
+        let (config, adjustments) = self.clone().apply_params(params)?;
+        config.resolve_point(image, Some(params), adjustments)
     }
 
     /// Honor a [`Fidelity`](zencodec::encode::Fidelity) target as natively as
@@ -420,7 +558,7 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
                 // `encode-imazen`; elsewhere it sets `self.lossless = true` over
                 // a q100 lossy encode, which would make the report lie. Keep the
                 // report honest by not claiming lossless on those builds.
-                if cfg!(feature = "encode-imazen") {
+                if super::operating_point::available_fidelity(&self.inner) {
                     self.with_lossless(true)
                 } else {
                     self.with_lossless(false).with_generic_quality(100.0)
@@ -480,8 +618,17 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
-        let speed = self.inner.speed_value();
-        let bpp = image.descriptor().bytes_per_pixel() as u8;
+        let speed = self
+            .controls
+            .effort
+            .and_then(|effort| {
+                let pixels = image
+                    .pixels()
+                    .saturating_mul(u64::from(image.frame_count()));
+                effort_speed(&self.inner, effort, Some(pixels)).ok()
+            })
+            .unwrap_or_else(|| self.inner.speed_effective());
+        let bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
         // Estimate for the arm THIS config will actually encode on. The model
         // used to serve one number for every backend, which under-predicted
         // Av1Backend::Zenav1Svt by 1.34x at 4K — a cap sized from that is the
@@ -508,7 +655,7 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
                 // wall = Amdahl-adjusted; cpu = total work ≈ the calibrated
                 // single-thread time (threads=1 calibration, wall ≈ user).
                 ResourceEstimate::new(threaded.peak_memory_bytes, threaded.time_ms as u64)
-                    .with_peak_max(threaded.peak_memory_bytes_max)
+                    .with_peak_memory_bytes_max(threaded.peak_memory_bytes_max)
                     .with_cpu_ms(single.time_ms as u64)
                     .with_threading(ti)
             }
@@ -532,6 +679,7 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
             orientation: zencodec::Orientation::Identity,
             orientation_mode: None,
             policy: None,
+            required_metadata: None,
             canvas_size: None,
             loop_count: None,
         }
@@ -650,14 +798,14 @@ mod tests {
     #[test]
     fn supported_descriptors_includes_rgbx_and_bgrx() {
         use zencodec::encode::EncoderConfig;
-        let desc = AvifEncoderConfig::supported_descriptors();
+        let desc = AvifEncoderConfig::supported_pixel_formats();
         assert!(
-            desc.contains(&PixelDescriptor::RGBX8_SRGB),
-            "RGBX8_SRGB must be in supported_descriptors"
+            desc.contains(&PixelFormat::RGBX8_SRGB),
+            "RGBX8_SRGB must be in supported_pixel_formats"
         );
         assert!(
-            desc.contains(&PixelDescriptor::BGRX8_SRGB),
-            "BGRX8_SRGB must be in supported_descriptors"
+            desc.contains(&PixelFormat::BGRX8_SRGB),
+            "BGRX8_SRGB must be in supported_pixel_formats"
         );
     }
 
@@ -705,10 +853,10 @@ mod tests {
     fn estimate_encode_resources_is_thread_aware() {
         use zencodec::encode::EncoderConfig as _;
         use zencodec::estimate::{ComputeEnvironment, ImageCharacteristics};
-        use zenpixels::PixelDescriptor;
+        use zenpixels::PixelFormat;
 
         let config = AvifEncoderConfig::new();
-        let image = ImageCharacteristics::new(2048, 2048, PixelDescriptor::RGB8_SRGB);
+        let image = ImageCharacteristics::new(2048, 2048, PixelFormat::RGB8_SRGB);
         let e1 = config.estimate_encode_resources(&image, &ComputeEnvironment::conservative());
         let e8 = config
             .estimate_encode_resources(&image, &ComputeEnvironment::conservative().with_cores(8));

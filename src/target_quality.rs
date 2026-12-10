@@ -17,10 +17,14 @@
 use crate::config::DecoderConfig;
 use crate::encoder::{EncodedImage, EncoderConfig, encode_rgb8_once, encode_rgba8_once};
 use crate::error::{Error, Result};
+use crate::pixel::PixelBufExt as _;
 use almost_enough::{Stop, StopToken};
 use imgref::{ImgRef, ImgVec};
 use rgb::Rgb;
 use whereat::at;
+
+#[cfg(all(test, feature = "two-pass-zensim"))]
+mod zensim_loop_tests;
 
 /// Which perceptual metric to converge on, and the target score.
 ///
@@ -154,6 +158,8 @@ pub fn encode_rgb8_with_target(
     options: &TargetOptions,
     stop: StopToken,
 ) -> Result<TargetedEncode> {
+    // Calibrated on zenravif's quality and speed ladder.
+    let config = &*crate::backend_router::resolve_zenravif_tools(config);
     #[cfg(feature = "auto-tune")]
     let q_start = match target {
         TargetMetric::Ssim2(t) => {
@@ -449,6 +455,8 @@ pub fn encode_rgba8_with_target(
     options: &TargetOptions,
     stop: StopToken,
 ) -> Result<TargetedEncode> {
+    // Calibrated on zenravif's quality and speed ladder.
+    let config = &*crate::backend_router::resolve_zenravif_tools(config);
     search_target(target, options, None, &stop, |q, stop| {
         // Fixed-speed quality search — use the primitive so the monotone probe
         // never nests inside the loop.
@@ -479,6 +487,8 @@ pub fn encode_rgb16_with_target(
     options: &TargetOptions,
     stop: StopToken,
 ) -> Result<TargetedEncode> {
+    // Calibrated on zenravif's quality and speed ladder.
+    let config = &*crate::backend_router::resolve_zenravif_tools(config);
     search_target(target, options, None, &stop, |q, stop| {
         let cfg = config.clone().quality(q);
         let enc = crate::encoder::encode_rgb16(img, &cfg, stop.clone())?;

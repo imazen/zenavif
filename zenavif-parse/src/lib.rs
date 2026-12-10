@@ -138,6 +138,7 @@ struct String;
 /// This enum wraps the standard `io::Error` type, unified with
 /// our own parser error states and those of crates we use.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Parse error caused by corrupt or malformed data.
     InvalidData(&'static str),
@@ -238,7 +239,7 @@ impl From<enough::StopReason> for Error {
 // only the `category()` (its own `CategorizedError` reports
 // `codec_name() == Some("zenavif")`), so this name is what a consumer sees only
 // when using the parser directly.
-impl zencodec::CategorizedError for Error {
+impl zencodec::errors::CategorizedError for Error {
     fn codec_name(&self) -> Option<&'static str> {
         Some("zenavif-parse")
     }
@@ -252,7 +253,10 @@ impl zencodec::CategorizedError for Error {
         // same semantic bucket as before, just through the new nesting; the leaf
         // `From` shortcuts (`ImageError::Malformed.into()`, `L::Pixels.into()`,
         // etc.) avoid spelling the outer wrapper at every call site.
-        use zencodec::{ErrorCategory, ImageError, LimitKind as L, ResourceError, UnsupportedImageKind as U};
+        use zencodec::errors::{
+            CodecIoKind, ErrorCategory, ImageError, LimitKind as L, ResourceError,
+            UnsupportedImageKind as U,
+        };
         match self {
             // Corrupt or malformed container/bitstream content.
             Self::InvalidData(_) => ImageError::Malformed.into(),
@@ -265,7 +269,7 @@ impl zencodec::CategorizedError for Error {
             // An underlying `std::io` failure. The opaque `CodecIoKind` is the
             // portable choice: this crate enables `zencodec` with
             // `default-features = false`, so the std `ErrorKind` payload is absent.
-            Self::Io(_) => ErrorCategory::Io(zencodec::CodecIoKind::opaque()),
+            Self::Io(_) => ErrorCategory::Io(CodecIoKind::opaque()),
             // Allocation failed (distinct from a configured resource limit).
             Self::OutOfMemory => ResourceError::OutOfMemory.into(),
             // A configured parser cap was hit. The variant carries only a
@@ -322,8 +326,9 @@ pub type Result<T, E = whereat::At<Error>> = std::result::Result<T, E>;
 #[cfg(test)]
 mod error_category_tests {
     use super::Error;
-    use zencodec::{
-        CategorizedError, ErrorCategory as C, ImageError, LimitKind as L, ResourceError, UnsupportedImageKind as U,
+    use zencodec::errors::{
+        CategorizedError, CodecIoKind, ErrorCategory as C, ImageError, LimitKind as L,
+        ResourceError, UnsupportedImageKind as U,
     };
 
     #[test]
@@ -346,7 +351,7 @@ mod error_category_tests {
         // Underlying I/O.
         assert_eq!(
             Error::Io(std::io::Error::other("disk")).category(),
-            C::Io(zencodec::CodecIoKind::opaque())
+            C::Io(CodecIoKind::opaque())
         );
 
         // Allocation failure.
@@ -735,76 +740,119 @@ impl GainMapMetadata {
 
 // ─── zencodec conversions ────────────────────────────────────────────
 
-impl From<&GainMapChannel> for zencodec::GainMapChannel {
-    fn from(ch: &GainMapChannel) -> Self {
-        Self {
-            min: ch.gain_map_min_n as f64 / ch.gain_map_min_d.max(1) as f64,
-            max: ch.gain_map_max_n as f64 / ch.gain_map_max_d.max(1) as f64,
-            gamma: ch.gamma_n as f64 / ch.gamma_d.max(1) as f64,
-            base_offset: ch.base_offset_n as f64 / ch.base_offset_d.max(1) as f64,
-            alternate_offset: ch.alternate_offset_n as f64 / ch.alternate_offset_d.max(1) as f64,
-        }
+impl TryFrom<&GainMapChannel> for zencodec::gainmap::GainMapComponent {
+    type Error = Error;
+
+    fn try_from(ch: &GainMapChannel) -> std::result::Result<Self, Self::Error> {
+        use core::num::NonZeroU32;
+        use zencodec::gainmap::{SignedFraction, UnsignedFraction};
+        let min = SignedFraction::new(
+            ch.gain_map_min_n,
+            NonZeroU32::new(ch.gain_map_min_d).ok_or(Error::InvalidData("zero gain_map_min_d"))?,
+        );
+        let max = SignedFraction::new(
+            ch.gain_map_max_n,
+            NonZeroU32::new(ch.gain_map_max_d).ok_or(Error::InvalidData("zero gain_map_max_d"))?,
+        );
+        let gamma = UnsignedFraction::new(
+            ch.gamma_n,
+            NonZeroU32::new(ch.gamma_d).ok_or(Error::InvalidData("zero gamma_d"))?,
+        );
+        let base_offset = SignedFraction::new(
+            ch.base_offset_n,
+            NonZeroU32::new(ch.base_offset_d).ok_or(Error::InvalidData("zero base_offset_d"))?,
+        );
+        let alternate_offset = SignedFraction::new(
+            ch.alternate_offset_n,
+            NonZeroU32::new(ch.alternate_offset_d)
+                .ok_or(Error::InvalidData("zero alternate_offset_d"))?,
+        );
+        Self::new(min, max, gamma, base_offset, alternate_offset)
+            .ok_or(Error::InvalidData("invalid gain map channel parameters"))
     }
 }
 
-impl From<&GainMapMetadata> for zencodec::GainMapParams {
-    fn from(md: &GainMapMetadata) -> Self {
-        let mut p = Self::default();
-        p.channels = [
-            zencodec::GainMapChannel::from(&md.channels[0]),
-            zencodec::GainMapChannel::from(&md.channels[1]),
-            zencodec::GainMapChannel::from(&md.channels[2]),
-        ];
-        p.base_hdr_headroom =
-            md.base_hdr_headroom_n as f64 / md.base_hdr_headroom_d.max(1) as f64;
-        p.alternate_hdr_headroom =
-            md.alternate_hdr_headroom_n as f64 / md.alternate_hdr_headroom_d.max(1) as f64;
-        p.use_base_color_space = md.use_base_colour_space;
-        p.backward_direction = md.backward_direction;
-        p
+impl TryFrom<&GainMapMetadata> for zencodec::gainmap::GainMapMetadata {
+    type Error = Error;
+
+    fn try_from(md: &GainMapMetadata) -> std::result::Result<Self, Self::Error> {
+        use core::num::NonZeroU32;
+        use zencodec::gainmap::{
+            GainMapChannels, GainMapColorSpace, GainMapComponent, UnsignedFraction,
+        };
+        let channels = if md.is_multichannel {
+            GainMapChannels::PerChannel([
+                GainMapComponent::try_from(&md.channels[0])?,
+                GainMapComponent::try_from(&md.channels[1])?,
+                GainMapComponent::try_from(&md.channels[2])?,
+            ])
+        } else {
+            GainMapChannels::Shared(GainMapComponent::try_from(&md.channels[0])?)
+        };
+        let base_h = UnsignedFraction::new(
+            md.base_hdr_headroom_n,
+            NonZeroU32::new(md.base_hdr_headroom_d)
+                .ok_or(Error::InvalidData("zero base_hdr_headroom_d"))?,
+        );
+        let alt_h = UnsignedFraction::new(
+            md.alternate_hdr_headroom_n,
+            NonZeroU32::new(md.alternate_hdr_headroom_d)
+                .ok_or(Error::InvalidData("zero alternate_hdr_headroom_d"))?,
+        );
+        let space = if md.use_base_colour_space {
+            GainMapColorSpace::Base
+        } else {
+            GainMapColorSpace::Alternate
+        };
+        let meta = Self::new(channels, base_h, alt_h, space)
+            .ok_or(Error::InvalidData("invalid gain map metadata"))?;
+        meta.with_backward_direction(md.backward_direction)
+            .ok_or(Error::InvalidData("inconsistent gain map direction"))
     }
 }
 
-impl From<&zencodec::GainMapChannel> for GainMapChannel {
-    fn from(ch: &zencodec::GainMapChannel) -> Self {
-        use zencodec::gainmap::{Fraction, UFraction};
-        let min = Fraction::from_f64_cf(ch.min);
-        let max = Fraction::from_f64_cf(ch.max);
-        let gamma = UFraction::from_f64_cf(ch.gamma);
-        let base_off = Fraction::from_f64_cf(ch.base_offset);
-        let alt_off = Fraction::from_f64_cf(ch.alternate_offset);
+impl From<&zencodec::gainmap::GainMapComponent> for GainMapChannel {
+    fn from(ch: &zencodec::gainmap::GainMapComponent) -> Self {
+        let min = ch.min_gain_stops();
+        let max = ch.max_gain_stops();
+        let gamma = ch.gamma();
+        let base_off = ch.base_offset();
+        let alt_off = ch.alternate_offset();
         Self {
             gain_map_min_n: min.numerator,
-            gain_map_min_d: min.denominator,
+            gain_map_min_d: min.denominator.get(),
             gain_map_max_n: max.numerator,
-            gain_map_max_d: max.denominator,
+            gain_map_max_d: max.denominator.get(),
             gamma_n: gamma.numerator,
-            gamma_d: gamma.denominator,
+            gamma_d: gamma.denominator.get(),
             base_offset_n: base_off.numerator,
-            base_offset_d: base_off.denominator,
+            base_offset_d: base_off.denominator.get(),
             alternate_offset_n: alt_off.numerator,
-            alternate_offset_d: alt_off.denominator,
+            alternate_offset_d: alt_off.denominator.get(),
         }
     }
 }
 
-impl From<&zencodec::GainMapParams> for GainMapMetadata {
-    fn from(p: &zencodec::GainMapParams) -> Self {
-        use zencodec::gainmap::UFraction;
-        let headroom_base = UFraction::from_f64_cf(p.base_hdr_headroom);
-        let headroom_alt = UFraction::from_f64_cf(p.alternate_hdr_headroom);
+impl From<&zencodec::gainmap::GainMapMetadata> for GainMapMetadata {
+    fn from(p: &zencodec::gainmap::GainMapMetadata) -> Self {
+        use zencodec::gainmap::{GainMapColorSpace, GainMapDirection};
+        let headroom_base = p.base_hdr_headroom();
+        let headroom_alt = p.alternate_hdr_headroom();
+        let chs = p.channels();
         Self {
-            is_multichannel: !p.is_single_channel(),
-            use_base_colour_space: p.use_base_color_space,
-            backward_direction: p.backward_direction,
+            is_multichannel: chs.is_multichannel(),
+            use_base_colour_space: matches!(p.application_space(), GainMapColorSpace::Base),
+            backward_direction: p
+                .backward_direction()
+                .unwrap_or_else(|| matches!(p.direction(), Some(GainMapDirection::Reverse))),
             base_hdr_headroom_n: headroom_base.numerator,
-            base_hdr_headroom_d: headroom_base.denominator,
+            base_hdr_headroom_d: headroom_base.denominator.get(),
             alternate_hdr_headroom_n: headroom_alt.numerator,
-            alternate_hdr_headroom_d: headroom_alt.denominator,
+            alternate_hdr_headroom_d: headroom_alt.denominator.get(),
             channels: [
-                GainMapChannel::from(&p.channels[0]),
-                GainMapChannel::from(&p.channels[1]),
-                GainMapChannel::from(&p.channels[2]),
+                GainMapChannel::from(&chs.channel(0)),
+                GainMapChannel::from(&chs.channel(1)),
+                GainMapChannel::from(&chs.channel(2)),
             ],
         }
     }

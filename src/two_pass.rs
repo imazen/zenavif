@@ -29,6 +29,7 @@
 use crate::DecoderConfig;
 use crate::encoder::{EncodedImage, EncoderConfig, encode_rgb8_once};
 use crate::error::{Error, Result};
+use crate::pixel::PixelBufExt;
 use enough::Stop as _;
 use imgref::ImgRef;
 use rgb::Rgb;
@@ -37,6 +38,7 @@ use whereat::at;
 /// Whether the underlying zenravif build's `FrameHints` passthrough is
 /// live (re-exported so callers can check the release gate before paying
 /// for a pass they know will be refused).
+#[doc(hidden)]
 pub use ravif::FRAME_HINTS_LIVE;
 
 /// Which metric's per-pixel error map drives the second pass.
@@ -223,6 +225,8 @@ pub fn encode_rgb8_two_pass(
     options: &TwoPassOptions,
     stop: almost_enough::StopToken,
 ) -> Result<TwoPassEncode> {
+    // Calibrated on zenravif's quality and speed ladder.
+    let config = &*crate::backend_router::resolve_zenravif_tools(config);
     if !ravif::FRAME_HINTS_LIVE {
         return Err(at!(Error::Encode(
             "two-pass-butteraugli: zenravif's FrameHints passthrough is release-gated off \

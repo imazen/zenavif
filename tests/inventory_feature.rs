@@ -3,7 +3,8 @@ use zencodec::decode::{DecodeJob as _, DecoderConfig as _};
 #[cfg(not(feature = "inventory"))]
 #[test]
 fn disabled_inventory_is_typed_unsupported() {
-    use zencodec::{ErrorCategory, RequestError, UnsupportedOperation};
+    use zencodec::errors::RequestError;
+    use zencodec::{ErrorCategory, UnsupportedOperation};
     let err = zenavif::AvifDecoderConfig::new()
         .job()
         .inventory(b"")

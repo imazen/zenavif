@@ -142,6 +142,17 @@ pub enum ValidationError {
         detail: &'static str,
     },
 
+    /// The selected backend's own configuration check refused the request.
+    /// The reason is the backend's sentence, owned, so repeated refusals
+    /// (support queries, capability fallback) allocate nothing permanent.
+    #[error("{backend} refuses this configuration: {reason}")]
+    BackendRefused {
+        /// The requested backend.
+        backend: &'static str,
+        /// The backend's reason.
+        reason: String,
+    },
+
     // --- DecoderConfig ---
     /// Decoder `frame_size_limit` cannot use a sentinel reserved by
     /// the validator. The current decoder treats `0` as "no limit"
@@ -209,7 +220,46 @@ impl crate::EncoderConfig {
     /// clamp out-of-range values silently. Use this method when you
     /// want hard rejection (batch jobs, calibration sweeps, public
     /// HTTP endpoints) instead of silent clamping.
+    ///
+    /// An automatic backend (no [`crate::EncoderConfig::backend`] call)
+    /// validates when any backend it may resolve to accepts the config; the
+    /// error otherwise is that of the backend the encode would report.
     pub fn validate(&self) -> Result<(), ValidationError> {
+        self.validate_automatic(Self::validate_selected)
+    }
+
+    /// Validate against each automatic candidate until one accepts.
+    fn validate_automatic(
+        &self,
+        check: impl Fn(&Self) -> Result<(), ValidationError>,
+    ) -> Result<(), ValidationError> {
+        if self.backend_explicit {
+            return check(self);
+        }
+        let owner = crate::backend_router::automatic_owner(self);
+        let mut owner_error = None;
+        for backend in crate::backend_router::automatic_candidates(false) {
+            let mut candidate = self.clone();
+            candidate.backend = backend;
+            candidate.backend_explicit = true;
+            match check(&candidate) {
+                Ok(()) => return Ok(()),
+                Err(e) if backend == owner => owner_error = Some(e),
+                Err(_) => {}
+            }
+        }
+        match owner_error {
+            Some(e) => Err(e),
+            None => {
+                let mut candidate = self.clone();
+                candidate.backend = owner;
+                candidate.backend_explicit = true;
+                check(&candidate)
+            }
+        }
+    }
+
+    pub(crate) fn validate_selected(&self) -> Result<(), ValidationError> {
         self.validate_quality_fields()?;
         self.validate_speed_and_threads()?;
         self.validate_transforms()?;
@@ -229,11 +279,20 @@ impl crate::EncoderConfig {
     /// entry points always encode identity-matrix RGB planes, and AV1
     /// has no defined 4:2:0 subsampling for identity — the encoder
     /// rejects the pair at encode time; this rejects it up front.
+    ///
+    /// An automatic backend validates when any candidate accepts the input.
     pub fn validate_for_input(
         &self,
         input: crate::encode_plan::PlanInput,
     ) -> Result<(), ValidationError> {
-        self.validate()?;
+        self.validate_automatic(|c| c.validate_for_input_selected(input))
+    }
+
+    pub(crate) fn validate_for_input_selected(
+        &self,
+        input: crate::encode_plan::PlanInput,
+    ) -> Result<(), ValidationError> {
+        self.validate_selected()?;
         // zenravif's 16-bit path is the identity-RGB (GBR) encode, which
         // has no 4:2:0. The zenav1-svt backend converts 16-bit input to
         // 10-bit YCbCr 4:2:0 instead, so the pair is exactly its shape.
@@ -258,6 +317,23 @@ impl crate::EncoderConfig {
             // duplicated match is exactly what let `EncodeBitDepth::Twelve`
             // reach a backend that cannot code it.
             let bit_depth = self.coded_bit_depth_bits(input.input_is_16bit);
+            if self.lossless && (input.input_is_16bit || bit_depth != 8) {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: "Av1Backend::Zenav1Svt",
+                    param: "lossless",
+                    detail: "source-lossless SVT requires 8-bit input and output",
+                });
+            }
+            if self.lossless
+                && input.input_has_alpha
+                && self.alpha_color_mode == crate::EncodeAlphaMode::Premultiplied
+            {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: "Av1Backend::Zenav1Svt",
+                    param: "alpha_color_mode",
+                    detail: "source-lossless RGBA requires unassociated alpha",
+                });
+            }
             if let Some(detail) = crate::encoder_svt_rs::svt_rs_depth_error(
                 bit_depth,
                 self.speed,
@@ -266,6 +342,15 @@ impl crate::EncoderConfig {
                 return Err(ValidationError::BackendUnsupportedParam {
                     backend: "Av1Backend::Zenav1Svt",
                     param: "bit_depth=Ten with alpha",
+                    detail,
+                });
+            }
+            if let Some(detail) =
+                crate::encoder_svt_rs::svt_rs_444_depth_preset_error(self, bit_depth)
+            {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: "Av1Backend::Zenav1Svt",
+                    param: "chroma_subsampling=Yuv444 with 10-bit",
                     detail,
                 });
             }
@@ -315,6 +400,13 @@ impl crate::EncoderConfig {
     }
 
     fn validate_backend_and_color(&self) -> Result<(), ValidationError> {
+        if let Some(detail) = crate::encoder::zenravif_lossless_error(self) {
+            return Err(ValidationError::BackendUnsupportedParam {
+                backend: "Av1Backend::Zenravif",
+                param: "lossless",
+                detail,
+            });
+        }
         // `SvtParams::chroma_q` is a stimulus-defining research knob: a cell
         // that asks for it and ships without it would be mislabelled, so it
         // is refused (not ignored, as the other SvtParams are) off the svt
@@ -431,14 +523,10 @@ impl crate::EncoderConfig {
         // own gate, so the promise above is now true by construction rather
         // than by review.
         crate::encoder_aom::reject_unsupported_config(self).map_err(|e| {
-            ValidationError::BackendUnsupportedParam {
+            ValidationError::BackendRefused {
                 backend: "Av1Backend::Zenav1Aom",
-                param: "configuration",
-                // `&'static str` field, and the encode path's reason is a
-                // runtime String — leak it so the query reports the SAME
-                // sentence the encode path would. Bounded: the reason set is
-                // finite and this runs once per rejected validate().
-                detail: Box::leak(format!("{e}").into_boxed_str()),
+                // The query reports the SAME sentence the encode path would.
+                reason: e.to_string(),
             }
         })?;
         // Depth: 8, 10 and 12 all encode on the colour path. Only a value the
@@ -467,20 +555,13 @@ impl crate::EncoderConfig {
     #[cfg(feature = "zenav1-svt")]
     fn validate_svt_rs_scope(&self) -> Result<(), ValidationError> {
         const BACKEND: &str = "Av1Backend::Zenav1Svt";
-        if self.chroma_subsampling != crate::EncodeChromaSubsampling::Yuv420 {
-            return Err(ValidationError::BackendUnsupportedParam {
-                backend: BACKEND,
-                param: "chroma_subsampling=Yuv444",
-                detail: "only Yuv420 is implemented (zenav1-svt 4:2:0 still pipeline); \
-                         set .chroma_subsampling(EncodeChromaSubsampling::Yuv420)",
-            });
-        }
-        if self.color_model != crate::EncodeColorModel::YCbCr {
+        if self.color_model == crate::EncodeColorModel::Rgb
+            && self.chroma_subsampling != crate::EncodeChromaSubsampling::Yuv444
+        {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: BACKEND,
                 param: "color_model=Rgb",
-                detail: "only the YCbCr model is implemented (identity/RGB has no \
-                         defined 4:2:0 subsampling)",
+                detail: "identity/RGB requires Yuv444 subsampling",
             });
         }
         if self.pixel_range == Some(crate::EncodePixelRange::Limited) {
@@ -491,11 +572,23 @@ impl crate::EncoderConfig {
             });
         }
 
-        if self.lossless {
+        if self.lossless
+            && (self.color_model != crate::EncodeColorModel::Rgb
+                || self.chroma_subsampling != crate::EncodeChromaSubsampling::Yuv444)
+        {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: BACKEND,
                 param: "lossless",
-                detail: "this RGB adapter does not expose source-lossless encoding; the raw SVT codec supports coded-lossless planes",
+                detail: "source-lossless SVT requires RGB identity planes and 4:4:4; QP 0 over converted 4:2:0 planes does not preserve RGB",
+            });
+        }
+        if self.bit_depth == crate::EncodeBitDepth::Ten
+            && let Some(detail) = crate::encoder_svt_rs::svt_rs_444_depth_preset_error(self, 10)
+        {
+            return Err(ValidationError::BackendUnsupportedParam {
+                backend: BACKEND,
+                param: "chroma_subsampling=Yuv444 with 10-bit",
+                detail,
             });
         }
         Ok(())

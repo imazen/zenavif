@@ -142,8 +142,8 @@ fn encoder_output_inventory_conforms() {
     let pixels: Vec<u8> = (0..w * h)
         .flat_map(|i| [(i % w * 6) as u8, (i / w * 10) as u8, 128])
         .collect();
-    let img = zenpixels::PixelBuffer::from_vec(pixels, w, h, zenpixels::PixelDescriptor::RGB8_SRGB)
-        .unwrap();
+    let img =
+        zenpixels::PixelBuf::from_typed(pixels, w, h, zenpixels::PixelFormat::RGB8_SRGB).unwrap();
     let encoded = zenavif::encode(&img).unwrap();
     zencodec_testkit::check_inventory(AvifDecoderConfig::new(), &encoded.avif_file).unwrap();
 }
@@ -455,6 +455,7 @@ fn synthetic_avif() -> Vec<u8> {
     let alpha = b"ALPHA-AV1".to_vec();
     let thumb = b"THUMB-AV1".to_vec();
     let tmap = tmap_payload();
+    // This item has no AV1 sequence header, so probe cannot describe it.
     let gmap = b"GAIN-MAP-AV1".to_vec();
     let mdat_payload = cat(&[
         primary.clone(),
@@ -621,7 +622,7 @@ box meta 28..1090 structure
         gap - 887..889 dropped
       property ispe 889..909 dropped
       property uuid 909..941 unknown \"30313233-3435-3637-3839-616263646566\"
-      property colr 941..960 metadata(gain-map) \"nclx\"
+      property colr 941..960 dropped \"nclx\"
     box ipma 960..1007 structure
   box idat 1007..1028 structure
     extent 0x4 1015..1025 skipped \"notes\"
@@ -643,9 +644,9 @@ box mdat 1154..1358 structure
   extent 0x5 1255..1263 unknown \"private\"
   extent 0x6 1263..1272 image-data \"Alpha\"
   extent 0x7 1272..1281 skipped \"Thumb\"
-  extent 0x8 1281..1346 metadata(gain-map) \"GMap\"
+  extent 0x8 1281..1346 structure \"GMap\"
     gap - 1343..1346 dropped
-  extent 0x9 1346..1358 metadata(gain-map) \"GMapImage\"
+  extent 0x9 1346..1358 structure \"GMapImage\"
 gap - 1358..1365 trailing
 ";
 

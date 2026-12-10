@@ -355,7 +355,12 @@ fn tuned_pick_does_not_regress_bytes_against_the_plain_default() {
         let tuned = tuner.tune(&rgb, None, &req).expect("a pick");
 
         let tuned_bytes = encode(tuned.config(), &image).len();
-        let default_bytes = encode(&EncoderConfig::new().quality(80.0).speed(6), &image).len();
+        // The plain zenravif default: the stub's only allowed backend.
+        let plain = EncoderConfig::new()
+            .backend(Av1Backend::Zenravif)
+            .quality(80.0)
+            .speed(6);
+        let default_bytes = encode(&plain, &image).len();
 
         let delta_pct =
             (tuned_bytes as f64 - default_bytes as f64) / (default_bytes as f64) * 100.0;

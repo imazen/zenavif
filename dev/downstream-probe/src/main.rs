@@ -73,27 +73,29 @@ fn main() {
 
     // (b) The builder surface, at every depth the aom backend codes.
     let img = grad(64, 64);
-    for depth in [
-        EncodeBitDepth::Eight,
-        EncodeBitDepth::Ten,
-        EncodeBitDepth::Twelve,
-    ] {
-        let cfg = EncoderConfig::new()
-            .backend(Av1Backend::Zenav1Aom)
-            .chroma_subsampling(EncodeChromaSubsampling::Yuv420)
-            .bit_depth(depth)
-            .quality(90.0)
-            .speed(6);
-        cfg.validate().expect("aom config must validate at 8/10/12");
-        let out = zenavif::encode_rgb8(img.as_ref(), &cfg, stop())
-            .unwrap_or_else(|e| panic!("{depth:?}: {e}"));
-        let back = zenavif::decode(&out.avif_file).expect("decode");
-        println!(
-            "aom {depth:?}: {} bytes -> {}x{}",
-            out.avif_file.len(),
-            back.width(),
-            back.height()
-        );
+    for depth in [EncodeBitDepth::Eight, EncodeBitDepth::Ten] {
+        for sub in [
+            EncodeChromaSubsampling::Yuv420,
+            EncodeChromaSubsampling::Yuv444,
+        ] {
+            let cfg = EncoderConfig::new()
+                .backend(Av1Backend::Zenav1Svt)
+                .chroma_subsampling(sub)
+                .bit_depth(depth)
+                .quality(90.0)
+                .speed(6);
+            cfg.validate()
+                .expect("svt config must validate at 8/10 4:2:0 and 4:4:4");
+            let out = zenavif::encode_rgb8(img.as_ref(), &cfg, stop())
+                .unwrap_or_else(|e| panic!("{depth:?} {sub:?}: {e}"));
+            let back = zenavif::decode(&out.avif_file).expect("decode");
+            println!(
+                "svt {depth:?} {sub:?}: {} bytes -> {}x{}",
+                out.avif_file.len(),
+                back.width(),
+                back.height()
+            );
+        }
     }
 
     // Twelve with no backend named: zenravif codes 12-bit since PR 66 (the
@@ -108,7 +110,7 @@ fn main() {
     )
     .unwrap_or_else(|e| panic!("12-bit on the default backend: {e}"));
     let back = zenavif::decode(&out.avif_file).expect("decode 12-bit");
-    let bpp = back.descriptor().bytes_per_pixel();
+    let bpp = back.format().layout().bytes_per_pixel();
     assert!(
         bpp > 4,
         "12-bit must not decode to 8 bits per channel: {bpp} bytes/pixel"
@@ -118,23 +120,39 @@ fn main() {
         out.avif_file.len()
     );
 
+    // zenav1-svt is required by `encode` and must work out of the box.
+    let svt_out = zenavif::encode_rgb8(
+        img.as_ref(),
+        &EncoderConfig::new()
+            .backend(Av1Backend::Zenav1Svt)
+            .speed(10)
+            .threads(Some(1)),
+        stop(),
+    )
+    .unwrap_or_else(|e| panic!("zenav1-svt on encode build: {e}"));
+    zenavif::decode(&svt_out.avif_file).expect("decode zenav1-svt");
+    println!(
+        "zenav1-svt default encode: {} bytes",
+        svt_out.avif_file.len()
+    );
+
     // A backend this consumer did not compile in must be refused, naming the
     // cargo feature that provides it (not another backend's).
     let e = zenavif::encode_rgb8(
         img.as_ref(),
-        &EncoderConfig::new().backend(Av1Backend::Zenav1Svt),
+        &EncoderConfig::new().backend(Av1Backend::Zenav1Aom),
         stop(),
     )
-    .expect_err("zenav1-svt is not compiled into this consumer");
+    .expect_err("zenav1-aom-encode is not compiled into this consumer");
     let msg = format!("{e}");
     assert!(
-        msg.contains("zenav1-svt"),
+        msg.contains("zenav1-aom-encode"),
         "refusal must name the feature: {msg}"
     );
     assert!(
-        !msg.contains("zenav1-aom"),
-        "a zenav1-svt refusal must not name the aom feature: {msg}"
+        !msg.contains("zenav1-svt"),
+        "a zenav1-aom refusal must not name the svt feature: {msg}"
     );
-    println!("zenav1-svt refusal: {msg}");
+    println!("zenav1-aom refusal: {msg}");
     println!("OK");
 }

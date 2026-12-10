@@ -51,7 +51,9 @@ use rgb::Rgb;
 use zenavif::sweep::{QualityGrid, SweepAxes, SweepBuilder, fingerprint};
 use zenavif::{EncoderConfig, encode_rgb8};
 use zensim::{Zensim, ZensimProfile};
-use zensim_regress::{RegressionTolerance, check_regression};
+#[path = "../tests/support/regression.rs"]
+mod regression;
+use regression::{RegressionTolerance, check_regression};
 
 const Q_GRID: [f32; 4] = [10.0, 30.0, 60.0, 85.0];
 
@@ -251,8 +253,9 @@ fn encode_and_score(
     let decoded = zenavif::decode_with(&enc.avif_file, &dec_config, &Unstoppable)
         .map_err(|e| format!("decode: {e}"))?;
     let decoded_img = decoded
-        .try_as_imgref::<Rgb<u8>>()
-        .ok_or_else(|| "decoded image not RGB8-viewable".to_string())?;
+        .as_view()
+        .as_imgref::<Rgb<u8>>()
+        .map_err(|_| "decoded image not RGB8-viewable".to_string())?;
     let tol = RegressionTolerance::off_by_one().with_min_similarity(0.0);
     let ssim2 = check_regression(zensim, &img, &decoded_img, &tol)
         .map(|r| r.score())
@@ -276,6 +279,7 @@ fn main() {
 
     let mut hard_failures: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    check_operating_point_fingerprint(&mut hard_failures);
 
     // ------------------------------------------------------------------
     // Corpus: 2 CID22-512 photos (center-cropped to 256²) + 3 synthetic
@@ -441,10 +445,9 @@ fn main() {
     }
 
     // ------------------------------------------------------------------
-    // Check 2: no inert single-deviation label. Each non-default base id
-    // must produce different bytes from the default stratum at the same
-    // q on at least one image. (Probes whose override equals the preset
-    // dedupe away at plan time — whatever survives must be live.)
+    // Check 2: each single-deviation trial must be live on at least one
+    // applicable image. Verify the exact preset identities of the explicit
+    // expert pins that the archived digest previously omitted.
     // ------------------------------------------------------------------
     let default_base = {
         let c = &plan.cells[0];
@@ -485,6 +488,35 @@ fn main() {
                     if dh != h {
                         differs_somewhere = true;
                     }
+                }
+            }
+        }
+        if matches!(base.as_str(), "s4-part4.16" | "s4-fdb0") {
+            // The explicit partition/deblock requests now carry identities
+            // even when they repeat the s4 preset. The planner must retain
+            // the separate keys and every sampled encode must agree.
+            if compared != Q_GRID.len() * images.len() || differs_somewhere {
+                hard_failures.push(format!(
+                    "EXPERT PRESET IDENTITY: {base} differs from {default_base} or lacks a paired encode"
+                ));
+            }
+            continue;
+        }
+        if *base == "s4-rdotx1" && compared > 0 && !differs_somewhere {
+            // At high quality and a long edge >= 1024, s4's small-image
+            // transform RDO rule no longer enables the search by default.
+            let wide_noise = generate_noise(1024, 256);
+            let defaults = EncoderConfig::new().quality(85.0).speed(4).threads(Some(1));
+            let forced = defaults.clone().with_rdo_tx_decision(Some(true));
+            let encode = |config| pool.install(|| encode_rgb8(wide_noise.as_ref(), config, stop()));
+            match (encode(&defaults), encode(&forced)) {
+                (Ok(a), Ok(b)) => {
+                    compared += 1;
+                    differs_somewhere = fingerprint(&defaults) != fingerprint(&forced)
+                        && a.avif_file != b.avif_file;
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    hard_failures.push(format!("s4 transform RDO witness failed: {e}"));
                 }
             }
         }
@@ -541,6 +573,18 @@ fn main() {
             label: "override!=preset negative control: cdef Some(false) at q30/speed6",
             a: pin(EncoderConfig::new().quality(30.0).speed(6)).with_cdef(Some(false)),
             b: pin(EncoderConfig::new().quality(30.0).speed(6)),
+            expect_equal: false,
+        },
+        AliasPair {
+            label: "current speed-10 preset enables CDEF at q80",
+            a: pin(EncoderConfig::new().quality(80.0).speed(10)).with_cdef(Some(true)),
+            b: pin(EncoderConfig::new().quality(80.0).speed(10)),
+            expect_equal: true,
+        },
+        AliasPair {
+            label: "disabling CDEF at speed 10 and q80 changes the encode",
+            a: pin(EncoderConfig::new().quality(80.0).speed(10)).with_cdef(Some(false)),
+            b: pin(EncoderConfig::new().quality(80.0).speed(10)),
             expect_equal: false,
         },
         AliasPair {
@@ -782,6 +826,38 @@ fn main() {
     }
 
     finish(out_path, tsv, hard_failures, warnings)
+}
+
+fn check_operating_point_fingerprint(failures: &mut Vec<String>) {
+    use zenavif::{AvifEncoderConfig, EncodeBitDepth, expert::InternalParams};
+    use zencodec::{
+        encode::{DecodeComplexity, Effort, EncodeParams, EncoderConfig as _},
+        estimate::ImageCharacteristics,
+    };
+
+    let mut template = AvifEncoderConfig::new();
+    let base = EncoderConfig::new()
+        .quality(30.0)
+        .bit_depth(EncodeBitDepth::Eight)
+        .threads(Some(1));
+    *template.inner_mut() = base.clone();
+    let image = ImageCharacteristics::new(256, 256, zenpixels::PixelFormat::RGB8_SRGB);
+    let params = EncodeParams::new()
+        .with_effort(Effort::codec_specific(6))
+        .with_decode_complexity(DecodeComplexity::Fastest);
+    let mut filters = InternalParams::default();
+    filters.lrf = Some(false);
+    let native = base
+        .speed(6)
+        .with_cdef(Some(false))
+        .with_internal_params(filters);
+    match template.try_resolve_operating_point_with(&params, &image) {
+        Ok(point) if point.resolved_fingerprint() == Some(fingerprint(&native)) => {}
+        Ok(_) => {
+            failures.push("operating point and equivalent sweep state hash differently".into())
+        }
+        Err(error) => failures.push(format!("operating point could not be resolved: {error}")),
+    }
 }
 
 fn finish(out_path: String, tsv: String, hard_failures: Vec<String>, warnings: Vec<String>) {

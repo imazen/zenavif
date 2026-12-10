@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use zenavif::media::{Av1EncodeSettings, Av1SessionError, Av1VideoDecoder, Av1VideoEncoder};
 use zencodec::NoPulse;
+use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneFormat};
 use zencodec::time::{TimeBase, Timestamp};
 use zencodec_media::frame::{
-    ChromaSiting, ColorClaim, Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlane,
-    OwnedPlanes, PlaneData, PlaneRole, Presentation, SampleEncoding, Subsampling,
+    ColorClaim, Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlanes, PlaneRole,
+    Presentation,
 };
 use zencodec_media::packet::{Packet, RandomAccess};
 use zencodec_media::session::CodecConfig;
@@ -18,9 +19,38 @@ use zencodec_media::session::{
 };
 use zencodec_media::track::CodecId;
 use zencodec_media_testkit::{check_video_decoder_contract, check_video_encoder_contract};
-use zenpixels::{ChannelType, Cicp};
+use zenpixels::sample::{ChromaSiting, ChromaSubsampling as Subsampling, SampleEncoding};
+use zenpixels::{Cicp, SampleType};
 
 const TB: TimeBase = TimeBase::MILLIS;
+
+const U8_ENCODING: SampleEncoding = match SampleEncoding::new(zenpixels::SampleType::U8, 8, 0) {
+    Ok(encoding) => encoding,
+    Err(_) => panic!("valid 8-bit encoding"),
+};
+
+fn plane_fmt(role: PlaneRole, encoding: SampleEncoding, sub: Subsampling) -> PlaneFormat {
+    let mut fmt = PlaneFormat::new(role, encoding.storage())
+        .try_with_packing(encoding.to_bit_packing().expect("bit packing"))
+        .expect("plane packing");
+    if matches!(role, PlaneRole::Cb | PlaneRole::Cr) {
+        fmt = fmt.with_chroma_subsampling(sub);
+    }
+    fmt
+}
+
+fn layout(
+    sub: Subsampling,
+    siting: ChromaSiting,
+    encoding: SampleEncoding,
+    roles: Vec<PlaneRole>,
+) -> Result<PlanarLayout, zencodec::plane::LayoutError> {
+    let formats: Vec<PlaneFormat> = roles
+        .into_iter()
+        .map(|role| plane_fmt(role, encoding, sub))
+        .collect();
+    PlanarLayout::new(&formats, sub, siting)
+}
 
 fn code(frame: usize, component: usize, x: usize, y: usize, bits: u8) -> u16 {
     let max = (1u32 << bits) - 1;
@@ -74,9 +104,9 @@ fn frame_for(s: &Av1EncodeSettings, i: usize, pts: i64) -> Frame {
 /// The planes AV1 carries: G, B, R under the identity matrix.
 fn roles(sub: Subsampling, matrix: u8) -> Vec<PlaneRole> {
     match (sub, matrix) {
-        (Subsampling::Mono, _) => vec![PlaneRole::Luma],
-        (_, 0) => vec![PlaneRole::Green, PlaneRole::Blue, PlaneRole::Red],
-        _ => vec![PlaneRole::Luma, PlaneRole::Cb, PlaneRole::Cr],
+        (Subsampling::Mono, _) => vec![PlaneRole::Y],
+        (_, 0) => vec![PlaneRole::G, PlaneRole::B, PlaneRole::R],
+        _ => vec![PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr],
     }
 }
 
@@ -91,42 +121,29 @@ fn frame_with(
     h: u32,
     pts: i64,
 ) -> Frame {
-    let planes: Vec<OwnedPlane> = dims(sub, w, h)
+    let enc = if bits == 8 {
+        U8_ENCODING
+    } else {
+        SampleEncoding::new(SampleType::U16, bits, 0).unwrap()
+    };
+    let pl = layout(sub, siting, enc, roles(sub, matrix)).unwrap();
+    let planes: Vec<PlaneBuf> = dims(sub, w, h)
         .into_iter()
+        .zip(pl.planes().iter().copied())
         .enumerate()
-        .map(|(c, (pw, ph))| {
+        .map(|(c, ((pw, ph), fmt))| {
             let codes = (0..ph).flat_map(|y| (0..pw).map(move |x| code(i, c, x, y, bits)));
             if bits == 8 {
-                OwnedPlane {
-                    data: PlaneData::U8(codes.map(|v| v as u8).collect()),
-                    width: pw,
-                    height: ph,
-                    stride_bytes: pw,
-                }
+                PlaneBuf::from_samples(codes.map(|v| v as u8).collect(), pw as u32, ph as u32, fmt)
+                    .unwrap()
             } else {
-                OwnedPlane {
-                    data: PlaneData::U16(codes.collect()),
-                    width: pw,
-                    height: ph,
-                    stride_bytes: pw * 2,
-                }
+                PlaneBuf::from_samples(codes.collect(), pw as u32, ph as u32, fmt).unwrap()
             }
         })
         .collect();
-    let enc = if bits == 8 {
-        SampleEncoding::U8
-    } else {
-        SampleEncoding::new(ChannelType::U16, bits, 0).unwrap()
-    };
-    let interp = FrameInterpretation::new(
-        FrameGeometry::full(w, h),
-        sub,
-        siting,
-        enc,
-        roles(sub, matrix),
-    );
+    let interp = FrameInterpretation::new(FrameGeometry::full(w, h), pl);
     Frame::new(
-        Arc::new(OwnedPlanes::new(planes, enc).unwrap()),
+        Arc::new(OwnedPlanes::new(planes)),
         Arc::new(interp),
         FrameTiming::at(Timestamp::new(pts, TB)).with_duration_ticks(40),
         Presentation::default(),
@@ -149,7 +166,7 @@ fn encode(enc: &mut Av1VideoEncoder, frames: &[Frame]) -> Vec<Packet> {
             out.push(p);
         }
     }
-    enc.end_input().unwrap();
+    enc.end_input(None).unwrap();
     loop {
         match enc.receive(Some(&NoPulse)).unwrap() {
             Receive::Ready(p) => out.push(p),
@@ -180,7 +197,7 @@ fn decode(enc: &Av1VideoEncoder, packets: &[Packet]) -> Vec<Frame> {
             frames.push(f);
         }
     }
-    dec.end_input().unwrap();
+    dec.end_input(None).unwrap();
     while let Receive::Ready(f) = dec.receive(Some(&NoPulse)).unwrap() {
         frames.push(f);
     }
@@ -249,21 +266,38 @@ fn lossless_frames_decode_sample_exact() {
         assert_eq!(decoded.len(), frames.len(), "{name}");
         for (i, f) in decoded.iter().enumerate() {
             let it = f.interpretation();
-            assert_eq!(it.subsampling, sub, "{name}");
-            assert_eq!(it.encoding.code_bits(), bits, "{name}");
+            assert_eq!(it.layout.subsampling(), sub, "{name}");
+            assert_eq!(
+                it.uniform_code_encoding().unwrap().code_bits(),
+                bits,
+                "{name}"
+            );
             assert_eq!(it.color.bitstream, Some(s.color), "{name}");
             // The planes come back as what they were: G, B, R under the
             // identity matrix.
-            assert_eq!(it.roles, frames[i].interpretation().roles, "{name}");
+            assert_eq!(
+                it.layout.planes(),
+                frames[i].interpretation().layout.planes(),
+                "{name}"
+            );
             assert_eq!(f.timing().pts.unwrap().ticks(), pts[i], "{name}");
             let m = f.map().unwrap();
             for (c, (pw, ph)) in dims(sub, w, h).into_iter().enumerate() {
                 let p = m.plane(c).unwrap();
-                assert_eq!((p.width(), p.height()), (pw, ph), "{name}");
+                assert_eq!(
+                    p.format().sample_encoding(),
+                    it.uniform_code_encoding(),
+                    "{name}"
+                );
+                assert_eq!(
+                    (p.width() as usize, p.height() as usize),
+                    (pw, ph),
+                    "{name}"
+                );
                 for y in 0..ph {
                     for x in 0..pw {
                         assert_eq!(
-                            p.code(x, y),
+                            plane_sample_u16(&p, x as u32, y as u32),
                             Some(code(i, c, x, y, bits)),
                             "{name} f{i} c{c} ({x},{y})"
                         );
@@ -398,17 +432,32 @@ fn frames_that_would_need_conversion_are_refused() {
     assert!(refused(&mut enc, &bt709), "primaries and matrix");
     // Cb and Cr swapped; G, B, R under a YUV matrix; an alpha plane.
     for roles in [
-        vec![PlaneRole::Luma, PlaneRole::Cr, PlaneRole::Cb],
-        vec![PlaneRole::Green, PlaneRole::Blue, PlaneRole::Red],
-        vec![
-            PlaneRole::Luma,
-            PlaneRole::Cb,
-            PlaneRole::Cr,
-            PlaneRole::Alpha,
-        ],
+        vec![PlaneRole::Y, PlaneRole::Cr, PlaneRole::Cb],
+        vec![PlaneRole::G, PlaneRole::B, PlaneRole::R],
+        vec![PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr, PlaneRole::Alpha],
     ] {
-        let f = reinterpreted(&ok, 40, |it| it.roles = roles.clone());
-        assert!(refused(&mut enc, &f), "{roles:?}");
+        if roles[0] == PlaneRole::G {
+            // The new validated carrier rejects subsampled RGB at construction.
+            assert!(
+                layout(
+                    Subsampling::Yuv420,
+                    ChromaSiting::Unknown,
+                    U8_ENCODING,
+                    roles
+                )
+                .is_err()
+            );
+        } else {
+            let wrong = layout(
+                Subsampling::Yuv420,
+                ChromaSiting::Unknown,
+                U8_ENCODING,
+                roles.clone(),
+            )
+            .unwrap();
+            let f = reinterpreted(&ok, 40, |it| it.layout = wrong);
+            assert!(refused(&mut enc, &f), "{roles:?}");
+        }
     }
     // The settings' own claim is accepted, as is an unknown one.
     let same = reinterpreted(&ok, 40, |it| {
@@ -425,30 +474,25 @@ fn frames_that_would_need_conversion_are_refused() {
     // Pictures that do not hold what the interpretation says: one plane,
     // short chroma, a different sample encoding.
     let interp = ok.interpretation();
-    let luma = OwnedPlane {
-        data: PlaneData::U8(vec![128; 32 * 32]),
-        width: 32,
-        height: 32,
-        stride_bytes: 32,
-    };
-    let chroma = |w: usize, h: usize| OwnedPlane {
-        data: PlaneData::U8(vec![128; w * h]),
-        width: w,
-        height: h,
-        stride_bytes: w,
+    let y_fmt = plane_fmt(PlaneRole::Y, U8_ENCODING, Subsampling::Yuv420);
+    let cb_fmt = plane_fmt(PlaneRole::Cb, U8_ENCODING, Subsampling::Yuv420);
+    let cr_fmt = plane_fmt(PlaneRole::Cr, U8_ENCODING, Subsampling::Yuv420);
+    let luma = PlaneBuf::from_samples(vec![128u8; 32 * 32], 32, 32, y_fmt).unwrap();
+    let chroma = |w: u32, h: u32, fmt: PlaneFormat| {
+        PlaneBuf::from_samples(vec![128u8; (w * h) as usize], w, h, fmt).unwrap()
     };
     let pictures = [
-        OwnedPlanes::new(vec![luma.clone()], SampleEncoding::U8).unwrap(),
-        OwnedPlanes::new(
-            vec![luma.clone(), chroma(16, 15), chroma(16, 15)],
-            SampleEncoding::U8,
-        )
-        .unwrap(),
-        OwnedPlanes::new(
-            vec![luma.clone(), chroma(17, 16), chroma(17, 16)],
-            SampleEncoding::U8,
-        )
-        .unwrap(),
+        OwnedPlanes::new(vec![luma.clone()]),
+        OwnedPlanes::new(vec![
+            luma.clone(),
+            chroma(16, 15, cb_fmt),
+            chroma(16, 15, cr_fmt),
+        ]),
+        OwnedPlanes::new(vec![
+            luma.clone(),
+            chroma(17, 16, cb_fmt),
+            chroma(17, 16, cr_fmt),
+        ]),
     ];
     for (n, picture) in pictures.into_iter().enumerate() {
         let f = Frame::new(
@@ -463,15 +507,22 @@ fn frames_that_would_need_conversion_are_refused() {
     let s10 = Av1EncodeSettings::new(32, 32).with_bit_depth(10);
     let mut enc10 = Av1VideoEncoder::new(s10.clone(), TB).unwrap();
     let ok10 = frame_for(&s10, 0, 0);
-    let msb = SampleEncoding::new(ChannelType::U16, 10, 6).unwrap();
-    let word = |w: usize, h: usize| OwnedPlane {
-        data: PlaneData::U16(vec![512 << 6; w * h]),
-        width: w,
-        height: h,
-        stride_bytes: w * 2,
+    let msb = SampleEncoding::new(SampleType::U16, 10, 6).unwrap();
+    let word = |w: u32, h: u32, role: PlaneRole| {
+        PlaneBuf::from_samples(
+            vec![512u16 << 6; (w * h) as usize],
+            w,
+            h,
+            plane_fmt(role, msb, Subsampling::Yuv420),
+        )
+        .unwrap()
     };
     let shifted = Frame::new(
-        Arc::new(OwnedPlanes::new(vec![word(32, 32), word(16, 16), word(16, 16)], msb).unwrap()),
+        Arc::new(OwnedPlanes::new(vec![
+            word(32, 32, PlaneRole::Y),
+            word(16, 16, PlaneRole::Cb),
+            word(16, 16, PlaneRole::Cr),
+        ])),
         Arc::clone(ok10.interpretation()),
         FrameTiming::at(Timestamp::new(0, TB)),
         Presentation::default(),
@@ -583,6 +634,19 @@ fn the_decoder_meets_its_contract_on_encoded_streams() {
     }
 }
 
+fn plane_sample_u16(p: &zenpixels::PlaneView<'_>, x: u32, y: u32) -> Option<u16> {
+    match p.format().sample() {
+        zenpixels::SampleType::U8 => p
+            .row_as::<u8>(y)
+            .ok()?
+            .get(x as usize)
+            .copied()
+            .map(u16::from),
+        zenpixels::SampleType::U16 => p.row_as::<u16>(y).ok()?.get(x as usize).copied(),
+        _ => None,
+    }
+}
+
 fn planes(f: &Frame) -> Vec<Vec<Option<u16>>> {
     let m = f.map().unwrap();
     (0..m.plane_count())
@@ -590,7 +654,7 @@ fn planes(f: &Frame) -> Vec<Vec<Option<u16>>> {
             let p = m.plane(c).unwrap();
             (0..p.height())
                 .flat_map(|y| (0..p.width()).map(move |x| (x, y)))
-                .map(|(x, y)| p.code(x, y))
+                .map(|(x, y)| plane_sample_u16(&p, x, y))
                 .collect()
         })
         .collect()
@@ -611,7 +675,7 @@ fn reset_decodes_the_same_frames_again_and_old_frames_stay_valid() {
     let mut dec = Av1VideoDecoder::new().unwrap();
     let first = decode_with(&mut dec, &config, &packets);
     let before: Vec<_> = first.iter().map(planes).collect();
-    dec.reset().unwrap();
+    dec.reset(None).unwrap();
     let again = decode_with(&mut dec, &config, &packets);
     assert_eq!(before, again.iter().map(planes).collect::<Vec<_>>());
     drop(dec);
@@ -652,7 +716,7 @@ fn packet_context_keeps_the_configuration_at_acceptance() {
         next.video =
             Some(VideoTrackInfo::new(s.width, s.height).with_color(Cicp::new(9, 16, 9, true)));
         dec.configure(&next, Some(&NoPulse)).unwrap();
-        dec.end_input().unwrap();
+        dec.end_input(None).unwrap();
         let Receive::Ready(output) = dec.receive(Some(&NoPulse)).unwrap() else {
             panic!("queued frame was discarded during reconfiguration");
         };
@@ -666,7 +730,7 @@ fn packet_context_keeps_the_configuration_at_acceptance() {
             dec.receive(Some(&NoPulse)).unwrap(),
             Receive::EndOfStream
         ));
-        dec.reset().unwrap();
+        dec.reset(None).unwrap();
         drop(dec);
         assert_eq!(planes(&output), planes(&input));
         assert_eq!(output.timing().pts, Some(Timestamp::new(40, TB)));
@@ -731,7 +795,7 @@ fn packet_context_distinguishes_queued_epochs_with_repeated_ordinals() {
         let mut unused = enc.output_config().unwrap().clone().with_epoch(99);
         unused.time_base = TimeBase::SECONDS;
         dec.configure(&unused, Some(&NoPulse)).unwrap();
-        dec.end_input().unwrap();
+        dec.end_input(None).unwrap();
         loop {
             match dec.receive(Some(&NoPulse)).unwrap() {
                 Receive::Ready(frame) => outputs.push(frame),
@@ -740,7 +804,7 @@ fn packet_context_distinguishes_queued_epochs_with_repeated_ordinals() {
             }
         }
         assert_eq!(outputs.len(), inputs.len());
-        dec.reset().unwrap();
+        dec.reset(None).unwrap();
         drop(dec);
         for (i, (output, input)) in outputs.iter().zip(&inputs).enumerate() {
             assert_eq!(planes(output), planes(input));
@@ -828,7 +892,7 @@ fn native_picture_limit_refuses_before_a_media_frame_and_keeps_trace() {
             }
         }
         let error = failure.unwrap_or_else(|| {
-            decoder.end_input().unwrap();
+            decoder.end_input(None).unwrap();
             match decoder.receive(Some(&NoPulse)) {
                 Err(error) => error,
                 Ok(_) => panic!("native picture admission did not refuse"),
@@ -863,7 +927,7 @@ fn decode_with(dec: &mut Av1VideoDecoder, config: &CodecConfig, packets: &[Packe
             frames.push(f);
         }
     }
-    dec.end_input().unwrap();
+    dec.end_input(None).unwrap();
     while let Receive::Ready(f) = dec.receive(Some(&NoPulse)).unwrap() {
         frames.push(f);
     }
@@ -939,10 +1003,10 @@ fn av1c_config_obus_restore_stripped_sequence_headers() {
         .iter()
         .map(planes)
         .collect();
-    dec.reset().unwrap();
+    dec.reset(None).unwrap();
     let got = decode_with(&mut dec, &config, &stripped);
     assert_eq!(want, got.iter().map(planes).collect::<Vec<_>>());
-    dec.reset().unwrap();
+    dec.reset(None).unwrap();
     assert_eq!(
         decode_with(&mut dec, &config, &stripped).len(),
         frames.len(),
@@ -1146,7 +1210,7 @@ fn av1c_matches_the_sequence_header() {
         let mut dec = Av1VideoDecoder::new().unwrap();
         let out = decode_with(&mut dec, &record, &packets);
         assert_eq!(
-            out[0].interpretation().siting,
+            out[0].interpretation().layout.siting(),
             siting,
             "{name}: decoded siting"
         );
@@ -1154,7 +1218,6 @@ fn av1c_matches_the_sequence_header() {
 }
 
 /// zenav1-svt behind the same session.
-#[cfg(feature = "zenav1-svt")]
 mod svt {
     use super::*;
     use zenavif::media::Av1VideoBackend;
@@ -1162,50 +1225,141 @@ mod svt {
     /// A smooth moving gradient: content a lossy encode keeps close.
     fn smooth(s: &Av1EncodeSettings, i: usize, pts: i64) -> Frame {
         let max = (1u32 << s.bit_depth) - 1;
-        let planes: Vec<OwnedPlane> = dims(s.subsampling, s.width, s.height)
+        let template = frame_for(s, 0, pts);
+        let planes: Vec<PlaneBuf> = dims(s.subsampling, s.width, s.height)
             .into_iter()
+            .zip(template.interpretation().layout.planes().iter().copied())
             .enumerate()
-            .map(|(c, (pw, ph))| {
+            .map(|(c, ((pw, ph), fmt))| {
                 let v = move |x: usize, y: usize| {
                     let t = (x * 3 + y * 2 + i * 4 + c * 40) as u32 % 200 + 20;
                     (t * max / 255) as u16
                 };
                 let codes = (0..ph).flat_map(move |y| (0..pw).map(move |x| v(x, y)));
                 if s.bit_depth == 8 {
-                    OwnedPlane {
-                        data: PlaneData::U8(codes.map(|v| v as u8).collect()),
-                        width: pw,
-                        height: ph,
-                        stride_bytes: pw,
-                    }
+                    PlaneBuf::from_samples(
+                        codes.map(|v| v as u8).collect(),
+                        pw as u32,
+                        ph as u32,
+                        fmt,
+                    )
+                    .unwrap()
                 } else {
-                    OwnedPlane {
-                        data: PlaneData::U16(codes.collect()),
-                        width: pw,
-                        height: ph,
-                        stride_bytes: pw * 2,
-                    }
+                    PlaneBuf::from_samples(codes.collect(), pw as u32, ph as u32, fmt).unwrap()
                 }
             })
             .collect();
-        let template = frame_for(s, 0, pts);
         Frame::new(
-            Arc::new(OwnedPlanes::new(planes, template.interpretation().encoding).unwrap()),
+            Arc::new(OwnedPlanes::new(planes)),
             Arc::clone(template.interpretation()),
             FrameTiming::at(Timestamp::new(pts, TB)).with_duration_ticks(40),
             Presentation::default(),
         )
     }
 
+    /// `f`'s planes at wider strides, each padded differently, with garbage
+    /// that is out of range at 10 bits. Only the last row of each plane goes
+    /// without padding, so these are the exact minimum buffers.
+    fn with_padding(f: &Frame, garbage: u16) -> Frame {
+        let mapped = f.map().unwrap();
+        let planes: Vec<PlaneBuf> = (0..mapped.plane_count())
+            .map(|c| {
+                let plane = mapped.plane(c).unwrap();
+                let (pw, ph) = (plane.width() as usize, plane.height() as usize);
+                let stride = pw + 3 + c * 4;
+                let needed = (ph - 1) * stride + pw;
+                let fmt = plane.format();
+                match fmt.sample() {
+                    zenpixels::SampleType::U8 => {
+                        let mut out = vec![garbage as u8; needed];
+                        for y in 0..ph {
+                            let row = plane.row_as::<u8>(y as u32).unwrap();
+                            out[y * stride..y * stride + pw].copy_from_slice(&row[..pw]);
+                        }
+                        PlaneBuf::from_samples_strided(
+                            out,
+                            pw as u32,
+                            ph as u32,
+                            zenpixels::SampleStride::new(stride),
+                            fmt,
+                        )
+                        .unwrap()
+                    }
+                    zenpixels::SampleType::U16 => {
+                        let mut out = vec![garbage; needed];
+                        for y in 0..ph {
+                            let row = plane.row_as::<u16>(y as u32).unwrap();
+                            out[y * stride..y * stride + pw].copy_from_slice(&row[..pw]);
+                        }
+                        PlaneBuf::from_samples_strided(
+                            out,
+                            pw as u32,
+                            ph as u32,
+                            zenpixels::SampleStride::new(stride),
+                            fmt,
+                        )
+                        .unwrap()
+                    }
+                    other => panic!("unexpected sample type: {other:?}"),
+                }
+            })
+            .collect();
+        Frame::new(
+            Arc::new(OwnedPlanes::new(planes)),
+            Arc::clone(f.interpretation()),
+            f.timing(),
+            Presentation::default(),
+        )
+    }
+
+    /// The session borrows the mapped planes at their strides, so a padded
+    /// frame must code to the bytes of the tight one.
+    #[test]
+    fn padded_planes_code_to_the_bytes_of_tight_ones() {
+        for (bits, sub, speed) in [
+            (8, Subsampling::Yuv420, 10),
+            (8, Subsampling::Yuv444, 10),
+            (8, Subsampling::Mono, 10),
+            (10, Subsampling::Yuv420, 10),
+            (10, Subsampling::Yuv444, 6),
+            (10, Subsampling::Mono, 10),
+        ] {
+            let what = format!("{bits}-bit {sub:?}");
+            for (w, h) in [(48, 32), (64, 64), (49, 33)] {
+                let s = Av1EncodeSettings::new(w, h)
+                    .with_backend(Av1VideoBackend::Zenav1Svt)
+                    .with_bit_depth(bits)
+                    .with_subsampling(sub)
+                    .with_color(Cicp::new(1, 1, 1, false))
+                    .with_quantizer(80)
+                    .with_speed(speed)
+                    .with_key_frame_interval(1)
+                    .with_threads(1);
+                let tight: Vec<Frame> = (0..3).map(|i| smooth(&s, i, i as i64 * 40)).collect();
+                let padded: Vec<Frame> = tight.iter().map(|f| with_padding(f, 0xFFFF)).collect();
+                let mut a = Av1VideoEncoder::new(s.clone(), TB).unwrap();
+                let mut b = Av1VideoEncoder::new(s, TB).unwrap();
+                let (pa, pb) = (encode(&mut a, &tight), encode(&mut b, &padded));
+                assert_eq!(pa.len(), 3, "{what}");
+                assert_eq!(pa.len(), pb.len(), "{what}");
+                for (x, y) in pa.iter().zip(&pb) {
+                    assert!(x.bytes() == y.bytes(), "{what} {w}x{h}: stream differs");
+                }
+            }
+        }
+    }
+
     fn psnr(a: &Frame, b: &Frame, bits: u8) -> f64 {
         let (ma, mb) = (a.map().unwrap(), b.map().unwrap());
         let mut worst = f64::INFINITY;
         for c in 0..ma.plane_count() {
-            let (pa, pb) = (ma.plane(c).unwrap(), mb.plane(c).unwrap());
+            let pa = ma.plane(c).unwrap();
+            let pb = mb.plane(c).unwrap();
             let mut se = 0f64;
             for y in 0..pa.height() {
                 for x in 0..pa.width() {
-                    let d = f64::from(pa.code(x, y).unwrap()) - f64::from(pb.code(x, y).unwrap());
+                    let d = f64::from(plane_sample_u16(&pa, x, y).unwrap())
+                        - f64::from(plane_sample_u16(&pb, x, y).unwrap());
                     se += d * d;
                 }
             }
@@ -1267,8 +1421,15 @@ mod svt {
                     want[i],
                     "{name} frame {i}: key frame"
                 );
-                assert_eq!(f.interpretation().subsampling, sub, "{name}");
-                assert_eq!(f.interpretation().encoding.code_bits(), bits, "{name}");
+                assert_eq!(f.interpretation().layout.subsampling(), sub, "{name}");
+                assert_eq!(
+                    f.interpretation()
+                        .uniform_code_encoding()
+                        .unwrap()
+                        .code_bits(),
+                    bits,
+                    "{name}"
+                );
                 assert_eq!(
                     f.interpretation().color.bitstream,
                     Some(Cicp::new(1, 1, 1, false)),
@@ -1368,14 +1529,13 @@ fn owned_stops_are_polled_inside_the_encoder_backend() {
         enc.send(&f, Some(&NoPulse)),
         Ok(SendStatus::Accepted)
     ));
-    enc.end_input().unwrap();
+    enc.end_input(None).unwrap();
     let before = owned.0.load(Ordering::Relaxed);
     assert!(matches!(enc.receive(Some(&NoPulse)), Ok(Receive::Ready(_))));
     // The adapter checks before/after pull. More polls prove the owned
     // token reached zenrav1e rather than just the session boundary.
     assert!(owned.0.load(Ordering::Relaxed) - before > 2);
 
-    #[cfg(feature = "zenav1-svt")]
     {
         let owned = Arc::new(Probe::default());
         let s = settings(8, Subsampling::Yuv420, 32, 32)
@@ -1489,4 +1649,398 @@ fn a_stopped_call_pulse_cancels_each_session_call_before_effects() {
         );
         assert_eq!(decode_with(&mut dec, &config, &packets).len(), frames.len());
     }
+}
+
+#[test]
+fn narrow_and_full_hdr_codes_survive_media_and_avif_mux() {
+    use std::borrow::Cow;
+    use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
+
+    for depth in [10, 12] {
+        for (transfer, siting) in [(16, ChromaSiting::Left), (18, ChromaSiting::TopLeft)] {
+            for full in [false, true] {
+                let color = Cicp::new(9, transfer, 9, full);
+                let name = format!(
+                    "hdr-{depth}-{transfer}-{}",
+                    if full { "full" } else { "narrow" }
+                );
+                let settings = settings(depth, Subsampling::Yuv420, 33, 19)
+                    .with_siting(siting)
+                    .with_color(color);
+                let mut encoder = Av1VideoEncoder::new(settings.clone(), TB).unwrap();
+                let source = frame_for(&settings, 0, 0);
+                let packets = encode(&mut encoder, std::slice::from_ref(&source));
+                let frames = decode(&encoder, &packets);
+                assert_eq!(frames.len(), 1, "{name}");
+                let frame = &frames[0];
+                assert_eq!(frame.interpretation().layout.siting(), siting, "{name}");
+                assert_eq!(
+                    frame.interpretation().color.bitstream,
+                    Some(color),
+                    "{name}"
+                );
+                assert_eq!(planes(frame), planes(&source), "{name}");
+
+                let mut avif = Vec::new();
+                let mut mux = zenavif_serialize::Aviffy::new();
+                mux.set_full_color_range(full);
+                mux.set_content_light_level(1000, 333);
+                mux.set_mastering_display(
+                    [(8500, 39850), (6550, 2300), (35400, 14600)],
+                    (15635, 16450),
+                    10_000_000,
+                    50,
+                );
+                mux.set_rotation(1);
+                mux.set_mirror(0);
+                mux.write(&mut avif, packets[0].bytes(), None, 33, 19, depth)
+                    .unwrap();
+                let parsed = zenavif_parse::AvifParser::from_bytes(&avif).unwrap();
+                let nclx = parsed.nclx_color_info().expect("muxed nclx");
+                assert!(
+                    matches!(nclx, zenavif_parse::ColorInformation::Nclx {
+                    color_primaries: 9, transfer_characteristics, matrix_coefficients: 9, full_range,
+                } if *transfer_characteristics == u16::from(transfer) && *full_range == full),
+                    "{name}"
+                );
+                let decode = |orientation| {
+                    zenavif::AvifDecoderConfig::new()
+                        .with_orientation(orientation)
+                        .job()
+                        .decoder(Cow::Borrowed(&avif), &[])
+                        .unwrap()
+                        .decode()
+                        .unwrap()
+                };
+                let stored = decode(zencodec::OrientationHint::Preserve);
+                let baked = decode(zencodec::OrientationHint::Correct);
+                assert_eq!(stored.buffer().origin().cicp(), Some(color), "{name}");
+                assert_eq!(baked.buffer().origin(), stored.buffer().origin(), "{name}");
+                assert_eq!(baked.buffer().hdr(), stored.buffer().hdr(), "{name}");
+                assert_eq!(
+                    baked.buffer().hdr().content_light_level,
+                    Some(zenpixels::ContentLightLevel::new(1000, 333)),
+                    "{name}"
+                );
+                assert_eq!(
+                    baked.buffer().hdr().mastering.unwrap().max_luminance,
+                    1000.0,
+                    "{name}"
+                );
+                assert_eq!(
+                    baked.buffer().format().color().to_cicp_lossy(),
+                    Some(Cicp::new(9, transfer, 0, true)),
+                    "{name}"
+                );
+                assert_eq!((baked.width(), baked.height()), (19, 33), "{name}");
+                if let Some(dir) = std::env::var_os("ZENAVIF_ZP05_WITNESSES") {
+                    std::fs::write(
+                        std::path::PathBuf::from(dir).join(format!("{name}.avif")),
+                        &avif,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn av1_factories_register_in_codec_set_and_roundtrip_bit_exact() {
+    use zenavif::media::{Av1DecodeFactory, Av1EncodeFactory};
+    use zencodec::advanced::{NamedFactory, RegistrationId};
+    use zencodec::storage::StorageBudget;
+    use zencodec::{CodecSet, Pulse as _, ResourceLimits};
+    use zencodec_media::registry::{
+        VideoDecodeFactory, VideoDecodeNeeds, VideoDecodeRole, VideoEncodeFactory,
+        VideoEncodeNeeds, VideoEncodeRole,
+    };
+    use zencodec_media::resources::JobResources;
+
+    let set = CodecSet::new()
+        .with_role::<VideoEncodeRole>(
+            [CodecId::Av1],
+            NamedFactory::new(
+                RegistrationId::new("org.imazen.av1.zenrav1e").unwrap(),
+                env!("CARGO_PKG_VERSION"),
+                Arc::new(Av1EncodeFactory::new().with_speed(10).with_quantizer(0))
+                    as Arc<dyn VideoEncodeFactory>,
+            ),
+        )
+        .unwrap()
+        .with_role::<VideoDecodeRole>(
+            [CodecId::Av1],
+            NamedFactory::new(
+                RegistrationId::new("org.imazen.av1.rav1d").unwrap(),
+                env!("CARGO_PKG_VERSION"),
+                Arc::new(Av1DecodeFactory::new()) as Arc<dyn VideoDecodeFactory>,
+            ),
+        )
+        .unwrap();
+
+    let run = JobResources::new(
+        ResourceLimits::none(),
+        StorageBudget::new(64 << 20, 1024),
+        NoPulse.share().unwrap(),
+    );
+
+    let s = settings(8, Subsampling::Yuv420, 32, 32).with_quantizer(0);
+    let src = frame_for(&s, 0, 0);
+
+    let enc_factory = set
+        .factories::<VideoEncodeRole>(&CodecId::Av1)
+        .next()
+        .unwrap()
+        .factory
+        .clone();
+    // Continuous 8-frame streaming encode at the exact minimum quoted in-flight bound (5)
+    // must emit packets smoothly before end_input without hitting an in-flight bound error.
+    let enc_needs = VideoEncodeNeeds::new(CodecId::Av1, Arc::clone(src.interpretation()), TB, 5)
+        .with_fidelity(zencodec::encode::Fidelity::Lossless);
+    let enc_plan = enc_factory.quote(&enc_needs, &run).unwrap();
+    let mut enc = enc_factory.open_send(&enc_plan, &run).unwrap();
+    let mut packets = Vec::new();
+    for i in 0..8u32 {
+        let f = frame_for(&s, i as usize, i64::from(i) * 3000);
+        loop {
+            match enc.send(&f, None).unwrap() {
+                SendStatus::Accepted => break,
+                SendStatus::ReceivePending => {
+                    if let Receive::Ready(p) = enc.receive(None).unwrap() {
+                        packets.push(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+        while let Receive::Ready(p) = enc.receive(None).unwrap() {
+            packets.push(p);
+        }
+    }
+    assert!(
+        !packets.is_empty(),
+        "continuous 8-frame streaming at max_in_flight=5 must emit packets before end_input"
+    );
+    enc.end_input(None).unwrap();
+    loop {
+        match enc.receive(None).unwrap() {
+            Receive::Ready(p) => packets.push(p),
+            Receive::EndOfStream => break,
+            Receive::NeedInput => panic!("unexpected NeedInput during flush"),
+            _ => {}
+        }
+    }
+    assert_eq!(packets.len(), 8);
+    let out_cfg = enc.output_config().unwrap().clone();
+
+    let dec_factory = set
+        .factories::<VideoDecodeRole>(&CodecId::Av1)
+        .next()
+        .unwrap()
+        .factory
+        .clone();
+    // Tighter held-picture cap than AV1's 8 ref slots + 1 caller lease must refuse honestly.
+    assert!(
+        dec_factory
+            .quote(&out_cfg, &VideoDecodeNeeds::new((32, 32), 8), &run)
+            .is_err()
+    );
+    // Narrow accepted_layouts without av1C must be refused; with matching av1C accepted.
+    let mut no_av1c_cfg = out_cfg.clone();
+    no_av1c_cfg.private = None;
+    let mut only_8_420 = VideoDecodeNeeds::new((32, 32), 9);
+    only_8_420.accepted_layouts = Arc::from([src.interpretation().layout.clone()]);
+    assert!(dec_factory.quote(&no_av1c_cfg, &only_8_420, &run).is_err());
+    assert!(dec_factory.quote(&out_cfg, &only_8_420, &run).is_ok());
+
+    // max_held_pictures = 9 allows 8 refs + 1 caller-leased picture at a time.
+    let dec_needs = VideoDecodeNeeds::new((32, 32), 9);
+    let dec_plan = dec_factory.quote(&out_cfg, &dec_needs, &run).unwrap();
+    let mut dec = dec_factory.open_send(&dec_plan, &run).unwrap();
+    let mut p_idx = 0usize;
+    let mut received_count = 0usize;
+    let mut first_frame_planes = None;
+    while p_idx < packets.len() {
+        let mut p = packets[p_idx].clone();
+        match dec.send(&mut p, None).unwrap() {
+            SendStatus::Accepted => p_idx += 1,
+            SendStatus::ReceivePending => {
+                if let Receive::Ready(f) = dec.receive(None).unwrap() {
+                    if first_frame_planes.is_none() {
+                        first_frame_planes = Some(planes(&f));
+                    }
+                    received_count += 1;
+                    drop(f);
+                }
+            }
+            _ => {}
+        }
+        while let Receive::Ready(f) = dec.receive(None).unwrap() {
+            if first_frame_planes.is_none() {
+                first_frame_planes = Some(planes(&f));
+            }
+            received_count += 1;
+            drop(f);
+        }
+    }
+    dec.end_input(None).unwrap();
+    loop {
+        match dec.receive(None).unwrap() {
+            Receive::Ready(f) => {
+                if first_frame_planes.is_none() {
+                    first_frame_planes = Some(planes(&f));
+                }
+                received_count += 1;
+                drop(f);
+            }
+            Receive::EndOfStream => break,
+            Receive::NeedInput => panic!("unexpected NeedInput during decode flush"),
+            _ => {}
+        }
+    }
+    assert_eq!(received_count, 8);
+    assert_eq!(first_frame_planes.unwrap(), planes(&src));
+
+    // Retaining 2 caller pictures simultaneously when max_held_pictures = 9 (1 caller lease) fails.
+    let mut lease_dec = dec_factory.open_send(&dec_plan, &run).unwrap();
+    let mut held_frames = Vec::new();
+    let mut hit_lease_limit = false;
+    for p in &packets {
+        let mut pkt = p.clone();
+        let _ = lease_dec.send(&mut pkt, None);
+        loop {
+            match lease_dec.receive(None) {
+                Ok(Receive::Ready(f)) => held_frames.push(f),
+                Ok(_) => break,
+                Err(_) => {
+                    hit_lease_limit = true;
+                    break;
+                }
+            }
+        }
+        if hit_lease_limit {
+            break;
+        }
+    }
+    if !hit_lease_limit {
+        let _ = lease_dec.end_input(None);
+        loop {
+            match lease_dec.receive(None) {
+                Ok(Receive::Ready(f)) => held_frames.push(f),
+                Ok(Receive::EndOfStream | Receive::NeedInput) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    hit_lease_limit = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        hit_lease_limit && held_frames.len() == 1,
+        "max_held_pictures=9 must cap caller-held pictures at 1"
+    );
+    drop(held_frames);
+
+    // Oversized decoded frame past admitted maximum_coded_extent must be refused at receive.
+    let small_plan = dec_factory
+        .quote(&out_cfg, &VideoDecodeNeeds::new((16, 16), 9), &run)
+        .unwrap();
+    let mut small_dec = dec_factory.open_send(&small_plan, &run).unwrap();
+    let mut p0 = packets[0].clone();
+    let _ = small_dec.send(&mut p0, None);
+    let _ = small_dec.end_input(None);
+    assert!(
+        small_dec.receive(None).is_err(),
+        "32x32 AV1 frame must be refused when admitted maximum_coded_extent is 16x16"
+    );
+
+    // Shifted 10-bit layout, width 65536, and max_in_flight_frames < 5 must be refused in quote.
+    let shifted_enc = SampleEncoding::new(SampleType::U16, 10, 6).unwrap();
+    let shifted_layout = layout(
+        Subsampling::Yuv420,
+        ChromaSiting::Unknown,
+        shifted_enc,
+        vec![PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr],
+    )
+    .unwrap();
+    let shifted_interp = Arc::new(FrameInterpretation::new(
+        FrameGeometry::full(32, 32),
+        shifted_layout,
+    ));
+    assert!(
+        enc_factory
+            .quote(
+                &VideoEncodeNeeds::new(CodecId::Av1, shifted_interp, TB, 5),
+                &run
+            )
+            .is_err(),
+        "shifted 10-bit layout must be refused in quote"
+    );
+    let huge_interp = Arc::new(FrameInterpretation::new(
+        FrameGeometry::full(65536, 32),
+        src.interpretation().layout.clone(),
+    ));
+    assert!(
+        enc_factory
+            .quote(
+                &VideoEncodeNeeds::new(CodecId::Av1, huge_interp, TB, 5),
+                &run
+            )
+            .is_err(),
+        "width 65536 exceeds zenrav1e u16::MAX and must be refused statically in quote"
+    );
+    assert!(
+        enc_factory
+            .quote(
+                &VideoEncodeNeeds::new(CodecId::Av1, Arc::clone(src.interpretation()), TB, 4),
+                &run
+            )
+            .is_err(),
+        "max_in_flight_frames = 4 must be refused for zenrav1e"
+    );
+
+    // PR 3B delta #4 regression: 4:4:4 AV1 stream with unspecified bitstream matrix (2) +
+    // container matrix 0 (identity/GBR) -> GBR-only accepted_layouts succeeds in BOTH quote
+    // and decode, emitting [Green, Blue, Red] plane roles.
+    let mut enc444_settings = settings(8, Subsampling::Yuv444, 32, 32);
+    enc444_settings.color = Cicp::new(2, 2, 2, true);
+    let mut enc444 = Av1VideoEncoder::new(enc444_settings, TB).unwrap();
+    let src444 = frame(0, 8, Subsampling::Yuv444, 32, 32, 0);
+    let pkts444 = encode(&mut enc444, &[src444]);
+    assert_eq!(pkts444.len(), 1);
+    let mut cfg444 = enc444.output_config().unwrap().clone();
+    cfg444.video = Some(
+        zencodec_media::track::VideoTrackInfo::new(32, 32).with_color(Cicp::new(1, 13, 0, true)),
+    );
+    let enc8 = SampleEncoding::new(SampleType::U8, 8, 0).unwrap();
+    let gbr_only_layout = layout(
+        Subsampling::Yuv444,
+        ChromaSiting::Unknown,
+        enc8,
+        vec![PlaneRole::G, PlaneRole::B, PlaneRole::R],
+    )
+    .unwrap();
+    let mut gbr_need = VideoDecodeNeeds::new((32, 32), 9);
+    gbr_need.accepted_layouts = Arc::from([gbr_only_layout.clone()]);
+    let gbr_plan = dec_factory.quote(&cfg444, &gbr_need, &run).unwrap();
+    let mut gbr_dec = dec_factory.open_send(&gbr_plan, &run).unwrap();
+    let mut gbr_pkt = pkts444[0].clone();
+    assert!(matches!(
+        gbr_dec.send(&mut gbr_pkt, None).unwrap(),
+        SendStatus::Accepted
+    ));
+    gbr_dec.end_input(None).unwrap();
+    let Receive::Ready(gbr_frame) = gbr_dec.receive(None).unwrap() else {
+        panic!("expected decoded 4:4:4 GBR frame");
+    };
+    assert_eq!(gbr_frame.interpretation().layout, gbr_only_layout);
+    assert_eq!(
+        gbr_frame
+            .interpretation()
+            .color
+            .resolved
+            .map(|c| c.matrix_coefficients),
+        Some(0)
+    );
 }

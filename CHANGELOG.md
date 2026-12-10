@@ -4,11 +4,53 @@
 
 ### QUEUED BREAKING CHANGES
 
+- **zenavif-parse:** `Error` is `#[non_exhaustive]`; add a wildcard arm to exhaustive matches.
+
 ### zenavif
+
+- Add `SvtTuning` and `SvtTune` with `EncoderConfig::with_svt_tuning` / `svt_tuning`: SVT rate-distortion target (PSNR, SSIM, MS-SSIM, visual quality, or the upstream still-image recipe), sharpness, variance boost, quantization matrices, screen-content tools and AC bias, clamped to the encoder's range. A non-default tuning is refused on other backends. The zencodec adapter gains `AvifCustomParams::with_svt_tune` and `with_svt_tuning` beside `with_svt_sharpness`; the receipt records the full tuning, so replay on a fresh template reproduces it.
+
+- **Behavior change: the encoder backend is chosen automatically until `.backend(..)` is called.** zenav1-svt is preferred; a request it cannot code (12-bit, 4:4:4 animation, 10-bit 4:4:4 above speed 6, lossless YCbCr, …) falls back to zenav1-aom (with `zenav1-aom-encode`) and then zenravif, decided before any encoding. The resolved backend is in the fingerprint and in replayed routes. An explicit `.backend(..)` stays strict. `EncoderConfig::backend_is_automatic` / `explicit_backend` report the state. Pin `.backend(Av1Backend::Zenravif)` to keep earlier bytes. `validate()` / `validate_for_input()` pass for an automatic config when any candidate accepts it. Target-quality, two-pass and auto-tune encoders, calibrated on zenravif's ladder, resolve an automatic request to zenravif.
+
+- SVT tuning on the Ratchet reference (10-bit 4:4:4, slow presets, tune 6) now honours explicit values that equal Mainline defaults (boost off, QM off, sharpness 0, AC bias 0) and keeps Ratchet's boost on when only the octile is set. Fingerprints of Ratchet encodes now hash the settings the encoder actually used.
+
+- zenravif animation refuses SVT tuning, film grain and route enhancements instead of ignoring them. zencodec SVT animation receipts refuse 4:4:4 up front, and a borrowed finish-time stop is polled between SVT animation frames.
+
+- zencodec `Effort::CodecSpecific` on zenav1-svt accepts every native still preset 0..=9 (M2, M5 and M8 have no wrapper speed; they resolve through the route preset).
+
+- `SvtTuning::sharpness` takes `i8` in -7..=7 (SVT's own range; was `u8` 0..=7). `AvifCustomParams::with_svt_sharpness` validates the same range.
+
+- AOM configuration refusals are `ValidationError::BackendRefused { backend, reason }` with an owned reason; repeated validation no longer leaks memory. The AOM backend refuses premultiplied alpha (it coded the samples as straight alpha before).
+
+- `StopToken` is re-exported at the crate root with the `encode` feature.
+
+- Lossless is honoured exactly or refused in every build. Without `encode-imazen`, a lossless request used to be coded lossy by zenravif (explicit or as the automatic fallback) and by zenav1-aom (whose lossless path was compiled out), while `validate()` passed and fingerprints recorded a lossy encode. zenravif now refuses lossless without `encode-imazen`; zenav1-aom codes it (RGB identity, 4:4:4) or refuses it by name in every build.
+
+- zenav1-aom narrows 16-bit identity samples and alpha to the nearest code, like every other backend and the decoder; lossless 12-bit encodes decode bit-identically on zenav1-aom and zenravif (was 1 code off by truncation).
+
+- Explicit zenav1-svt animation refuses zenravif-only controls (QM, VAQ, still-image tune, seg boost, filter/tx/partition overrides, trellis, superblock scale maps) instead of ignoring them; zenravif animation refuses the unwired palette and fast-tier preferences, as stills do. `tests/control_ownership.rs` pins every owned control against every foreign backend and entry point.
+
+- `EncoderConfig::sb_q_scale_value` is available with `two-pass-zensim` alone, matching its setter. `backend_router::SvtFilmGrainConfig` re-exports zenav1-svt's stable `avif::FilmGrainConfig` path (same type).
+
+- The deprecated `Av1Backend::Svtav1` variant and `SvtRs` constant are hidden from the docs; `Zenav1Svt` is the one SVT backend.
+
+- Resolve the published zenpixels 0.6 cohort from crates.io: zencodec 0.2.0, zencodec-io 0.1.0, zencodec-media 0.1.0, zenmeta 0.1.0, rav1d-safe 0.7.0, zenpng 0.2.0, zenanalyze 0.2.0 and zenanalyze-api 0.1.1 (and the zencodec testkits), replacing git pins. Downstream consumers now need only the unpublished `zenavif-serialize` patch.
+
+- `zenav1-svt` is a synonym of `encode`, which always builds both encoders; feature docs now say so.
+
+- CI: committed fixtures can no longer be shadowed by a stale `tests/vectors` cache (the macOS-only `color_context_decode` failure on the 0.6 migration).
+
+- Native pixel buffers/views now use zenpixels/zenpixels-convert 0.6 (`15c63d81`) with zencodec family `c01e2aa8`. Consumers must share that pixel identity; native frame, color and cancellation behavior is retained. Root, fuzz and standalone consumer pins match.
 
 - Reuse checked YUV row workspace across strips and store adjacent chroma interpolation outputs together; retain exact pixels and public signatures. Keep the scoped cancellation watcher native-only so threadless Wasm uses boundary checks (`5e4630af`).
 
+### zenmp4
+
+- Container media/frame metadata uses the same zenpixels 0.6 and zencodec-media family; standalone fuzz pins follow the workspace. Packet bytes and timing rules are unchanged.
+
 ### zenavif-parse
+
+- README: plain-language introduction and a Production Supply Chain section (also for zenavif-serialize). The zencodec section now says the gain-map conversions are always available (the `zencodec` feature is a no-op), names the real types (`TryFrom` into `zencodec::gainmap::GainMapMetadata`, `From` back) and pins zencodec 0.2; the C FFI is attributed to `c_api`, not `eager`.
 
 - Erase recursive container reader types behind a private `Read + Offset` interface, retaining input limits, offsets and public reader signatures (`5e4630af`). [Measured size, throughput and qualification](benchmarks/dispatch_and_size_2026-11-23.md).
 

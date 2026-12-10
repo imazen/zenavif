@@ -2,7 +2,9 @@
 
 # zenavif-serialize
 
-AVIF container serializer (muxer) in pure Rust. It wraps already-compressed AV1 bitstreams into MPEG/HEIF/MIAF/ISO-BMFF boxes for still images, animations, and grid layouts — it does **not** encode pixels itself. `#![forbid(unsafe_code)]`, and depends only on `arrayvec` and `whereat` (uses `std::io` for output).
+Writes AVIF files from images that an AV1 encoder has already compressed: still pictures, animations, and tiled grids. It does not compress pixels itself.
+
+It wraps the AV1 data in the standard MPEG/HEIF/MIAF/ISO-BMFF boxes, in pure safe Rust, and depends only on `arrayvec` and `whereat` (output goes through `std::io`).
 
 Pair it with an AV1 encoder such as [zenrav1e](https://lib.rs/zenrav1e) for a pure-Rust AVIF encoding path.
 
@@ -198,6 +200,15 @@ let avif_bytes = grid.serialize(
 ## Compatibility
 
 Output is tested against three independent AVIF parsers: [avif-parse](https://lib.rs/avif-parse), [zenavif-parse](https://lib.rs/zenavif-parse), and [mp4parse](https://lib.rs/mp4parse) (Mozilla). Browser compatibility has not been independently verified.
+
+## Production Supply Chain
+
+zenavif-serialize is maintained by Imazen and has two small dependencies.
+
+| Crate | Purpose |
+|---|---|
+| `whereat` | Imazen: records where an error came from |
+| `arrayvec` | fixed-capacity vectors for box headers, with no heap allocation |
 
 ## Fork of avif-serialize
 

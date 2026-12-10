@@ -216,6 +216,7 @@
 use crate::DecoderConfig;
 use crate::encoder::{EncodedImage, EncoderConfig, encode_rgb8_once};
 use crate::error::{Error, Result};
+use crate::pixel::PixelBufExt as _;
 use almost_enough::{Stop, StopToken};
 use imgref::ImgRef;
 use rgb::Rgb;
@@ -228,6 +229,7 @@ use whereat::at;
 /// runs and still converges (its global correction is live), but the
 /// spatial term is computed and discarded. Mirrored per call as
 /// [`ZensimLoopResult::spatial_applied`].
+#[doc(hidden)]
 pub use ravif::FRAME_HINTS_LIVE as SPATIAL_HINTS_LIVE;
 
 /// Options for [`encode_rgb8_zensim_loop`].
@@ -391,6 +393,7 @@ const ANCHOR_QUALITY: [f32; 15] = [
 /// Monotone non-decreasing in `target`; linearly extrapolated outside the
 /// knot range and clamped to `[1, 100]`.
 #[must_use]
+#[doc(hidden)]
 pub fn anchor_quality_for_zensim(target: f64) -> f32 {
     let t = target as f32;
     let n = ANCHOR_SCORE.len();
@@ -429,6 +432,8 @@ pub fn encode_rgb8_zensim_loop(
     options: &ZensimLoopOptions,
     stop: StopToken,
 ) -> Result<ZensimLoopResult> {
+    // Calibrated on zenravif's quality and speed ladder.
+    let config = &*crate::backend_router::resolve_zenravif_tools(config);
     let tol = options.tolerance.max(0.0);
     let (min_q, max_q) = (
         options.min_quality.clamp(0.0, 100.0),
@@ -862,6 +867,7 @@ const ANCHOR_QUANTIZER: [f32; 15] = [
 /// Monotone non-increasing in `target`; linearly extrapolated outside the
 /// knot range and clamped to `[0, 255]`.
 #[must_use]
+#[doc(hidden)]
 pub fn anchor_quantizer_for_zensim(target: f64) -> f64 {
     let t = target as f32;
     let n = ANCHOR_SCORE.len();
@@ -887,6 +893,7 @@ pub fn anchor_quantizer_for_zensim(target: f64) -> f64 {
 /// [`TwoShotResult::predicted_score`] and to choose between the two lattice
 /// points that straddle a target.
 #[must_use]
+#[doc(hidden)]
 pub fn anchor_zensim_for_quantizer(qi: f64) -> f64 {
     // ANCHOR_QUANTIZER descends, so scan from the fine (high-score) end.
     let n = ANCHOR_QUANTIZER.len();
@@ -1137,6 +1144,8 @@ pub fn encode_rgb8_zensim_two_shot(
     options: &TwoShotOptions,
     stop: StopToken,
 ) -> Result<TwoShotResult> {
+    // Calibrated on zenravif's quality and speed ladder.
+    let config = &*crate::backend_router::resolve_zenravif_tools(config);
     let (min_q, max_q) = (
         options.min_quality.clamp(1.0, 100.0),
         options.max_quality.clamp(1.0, 100.0),
@@ -1449,7 +1458,13 @@ mod tests {
             w,
             h,
         );
-        let cfg = EncoderConfig::new().speed(8).quality(60.0).threads(Some(1));
+        // Per-SB maps are a zenravif channel; pin it so every encode below
+        // runs the same backend.
+        let cfg = EncoderConfig::new()
+            .backend(crate::Av1Backend::Zenravif)
+            .speed(8)
+            .quality(60.0)
+            .threads(Some(1));
         let plain = encode_rgb8_once(img.as_ref(), &cfg, StopToken::new(Unstoppable))
             .expect("plain encode");
 

@@ -27,6 +27,7 @@
 //!   container, or bytes inside a container too short for a box header, are
 //!   `Malformed`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -45,7 +46,7 @@ const MAX_DEPTH: usize = 32;
 const MAX_LABEL: usize = 64;
 /// Remarks kept per part; the rest are counted.
 const MAX_NOTES: usize = 24;
-/// Extents read from one `iloc` box; more are counted, not placed.
+/// Maximum location records per `iloc` and extents across the walk.
 const MAX_ILOC_EXTENTS: usize = 1 << 16;
 
 /// zenavif-parse `AvifParser::build`: the only alpha URN it recognises.
@@ -92,8 +93,7 @@ pub(crate) struct Options {
     pub(crate) allow_animation: bool,
 }
 
-/// Map every structural part of `data`. Errors only on cancellation or when
-/// the part cap is reached.
+/// Map every structural part of `data`, respecting cancellation and resource limits.
 pub(crate) fn inventory(
     data: &[u8],
     opts: &Options,
@@ -450,6 +450,28 @@ struct Loc {
     base: u64,
     /// `(offset, length)`; length 0 means "to the end of the source".
     extents: Vec<(u64, u64)>,
+    complete: bool,
+}
+
+impl Loc {
+    fn extent_range(
+        &self,
+        (offset, len): (u64, u64),
+        source: &Range<u64>,
+        file_extent_end: impl FnOnce(u64) -> u64,
+    ) -> Result<Range<u64>, &'static str> {
+        let start = source
+            .start
+            .checked_add(self.base)
+            .and_then(|base| base.checked_add(offset))
+            .ok_or("offset overflows")?;
+        let end = match (len, self.method) {
+            (0, 1) => source.end,
+            (0, _) => file_extent_end(start),
+            _ => start.checked_add(len).ok_or("length overflows")?,
+        };
+        Ok(start..end)
+    }
 }
 
 struct Bits<'a> {
@@ -467,16 +489,20 @@ impl Bits<'_> {
     }
 }
 
-/// `(entries, extents not listed)`. `budget` is the number of extents still
-/// to list across every `iloc` read; extents past it are counted, and
-/// skipped arithmetically rather than read one by one (zero-width fields
-/// make an extent cost no input bytes). The outer `Err` is cancellation.
-#[allow(clippy::type_complexity)]
+struct Iloc {
+    entries: Vec<Loc>,
+    skipped_extents: usize,
+    omitted_records: bool,
+}
+
+/// `budget` is the number of extents still to list across every `iloc` read.
+/// Extents past it are counted and skipped arithmetically (zero-width
+/// fields make an extent cost no input bytes). The outer `Err` is cancellation.
 fn read_iloc(
     c: &[u8],
     budget: &mut usize,
     stop: &dyn enough::Stop,
-) -> Result<Result<(Vec<Loc>, usize), String>, enough::StopReason> {
+) -> Result<Result<Iloc, String>, enough::StopReason> {
     let version = match c.first() {
         Some(&v) if v <= 2 => v,
         Some(&v) => return Ok(Err(format!("iloc version {v}"))),
@@ -562,10 +588,15 @@ fn read_iloc(
                 data_ref,
                 base,
                 extents,
+                complete: rest == 0,
             });
         }
     }
-    Ok(Ok((out, skipped)))
+    Ok(Ok(Iloc {
+        entries: out,
+        skipped_extents: skipped,
+        omitted_records: count > MAX_ILOC_EXTENTS as u64,
+    }))
 }
 
 /// One `iref` child: `(type, from, [to])`.
@@ -640,8 +671,8 @@ struct Walker<'a> {
     idats: Vec<(usize, bool)>,
     pitm: Option<(usize, u32)>,
     infes: Vec<InfeRec>,
-    /// `(node, entries or the reason they could not be read, extents not read)`.
-    ilocs: Vec<(usize, Result<Vec<Loc>, String>, usize)>,
+    /// `(node, locations or the reason they could not be read)`.
+    ilocs: Vec<(usize, Result<Iloc, String>)>,
     /// Extents left to read across every `iloc` box.
     iloc_budget: usize,
     /// Some `iloc` extents were not read: the budget ran out.
@@ -820,6 +851,102 @@ impl<'a> Walker<'a> {
 
     fn check_stop(&self) -> Result<(), At<Error>> {
         self.stop.check().map_err(|r| at!(Error::Cancelled(r)))
+    }
+
+    fn primary_idat_body(&self) -> Option<Range<u64>> {
+        self.idats
+            .iter()
+            .find(|(_, top)| *top)
+            .and_then(|&(node, _)| self.nodes[node].body.clone())
+    }
+
+    fn file_extent_end(&self, start: u64) -> u64 {
+        // Top-level mdat boxes are disjoint and in file order. If the start
+        // is outside the selected box body, an unspecified extent runs to EOF.
+        let next = self
+            .mdats
+            .partition_point(|&node| self.nodes[node].range.end <= start);
+        self.mdats
+            .get(next)
+            .and_then(|&node| self.nodes[node].body.as_ref())
+            .filter(|body| body.contains(&start))
+            .map_or(self.data.len() as u64, |body| body.end)
+    }
+
+    fn gain_map_data(
+        &self,
+        item: u32,
+        max_memory: Option<u64>,
+    ) -> Result<Option<Cow<'a, [u8]>>, At<Error>> {
+        let Some((_, Ok(iloc))) = self.ilocs.first() else {
+            return Ok(None);
+        };
+        let loc = match iloc.entries.iter().find(|loc| loc.id == item) {
+            Some(loc) if loc.complete => loc,
+            None if !iloc.omitted_records => return Ok(None),
+            _ => {
+                return Err(at!(Error::Inventory(InventoryError::TooManyParts {
+                    max: MAX_ILOC_EXTENTS as u32
+                })));
+            }
+        };
+        let file_len = self.data.len() as u64;
+        let source = match (loc.method, loc.data_ref) {
+            (0, 0) => 0..file_len,
+            (1, 0) => match self.primary_idat_body() {
+                Some(body) => body,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let extent = |spec| {
+            let range = loc
+                .extent_range(spec, &source, |start| self.file_extent_end(start))
+                .ok()?;
+            if range.end > source.end {
+                return None;
+            }
+            self.data
+                .get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
+        };
+
+        self.check_stop()?;
+        if let [spec] = loc.extents.as_slice() {
+            return Ok(extent(*spec).map(Cow::Borrowed));
+        }
+        // Count the logical bytes, including any repeated spans, before allocating.
+        let mut size = 0usize;
+        for &spec in &loc.extents {
+            self.check_stop()?;
+            let Some(bytes) = extent(spec) else {
+                return Ok(None);
+            };
+            size = size
+                .checked_add(bytes.len())
+                .ok_or_else(|| at!(Error::ResourceLimit("gain-map item size overflows".into())))?;
+        }
+        if let Some(limit) = max_memory
+            && size as u64 > limit
+        {
+            return Err(at!(Error::ResourceLimit(format!(
+                "fragmented gain-map item needs {size} bytes, exceeding the {limit}-byte memory limit"
+            ))));
+        }
+        self.check_stop()?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| at!(Error::OutOfMemory))?;
+        for &spec in &loc.extents {
+            self.check_stop()?;
+            let Some(bytes) = extent(spec) else {
+                return Ok(None);
+            };
+            for chunk in bytes.chunks(64 * 1024) {
+                self.check_stop()?;
+                data.extend_from_slice(chunk);
+            }
+        }
+        Ok(Some(Cow::Owned(data)))
     }
 
     fn add(&mut self, node: Node) -> Result<usize, At<Error>> {
@@ -1125,19 +1252,13 @@ impl<'a> Walker<'a> {
                 // only the first iloc of the first meta can be used. One
                 // extent budget covers every iloc this walk reads.
                 let first = self.metas.len() == 1 && self.ilocs.is_empty();
-                let (entries, skipped) = if first {
-                    match read_iloc(c, &mut self.iloc_budget, self.stop) {
-                        Ok(Ok((e, s))) => (Ok(e), s),
-                        Ok(Err(e)) => (Err(e), 0),
-                        Err(r) => return Err(at!(Error::Cancelled(r))),
-                    }
+                let entries = if first {
+                    read_iloc(c, &mut self.iloc_budget, self.stop)
+                        .map_err(|reason| at!(Error::Cancelled(reason)))?
                 } else {
-                    (
-                        Err("not read: zenavif-parse rejects a second iloc or meta".to_string()),
-                        0,
-                    )
+                    Err("not read: zenavif-parse rejects a second iloc or meta".to_string())
                 };
-                self.ilocs.push((id, entries, skipped));
+                self.ilocs.push((id, entries));
             }
             (Ctx::Meta, b"idat") => self.idats.push((id, true)),
             (_, b"idat") => {
@@ -1265,9 +1386,9 @@ impl<'a> Walker<'a> {
             }
             (Ctx::TrackMeta, b"iloc") => {
                 let r = match read_iloc(c, &mut self.iloc_budget, self.stop) {
-                    Ok(Ok((e, skipped))) => {
-                        self.iloc_budget_exhausted |= skipped > 0;
-                        Ok(e)
+                    Ok(Ok(locations)) => {
+                        self.iloc_budget_exhausted |= locations.skipped_extents > 0;
+                        Ok(locations.entries)
                     }
                     Ok(Err(e)) => Err(e),
                     Err(r) => return Err(at!(Error::Cancelled(r))),
@@ -1408,14 +1529,7 @@ impl Walker<'_> {
                 ));
             }
             let kids = self.children_index();
-            for (t, alpha) in [(color, false), (alpha, true)] {
-                if let Some(t) = t {
-                    for stsd in self.traks[t].stsds.clone() {
-                        self.decide_stsd(&kids, stsd, alpha, opts);
-                    }
-                }
-            }
-            // zenavif#62: read_minf returns at the first stbl.
+            // read_minf keeps the first stbl and skips later children.
             for t in [color, alpha].into_iter().flatten() {
                 let tnode = self.traks[t].node;
                 let minfs: Vec<usize> = (0..self.nodes.len())
@@ -1431,7 +1545,20 @@ impl Walker<'_> {
                         .position(|&i| self.nodes[i].tag == PartTag::FourCc(*b"stbl"))
                     {
                         for &i in &mk[k + 1..] {
-                            self.mark_desynced(&kids, i, "read_minf returns at the first stbl");
+                            self.skip_subtree(
+                                &kids,
+                                i,
+                                "read_minf keeps the first sample table and skips this child",
+                            );
+                        }
+                    }
+                }
+            }
+            for (t, alpha) in [(color, false), (alpha, true)] {
+                if let Some(t) = t {
+                    for stsd in self.traks[t].stsds.clone() {
+                        if self.nodes[stsd].disp != D::Skipped {
+                            self.decide_stsd(&kids, stsd, alpha, opts);
                         }
                     }
                 }
@@ -1633,7 +1760,7 @@ impl Walker<'_> {
         ));
     }
 
-    /// Mark a sample entry and its consumed descendants `Skipped`.
+    /// Mark an unread child and its consumed descendants `Skipped`.
     fn skip_subtree(&mut self, kids: &[Vec<usize>], root: usize, why: &str) {
         for i in Self::subtree(kids, root) {
             if self.nodes[i].disp.is_consumed() {
@@ -2109,6 +2236,8 @@ fn prop_kind(p: &PropRec) -> [u8; 4] {
 #[derive(Default)]
 struct Model {
     items: BTreeMap<u32, Use>,
+    /// Offset of the opaque terminal AV1 frame payload within the gain item.
+    described_gain_map_tail: Option<(u32, u64)>,
     /// Keyed by 0-based `ipco` index.
     props: BTreeMap<usize, Use>,
     /// References the decode consults, by `iref` child node.
@@ -2146,6 +2275,49 @@ fn locate(base: &[u8], s: &[u8]) -> Option<Range<u64>> {
     let off = p - b;
     let end = off.checked_add(s.len())?;
     (end <= base.len()).then_some(off as u64..end as u64)
+}
+
+/// The payload of a terminal Frame OBU after a sequence header. Describe
+/// ignores its optional quantization result. The framing still affects
+/// whether the metadata parser succeeds, so leave it with the header bytes.
+fn terminal_frame_payload(mut data: &[u8]) -> Option<u64> {
+    let len = data.len();
+    let mut sequence = false;
+    // A still gain image can begin with a temporal delimiter. Keep other
+    // layouts whole instead of assuming which bytes the parser skips.
+    for _ in 0..3 {
+        let (&header, rest) = data.split_first()?;
+        if header & 0x80 != 0 {
+            return None;
+        }
+        data = rest.get(usize::from(header & 4 != 0)..)?;
+        let size = if header & 2 == 0 {
+            data.len()
+        } else {
+            let mut value = 0u64;
+            let mut size = None;
+            for shift in (0..56).step_by(7) {
+                let (&byte, rest) = data.split_first()?;
+                data = rest;
+                value |= u64::from(byte & 0x7f) << shift;
+                if byte & 0x80 == 0 {
+                    size = usize::try_from(value).ok();
+                    break;
+                }
+            }
+            size?
+        };
+        match (header >> 3) & 0x0f {
+            1 => sequence = true,
+            2 => {}
+            6 if sequence && size == data.len() && size != 0 => {
+                return Some((len - size) as u64);
+            }
+            _ => return None,
+        }
+        data = data.get(size..)?;
+    }
+    None
 }
 
 impl Model {
@@ -2387,24 +2559,72 @@ impl Model {
                 .map(|r| (r.3, r.4))
                 .collect();
             inputs.sort_by_key(|&(_, idx)| idx);
-            if inputs.len() >= 2 && inputs[0].0 == primary && parser.gain_map_metadata().is_some() {
+            if inputs.len() >= 2
+                && inputs[0].0 == primary
+                && let Some(metadata) = parser.gain_map_metadata()
+            {
                 let gm = inputs[1].0;
+                let params_valid = zencodec::gainmap::GainMapMetadata::try_from(metadata).is_ok();
+                // Describe may still classify unused frame bytes when the
+                // parameters are invalid. Other uses need no item in that case.
+                let data = if params_valid || opts.gain_map == GainMapUse::Describe {
+                    w.gain_map_data(gm, opts.parse_config.peak_memory_limit)?
+                } else {
+                    None
+                };
+                let available = params_valid
+                    && data.as_deref().is_some_and(|d| {
+                        zenavif_parse::AV1Metadata::parse_av1_bitstream(d).is_ok()
+                    });
+                w.check_stop()?;
+                let description = Disposition::Metadata(MetadataKind::GainMap);
                 set(
                     &mut m.items,
                     tmap,
-                    Disposition::Metadata(MetadataKind::GainMap),
-                    "ISO 21496-1 gain-map parameters, reported in ImageInfo::gain_map",
+                    if available {
+                        description
+                    } else {
+                        Disposition::Structure
+                    },
+                    if available {
+                        "ISO 21496-1 gain-map parameters, reported in ImageInfo::gain_map"
+                    } else {
+                        "ISO 21496-1 gain-map parameters establish presence but no gain-map description is returned"
+                    },
                 );
-                let (gm_disp, gm_why) = match opts.gain_map {
-                    GainMapUse::Describe => (
-                        Disposition::Metadata(MetadataKind::GainMap),
-                        "gain-map image: only its sequence and first frame headers are read (convert_gain_map_info sizes ImageInfo::gain_map)",
+                if opts.gain_map == GainMapUse::Describe {
+                    m.described_gain_map_tail = data
+                        .as_deref()
+                        .and_then(terminal_frame_payload)
+                        .map(|start| (gm, start));
+                }
+                let (gm_disp, gm_why) = match (
+                    params_valid,
+                    data.is_some(),
+                    available,
+                    opts.gain_map,
+                ) {
+                    (false, _, _, _) => (
+                        Disposition::Dropped,
+                        "gain-map image: the ISO 21496-1 parameters cannot be converted, so the image supplies no returned dimensions or pixels",
                     ),
-                    GainMapUse::Surface => (
-                        Disposition::Metadata(MetadataKind::GainMap),
+                    (_, false, _, _) => (
+                        Disposition::Dropped,
+                        "gain-map image: the item cannot be resolved",
+                    ),
+                    (_, _, false, _) => (
+                        Disposition::Structure,
+                        "gain-map image: its AV1 headers do not supply a description; the header result determines the reported presence",
+                    ),
+                    (_, _, true, GainMapUse::Describe) => (
+                        description,
+                        "gain-map image: AV1 headers supply the dimensions and channel count of ImageInfo::gain_map",
+                    ),
+                    (_, _, true, GainMapUse::Surface) => (
+                        description,
                         "gain-map image: handed to the caller (extract_gain_map: GainMapSource; GainMapRender::Components: decoded to DecodedGainMap)",
                     ),
-                    GainMapUse::Reconstruct => (
+                    (_, _, true, GainMapUse::Reconstruct) => (
                         Disposition::ImageData,
                         "gain-map image: decoded and applied to the base (GainMapRender::ReconstructHdr)",
                     ),
@@ -2414,8 +2634,18 @@ impl Model {
                     set(
                         &mut m.props,
                         i,
-                        Disposition::Metadata(MetadataKind::GainMap),
-                        format!("item {tmap}: alternate rendition colour"),
+                        if available {
+                            description
+                        } else {
+                            Disposition::Dropped
+                        },
+                        if available {
+                            format!("item {tmap}: alternate rendition colour")
+                        } else {
+                            format!(
+                                "item {tmap}: alternate rendition colour parsed but dropped because no gain-map description is returned"
+                            )
+                        },
                     );
                 }
                 for i in props_of(tmap).into_iter().chain(props_of(gm)) {
@@ -2828,6 +3058,7 @@ fn default_use(info: &Infe) -> Use {
     Use { disp, why }
 }
 
+#[derive(Clone)]
 struct Cand {
     item: u32,
     /// How remarks name this extent.
@@ -3086,19 +3317,10 @@ impl Walker<'_> {
         }
         self.props = props;
 
-        let idat_body = self
-            .idats
-            .iter()
-            .find(|(_, top)| *top)
-            .and_then(|&(n, _)| self.nodes[n].body.clone());
+        let idat_body = self.primary_idat_body();
 
         // Item extents (zenavif-parse `read_iloc`, `resolve_item`).
         let file_len = self.data.len() as u64;
-        let mdat_bodies: Vec<Range<u64>> = self
-            .mdats
-            .iter()
-            .filter_map(|&m| self.nodes[m].body.clone())
-            .collect();
         if model.is_some_and(|m| m.too_many) {
             return Err(at!(Error::Inventory(InventoryError::TooManyParts {
                 max: DEFAULT_MAX_PARTS
@@ -3106,8 +3328,12 @@ impl Walker<'_> {
         }
         let mut cands: Vec<Cand> = Vec::new();
         let mut located: BTreeSet<u32> = BTreeSet::new();
-        for (note_to, entries, skipped) in std::mem::take(&mut self.ilocs) {
-            let locs = match entries {
+        for (note_to, entries) in std::mem::take(&mut self.ilocs) {
+            let Iloc {
+                entries: locs,
+                skipped_extents: skipped,
+                ..
+            } = match entries {
                 Ok(v) => v,
                 Err(e) => {
                     self.note(note_to, format!("unreadable: {e}"));
@@ -3127,7 +3353,8 @@ impl Walker<'_> {
                 self.check_stop()?;
                 let id = loc.id;
                 let info = declared.get(&id);
-                let u = if located.insert(id) {
+                let first_location = located.insert(id);
+                let u = if first_location {
                     item_use(id, info.map(|(_, i)| i))
                 } else {
                     Use {
@@ -3135,6 +3362,12 @@ impl Walker<'_> {
                         why: "repeats an earlier iloc entry for this item".to_string(),
                     }
                 };
+                let mut gain_map_header_remaining = model
+                    .and_then(|m| m.described_gain_map_tail)
+                    .filter(|(item, _)| {
+                        first_location && *item == id && u.disp != Disposition::ImageData
+                    })
+                    .map(|(_, offset)| offset);
                 let label = info.and_then(|(l, _)| l.clone());
                 if loc.data_ref != 0 {
                     self.note(
@@ -3166,38 +3399,15 @@ impl Walker<'_> {
                 let n = loc.extents.len();
                 for (k, &(off, len)) in loc.extents.iter().enumerate() {
                     let k = k + 1;
-                    let Some(start) = src
-                        .start
-                        .checked_add(loc.base)
-                        .and_then(|v| v.checked_add(off))
-                    else {
-                        self.note(
-                            note_to,
-                            format!("item {id} extent {k}/{n}: offset overflows"),
-                        );
-                        continue;
-                    };
                     // Length 0 reads to the end of the source: the mdat that
                     // holds the start, else the file (`resolve_extents_from_raw`).
-                    let end = if len == 0 {
-                        if loc.method == 1 {
-                            src.end
-                        } else {
-                            mdat_bodies
-                                .iter()
-                                .find(|b| b.start <= start && start < b.end)
-                                .map_or(file_len, |b| b.end)
-                        }
-                    } else {
-                        match start.checked_add(len) {
-                            Some(e) => e,
-                            None => {
-                                self.note(
-                                    note_to,
-                                    format!("item {id} extent {k}/{n}: length overflows"),
-                                );
-                                continue;
-                            }
+                    let Range { start, end } = match loc
+                        .extent_range((off, len), &src, |start| self.file_extent_end(start))
+                    {
+                        Ok(range) => range,
+                        Err(reason) => {
+                            self.note(note_to, format!("item {id} extent {k}/{n}: {reason}"));
+                            continue;
                         }
                     };
                     if end > src.end || start >= end {
@@ -3212,12 +3422,7 @@ impl Walker<'_> {
                     if len == 0 {
                         why.push_str("; length 0: runs to the end of its source");
                     }
-                    if cands.len() >= self.max_nodes {
-                        return Err(at!(Error::Inventory(InventoryError::TooManyParts {
-                            max: DEFAULT_MAX_PARTS
-                        })));
-                    }
-                    cands.push(Cand {
+                    let mut candidate = Cand {
                         item: id,
                         who: format!("item {id} extent {k}/{n}"),
                         range: start..end,
@@ -3228,7 +3433,32 @@ impl Walker<'_> {
                         tag: PartTag::Code(id),
                         note_to,
                         holder: None,
-                    });
+                    };
+                    let mut tail = None;
+                    if let Some(remaining) = &mut gain_map_header_remaining {
+                        let length = end - start;
+                        let header_len = (*remaining).min(length);
+                        *remaining -= header_len;
+                        const SKIP_TAIL: &str = "terminal AV1 frame payload: gain-map Describe does not use its coded pixels or optional quantization";
+                        if header_len == 0 {
+                            candidate.disp = Disposition::Skipped;
+                            candidate.why = SKIP_TAIL.to_owned();
+                        } else if header_len < length {
+                            let mut skipped = candidate.clone();
+                            skipped.range.start += header_len;
+                            skipped.disp = Disposition::Skipped;
+                            skipped.why = SKIP_TAIL.to_owned();
+                            candidate.range.end = skipped.range.start;
+                            tail = Some(skipped);
+                        }
+                    }
+                    if cands.len() + 1 + usize::from(tail.is_some()) > self.max_nodes {
+                        return Err(at!(Error::Inventory(InventoryError::TooManyParts {
+                            max: DEFAULT_MAX_PARTS
+                        })));
+                    }
+                    cands.push(candidate);
+                    cands.extend(tail);
                 }
             }
         }
@@ -3743,10 +3973,11 @@ impl Walker<'_> {
                         ));
                     }
                 }
-                Disposition::Metadata(MetadataKind::GainMap) if !label.starts_with("item") => {
+                Disposition::Metadata(MetadataKind::GainMap) | Disposition::Structure
+                    if label.starts_with("ISO 21496-1") =>
+                {
                     // The tmap payload starts with its version byte (0).
-                    if label.starts_with("ISO 21496-1")
-                        && let Some(end) = iso21496_avif_len(d)
+                    if let Some(end) = iso21496_avif_len(d)
                         && end < d.len()
                     {
                         parts.push((
@@ -3818,4 +4049,78 @@ fn iso21496_avif_len(d: &[u8]) -> Option<usize> {
         16 + 40 * channels
     };
     Some(6 + body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn file_locations(count: u32) -> Iloc {
+        let mut iloc = vec![2, 0, 0, 0, 0x44, 0];
+        iloc.extend_from_slice(&count.to_be_bytes());
+        for item in 1..=count {
+            iloc.extend_from_slice(&item.to_be_bytes());
+            iloc.extend_from_slice(&[0, 0, 0, 0, 0, 1]); // method, data ref, extent count
+            iloc.extend_from_slice(&0u32.to_be_bytes()); // offset
+            iloc.extend_from_slice(&1u32.to_be_bytes()); // length
+        }
+        let mut budget = MAX_ILOC_EXTENTS;
+        read_iloc(&iloc, &mut budget, &enough::Unstoppable)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn omitted_gain_location_reports_the_iloc_cap() {
+        let mut w = Walker::new(b"x", &enough::Unstoppable);
+        w.ilocs.push((0, Ok(file_locations(1))));
+        assert!(w.gain_map_data(2, None).unwrap().is_none());
+
+        let omitted = 65_537;
+        w.ilocs[0].1 = Ok(file_locations(omitted));
+        assert!(matches!(
+            w.gain_map_data(1, None).unwrap(),
+            Some(Cow::Borrowed(b"x"))
+        ));
+        assert!(matches!(
+            w.gain_map_data(omitted, None).unwrap_err().error(),
+            Error::Inventory(InventoryError::TooManyParts { max: 65_536 })
+        ));
+    }
+
+    #[test]
+    fn empty_copy_extent_preserves_timeout() {
+        struct StopOnSeventhPoll(AtomicUsize);
+        impl enough::Stop for StopOnSeventhPoll {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 6 {
+                    Err(enough::StopReason::TimedOut)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let data = b"\0\0\0\x09mdatA\0\0\0\x09mdatB\0\0\0\x08free";
+        let stop = StopOnSeventhPoll(AtomicUsize::new(0));
+        let mut w = Walker::new(data, &enough::Unstoppable);
+        let eof = data.len() as u64;
+        w.walk(None, 0, eof, Ctx::Top, 0).unwrap();
+        assert_eq!(w.file_extent_end(8), 9);
+        assert_eq!(w.file_extent_end(17), 18);
+        assert_eq!(w.file_extent_end(9), eof);
+        assert_eq!(w.file_extent_end(eof), eof);
+        let mut locations = file_locations(1);
+        locations.entries[0].extents = vec![(8, 0), (eof, 0)];
+        w.ilocs.push((0, Ok(locations)));
+        assert_eq!(w.gain_map_data(1, Some(1)).unwrap().unwrap().as_ref(), b"A");
+
+        // Poll seven is the start of the second copy extent. It has no
+        // chunks, so a stop checked only inside the chunk loop misses it.
+        w.stop = &stop;
+        assert!(matches!(
+            w.gain_map_data(1, Some(1)).unwrap_err().error(),
+            Error::Cancelled(enough::StopReason::TimedOut)
+        ));
+    }
 }

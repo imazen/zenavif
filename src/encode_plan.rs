@@ -361,6 +361,13 @@ pub(crate) fn speed_derived(speed: u8, quantizer: u8) -> SpeedDerived {
     }
 }
 
+/// Filter defaults in the pinned zenravif preset table.
+#[cfg(feature = "encode-imazen")]
+pub(crate) fn zenravif_filter_defaults(speed: u8, quantizer: u8) -> (bool, bool) {
+    let low_quality = quantizer > 150;
+    (low_quality || speed >= 9, low_quality && speed <= 8)
+}
+
 /// Apply zenavif's override knobs onto the preset-derived settings —
 /// the same precedence `build_ravif_encoder` → zenravif applies
 /// (override patches `SpeedTweaks` after `from_my_preset`; zenravif
@@ -387,6 +394,9 @@ pub(crate) fn apply_overrides(derived: &mut SpeedDerived, config: &EncoderConfig
         if let Some(v) = config.override_encode_bottomup {
             derived.encode_bottomup = v;
         }
+        if let Some(v) = config.override_lrf {
+            derived.lrf = v;
+        }
     }
     #[cfg(feature = "__expert")]
     {
@@ -395,9 +405,6 @@ pub(crate) fn apply_overrides(derived: &mut SpeedDerived, config: &EncoderConfig
         }
         if let Some(v) = config.override_complex_prediction_modes {
             derived.complex_prediction_modes = v;
-        }
-        if let Some(v) = config.override_lrf {
-            derived.lrf = v;
         }
         if let Some(v) = config.override_fast_deblock {
             derived.fast_deblock = v;
@@ -628,15 +635,11 @@ impl EncoderConfig {
         }
     }
 
+    /// What the caller asked for, in every build: a backend that cannot code
+    /// lossless refuses it (zenravif without `encode-imazen` does, by name)
+    /// rather than this reporting a lossy identity for a lossless encode.
     pub(crate) fn lossless_effective(&self) -> bool {
-        #[cfg(feature = "encode-imazen")]
-        {
-            self.lossless
-        }
-        #[cfg(not(feature = "encode-imazen"))]
-        {
-            false
-        }
+        self.lossless
     }
 
     pub(crate) fn seg_boost_effective(&self) -> f64 {

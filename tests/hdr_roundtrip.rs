@@ -11,14 +11,18 @@
 
 #![cfg(feature = "encode")]
 
+#[path = "support/pixels.rs"]
+mod pixel_support;
 use almost_enough::{StopToken, Unstoppable};
 use imgref::Img;
+#[allow(unused_imports)]
+use pixel_support::BufTestExt as _;
 use rgb::Rgb;
 use zenavif::{
     ColorPrimaries, EncoderConfig, ManagedAvifDecoder, MasteringDisplayConfig, MatrixCoefficients,
     TransferCharacteristics, encode_rgb16,
 };
-use zenpixels::PixelBuffer;
+use zenpixels::PixelBuf;
 
 fn stop() -> StopToken {
     StopToken::new(Unstoppable)
@@ -107,7 +111,7 @@ fn pq10_config() -> EncoderConfig {
         .mastering_display(bt2020_mastering())
 }
 
-fn decode_all(avif: &[u8]) -> (PixelBuffer, zenavif::ImageInfo) {
+fn decode_all(avif: &[u8]) -> (PixelBuf, zenavif::ImageInfo) {
     // prefer_8bit(false): keep 10-bit output as RGB16 instead of
     // down-converting to 8-bit for display.
     let cfg = zenavif::DecoderConfig::new().prefer_8bit(false);
@@ -123,7 +127,9 @@ fn decode_all(avif: &[u8]) -> (PixelBuffer, zenavif::ImageInfo) {
 #[test]
 fn pq10_metadata_survives_encode_decode() {
     let img = make_hdr16();
-    let encoded = encode_rgb16(img.as_ref(), &pq10_config(), stop()).expect("PQ10 encode");
+    // The MC=0 assertion below is zenravif's identity-path contract.
+    let config = pq10_config().backend(zenavif::Av1Backend::Zenravif);
+    let encoded = encode_rgb16(img.as_ref(), &config, stop()).expect("PQ10 encode");
 
     let (_pixels, info) = decode_all(&encoded.avif_file);
 

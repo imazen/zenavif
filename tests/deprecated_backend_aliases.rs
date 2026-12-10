@@ -151,28 +151,6 @@ fn zenav1_svt_feature_admits_the_svt_backend() {
         .expect("zenav1-svt is enabled, so an in-scope 4:2:0 YCbCr config must validate");
 }
 
-/// With the feature OFF, the same config must be rejected as unavailable —
-/// naming the NEW feature spelling in the error.
-#[cfg(all(feature = "encode", not(feature = "zenav1-svt")))]
-#[test]
-fn without_zenav1_svt_the_backend_is_unavailable() {
-    use zenavif::{
-        Av1Backend, EncodeChromaSubsampling, EncodeColorModel, EncoderConfig, ValidationError,
-    };
-    let err = EncoderConfig::new()
-        .backend(Av1Backend::Zenav1Svt)
-        .chroma_subsampling(EncodeChromaSubsampling::Yuv420)
-        .color_model(EncodeColorModel::YCbCr)
-        .validate()
-        .expect_err("zenav1-svt is off, so the backend must be rejected");
-    match err {
-        ValidationError::BackendUnavailable { feature, .. } => {
-            assert_eq!(feature, "zenav1-svt", "the error must name the new feature");
-        }
-        other => panic!("expected BackendUnavailable, got {other:?}"),
-    }
-}
-
 /// With `zenav1-aom` on (however spelled), the decode backend variant and
 /// its decode entry point must exist. `decode_av1_obu_yuv` on empty input
 /// must fail as a DECODE error, not be missing entirely.

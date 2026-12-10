@@ -1,6 +1,8 @@
 # zenavif-parse [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenavif/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/zenavif/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenavif-parse?style=flat-square)](https://crates.io/crates/zenavif-parse) [![lib.rs](https://img.shields.io/crates/v/zenavif-parse?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenavif-parse) [![docs.rs](https://img.shields.io/docsrs/zenavif-parse?style=flat-square)](https://docs.rs/zenavif-parse) [![MSRV](https://img.shields.io/badge/MSRV-1.93-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field) [![license](https://img.shields.io/crates/l/zenavif-parse?style=flat-square)](#license)
 
-AVIF container parser (ISOBMFF/MIAF demuxer) that extracts AV1 payloads, alpha channels, grid tiles, and animation frames from AVIF files. Written entirely in safe Rust with fallible allocations throughout.
+Reads AVIF files and hands back the compressed image data inside them: the main picture, its transparency, tiled grids, and animation frames. It does not decode pixels; pair it with an AV1 decoder.
+
+The parser is safe Rust with fallible allocations throughout, so a malformed or hostile file returns an error instead of panicking or exhausting memory. Only the opt-in `c_api` feature contains unsafe code.
 
 This is a fork of [kornelski/avif-parse](https://github.com/kornelski/avif-parse), which itself descends from the mp4parse project (Ralph Giles, Matthew Gregan, Alfredo Yang, Jon Bauman), used in Firefox. The upstream crate is battle-tested against untrusted data; this fork adds animation, grid images, and a zero-copy API for our specific use case.
 
@@ -251,24 +253,26 @@ let parser = AvifParser::from_bytes_with_config(&bytes, &config, &stopper)?;
 // once cancelled, parsing returns Err(Error::Stopped(..)).
 ```
 
-### zencodec integration (feature = "zencodec")
+### zencodec integration
 
-The `zencodec` feature enables bidirectional `From` conversions between
-`GainMapMetadata` / `GainMapChannel` and their `zencodec::GainMapParams` /
-`zencodec::GainMapChannel` counterparts:
+Gain-map metadata converts to and from zencodec's types in every build
+(the `zencodec` cargo feature is a no-op kept for existing manifests):
 
 ```toml
 [dependencies]
-zenavif-parse = { version = "0.7", features = ["zencodec"] }
-zencodec = "0.1"
+zenavif-parse = "0.7"
+zencodec = "0.2"
 ```
 
 ```rust
-// zenavif-parse rationals → zencodec f64 domain
-let params: zencodec::GainMapParams = zencodec::GainMapParams::from(&metadata);
+use zenavif_parse::GainMapMetadata;
+
+// zenavif-parse rationals → zencodec f64 domain (fails on a zero denominator
+// or parameters zencodec rejects)
+let params = zencodec::gainmap::GainMapMetadata::try_from(&metadata)?;
 
 // zencodec f64 domain → zenavif-parse rationals (continued-fraction encoding)
-let metadata: zenavif_parse::GainMapMetadata = zenavif_parse::GainMapMetadata::from(&params);
+let metadata = GainMapMetadata::from(&params);
 ```
 
 Rational fractions are encoded using the continued-fraction algorithm, matching
@@ -276,7 +280,7 @@ libultrahdr's canonical form.
 
 ### Legacy API (feature = "eager")
 
-The original `read_avif()` / `AvifData` API and C FFI are behind the `eager` feature flag, off by default.
+The original `read_avif()` / `AvifData` API is behind the `eager` feature flag, off by default. The C FFI (`c_api`, which implies `eager`) is the only code in the crate that uses `unsafe`.
 
 ```toml
 [dependencies]
@@ -289,6 +293,17 @@ use zenavif_parse::read_avif;
 let data = read_avif(&mut reader)?;
 decode_av1(&data.primary_item)?;
 ```
+
+## Production Supply Chain
+
+zenavif-parse is maintained by Imazen. Every dependency below is always pulled in; none of the crate's features adds another.
+
+| Crate | Purpose |
+|---|---|
+| `zencodec`, `enough`, `whereat` | Imazen: shared codec metadata types, cooperative cancellation, error locations |
+| `bitreader`, `byteorder`, `leb128` | reading bit fields, big-endian integers and AV1 variable-length sizes |
+| `fallible_collections`, `arrayvec` | allocation that returns an error instead of aborting; fixed-capacity vectors |
+| `log` | optional diagnostic logging (silent unless the application installs a logger) |
 
 ## Upstream contributions welcome
 

@@ -12,7 +12,7 @@ use zencodec::decode::{DecodeJob, DecoderConfig};
 fuzz_target!(|data: &[u8]| {
     let mut job = zenavif::AvifDecoderConfig::new().job();
     if data.first().is_some_and(|b| b & 1 != 0) {
-        job = job.with_gain_map_render(zencodec::GainMapRender::ReconstructHdr {
+        job = job.with_gain_map_render(zencodec::decode::GainMapRender::ReconstructHdr {
             target_headroom: None,
         });
     }

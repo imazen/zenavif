@@ -265,11 +265,14 @@ pub(crate) fn speed_to_cpu_used(speed: u8) -> i32 {
 /// rounding, so adjacent qualities can alias — `(100 - q) * 63 / 99` steps by
 /// 0.636 per quality point). Those aliases are exactly what a resolved-state
 /// fingerprint is for.
-#[cfg(feature = "__expert")]
 pub(crate) fn aom_resolved_identity(config: &EncoderConfig) -> (u8, u8) {
     (
         speed_to_cpu_used(config.speed) as u8,
-        quality_to_cq_level(config.quality) as u8,
+        if wants_lossless(config) {
+            0
+        } else {
+            quality_to_cq_level(config.quality) as u8
+        },
     )
 }
 
@@ -294,7 +297,6 @@ pub(crate) fn reject_unsupported_config(config: &EncoderConfig) -> Result<()> {
         }
     }
 
-    #[cfg(feature = "encode-imazen")]
     if config.lossless {
         // Lossless IS wired now — `--cq-level 0` is coded-lossless upstream
         // (base_qindex 0, Walsh-Hadamard), byte-identical to real aomenc
@@ -461,7 +463,7 @@ pub(crate) fn key_frame_config(
     // ("CDEF has been found to blur images"), loop restoration on. Both
     // are byte-gated upstream at every speed in this combination.
     cfg.enable_cdef = false;
-    cfg.enable_restoration = true;
+    cfg.enable_restoration = !config.aom_disable_restoration.unwrap_or(false);
     // The previous dependency revision did not search either screen tool.
     // Cancellation plumbing must not silently enable additional RD searches.
     cfg.enable_palette = false;
@@ -491,7 +493,7 @@ pub(crate) fn key_frame_config(
 /// (`ColorDescription`), so the request is honoured: the samples are converted
 /// with the full-range recipe AND the sequence header says so, which are the
 /// two halves that have to agree.
-fn wants_full_range(config: &EncoderConfig) -> bool {
+pub(crate) fn wants_full_range(config: &EncoderConfig) -> bool {
     // Identity (GBR) planes ARE the source samples; coding them against the
     // studio swing would quantize them, so identity always carries full range.
     // Lossless implies identity (see `reject_unsupported_config`), hence full range
@@ -499,20 +501,11 @@ fn wants_full_range(config: &EncoderConfig) -> bool {
     wants_identity(config) || matches!(config.pixel_range, Some(EncodePixelRange::Full))
 }
 
-/// Whether the caller asked for mathematically lossless output.
-///
-/// `EncoderConfig::lossless` is behind `encode-imazen`, so this is the one
-/// place that knows it; everything else asks this.
+/// Whether the caller asked for mathematically lossless output. AOM's
+/// coded-lossless path is its own (`cq_level` 0) and needs no zenravif
+/// feature, so the request is honoured in every build.
 fn wants_lossless(config: &EncoderConfig) -> bool {
-    #[cfg(feature = "encode-imazen")]
-    {
-        config.lossless
-    }
-    #[cfg(not(feature = "encode-imazen"))]
-    {
-        let _ = config;
-        false
-    }
+    config.lossless
 }
 
 /// Whether this encode uses the identity (GBR) "matrix" — i.e. no colour
@@ -769,13 +762,16 @@ fn color_planes(
                 }
             }
             ColorSource::Rgb16(buf, stride) => {
-                let down = 16 - u32::from(bit_depth);
+                // Nearest code (`convert::scale_from_u16`), the rule every
+                // other backend and the decoder's widening invert: a lossless
+                // identity encode decodes bit-identically across backends.
+                let down = |c: u16| crate::convert::scale_from_u16(c, bit_depth);
                 for row in 0..height {
                     for x in 0..width {
                         let px = buf[row * stride + x];
-                        y[row * width + x] = px.g >> down;
-                        u[row * width + x] = px.b >> down;
-                        v[row * width + x] = px.r >> down;
+                        y[row * width + x] = down(px.g);
+                        u[row * width + x] = down(px.b);
+                        v[row * width + x] = down(px.r);
                     }
                 }
             }
@@ -799,13 +795,16 @@ fn color_planes(
                 }
             }
             ColorSource::Rgba16(buf, stride) => {
-                let down = 16 - u32::from(bit_depth);
+                // Nearest code (`convert::scale_from_u16`), the rule every
+                // other backend and the decoder's widening invert: a lossless
+                // identity encode decodes bit-identically across backends.
+                let down = |c: u16| crate::convert::scale_from_u16(c, bit_depth);
                 for row in 0..height {
                     for x in 0..width {
                         let px = buf[row * stride + x];
-                        y[row * width + x] = px.g >> down;
-                        u[row * width + x] = px.b >> down;
-                        v[row * width + x] = px.r >> down;
+                        y[row * width + x] = down(px.g);
+                        u[row * width + x] = down(px.b);
+                        v[row * width + x] = down(px.r);
                     }
                 }
             }
@@ -1004,6 +1003,16 @@ fn finish_color(
     )
 }
 
+/// This seam codes straight alpha only: it neither premultiplies nor signals
+/// premultiplied alpha, so a premultiplied request is refused rather than
+/// silently coded as straight. Shared with the support query.
+pub(crate) fn premultiplied_alpha_error(config: &EncoderConfig) -> Option<&'static str> {
+    (config.alpha_color_mode == crate::EncodeAlphaMode::Premultiplied).then_some(
+        "Av1Backend::Zenav1Aom codes straight alpha only; premultiplied alpha is not \
+         implemented (use Av1Backend::Zenravif or Av1Backend::Zenav1Svt)",
+    )
+}
+
 /// Encode a straight (non-premultiplied) alpha plane as the Cs400 monochrome
 /// auxiliary item an AVIF `auxl` alpha reference points at.
 ///
@@ -1108,6 +1117,9 @@ pub(crate) fn encode_rgba8_aom(
     use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
     reject_unsupported_config(config)?;
+    if let Some(reason) = premultiplied_alpha_error(config) {
+        return Err(at!(Error::Unsupported(reason)));
+    }
     let bit_depth = resolve_aom_depth(config, false, false)?;
     let width = img.width();
     let height = img.height();
@@ -1147,15 +1159,21 @@ pub(crate) fn encode_rgba16_aom(
     use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
     reject_unsupported_config(config)?;
+    if let Some(reason) = premultiplied_alpha_error(config) {
+        return Err(at!(Error::Unsupported(reason)));
+    }
     let bit_depth = resolve_aom_depth(config, true, false)?;
     let width = img.width();
     let height = img.height();
     reject_empty(width, height)?;
 
-    let down = 16 - u32::from(bit_depth);
+    // Nearest code, as the colour planes and every other backend.
     let mut alpha = Vec::with_capacity(width * height);
     for row in img.rows() {
-        alpha.extend(row.iter().map(|px| px.a >> down));
+        alpha.extend(
+            row.iter()
+                .map(|px| crate::convert::scale_from_u16(px.a, bit_depth)),
+        );
     }
     finish_color_with_alpha(
         ColorSource::Rgba16(img.buf(), img.stride()),
