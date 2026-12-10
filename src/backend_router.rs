@@ -16,6 +16,7 @@ pub use svtav1::avif::ZenEnhancement as SvtEnhancement;
 
 #[cfg(feature = "zenav1-svt")]
 pub use svtav1::avif::FilmGrainConfig as SvtFilmGrainConfig;
+#[doc(hidden)]
 #[cfg(feature = "zenav1-svt")]
 pub use svtav1::pipeline::FilmGrainParams as SvtFilmGrainTable;
 

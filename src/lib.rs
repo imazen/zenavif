@@ -102,15 +102,19 @@ mod error;
 #[cfg(feature = "media")]
 pub mod media;
 /// Deterministic zenanalyze palette gate (FEATURE_HINTS §E rule 1).
+#[doc(hidden)]
 #[cfg(feature = "encode")]
 pub mod palette_gate;
 mod pixel;
+#[doc(hidden)]
 #[cfg(feature = "encode")]
 pub use palette_gate::PalettePreference;
 /// Per-image fast-tier budget heads (FEATURE_HINTS §E heads 2+3 — the
 /// FAST_TIER_PARITY P2 tx/partition budget rules).
+#[doc(hidden)]
 #[cfg(feature = "encode")]
 pub mod fast_heads;
+#[doc(hidden)]
 #[cfg(feature = "encode")]
 pub use fast_heads::{FastTierBudgets, PartitionBudget, TxBudget};
 #[cfg(feature = "__expert")]
@@ -120,6 +124,7 @@ pub mod heuristics;
 mod image;
 /// q0-prediction head for target-quality mode (starting-quality seed for
 /// the ssim2-targeted search; fitted constants, fast_heads pattern).
+#[doc(hidden)]
 #[cfg(feature = "auto-tune")]
 pub mod q0_head;
 #[cfg(feature = "_dev")]
@@ -152,21 +157,28 @@ mod sb_pool;
 pub mod two_pass;
 /// Generation-C zensim scoring (`ZensimProfile::C`) and its attribution
 /// steering map — the 944-feature regime `Zensim::compute` cannot produce.
+#[doc(hidden)]
 #[cfg(feature = "target-quality")]
 pub mod zensim_c;
+#[doc(hidden)]
 #[cfg(feature = "two-pass-butteraugli")]
-pub use two_pass::{
-    FRAME_HINTS_LIVE, TwoPassEncode, TwoPassMetric, TwoPassOptions, encode_rgb8_two_pass,
-};
+pub use two_pass::FRAME_HINTS_LIVE;
+#[cfg(feature = "two-pass-butteraugli")]
+pub use two_pass::{TwoPassEncode, TwoPassMetric, TwoPassOptions, encode_rgb8_two_pass};
 /// zensim-diffmap-driven closed loop (global score correction + spatial
 /// per-superblock quantizer scaling from one metric call per pass).
 #[cfg(feature = "two-pass-zensim")]
 pub mod two_pass_zensim;
 #[cfg(feature = "two-pass-zensim")]
 pub use two_pass_zensim::{
-    LatticePolicy, SPATIAL_HINTS_LIVE, TwoShotOptions, TwoShotResult, ZensimLoopOptions,
-    ZensimLoopResult, anchor_quality_for_zensim, anchor_quantizer_for_zensim,
-    anchor_zensim_for_quantizer, encode_rgb8_zensim_loop, encode_rgb8_zensim_two_shot,
+    LatticePolicy, TwoShotOptions, TwoShotResult, ZensimLoopOptions, ZensimLoopResult,
+    encode_rgb8_zensim_loop, encode_rgb8_zensim_two_shot,
+};
+#[doc(hidden)]
+#[cfg(feature = "two-pass-zensim")]
+pub use two_pass_zensim::{
+    SPATIAL_HINTS_LIVE, anchor_quality_for_zensim, anchor_quantizer_for_zensim,
+    anchor_zensim_for_quantizer,
 };
 mod validation;
 #[cfg(feature = "_dev")]

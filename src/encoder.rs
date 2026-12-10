@@ -730,6 +730,7 @@ impl EncoderConfig {
     /// MUST check [`crate::FRAME_HINTS_LIVE`] or probe engagement
     /// (encode with two different maps, assert the bitstreams differ)
     /// and fail honestly instead of silently steering nothing.
+    #[doc(hidden)]
     #[cfg(any(feature = "two-pass-butteraugli", feature = "two-pass-zensim"))]
     #[must_use]
     pub fn with_sb_q_scale(mut self, map: Option<Box<[f32]>>) -> Self {
@@ -1029,7 +1030,7 @@ impl EncoderConfig {
     /// lossless encodes therefore clamp their speed preset into the
     /// [6, 8] band until the fixed zenrav1e releases (imazen/zenavif#8;
     /// see [`EncoderConfig::speed`]).
-    #[cfg(any(feature = "encode-imazen", feature = "zenav1-svt"))]
+    #[cfg(feature = "encode")]
     pub fn with_lossless(mut self, lossless: bool) -> Self {
         self.lossless = lossless;
         self
@@ -1188,6 +1189,7 @@ impl EncoderConfig {
     /// forwarding line in `build_ravif_encoder` is commented until the
     /// zenravif → zenrav1e dep chain bumps past 0.1.4 (see
     /// `src/palette_gate.rs` docs + the CLAUDE.md dep-bump checklist).
+    #[doc(hidden)]
     #[cfg(feature = "encode-imazen")]
     pub fn with_palette_preference(
         mut self,
@@ -1198,6 +1200,7 @@ impl EncoderConfig {
     }
 
     /// The stored palette-mode preference (see [`Self::with_palette_preference`]).
+    #[doc(hidden)]
     #[cfg(feature = "encode-imazen")]
     pub fn palette_preference_value(&self) -> Option<crate::palette_gate::PalettePreference> {
         self.palette_preference
@@ -1212,6 +1215,7 @@ impl EncoderConfig {
     /// underlying knobs; the stored budgets are not yet forwarded to the
     /// encoder (see `src/fast_heads.rs` module docs + the CLAUDE.md
     /// dep-bump checklist).
+    #[doc(hidden)]
     #[cfg(feature = "encode-imazen")]
     pub fn with_fast_tier_budgets(
         mut self,
@@ -1222,6 +1226,7 @@ impl EncoderConfig {
     }
 
     /// The stored fast-tier budgets (see [`Self::with_fast_tier_budgets`]).
+    #[doc(hidden)]
     #[cfg(feature = "encode-imazen")]
     pub fn fast_tier_budgets_value(&self) -> Option<crate::fast_heads::FastTierBudgets> {
         self.fast_tier_budgets
@@ -1229,6 +1234,7 @@ impl EncoderConfig {
 
     /// The stored per-superblock quantizer scale map (see
     /// [`Self::with_sb_q_scale`]).
+    #[doc(hidden)]
     #[cfg(any(feature = "two-pass-butteraugli", feature = "two-pass-zensim"))]
     pub fn sb_q_scale_value(&self) -> Option<&[f32]> {
         self.sb_q_scale.as_deref()

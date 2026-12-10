@@ -38,6 +38,7 @@ use whereat::at;
 /// Whether the underlying zenravif build's `FrameHints` passthrough is
 /// live (re-exported so callers can check the release gate before paying
 /// for a pass they know will be refused).
+#[doc(hidden)]
 pub use ravif::FRAME_HINTS_LIVE;
 
 /// Which metric's per-pixel error map drives the second pass.

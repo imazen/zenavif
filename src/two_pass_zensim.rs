@@ -229,6 +229,7 @@ use whereat::at;
 /// runs and still converges (its global correction is live), but the
 /// spatial term is computed and discarded. Mirrored per call as
 /// [`ZensimLoopResult::spatial_applied`].
+#[doc(hidden)]
 pub use ravif::FRAME_HINTS_LIVE as SPATIAL_HINTS_LIVE;
 
 /// Options for [`encode_rgb8_zensim_loop`].
@@ -392,6 +393,7 @@ const ANCHOR_QUALITY: [f32; 15] = [
 /// Monotone non-decreasing in `target`; linearly extrapolated outside the
 /// knot range and clamped to `[1, 100]`.
 #[must_use]
+#[doc(hidden)]
 pub fn anchor_quality_for_zensim(target: f64) -> f32 {
     let t = target as f32;
     let n = ANCHOR_SCORE.len();
@@ -865,6 +867,7 @@ const ANCHOR_QUANTIZER: [f32; 15] = [
 /// Monotone non-increasing in `target`; linearly extrapolated outside the
 /// knot range and clamped to `[0, 255]`.
 #[must_use]
+#[doc(hidden)]
 pub fn anchor_quantizer_for_zensim(target: f64) -> f64 {
     let t = target as f32;
     let n = ANCHOR_SCORE.len();
@@ -890,6 +893,7 @@ pub fn anchor_quantizer_for_zensim(target: f64) -> f64 {
 /// [`TwoShotResult::predicted_score`] and to choose between the two lattice
 /// points that straddle a target.
 #[must_use]
+#[doc(hidden)]
 pub fn anchor_zensim_for_quantizer(qi: f64) -> f64 {
     // ANCHOR_QUANTIZER descends, so scan from the fine (high-score) end.
     let n = ANCHOR_QUANTIZER.len();
