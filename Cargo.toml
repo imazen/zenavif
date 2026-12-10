@@ -671,7 +671,8 @@ zenav1-aom-decode = ["zenav1-aom"]
 zenav1-aom-encode = ["encode", "dep:aom-encode", "dep:zenavif-serialize"]
 # Decode with hand-written assembly via C FFI (fastest, uses unsafe)
 unsafe-asm = ["dep:rav1d", "rav1d/asm"]
-# AVIF encoding via zenravif (pure Rust by default)
+# AVIF encoding: zenravif over zenrav1e (the default `Av1Backend::Zenravif`)
+# and zenav1-svt (pure-Rust SVT-AV1, `Av1Backend::Zenav1Svt`), always together.
 encode = ["zenav1-svt", "dep:ravif", "dep:zenmeta"]
 # Versioned complete route replay and SHA-256 cache identities.
 routing-replay = ["encode", "dep:serde", "dep:serde_json", "dep:sha2"]
@@ -695,16 +696,15 @@ two-pass-butteraugli = ["encode-imazen", "ravif/__expert", "dep:butteraugli"]
 # `ZensimLoopResult::spatial_applied`. Builds on `target-quality` (shares
 # the search, the q0 seed, and the zensim dep).
 two-pass-zensim = ["target-quality", "encode-imazen", "ravif/__expert"]
-# EXPERIMENTAL: AVIF encoding via zenav1-svt (the pure-Rust SVT-AV1 port,
-# git-rev pinned to imazen/zenav1-svt above). Adds the working
-# `Av1Backend::Zenav1Svt` variant. Off by default; requires `encode` (the backend
-# enum and entry points live there).
+# zenav1-svt (the pure-Rust SVT-AV1 port, git-rev pinned above until it
+# publishes): `Av1Backend::Zenav1Svt`, tuned through
+# `EncoderConfig::with_svt_tuning`. A synonym of `encode`, which turns it on;
+# kept so existing `features = ["zenav1-svt"]` entries keep building.
 #
-# Still color 4:2:0 and Cs400 alpha/gray at 8/10 bits, all public speeds,
-# including odd dimensions and partial superblocks. The quality dial retains
-# QP >= 1; explicit lossless remains unwired. RGB/RGBA animation shares the
-# coded-frame path and emits full headers with independent sync samples.
-# See src/encoder_svt_rs.rs and tests/svt_rs_backend.rs for the checked scope.
+# Scope: 8/10-bit 4:2:0 and 4:4:4 stills, Cs400 alpha/gray, source-lossless
+# 8-bit RGB/RGBA, and RGB/RGBA animation with independent sync samples. No
+# 12-bit color (select Zenravif or Zenav1Aom). See src/encoder_svt_rs.rs and
+# tests/svt_rs_backend.rs for the checked scope.
 zenav1-svt = ["encode", "dep:svtav1", "dep:zenavif-serialize"]
 # DEPRECATED alias for `zenav1-svt`, kept so existing consumers keep building.
 # Cargo has no `#[deprecated]` for features; this comment and the 0.1.8
@@ -788,7 +788,6 @@ required-features = ["encode", "zenav1-aom"]
 zenpredict = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2" }
 # Research dependencies still require the earlier pixel API.
 zenpixels-03 = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-zenpixels-convert-03 = { package = "zenpixels-convert", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
 # Workspace member supplies zenavif-serialize 0.2.0 (set_gain_map_alt_icc) to
 # this crate's own registry requirements (the optional `zenav1-svt` dep and
 # the dev-dep) — 0.2.0 is unpublished. Drop at the zenavif-serialize 0.2.0
