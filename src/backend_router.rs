@@ -349,7 +349,7 @@ fn query_one(
                 .map_err(|e| e.to_string())?;
             encoder
                 .resolve_still_policy()
-                .map(|plan| match plan.suitability {
+                .map(|plan| match plan.suitability() {
                     svtav1::avif::StillSuitability::Uncalibrated | _ => {
                         SuitabilityReport::BackendUncalibrated
                     }

@@ -20,10 +20,11 @@ fn low_target_lands_no_worse_than_the_secant_baseline() {
     let target = 35.0;
     let (tolerance, max_encodes) = (1.0, 8);
 
-    // The metric argument supplies the numeric target to the private search;
-    // this callback explicitly supplies B scores instead of the public A scorer.
+    // The private search accepts an oriented target score directly;
+    // this callback explicitly supplies B scores.
     let baseline = search_target(
-        TargetMetric::Zensim(target),
+        target,
+        Direction::Higher,
         &TargetOptions {
             tolerance,
             max_encodes,
@@ -52,9 +53,11 @@ fn low_target_lands_no_worse_than_the_secant_baseline() {
     )
     .expect("secant baseline");
 
+    let mut metric = zensim::zenpsy::ZenpsyMetric::new(zensim::ZensimProfile::B);
     let out = encode_rgb8_zensim_loop(
         img.as_ref(),
         &config,
+        &mut metric,
         target,
         &ZensimLoopOptions {
             tolerance,

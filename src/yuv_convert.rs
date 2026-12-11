@@ -3391,8 +3391,8 @@ mod tests {
     /// 1. tests asserting a token is available
     ///    (`simd::avg::tests::test_avg_neon_direct_matches_scalar`);
     /// 2. tests comparing **third-party** SIMD numerics across calls
-    ///    (`zensim_c::tests::streaming_and_direct_folded944_agree` — zensim
-    ///    dispatches on archmage too, and promises no cross-tier bit identity).
+    ///    (third-party crates that dispatch on archmage too promise no
+    ///    cross-tier bit identity).
     ///
     /// This crate's *own* kernels are exempt, because byte identity across tiers
     /// is precisely what this test pins. Both cases above were real CI failures

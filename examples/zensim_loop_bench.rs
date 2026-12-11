@@ -65,9 +65,13 @@ use almost_enough::{StopToken, Unstoppable};
 use imgref::{ImgRef, ImgVec};
 use rgb::Rgb;
 use zenavif::{
-    EncoderConfig, TargetMetric, TargetOptions, ZensimLoopOptions, encode_rgb8_with_target,
+    EncoderConfig, TargetOptions, ZensimLoopOptions, encode_rgb8_with_metric,
     encode_rgb8_zensim_loop,
 };
+
+fn zensim_b() -> zensim::zenpsy::ZenpsyMetric {
+    zensim::zenpsy::ZenpsyMetric::new(zensim::ZensimProfile::B)
+}
 
 fn load_rgb8(path: &str) -> ImgVec<Rgb<u8>> {
     let img = image::open(path)
@@ -230,25 +234,6 @@ fn encode_and_score(img: ImgRef<'_, Rgb<u8>>, speed: u8, quality: f32) -> Option
     )
 }
 
-/// Which zensim generation the harness scores with, from
-/// `ZENSIM_BENCH_PROFILE` (`b`, the default, or `c`).
-///
-/// One switch instead of a parallel set of modes: every mode below reports
-/// whatever `encode_and_score_cfg` measures, so the anchor fit, the lattice
-/// geometry and the ab2 arms all follow the profile without duplicating a
-/// line of sweep logic. Read once — an env lookup per cell would be free
-/// next to an encode, but a mid-run change would silently mix two dials
-/// into one TSV.
-fn scoring_profile_is_c() -> bool {
-    static IS_C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IS_C.get_or_init(|| {
-        matches!(
-            std::env::var("ZENSIM_BENCH_PROFILE").as_deref(),
-            Ok("c") | Ok("C")
-        )
-    })
-}
-
 /// Encode with a fully built config, then decode and score it.
 fn encode_and_score_cfg(img: ImgRef<'_, Rgb<u8>>, cfg: &EncoderConfig) -> Option<Cell> {
     let qindex = cfg
@@ -272,21 +257,8 @@ fn encode_and_score_cfg(img: ImgRef<'_, Rgb<u8>>, cfg: &EncoderConfig) -> Option
         .compute_with_diffmap(&img, &dec_img, zensim::DiffmapOptions::default())
         .ok()?;
     let dm = dr.diffmap();
-    // `dm_mean` stays the B diffmap's mean under BOTH profiles, on purpose.
-    // It is the spatial signal's magnitude (the fitter's error-vs-quantizer
-    // elasticity diagnostic), not the dial, and C's own spatial signal is
-    // the attribution density — a different quantity in different units,
-    // ~4x the cost of a score, that would make the column mean two things
-    // across two files. The `zensim` column is the one that follows the
-    // profile.
     let dm_mean = dm.iter().map(|&v| f64::from(v)).sum::<f64>() / dm.len().max(1) as f64;
-    let score = if scoring_profile_is_c() {
-        zenavif::zensim_c::ZensimC::new()
-            .score(&img, &dec_img)
-            .ok()?
-    } else {
-        dr.score()
-    };
+    let score = dr.score();
     Some(Cell {
         bytes: enc.avif_file.len(),
         score,
@@ -844,6 +816,7 @@ fn main() {
                             match zenavif::encode_rgb8_zensim_two_shot(
                                 img.as_ref(),
                                 &cfg,
+                                &mut zensim_b(),
                                 target,
                                 &opts,
                                 StopToken::new(Unstoppable),
@@ -873,6 +846,7 @@ fn main() {
                             match encode_rgb8_zensim_loop(
                                 img.as_ref(),
                                 &cfg,
+                                &mut zensim_b(),
                                 target,
                                 &ZensimLoopOptions {
                                     tolerance,
@@ -903,10 +877,11 @@ fn main() {
                         }
 
                         let t0 = std::time::Instant::now();
-                        match encode_rgb8_with_target(
+                        match encode_rgb8_with_metric(
                             img.as_ref(),
                             &cfg,
-                            TargetMetric::Zensim(target),
+                            &mut zensim_b(),
+                            target,
                             &TargetOptions {
                                 tolerance,
                                 max_encodes: 2,
@@ -960,10 +935,11 @@ fn main() {
                             ..Default::default()
                         };
                         let t0 = std::time::Instant::now();
-                        let r = encode_rgb8_with_target(
+                        let r = encode_rgb8_with_metric(
                             img.as_ref(),
                             &cfg,
-                            TargetMetric::Zensim(target),
+                            &mut zensim_b(),
+                            target,
                             &opts,
                             StopToken::new(Unstoppable),
                         );
@@ -993,6 +969,7 @@ fn main() {
                         let r = encode_rgb8_zensim_loop(
                             img.as_ref(),
                             &cfg,
+                            &mut zensim_b(),
                             target,
                             &lopts,
                             StopToken::new(Unstoppable),
@@ -1032,7 +1009,7 @@ fn main() {
             writeln!(
                 out,
                 "image\tsize\tw\th\tqi\tsbs\tb_score_ms\tb_score_map_ms\tb_pool1_ms\tb_pool2_ms\tb_pool4_ms\t\
-                 c_score_ms\tc_steer_ms\tc_sbmeans_ms\td2_max\td2_med\td4_max\td4_med"
+                 d2_max\td2_med\td4_max\td4_med"
             )
             .unwrap();
             for path in &images {
@@ -1108,9 +1085,6 @@ fn main() {
                     let mut t_p1 = Vec::new();
                     let mut t_p2 = Vec::new();
                     let mut t_p4 = Vec::new();
-                    let mut t_cs = Vec::new();
-                    let mut t_cst = Vec::new();
-                    let mut t_csb = Vec::new();
                     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
                     for _ in 0..reps {
                         let t = std::time::Instant::now();
@@ -1150,26 +1124,11 @@ fn main() {
                             4,
                         ));
                         t_p4.push(ms(t));
-
-                        let mut zc = zenavif::zensim_c::ZensimC::new().with_parallel(false);
-                        let t = std::time::Instant::now();
-                        std::hint::black_box(zc.score(&img.as_ref(), &dec_img).ok());
-                        t_cs.push(ms(t));
-
-                        let t = std::time::Instant::now();
-                        let st = zc.steer(&img.as_ref(), &dec_img).ok();
-                        t_cst.push(ms(t));
-
-                        if let Some(st) = st.as_ref() {
-                            let t = std::time::Instant::now();
-                            std::hint::black_box(st.sb_means());
-                            t_csb.push(ms(t));
-                        }
                     }
                     writeln!(
                         out,
                         "{}\t{sz}\t{mw}\t{mh}\t{qi}\t{}\t{:.3}\t{:.3}\t{:.4}\t{:.4}\t{:.4}\t\
-                         {:.3}\t{:.3}\t{:.4}\t{d2_max:.5}\t{d2_med:.5}\t{d4_max:.5}\t{d4_med:.5}",
+                         {d2_max:.5}\t{d2_med:.5}\t{d4_max:.5}\t{d4_med:.5}",
                         base(path),
                         m1.len(),
                         median(&mut t_bs),
@@ -1177,117 +1136,10 @@ fn main() {
                         median(&mut t_p1),
                         median(&mut t_p2),
                         median(&mut t_p4),
-                        median(&mut t_cs),
-                        median(&mut t_cst),
-                        median(&mut t_csb),
                     )
                     .unwrap();
                     out.flush().unwrap();
                     eprintln!("[poolbench] {} @ {sz} done", base(path));
-                }
-            }
-        }
-        // Does C's attribution map STEER? Matched-QUANTIZER A/B: encode
-        // plain, build the per-SB map from C's own attribution density,
-        // re-encode at the SAME quantizer with the map, compare bytes and
-        // C score. NOT rate-matched — a map that buys score by spending
-        // bytes is not a win, so both deltas are reported and neither is
-        // read alone.
-        "steerbench" => {
-            let qis: Vec<u8> = parse_list(args.get(5).map_or("60,100,140", |v| v.as_str()));
-            let strengths: Vec<f64> = parse_list(args.get(6).map_or("0.5,1.0", |v| v.as_str()));
-            writeln!(
-                out,
-                "image\tsize\tw\th\tqi\tstrength\tsbs\tbase_bytes\tbase_c\tmap_bytes\tmap_c\t\
-                 d_bytes_pct\td_c\tmap_min\tmap_max\tgrad_nz"
-            )
-            .unwrap();
-            for path in &images {
-                let src = load_rgb8(path);
-                for &sz in &sizes {
-                    let Some(img) = downscale(&src, sz) else {
-                        continue;
-                    };
-                    for &qi in &qis {
-                        let q = zenavif::quality_for_quantizer(qi);
-                        let base_cfg = EncoderConfig::new()
-                            .speed(speed)
-                            .quality(q)
-                            .threads(Some(1));
-                        let Ok(base_enc) = zenavif::encode_rgb8(
-                            img.as_ref(),
-                            &base_cfg,
-                            StopToken::new(Unstoppable),
-                        ) else {
-                            continue;
-                        };
-                        let Ok(dec) = zenavif::decode_with(
-                            &base_enc.avif_file,
-                            &zenavif::DecoderConfig::new().prefer_8bit(true).threads(1),
-                            &StopToken::new(Unstoppable),
-                        ) else {
-                            continue;
-                        };
-                        let Ok(dec_img) = dec.as_view().as_imgref::<Rgb<u8>>() else {
-                            continue;
-                        };
-                        let mut zc = zenavif::zensim_c::ZensimC::new().with_parallel(false);
-                        let Ok(steer) = zc.steer(&img.as_ref(), &dec_img) else {
-                            continue;
-                        };
-                        let means = steer.sb_means();
-                        let grad_nz = steer.gradient_nonzero();
-                        let base_c = steer.score();
-                        for &st in &strengths {
-                            let map = zenavif::zensim_c::sb_q_scale_from_attribution(
-                                &means,
-                                (0.4, 2.5),
-                                st,
-                            );
-                            let (mn, mx) = map
-                                .iter()
-                                .fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
-                            let cfg = base_cfg.clone().with_sb_q_scale(Some(map.clone()));
-                            let Ok(enc) = zenavif::encode_rgb8(
-                                img.as_ref(),
-                                &cfg,
-                                StopToken::new(Unstoppable),
-                            ) else {
-                                continue;
-                            };
-                            let Ok(d2) = zenavif::decode_with(
-                                &enc.avif_file,
-                                &zenavif::DecoderConfig::new().prefer_8bit(true).threads(1),
-                                &StopToken::new(Unstoppable),
-                            ) else {
-                                continue;
-                            };
-                            let Ok(d2img) = d2.as_view().as_imgref::<Rgb<u8>>() else {
-                                continue;
-                            };
-                            let Ok(map_c) = zc.score(&img.as_ref(), &d2img) else {
-                                continue;
-                            };
-                            let bb = base_enc.avif_file.len() as f64;
-                            let mb = enc.avif_file.len() as f64;
-                            writeln!(
-                                out,
-                                "{}\t{sz}\t{}\t{}\t{qi}\t{st}\t{}\t{}\t{base_c:.4}\t{}\t{map_c:.4}\t\
-                                 {:.3}\t{:+.4}\t{mn:.4}\t{mx:.4}\t{grad_nz}",
-                                base(path),
-                                img.width(),
-                                img.height(),
-                                map.len(),
-                                base_enc.avif_file.len(),
-                                enc.avif_file.len(),
-                                100.0 * (mb - bb) / bb,
-                                map_c - base_c,
-                            )
-                            .unwrap();
-                            out.flush().unwrap();
-                        }
-                    }
-                    eprintln!("[steerbench] {} @ {sz} done", base(path));
                 }
             }
         }

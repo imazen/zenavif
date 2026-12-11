@@ -92,10 +92,12 @@ fn zensim_target_converges_within_tolerance() {
         max_encodes: 8,
         ..Default::default()
     };
-    let out = encode_rgb8_with_target(
+    let mut metric = zensim::zenpsy::ZenpsyMetric::new(zensim::ZensimProfile::A);
+    let out = zenavif::encode_rgb8_with_metric(
         img.as_ref(),
         &base_config(),
-        TargetMetric::Zensim(85.0),
+        &mut metric,
+        85.0,
         &opts,
         stop(),
     )
@@ -294,15 +296,11 @@ fn q0_seed_is_live_on_ssim2_and_absent_on_zensim() {
         out.quality
     );
 
-    // zensim targets are NOT fitted — the anchor curve must still rule.
-    let out_z = encode_rgb8_with_target(
-        img.as_ref(),
-        &cfg,
-        TargetMetric::Zensim(80.0),
-        &opts,
-        stop(),
-    )
-    .expect("single-iterate zensim encode");
+    // Injected zensim metrics are NOT q0-fitted — the anchor curve must still rule.
+    let mut metric = zensim::zenpsy::ZenpsyMetric::new(zensim::ZensimProfile::A);
+    let out_z =
+        zenavif::encode_rgb8_with_metric(img.as_ref(), &cfg, &mut metric, 80.0, &opts, stop())
+            .expect("single-iterate zensim encode");
     let anchor = 60.0 + (80.0_f32 - 70.0) * (30.0 / 19.0);
     assert!(
         (out_z.quality - anchor).abs() < 1e-3,
@@ -318,10 +316,12 @@ fn returned_zensim_score_is_adopted_revision7_a() {
         max_encodes: 2,
         ..Default::default()
     };
-    let out = encode_rgb8_with_target(
+    let mut metric = zensim::zenpsy::ZenpsyMetric::new(zensim::ZensimProfile::A);
+    let out = zenavif::encode_rgb8_with_metric(
         img.as_ref(),
         &base_config(),
-        TargetMetric::Zensim(60.0),
+        &mut metric,
+        60.0,
         &opts,
         stop(),
     )
@@ -334,7 +334,7 @@ fn returned_zensim_score_is_adopted_revision7_a() {
     )
     .unwrap();
     let view = decoded.try_as_imgref::<Rgb<u8>>().unwrap();
-    let a = zensim_a::Zensim::new(zensim_a::ZensimProfile::A)
+    let a = zensim::Zensim::new(zensim::ZensimProfile::A)
         .compute(&img.as_ref(), &view)
         .unwrap()
         .score();
@@ -362,10 +362,12 @@ fn rgb16_target_scores_native_precision_with_revision7_a() {
         max_encodes: 2,
         ..Default::default()
     };
-    let out = zenavif::encode_rgb16_with_target(
+    let mut metric = zensim::zenpsy::ZenpsyMetric::new(zensim::ZensimProfile::A);
+    let out = zenavif::encode_rgb16_with_metric(
         image.as_ref(),
         &base_config(),
-        TargetMetric::Zensim(60.0),
+        &mut metric,
+        60.0,
         &opts,
         stop(),
     )
@@ -383,23 +385,23 @@ fn rgb16_target_scores_native_precision_with_revision7_a() {
     };
     let reference = rgba(image.as_ref());
     let reconstruction = rgba(view);
-    let reference = zensim_a::StridedBytes::with_alpha_mode(
+    let reference = zensim::StridedBytes::with_alpha_mode(
         bytemuck::cast_slice(&reference),
         w,
         h,
         w * 8,
-        zensim_a::PixelFormat::Srgb16Rgba,
-        zensim_a::AlphaMode::Opaque,
+        zensim::PixelFormat::Srgb16Rgba,
+        zensim::AlphaMode::Opaque,
     );
-    let reconstruction = zensim_a::StridedBytes::with_alpha_mode(
+    let reconstruction = zensim::StridedBytes::with_alpha_mode(
         bytemuck::cast_slice(&reconstruction),
         w,
         h,
         w * 8,
-        zensim_a::PixelFormat::Srgb16Rgba,
-        zensim_a::AlphaMode::Opaque,
+        zensim::PixelFormat::Srgb16Rgba,
+        zensim::AlphaMode::Opaque,
     );
-    let a = zensim_a::Zensim::new(zensim_a::ZensimProfile::A)
+    let a = zensim::Zensim::new(zensim::ZensimProfile::A)
         .compute(&reference, &reconstruction)
         .unwrap()
         .score();
