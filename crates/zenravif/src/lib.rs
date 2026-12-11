@@ -100,9 +100,9 @@ pub use almost_enough::StopToken;
 pub use cancel::CancellationToken;
 
 // Enables clickable GitHub links in `At<Error>` traces. The crate lives in
-// the `ravif/` subdirectory of the `imazen/cavif-rs` repo, so the path prefix
-// must point there for links to resolve to the right source files.
-whereat::define_at_crate_info!(path = "ravif/");
+// the `crates/zenravif/` subdirectory of the `imazen/zenavif` repo, so the path
+// prefix must point there for links to resolve to the right source files.
+whereat::define_at_crate_info!(path = "crates/zenravif/");
 
 mod error;
 pub use av1encoder::ColorModel;
