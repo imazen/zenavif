@@ -1,4 +1,4 @@
-name: Clone path-dep siblings (zenanalyze, ravif, zenrav1e, zensim)
+name: Clone path-dep siblings (zenanalyze, ravif, zenrav1e)
 description: |
   zenavif's Cargo.toml has path deps that Cargo resolves at manifest-parse
   time, so the directories must exist even when the owning feature is off:
@@ -10,9 +10,6 @@ description: |
                                            registry 0.1.4; without the clone every job
                                            dies at manifest parse, which is exactly how
                                            CI has been red since that cavif-rs push)
-    - imazen/zensim       → ../zensim     (dev-dep for the zensim_cq_rd loop
-                                           harness; needs the unpublished 0.3.0
-                                           surface — profile C + folded-944)
 
   NOT cloned any more (2026-09-02): `imazen/zenav1-aom` and `imazen/zenav1-svt`.
   Both AV1 backends moved from sibling path deps to git-rev pins in Cargo.toml,
@@ -76,9 +73,3 @@ runs:
         cd ..
         . "${RUNNER_TEMP}/clone_retry.sh"
         clone_retry https://github.com/imazen/zenrav1e.git zenrav1e
-    - name: Clone imazen/zensim into ../zensim
-      shell: bash
-      run: |
-        cd ..
-        . "${RUNNER_TEMP}/clone_retry.sh"
-        clone_retry https://github.com/imazen/zensimx.git zensim

@@ -1,18 +1,17 @@
 //! Precise perceptual-quality targeting: converge the encoder on a requested
-//! SSIMULACRA2 or zensim score instead of an abstract quality number.
+//! SSIMULACRA2 score or any injected [`zenpsy_api`] metric instead of an
+//! abstract quality number.
 //!
 //! The `quality` knob (like every codec's) maps to a quantizer, and the same
 //! quality produces very different perceptual results on different content.
-//! [`encode_rgb8_with_target`] closes that loop: encode → decode (with
-//! zenavif's own decoder) → score against the source → adjust quality →
-//! repeat, using a bracketed secant/bisection search over the monotone
-//! score-vs-quality curve. Typical convergence is 3–5 encodes for a ±0.5
-//! tolerance from the content-blind anchor curve; with the `auto-tune`
-//! feature the RGB8 + ssim2 path seeds the search from the
-//! [`crate::q0_head`] content prediction instead (offline: mean 3.75 →
-//! 2.72 encodes on held-out label-store curves).
+//! [`encode_rgb8_with_target`] (built-in SSIMULACRA2) and
+//! [`encode_rgb8_with_metric`] (any [`zenpsy_api::PrepareReference`] metric)
+//! close that loop: encode → decode (with zenavif's own decoder) → score
+//! against the source → adjust quality → repeat, using a bracketed
+//! secant/bisection search over the monotone score-vs-quality curve.
 //!
-//! Enabled by the `target-quality` feature (pulls `fast-ssim2` and `zensim`).
+//! Enabled by the `target-quality` feature (pulls `fast-ssim2` and
+//! `zenpsy-api`).
 
 use crate::config::DecoderConfig;
 use crate::encoder::{EncodedImage, EncoderConfig, encode_rgb8_once, encode_rgba8_once};
@@ -22,62 +21,30 @@ use almost_enough::{Stop, StopToken};
 use imgref::{ImgRef, ImgVec};
 use rgb::Rgb;
 use whereat::at;
+use zenpixels::{PixelView, formats};
+use zenpsy_api::{Direction, ErrorKind, EvalOpts, FrameView, MetricError, PrepareReference};
 
 #[cfg(all(test, feature = "two-pass-zensim"))]
 mod zensim_loop_tests;
 
-/// Which perceptual metric to converge on, and the target score.
+/// Which built-in perceptual metric to converge on, and the target score.
 ///
-/// `#[non_exhaustive]`: metric variants are expected to keep arriving — this
-/// enum has already gained `ZensimC`, and zensim's own profile generations
-/// (`A`, `B`, `C`, `BHdr`, …) advance independently of this crate. Downstream
-/// exhaustive matches must carry a `_` arm so a new metric is an ADDITIVE
-/// change here instead of a breaking one for every consumer.
-///
-/// Matching within this crate is unaffected.
+/// For external or custom metrics (such as `zensim`, Butteraugli, or PSNR),
+/// use [`encode_rgb8_with_metric`], [`encode_rgba8_with_metric`], or
+/// [`encode_rgb16_with_metric`] with any [`zenpsy_api::PrepareReference`]
+/// implementation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum TargetMetric {
     /// SSIMULACRA2 score (via `fast-ssim2`). Web-typical range 55–95;
     /// ~70 = "medium", ~80 = "high", ~90 = "visually near-lossless".
     Ssim2(f64),
-    /// Adopted revision-7 zensim A similarity score, 0–100.
-    ///
-    /// This names the frozen `zensim_a::ZensimProfile::A` explicitly.
-    /// Historical research-profile targets are a different metric scale;
-    /// their calibration is not reused as a measured A fit.
-    Zensim(f64),
-    /// zensim **generation-C** score
-    /// ([`ZensimProfile::C`](zensim::ZensimProfile::C)), 0–100.
-    ///
-    /// A different bake over a different feature regime, not a tweak of
-    /// [`Self::Zensim`]: C is a 944-input MLP over the
-    /// folded-720/append/append2 layout. Both dials use a 0–100 scale
-    /// but **a given number does not mean the same encode** — see
-    /// [`crate::zensim_c`] for the mechanics and
-    /// `benchmarks/zensim_c_*` for the measured curves. Ask for `C`
-    /// deliberately. [`Self::Zensim`] uses the adopted revision-7 A
-    /// serving model; this variant retains its historical C research model.
-    ///
-    /// **SDR only.** C's HDR feature slots are pruned from the bake, so
-    /// HDR content is out of domain. Scoring an HDR-flagged pair is
-    /// refused with a typed error rather than answered with a number —
-    /// see [`crate::zensim_c::sdr_guard`]. There is no C-generation HDR
-    /// profile to fall back to; zensim routes HDR to `BHdr`, which needs
-    /// an absolute-luminance front end this crate does not have.
-    ///
-    /// **Cost.** Measurably slower than [`Self::Zensim`] — zensim's own
-    /// numbers put the folded-944 score at roughly 1.6–2.5× the
-    /// 372-feature score, and the 944 extraction has no
-    /// `PrecomputedReference` reuse, so the source side is re-walked every
-    /// iteration.
-    ZensimC(f64),
 }
 
 impl TargetMetric {
     fn value(self) -> f64 {
         match self {
-            TargetMetric::Ssim2(v) | TargetMetric::Zensim(v) | TargetMetric::ZensimC(v) => v,
+            TargetMetric::Ssim2(v) => v,
         }
     }
 }
@@ -173,18 +140,95 @@ pub fn encode_rgb8_with_target(
                 None,
             )
         }
-        // Not fitted for zensim targets — keep the anchor curve.
-        TargetMetric::Zensim(_) | TargetMetric::ZensimC(_) => None,
     };
     #[cfg(not(feature = "auto-tune"))]
     let q_start = None;
 
-    search_target(target, options, q_start, &stop, |q, stop| {
-        // The quality search varies q at a fixed speed — use the single-encode
-        // primitive so the monotonicity probe never nests inside the loop.
+    search_target(
+        target.value(),
+        Direction::Higher,
+        options,
+        q_start,
+        &stop,
+        |q, stop| {
+            // The quality search varies q at a fixed speed — use the single-encode
+            // primitive so the monotonicity probe never nests inside the loop.
+            let cfg = config.clone().quality(q);
+            let enc = encode_rgb8_once(img, &cfg, stop.clone())?;
+            let s = score_rgb8(target, img, &enc.avif_file, stop)?;
+            Ok((enc, s))
+        },
+    )
+}
+
+/// Encode an RGB8 image to AVIF, converging on `target` using an injected
+/// [`zenpsy_api::PrepareReference`] metric (such as `zensim`, Butteraugli, or
+/// a custom scorer).
+///
+/// The reference image is prepared once via [`zenpsy_api::prepare_reference`]
+/// and reused across every trial encode. Both higher-is-better (e.g. Zensim,
+/// SSIMULACRA2) and lower-is-better (e.g. Butteraugli, DSSIM) primary scores
+/// are supported automatically via [`zenpsy_api::ScoreSpec::direction`].
+///
+/// # Errors
+///
+/// Returns the first encode, decode, or metric error encountered, or
+/// cancellation via `stop`.
+pub fn encode_rgb8_with_metric<M: PrepareReference + ?Sized>(
+    img: ImgRef<'_, Rgb<u8>>,
+    config: &EncoderConfig,
+    metric: &mut M,
+    target: f64,
+    options: &TargetOptions,
+    stop: StopToken,
+) -> Result<TargetedEncode> {
+    let config = &*crate::backend_router::resolve_zenravif_tools(config);
+    let direction = metric_direction(metric)?;
+    let ref_bytes = packed_rgb8_bytes(img);
+    let ref_view = PixelView::from_bytes(
+        &ref_bytes,
+        img.width() as u32,
+        img.height() as u32,
+        &formats::RGB8_SRGB,
+    )
+    .map_err(|e| at!(Error::Encode(format!("target-quality reference view: {e}"))))?;
+    let pulse = how_far::StopOnly::new(stop.clone());
+    let mut prepared = zenpsy_api::prepare_reference(
+        metric,
+        &FrameView::from(ref_view),
+        EvalOpts::new().with_pulse(&pulse),
+    )
+    .map_err(map_metric_error)?;
+
+    let q_start = match direction {
+        Direction::Higher => Some(initial_guess(target)),
+        Direction::Lower => Some(70.0),
+        _ => unreachable!(),
+    };
+    search_target(target, direction, options, q_start, &stop, |q, stop| {
         let cfg = config.clone().quality(q);
         let enc = encode_rgb8_once(img, &cfg, stop.clone())?;
-        let s = score_rgb8(target, img, &enc.avif_file, stop)?;
+        let dec_config = DecoderConfig::new().prefer_8bit(true);
+        let decoded = crate::decode_with(&enc.avif_file, &dec_config, stop)?;
+        let dec_img: ImgRef<'_, Rgb<u8>> = decoded.try_as_imgref::<Rgb<u8>>().ok_or_else(|| {
+            at!(Error::Encode(
+                "target-quality: decoded image not RGB8-viewable".to_string()
+            ))
+        })?;
+        let cand_bytes = packed_rgb8_bytes(dec_img);
+        let cand_view = PixelView::from_bytes(
+            &cand_bytes,
+            dec_img.width() as u32,
+            dec_img.height() as u32,
+            &formats::RGB8_SRGB,
+        )
+        .map_err(|e| at!(Error::Encode(format!("target-quality candidate view: {e}"))))?;
+        let pulse = how_far::StopOnly::new(stop.clone());
+        let s = score_prepared(
+            &mut prepared,
+            &FrameView::from(cand_view),
+            EvalOpts::new().with_pulse(&pulse),
+        )?;
         Ok((enc, s))
     })
 }
@@ -434,15 +478,12 @@ fn patch_fraction_rgba8(img: ImgRef<'_, rgb::Rgba<u8>>) -> Option<f32> {
 
 /// Encode an RGBA8 image to AVIF, converging on a target perceptual score.
 ///
-/// Same search and selection policy as [`encode_rgb8_with_target`]. The
-/// q0 content seed applies to the RGB8 path only — this variant always
-/// starts from the anchor curve (seeding it is future work).
-/// **Alpha handling in scoring:** [`TargetMetric::Zensim`] scores the RGBA
-/// pixels natively (zensim is alpha-aware, straight-alpha semantics);
+/// Same search and selection policy as [`encode_rgb8_with_target`].
 /// [`TargetMetric::Ssim2`] composites both source and decode onto a mid-gray
-/// (128) background first, since SSIMULACRA2 is defined on opaque RGB. The
-/// alpha plane's own quantizer is NOT searched — set it via
-/// [`EncoderConfig::alpha_quality`] as usual.
+/// (128) background first, since SSIMULACRA2 is defined on opaque RGB. For
+/// alpha-aware or custom metrics (such as `zensim`), use
+/// [`encode_rgba8_with_metric`]. The alpha plane's own quantizer is NOT
+/// searched — set it via [`EncoderConfig::alpha_quality`] as usual.
 ///
 /// # Errors
 ///
@@ -457,12 +498,97 @@ pub fn encode_rgba8_with_target(
 ) -> Result<TargetedEncode> {
     // Calibrated on zenravif's quality and speed ladder.
     let config = &*crate::backend_router::resolve_zenravif_tools(config);
-    search_target(target, options, None, &stop, |q, stop| {
-        // Fixed-speed quality search — use the primitive so the monotone probe
-        // never nests inside the loop.
+    search_target(
+        target.value(),
+        Direction::Higher,
+        options,
+        None,
+        &stop,
+        |q, stop| {
+            // Fixed-speed quality search — use the primitive so the monotone probe
+            // never nests inside the loop.
+            let cfg = config.clone().quality(q);
+            let enc = encode_rgba8_once(img, &cfg, stop.clone())?;
+            let s = score_rgba8(target, img, &enc.avif_file, stop)?;
+            Ok((enc, s))
+        },
+    )
+}
+
+/// Encode an RGBA8 image to AVIF, converging on `target` using an injected
+/// [`zenpsy_api::PrepareReference`] metric.
+///
+/// Passes straight-alpha RGBA8 views directly to the metric. If a fully opaque
+/// source encodes without an alpha plane, opaque alpha (`255`) is restored on
+/// the decoded frame before scoring so both sides share `RGBA8_SRGB`.
+///
+/// # Errors
+///
+/// Returns the first encode, decode, or metric error encountered, or
+/// cancellation via `stop`.
+pub fn encode_rgba8_with_metric<M: PrepareReference + ?Sized>(
+    img: ImgRef<'_, rgb::Rgba<u8>>,
+    config: &EncoderConfig,
+    metric: &mut M,
+    target: f64,
+    options: &TargetOptions,
+    stop: StopToken,
+) -> Result<TargetedEncode> {
+    let config = &*crate::backend_router::resolve_zenravif_tools(config);
+    let direction = metric_direction(metric)?;
+    let ref_bytes = packed_rgba8_bytes(img);
+    let ref_view = PixelView::from_bytes(
+        &ref_bytes,
+        img.width() as u32,
+        img.height() as u32,
+        &formats::RGBA8_SRGB,
+    )
+    .map_err(|e| at!(Error::Encode(format!("target-quality reference view: {e}"))))?;
+    let pulse = how_far::StopOnly::new(stop.clone());
+    let mut prepared = zenpsy_api::prepare_reference(
+        metric,
+        &FrameView::from(ref_view),
+        EvalOpts::new().with_pulse(&pulse),
+    )
+    .map_err(map_metric_error)?;
+
+    let q_start = match direction {
+        Direction::Higher => Some(initial_guess(target)),
+        Direction::Lower => Some(70.0),
+        _ => unreachable!(),
+    };
+    search_target(target, direction, options, q_start, &stop, |q, stop| {
         let cfg = config.clone().quality(q);
         let enc = encode_rgba8_once(img, &cfg, stop.clone())?;
-        let s = score_rgba8(target, img, &enc.avif_file, stop)?;
+        let dec_config = DecoderConfig::new().prefer_8bit(true);
+        let decoded = crate::decode_with(&enc.avif_file, &dec_config, stop)?;
+        let (cand_bytes, w, h) = if let Some(dec_img) = decoded.try_as_imgref::<rgb::Rgba<u8>>() {
+            (
+                packed_rgba8_bytes(dec_img),
+                dec_img.width() as u32,
+                dec_img.height() as u32,
+            )
+        } else if let Some(dec_rgb) = decoded.try_as_imgref::<Rgb<u8>>() {
+            let mut out = Vec::with_capacity(dec_rgb.width() * dec_rgb.height() * 4);
+            for row in dec_rgb.rows() {
+                for p in row {
+                    out.extend_from_slice(&[p.r, p.g, p.b, 255]);
+                }
+            }
+            (out, dec_rgb.width() as u32, dec_rgb.height() as u32)
+        } else {
+            return Err(at!(Error::Encode(
+                "target-quality: decoded image not RGB(A)8-viewable".to_string()
+            )));
+        };
+        let cand_view = PixelView::from_bytes(&cand_bytes, w, h, &formats::RGBA8_SRGB)
+            .map_err(|e| at!(Error::Encode(format!("target-quality candidate view: {e}"))))?;
+        let pulse = how_far::StopOnly::new(stop.clone());
+        let s = score_prepared(
+            &mut prepared,
+            &FrameView::from(cand_view),
+            EvalOpts::new().with_pulse(&pulse),
+        )?;
         Ok((enc, s))
     })
 }
@@ -471,10 +597,8 @@ pub fn encode_rgba8_with_target(
 /// perceptual score.
 ///
 /// Same search and selection policy as [`encode_rgb8_with_target`]. Scoring
-/// runs on the 16-bit decode (`prefer_8bit(false)`): SSIMULACRA2 natively at
-/// 16-bit precision; adopted zensim A through opaque native-16 RGBA views.
-/// The explicit historical ZensimC research profile retains its 8-bit view
-/// (`>> 8` of both sides).
+/// runs on the 16-bit decode (`prefer_8bit(false)`). For external or custom
+/// metrics (such as `zensim`), use [`encode_rgb16_with_metric`].
 ///
 /// # Errors
 ///
@@ -489,26 +613,117 @@ pub fn encode_rgb16_with_target(
 ) -> Result<TargetedEncode> {
     // Calibrated on zenravif's quality and speed ladder.
     let config = &*crate::backend_router::resolve_zenravif_tools(config);
-    search_target(target, options, None, &stop, |q, stop| {
+    search_target(
+        target.value(),
+        Direction::Higher,
+        options,
+        None,
+        &stop,
+        |q, stop| {
+            let cfg = config.clone().quality(q);
+            let enc = crate::encoder::encode_rgb16(img, &cfg, stop.clone())?;
+            let s = score_rgb16(target, img, &enc.avif_file, stop)?;
+            Ok((enc, s))
+        },
+    )
+}
+
+/// Encode a 16-bit RGB image to AVIF (10-bit AV1), converging on `target`
+/// using an injected [`zenpsy_api::PrepareReference`] metric.
+///
+/// Converts sRGB 16-bit source and 16-bit decode to linear `RGBF32_LINEAR`
+/// via `linear_srgb` so the metric scores full 16-bit precision without
+/// truncating to 8 bits.
+///
+/// # Errors
+///
+/// Returns the first encode, decode, or metric error encountered, or
+/// cancellation via `stop`.
+pub fn encode_rgb16_with_metric<M: PrepareReference + ?Sized>(
+    img: ImgRef<'_, Rgb<u16>>,
+    config: &EncoderConfig,
+    metric: &mut M,
+    target: f64,
+    options: &TargetOptions,
+    stop: StopToken,
+) -> Result<TargetedEncode> {
+    let config = &*crate::backend_router::resolve_zenravif_tools(config);
+    let direction = metric_direction(metric)?;
+    let ref_lin = packed_rgb16_as_linear_f32(img);
+    let ref_view = PixelView::from_bytes(
+        bytemuck::cast_slice(&ref_lin),
+        img.width() as u32,
+        img.height() as u32,
+        &formats::RGBF32_LINEAR,
+    )
+    .map_err(|e| at!(Error::Encode(format!("target-quality reference view: {e}"))))?;
+    let pulse = how_far::StopOnly::new(stop.clone());
+    let mut prepared = zenpsy_api::prepare_reference(
+        metric,
+        &FrameView::from(ref_view),
+        EvalOpts::new().with_pulse(&pulse),
+    )
+    .map_err(map_metric_error)?;
+
+    let q_start = match direction {
+        Direction::Higher => Some(initial_guess(target)),
+        Direction::Lower => Some(70.0),
+        _ => unreachable!(),
+    };
+    search_target(target, direction, options, q_start, &stop, |q, stop| {
         let cfg = config.clone().quality(q);
         let enc = crate::encoder::encode_rgb16(img, &cfg, stop.clone())?;
-        let s = score_rgb16(target, img, &enc.avif_file, stop)?;
+        let dec_config = DecoderConfig::new().prefer_8bit(false);
+        let decoded = crate::decode_with(&enc.avif_file, &dec_config, stop)?;
+        let dec_img: ImgRef<'_, Rgb<u16>> =
+            decoded.try_as_imgref::<Rgb<u16>>().ok_or_else(|| {
+                at!(Error::Encode(
+                    "target-quality: decoded image not RGB16-viewable".to_string()
+                ))
+            })?;
+        let cand_lin = packed_rgb16_as_linear_f32(dec_img);
+        let cand_view = PixelView::from_bytes(
+            bytemuck::cast_slice(&cand_lin),
+            dec_img.width() as u32,
+            dec_img.height() as u32,
+            &formats::RGBF32_LINEAR,
+        )
+        .map_err(|e| at!(Error::Encode(format!("target-quality candidate view: {e}"))))?;
+        let pulse = how_far::StopOnly::new(stop.clone());
+        let s = score_prepared(
+            &mut prepared,
+            &FrameView::from(cand_view),
+            EvalOpts::new().with_pulse(&pulse),
+        )?;
         Ok((enc, s))
     })
 }
 
 /// The bracketed secant/bisection search shared by every input variant.
-/// `encode_and_score(quality, stop)` performs one full trial iteration.
+/// `encode_and_score(quality, stop)` performs one full trial iteration and
+/// returns the raw score in the metric's native scale.
 /// `q_start` overrides the anchor-curve initial guess (the q0 head's
 /// content-aware seed); `None` keeps [`initial_guess`].
 fn search_target(
-    target: TargetMetric,
+    t: f64,
+    direction: Direction,
     options: &TargetOptions,
     q_start: Option<f32>,
     stop: &StopToken,
     mut encode_and_score: impl FnMut(f32, &StopToken) -> Result<(EncodedImage, f64)>,
 ) -> Result<TargetedEncode> {
-    let t = target.value();
+    // Orient the search so `eff(score)` is always monotonically non-decreasing
+    // with encoder quality: `sign = +1` for higher-is-better, `-1` for lower.
+    let sign = match direction {
+        Direction::Higher => 1.0f64,
+        Direction::Lower => -1.0f64,
+        _ => {
+            return Err(at!(Error::InvalidParameters(
+                "target-quality: metric primary score is unordered".to_string()
+            )));
+        }
+    };
+    let t_eff = t * sign;
     let tol = options.tolerance.max(0.0);
     let (min_q, max_q) = (
         options.min_quality.clamp(0.0, 100.0),
@@ -521,12 +736,13 @@ fn search_target(
     }
     let max_encodes = options.max_encodes.max(1);
 
-    // Best iterate at-or-above the target band (monotonicity ⇒ the lowest-q
-    // one is the smallest file), and the overall closest as a fallback.
+    // Best iterate at-or-better than the target band (monotonicity ⇒ lowest q
+    // is the smallest file), and the overall closest as a fallback.
     let mut best_reaching: Option<(f32, f64, EncodedImage)> = None;
     let mut best_any: Option<(f32, f64, EncodedImage)> = None;
 
-    // Bracket: lo = highest quality known BELOW target, hi = lowest known AT/ABOVE.
+    // Bracket in oriented coordinates: lo = highest quality BELOW t_eff,
+    // hi = lowest quality AT/ABOVE t_eff.
     let mut lo: Option<(f32, f64)> = None;
     let mut hi: Option<(f32, f64)> = None;
 
@@ -540,6 +756,7 @@ fn search_target(
         stop.check().map_err(|e| at!(Error::from(e)))?;
 
         let (enc, s) = encode_and_score(q, stop)?;
+        let s_eff = s * sign;
         encodes += 1;
 
         let better_any = best_any
@@ -548,7 +765,7 @@ fn search_target(
         if better_any {
             best_any = Some((q, s, enc.clone()));
         }
-        if s >= t - tol {
+        if s_eff >= t_eff - tol {
             let better_reaching = best_reaching.as_ref().is_none_or(|(bq, _, _)| q < *bq);
             if better_reaching {
                 best_reaching = Some((q, s, enc));
@@ -558,10 +775,10 @@ fn search_target(
         if (s - t).abs() <= tol {
             break;
         }
-        if s < t {
-            lo = Some((q, s));
+        if s_eff < t_eff {
+            lo = Some((q, s_eff));
         } else {
-            hi = Some((q, s));
+            hi = Some((q, s_eff));
         }
 
         let next = match (lo, hi) {
@@ -573,15 +790,15 @@ fn search_target(
                     break; // bracket exhausted — scores are quantized here
                 }
                 let sec = if (hs - ls).abs() > 1e-9 {
-                    lq + ((t - ls) / (hs - ls)) as f32 * span
+                    lq + ((t_eff - ls) / (hs - ls)) as f32 * span
                 } else {
                     lq + span / 2.0
                 };
                 sec.clamp(lq + span * 0.1, hq - span * 0.1)
             }
             (Some((lq, ls)), None) => {
-                // Under target with no upper bracket: extrapolate up.
-                let step = ((t - ls) as f32 * 1.2).max(4.0);
+                // Worse than target with no upper bracket: extrapolate up.
+                let step = ((t_eff - ls) as f32 * 1.2).max(4.0);
                 let n = (lq + step).min(max_q);
                 if n <= lq + 0.25 {
                     break; // pinned at max_quality and still short
@@ -589,8 +806,8 @@ fn search_target(
                 n
             }
             (None, Some((hq, hs))) => {
-                // Over target with no lower bracket: extrapolate down.
-                let step = ((hs - t) as f32 * 1.2).max(4.0);
+                // Better than target with no lower bracket: extrapolate down.
+                let step = ((hs - t_eff) as f32 * 1.2).max(4.0);
                 let n = (hq - step).max(min_q);
                 if n >= hq - 0.25 {
                     break; // pinned at min_quality and still over
@@ -648,14 +865,11 @@ fn score_rgb8(
             let b = to_triplet_img(dec_img);
             ssim2_score(a.as_ref(), b.as_ref())
         }
-        TargetMetric::Zensim(_) => zensim_score(&source, &dec_img),
-        TargetMetric::ZensimC(_) => zensim_c_score(&source, &dec_img),
     }
 }
 
-/// Decode `avif` and score it against an RGBA8 source. Zensim scores RGBA
-/// natively (alpha-aware); SSIMULACRA2 gets both sides composited onto
-/// mid-gray (see `encode_rgba8_with_target`).
+/// Decode `avif` and score it against an RGBA8 source. SSIMULACRA2 gets both
+/// sides composited onto mid-gray (see `encode_rgba8_with_target`).
 fn score_rgba8(
     target: TargetMetric,
     source: ImgRef<'_, rgb::Rgba<u8>>,
@@ -666,8 +880,7 @@ fn score_rgba8(
     let decoded = crate::decode_with(avif, &dec_config, stop)?;
     // With real transparency the decode is RGBA8. But a fully-OPAQUE input lets the
     // encoder drop the alpha plane entirely, so the decode is RGB8 — score it as
-    // opaque (source alpha was 255, so compositing on gray / re-adding opaque alpha
-    // is exact). Without this fallback, encoding an opaque RGBA8 image would error.
+    // opaque (source alpha was 255, so compositing on gray is exact).
     if let Some(dec_img) = decoded.try_as_imgref::<rgb::Rgba<u8>>() {
         return match target {
             TargetMetric::Ssim2(_) => {
@@ -675,8 +888,6 @@ fn score_rgba8(
                 let b = composite_on_gray(dec_img);
                 ssim2_score(a.as_ref(), b.as_ref())
             }
-            TargetMetric::Zensim(_) => zensim_score(&source, &dec_img),
-            TargetMetric::ZensimC(_) => zensim_c_score(&source, &dec_img),
         };
     }
     if let Some(dec_rgb) = decoded.try_as_imgref::<Rgb<u8>>() {
@@ -686,22 +897,6 @@ fn score_rgba8(
                 let b = to_triplet_img(dec_rgb);
                 ssim2_score(a.as_ref(), b.as_ref())
             }
-            TargetMetric::Zensim(_) | TargetMetric::ZensimC(_) => {
-                // Re-add opaque alpha so both sides are RGBA for zensim.
-                let opaque: ImgVec<rgb::Rgba<u8>> = ImgVec::new(
-                    dec_rgb
-                        .pixels()
-                        .map(|p| rgb::Rgba::new(p.r, p.g, p.b, 255))
-                        .collect(),
-                    dec_rgb.width(),
-                    dec_rgb.height(),
-                );
-                if matches!(target, TargetMetric::ZensimC(_)) {
-                    zensim_c_score(&source, &opaque.as_ref())
-                } else {
-                    zensim_score(&source, &opaque.as_ref())
-                }
-            }
         };
     }
     Err(at!(Error::Encode(
@@ -709,8 +904,7 @@ fn score_rgba8(
     )))
 }
 
-/// Decode `avif` at 16-bit and score against an RGB16 source (see
-/// `encode_rgb16_with_target` for the per-metric precision notes).
+/// Decode `avif` at 16-bit and score against an RGB16 source.
 fn score_rgb16(
     target: TargetMetric,
     source: ImgRef<'_, Rgb<u16>>,
@@ -731,39 +925,6 @@ fn score_rgb16(
             fast_ssim2::compute_ssimulacra2(a.as_ref(), b.as_ref())
                 .map_err(|e| at!(Error::Encode(format!("target-quality ssim2: {e}"))))
         }
-        TargetMetric::Zensim(_) => {
-            // The serving metric accepts native sRGB16 RGBA. Add opaque
-            // alpha without truncating any source or reconstruction bits.
-            let rgba = |src: ImgRef<'_, Rgb<u16>>| -> Vec<[u16; 4]> {
-                src.rows()
-                    .flat_map(|row| row.iter().map(|p| [p.r, p.g, p.b, u16::MAX]))
-                    .collect()
-            };
-            let a = rgba(source);
-            let b = rgba(dec_img);
-            let reference = zensim_a::StridedBytes::with_alpha_mode(
-                bytemuck::cast_slice(&a),
-                source.width(),
-                source.height(),
-                source.width() * 8,
-                zensim_a::PixelFormat::Srgb16Rgba,
-                zensim_a::AlphaMode::Opaque,
-            );
-            let reconstruction = zensim_a::StridedBytes::with_alpha_mode(
-                bytemuck::cast_slice(&b),
-                dec_img.width(),
-                dec_img.height(),
-                dec_img.width() * 8,
-                zensim_a::PixelFormat::Srgb16Rgba,
-                zensim_a::AlphaMode::Opaque,
-            );
-            zensim_score(&reference, &reconstruction)
-        }
-        TargetMetric::ZensimC(_) => {
-            let a = downconvert8(source);
-            let b = downconvert8(dec_img);
-            zensim_c_score(&a.as_ref(), &b.as_ref())
-        }
     }
 }
 
@@ -776,39 +937,85 @@ fn to_triplet16_img(src: ImgRef<'_, Rgb<u16>>) -> ImgVec<[u16; 3]> {
     ImgVec::new(out, w, h)
 }
 
-/// 16→8-bit view for the historical ZensimC research profile; identical
-/// treatment of source and decode keeps the comparison unbiased.
-fn downconvert8(src: ImgRef<'_, Rgb<u16>>) -> ImgVec<Rgb<u8>> {
-    let (w, h) = (src.width(), src.height());
-    let mut out = Vec::with_capacity(w * h);
-    for row in src.rows() {
-        out.extend(row.iter().map(|p| Rgb {
-            r: (p.r >> 8) as u8,
-            g: (p.g >> 8) as u8,
-            b: (p.b >> 8) as u8,
-        }));
-    }
-    ImgVec::new(out, w, h)
-}
-
 fn ssim2_score(a: ImgRef<'_, [u8; 3]>, b: ImgRef<'_, [u8; 3]>) -> Result<f64> {
     fast_ssim2::compute_ssimulacra2(a, b)
         .map_err(|e| at!(Error::Encode(format!("target-quality ssim2: {e}"))))
 }
 
-fn zensim_score(a: &impl zensim_a::ImageSource, b: &impl zensim_a::ImageSource) -> Result<f64> {
-    let z = zensim_a::Zensim::new(zensim_a::ZensimProfile::A);
-    z.compute(a, b)
-        .map(|r| r.score())
-        .map_err(|e| at!(Error::Encode(format!("target-quality zensim: {e}"))))
+pub(crate) fn packed_rgb8_bytes(src: ImgRef<'_, Rgb<u8>>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.width() * src.height() * 3);
+    for row in src.rows() {
+        for p in row {
+            out.extend_from_slice(&[p.r, p.g, p.b]);
+        }
+    }
+    out
 }
 
-/// Generation-C score. A fresh [`crate::zensim_c::ZensimC`] per call — the
-/// scorer's only reusable state is the extraction scratch, and threading it
-/// through the search's closure would buy one allocation per iteration
-/// against an encode+decode. Measure before optimising that.
-fn zensim_c_score(a: &impl zensim::ImageSource, b: &impl zensim::ImageSource) -> Result<f64> {
-    crate::zensim_c::ZensimC::new().score(a, b)
+fn packed_rgba8_bytes(src: ImgRef<'_, rgb::Rgba<u8>>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.width() * src.height() * 4);
+    for row in src.rows() {
+        for p in row {
+            out.extend_from_slice(&[p.r, p.g, p.b, p.a]);
+        }
+    }
+    out
+}
+
+fn packed_rgb16_as_linear_f32(src: ImgRef<'_, Rgb<u16>>) -> Vec<[f32; 3]> {
+    let mut out = Vec::with_capacity(src.width() * src.height());
+    for row in src.rows() {
+        out.extend(row.iter().map(|p| {
+            [
+                linear_srgb::default::srgb_u16_to_linear(p.r),
+                linear_srgb::default::srgb_u16_to_linear(p.g),
+                linear_srgb::default::srgb_u16_to_linear(p.b),
+            ]
+        }));
+    }
+    out
+}
+
+fn metric_direction<M: PrepareReference + ?Sized>(metric: &M) -> Result<Direction> {
+    let dir = metric
+        .score_specs()
+        .first()
+        .map(|s| s.direction())
+        .unwrap_or(Direction::Higher);
+    if dir == Direction::Unordered {
+        return Err(at!(Error::InvalidParameters(
+            "target-quality: metric primary score is unordered".to_string()
+        )));
+    }
+    Ok(dir)
+}
+
+pub(crate) fn map_metric_error(err: whereat::At<MetricError>) -> whereat::At<Error> {
+    if let ErrorKind::Stopped(reason) = err.error().kind() {
+        return at!(Error::from(reason));
+    }
+    at!(Error::Encode(format!("target-quality metric: {err}")))
+}
+
+fn score_prepared<P: zenpsy_api::WarmReference>(
+    prepared: &mut zenpsy_api::PreparedReference<P>,
+    candidate: &FrameView<'_>,
+    opts: EvalOpts<'_>,
+) -> Result<f64> {
+    let mut score = None;
+    prepared
+        .with_evaluation(candidate, opts, &mut |eval: &zenpsy_api::EvaluationRef<
+            '_,
+        >| {
+            score = eval.primary_score().map(|s| s.value);
+            Ok(())
+        })
+        .map_err(map_metric_error)?;
+    score.ok_or_else(|| {
+        at!(Error::Encode(
+            "target-quality metric returned no primary score".to_string()
+        ))
+    })
 }
 
 /// fast-ssim2 wants `ImgRef<[u8; 3]>`; zenavif buffers are `Rgb<u8>`.

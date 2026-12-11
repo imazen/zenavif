@@ -9,20 +9,19 @@
 
 ## summary
 #
-#   pub modules                                12
-#   pub types (struct/enum/trait/alias)        22
-#   pub consts/statics                         21
-#   free functions                             52
-#   inherent methods                          130
+#   pub modules                                11
+#   pub types (struct/enum/trait/alias)        20
+#   pub consts/statics                         19
+#   free functions                             45
+#   inherent methods                          117
 #   struct fields                              50
 #   enum variants                              45
 #   re-exports                                  5
-#   trait roster entries (type × trait)       128
-#   auto-trait-complete types                  17
-#   auto-trait exceptions                       1
+#   trait roster entries (type × trait)       127
+#   auto-trait-complete types                  16
 #
 # per-module pub lines:
-#   (root)                           50
+#   (root)                           49
 #   backend_router                    6
 #   backend_tuner                     1
 #   expert                           34
@@ -39,9 +38,8 @@
 #   yuv_convert_libyuv                3
 #   yuv_convert_libyuv_autovec        1
 #   yuv_convert_libyuv_simd           1
-#   zensim_c                         24
 
-## items (330 lines)
+## items (305 lines)
 
 #[non_exhaustive] pub enum sweep::KnobProbe
 #[non_exhaustive] pub struct expert::InternalParams
@@ -65,8 +63,6 @@ pub const palette_gate::PALETTE_GATE_FAST_TIER_MIN_SPEED: u8
 pub const palette_gate::PALETTE_GATE_PATCH_FRACTION: f32
 pub const palette_gate::PALETTE_GATE_PATCH_FRACTION_FAST: f32
 pub const q0_head::Q0_FEATURES: [zenanalyze::feature::AnalysisFeature; 8]
-pub const zensim_c::FOLDED_944: usize
-pub const zensim_c::HDR_TRANSFER_CHARACTERISTICS: [u8; 2]
 pub enum PalettePreference [also: palette_gate]
 pub enum PartitionBudget [also: fast_heads]
 pub enum TxBudget [also: fast_heads]
@@ -233,26 +229,6 @@ pub fn yuv_convert_libyuv::yuv422_to_rgb8(&[u8], usize, &[u8], usize, &[u8], usi
 pub fn yuv_convert_libyuv::yuv444_to_rgb8(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> core::option::Option<imgref::ImgVec<rgb::RGB8>>
 pub fn yuv_convert_libyuv_autovec::yuv420_to_rgb8_autovec(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> core::option::Option<imgref::ImgVec<rgb::RGB8>>
 pub fn yuv_convert_libyuv_simd::yuv420_to_rgb8_simd(archmage::tokens::generated::x86::Desktop64, &[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> core::option::Option<imgref::ImgVec<rgb::RGB8>>
-pub fn zensim_c::AttributionSteer::density(&self) -> &[f32]
-pub fn zensim_c::AttributionSteer::gradient_nonzero(&self) -> usize
-pub fn zensim_c::AttributionSteer::height(&self) -> usize
-pub fn zensim_c::AttributionSteer::sb_means(&self) -> alloc::vec::Vec<f64>
-pub fn zensim_c::AttributionSteer::score(&self) -> f64
-pub fn zensim_c::AttributionSteer::width(&self) -> usize
-pub fn zensim_c::ZensimC::default() -> Self
-pub fn zensim_c::ZensimC::features(&mut self, &impl zensim::source::ImageSource, &impl zensim::source::ImageSource) -> Result<alloc::vec::Vec<f64>>
-pub fn zensim_c::ZensimC::new() -> Self
-pub fn zensim_c::ZensimC::score(&mut self, &impl zensim::source::ImageSource, &impl zensim::source::ImageSource) -> Result<f64>
-pub fn zensim_c::ZensimC::steer(&mut self, &impl zensim::source::ImageSource, &impl zensim::source::ImageSource) -> Result<zensim_c::AttributionSteer>
-pub fn zensim_c::ZensimC::with_parallel(self, bool) -> Self
-pub fn zensim_c::ZensimC::with_stop(self, almost_enough::stop_token::StopToken) -> Self
-pub fn zensim_c::anchor_quantizer_for_zensim_c(f64) -> f64
-pub fn zensim_c::anchor_zensim_c_for_quantizer(f64) -> f64
-pub fn zensim_c::profile_for_transfer(core::option::Option<u8>) -> zensim::profile::ZensimProfile
-pub fn zensim_c::sb_q_scale_from_attribution(&[f64], (f64, f64), f64) -> alloc::boxed::Box<[f32]>
-pub fn zensim_c::score_features(&[f64], u32, u32) -> Result<f64>
-pub fn zensim_c::sdr_guard(core::option::Option<u8>) -> Result<()>
-pub fn zensim_c::transfer_is_hdr(u8) -> bool
 pub mod expert
 pub mod fast_heads
 pub mod palette_gate
@@ -264,15 +240,12 @@ pub mod yuv_convert_fast
 pub mod yuv_convert_libyuv
 pub mod yuv_convert_libyuv_autovec
 pub mod yuv_convert_libyuv_simd
-pub mod zensim_c
 pub struct FastTierBudgets [also: fast_heads]
 pub struct sweep::DroppedAxis
 pub struct sweep::SweepAxes
 pub struct sweep::SweepBuilder
 pub struct sweep::SweepCell
 pub struct sweep::SweepPlan
-pub struct zensim_c::AttributionSteer
-pub struct zensim_c::ZensimC
 pub use FRAME_HINTS_LIVE
 pub use SPATIAL_HINTS_LIVE
 pub use backend_router::SvtFilmGrainTable
@@ -374,7 +347,7 @@ pub yuv_convert::YuvMatrix::Custom::kr: f32
 pub yuv_convert::YuvRange::Full
 pub yuv_convert::YuvRange::Limited
 
-## trait impls (63 types)
+## trait impls (62 types)
 
 Av1Backend: TrivialClone
 ChromaSampling: TrivialClone
@@ -438,9 +411,7 @@ two_pass_zensim::LatticePolicy: TrivialClone
 yuv_convert::ChromaSubsampling: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 yuv_convert::YuvMatrix: Clone, Copy, Debug, PartialEq, TrivialClone
 yuv_convert::YuvRange: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
-zensim_c::ZensimC: Default
 
 ## auto traits
 
-17 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-zensim_c::ZensimC: !RefUnwindSafe !UnwindSafe
+16 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

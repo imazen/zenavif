@@ -12,27 +12,28 @@
 #   pub modules                                 7
 #   pub types (struct/enum/trait/alias)        94
 #   pub consts/statics                         40
-#   free functions                             29
+#   free functions                             32
 #   inherent methods                          250
-#   struct fields                             246
-#   enum variants                              85
-#   re-exports                                  3
+#   struct fields                             238
+#   enum variants                              83
+#   re-exports                                  4
 #   trait roster entries (type × trait)       296
 #   auto-trait-complete types                  66
 #   auto-trait exceptions                       8
 #
 # per-module pub lines:
-#   (root)                          416
+#   (root)                          414
 #   backend_router                   79
 #   backend_tuner                   132
 #   heuristics                        1
 #   media                            48
 #   two_pass                         22
-#   two_pass_zensim                  56
+#   two_pass_zensim                  52
 
-## items (727 lines)
+## items (721 lines)
 
 pub use StopToken
+pub use zenpsy_api
 pub mod backend_router
 pub use backend_router::SvtEnhancement
 pub use backend_router::SvtFilmGrainConfig
@@ -299,10 +300,8 @@ pub mod two_pass_zensim
 pub two_pass_zensim::LatticePolicy::AtLeast
 pub two_pass_zensim::LatticePolicy::AtMost
 pub two_pass_zensim::LatticePolicy::Nearest
-pub two_pass_zensim::TwoShotOptions::include_edge_mse: bool
 pub two_pass_zensim::TwoShotOptions::keep_closer: bool
 pub two_pass_zensim::TwoShotOptions::map_eps: f64
-pub two_pass_zensim::TwoShotOptions::masking_strength: core::option::Option<f32>
 pub two_pass_zensim::TwoShotOptions::max_quality: f32
 pub two_pass_zensim::TwoShotOptions::min_quality: f32
 pub two_pass_zensim::TwoShotOptions::policy: two_pass_zensim::LatticePolicy
@@ -324,9 +323,7 @@ pub two_pass_zensim::TwoShotResult::sb_q_scale: core::option::Option<alloc::boxe
 pub two_pass_zensim::TwoShotResult::score: f64
 pub two_pass_zensim::TwoShotResult::spatial_applied: bool
 pub two_pass_zensim::TwoShotResult::within_tolerance: bool
-pub two_pass_zensim::ZensimLoopOptions::include_edge_mse: bool
 pub two_pass_zensim::ZensimLoopOptions::map_eps: f64
-pub two_pass_zensim::ZensimLoopOptions::masking_strength: core::option::Option<f32>
 pub two_pass_zensim::ZensimLoopOptions::max_encodes: u8
 pub two_pass_zensim::ZensimLoopOptions::max_quality: f32
 pub two_pass_zensim::ZensimLoopOptions::min_quality: f32
@@ -393,8 +390,6 @@ pub SvtTune::StillImage
 pub SvtTune::VisualQuality
 #[non_exhaustive] pub enum TargetMetric
 pub TargetMetric::Ssim2(f64)
-pub TargetMetric::Zensim(f64)
-pub TargetMetric::ZensimC(f64)
 pub enum TilesResolution
 pub TilesResolution::Fixed(usize)
 pub TilesResolution::MachineDependent
@@ -687,10 +682,8 @@ pub TwoPassOptions::probe_quality: core::option::Option<f32>
 pub TwoPassOptions::strength: f64
 pub TwoPassOptions::weight_clamp: (f64, f64)
 pub struct TwoShotOptions [also: two_pass_zensim]
-pub TwoShotOptions::include_edge_mse: bool
 pub TwoShotOptions::keep_closer: bool
 pub TwoShotOptions::map_eps: f64
-pub TwoShotOptions::masking_strength: core::option::Option<f32>
 pub TwoShotOptions::max_quality: f32
 pub TwoShotOptions::min_quality: f32
 pub TwoShotOptions::policy: two_pass_zensim::LatticePolicy
@@ -714,9 +707,7 @@ pub TwoShotResult::score: f64
 pub TwoShotResult::spatial_applied: bool
 pub TwoShotResult::within_tolerance: bool
 pub struct ZensimLoopOptions [also: two_pass_zensim]
-pub ZensimLoopOptions::include_edge_mse: bool
 pub ZensimLoopOptions::map_eps: f64
-pub ZensimLoopOptions::masking_strength: core::option::Option<f32>
 pub ZensimLoopOptions::max_encodes: u8
 pub ZensimLoopOptions::max_quality: f32
 pub ZensimLoopOptions::min_quality: f32
@@ -748,14 +739,17 @@ pub fn encode_animation_rgba8(&[AnimationFrameRgba], &EncoderConfig, almost_enou
 pub fn encode_animation_rgba8_timed(&[TimedAnimationFrame<rgb::RGBA8>], u32, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedAnimation>
 pub fn encode_gray8(imgref::ImgRef<'_, u8>, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn encode_rgb16(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u16>>, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
+pub fn encode_rgb16_with_metric<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u16>>, &EncoderConfig, &mut M, f64, &TargetOptions, almost_enough::stop_token::StopToken) -> Result<TargetedEncode>
 pub fn encode_rgb16_with_target(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u16>>, &EncoderConfig, TargetMetric, &TargetOptions, almost_enough::stop_token::StopToken) -> Result<TargetedEncode>
 pub fn encode_rgb8(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn encode_rgb8_two_pass(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>, &EncoderConfig, &two_pass::TwoPassOptions, almost_enough::stop_token::StopToken) -> Result<two_pass::TwoPassEncode> [also: two_pass]
+pub fn encode_rgb8_with_metric<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>, &EncoderConfig, &mut M, f64, &TargetOptions, almost_enough::stop_token::StopToken) -> Result<TargetedEncode>
 pub fn encode_rgb8_with_target(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>, &EncoderConfig, TargetMetric, &TargetOptions, almost_enough::stop_token::StopToken) -> Result<TargetedEncode>
-pub fn encode_rgb8_zensim_loop(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>, &EncoderConfig, f64, &two_pass_zensim::ZensimLoopOptions, almost_enough::stop_token::StopToken) -> Result<two_pass_zensim::ZensimLoopResult> [also: two_pass_zensim]
-pub fn encode_rgb8_zensim_two_shot(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>, &EncoderConfig, f64, &two_pass_zensim::TwoShotOptions, almost_enough::stop_token::StopToken) -> Result<two_pass_zensim::TwoShotResult> [also: two_pass_zensim]
+pub fn encode_rgb8_zensim_loop<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>, &EncoderConfig, &mut M, f64, &two_pass_zensim::ZensimLoopOptions, almost_enough::stop_token::StopToken) -> Result<two_pass_zensim::ZensimLoopResult> [also: two_pass_zensim]
+pub fn encode_rgb8_zensim_two_shot<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>, &EncoderConfig, &mut M, f64, &two_pass_zensim::TwoShotOptions, almost_enough::stop_token::StopToken) -> Result<two_pass_zensim::TwoShotResult> [also: two_pass_zensim]
 pub fn encode_rgba16(imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u16>>, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn encode_rgba8(imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
+pub fn encode_rgba8_with_metric<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>, &EncoderConfig, &mut M, f64, &TargetOptions, almost_enough::stop_token::StopToken) -> Result<TargetedEncode>
 pub fn encode_rgba8_with_target(imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>, &EncoderConfig, TargetMetric, &TargetOptions, almost_enough::stop_token::StopToken) -> Result<TargetedEncode>
 pub fn encode_with(&zenpixels::pixel::buf::PixelBuf, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn quality_for_quantizer(u8) -> f32

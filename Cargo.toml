@@ -307,33 +307,17 @@ ravif = { package = "zenravif", version = "0.2.0", path = "crates/zenravif", def
 # `__expert`-gated upstream), and the two uncalibrated `ZenEnhancement`
 # variants (`AomIntraEdgeFilter`, `AomRestorationUnitSearch`) were REMOVED
 # upstream — `AomScreenTools`/`DeepSearch` are the surviving set.
-svtav1 = { package = "zenav1-svt", git = "https://github.com/imazen/zenav1-svt", rev = "87ae1849e5f1ff76c0af73b3f062c355dd454e71", optional = true }
+# zenav1-svt: pure-Rust SVT-AV1 encoder (published crates.io 0.1.0).
+svtav1 = { package = "zenav1-svt", version = "0.1.0", optional = true }
 # AVIF container muxer for the zenav1-svt backend (the zenravif backend muxes
-# inside zenravif; this backend muxes in-crate). The 0.2.0 version is
-# supplied by the [patch.crates-io] git pin below until 0.2.0 publishes.
+# inside zenravif; this backend muxes in-crate).
 zenavif-serialize = { path = "zenavif-serialize", version = "0.2.0", optional = true }
 # Optional target-quality deps — encode->decode->score convergence loop
-# (`target-quality` feature). Same versions as the dev-dependency copies.
+# (`target-quality` feature): built-in SSIMULACRA2 via `fast-ssim2` plus
+# injectable perceptual metrics via `zenpsy-api` (Zensim, Butteraugli, etc.).
 fast-ssim2 = { version = "0.8.0", optional = true, features = ["imgref", "rayon"] }
-# Adopted revision-7 A for the ordinary target-quality score.
-zensim-a = { package = "zensim", version = "0.3.0", git = "https://github.com/imazen/zensim", rev = "f6ce89fd6d2675fc124eea7a124417235701c58e", optional = true, default-features = false, features = ["imgref"] }
-# zensim: git-pinned to `main` (0.3.0, unpublished) for the diffmap API the
-# `two-pass-zensim` closed loop needs — `Zensim::compute_with_ref_and_diffmap`
-# + `PrecomputedReference` reuse + `Zensim::with_stop`. 0.3.0 is a breaking 0.x
-# bump over the registry's 0.2.4, so the pin covers the whole graph (the
-# dev-dependency copy below matches). Return to a registry version at the
-# zensim 0.3.0 publish.
-#
-# `feature-regime-v2` + `custom-profiles` carry the generation-C surface
-# (`src/zensim_c.rs`): the folded-944 extraction `C` actually consumes
-# (`compute_folded720_features_streaming`, feature-regime-v2) and the
-# attribution-density steering map + `Fused944Session`, whose module is
-# gated on `custom-profiles` and whose fused entry needs BOTH. Neither
-# feature changes the v1 372-feature extraction that profile `B` scores
-# through. Ordinary `TargetMetric::Zensim` instead uses the separate adopted-A
-# serving dependency above; this research graph remains for explicit C and
-# the historical two-pass loop.
-zensim = { git = "https://github.com/imazen/zensimx", rev = "273eff30f32db2ab47ac0f72ba82bbda3516afe9", optional = true, features = ["imgref", "zenpixels", "feature-regime-v2", "custom-profiles"] }
+zenpsy-api = { version = "0.1.0", optional = true }
+how-far = { version = "0.1.0", default-features = false, optional = true }
 # Optional two-pass diffmap dep — butteraugli per-pixel error map drives the
 # per-SB quantizer-scale second pass (`two-pass-butteraugli` feature).
 butteraugli = { version = "0.9.3", optional = true }
@@ -391,10 +375,6 @@ zencodec-testkit = ">=0.2.0, <0.4.0"
 # check_video_{decoder,encoder}_contract for the `media` sessions.
 zencodec-media-testkit = "0.1.0"
 sha2 = "0.11.0"
-zensim-target = { git = "https://github.com/imazen/zensimx", rev = "273eff30f32db2ab47ac0f72ba82bbda3516afe9", default-features = false, features = ["native-probe"] }
-# Exact predictor owner required by zensim::BakeScorer; the optional auto-tune
-# predictor has a separate existing source and is not used for candidate scoring.
-zenpredict-serving = { package = "zenpredict", version = "0.2.0", git = "https://github.com/imazen/zenanalyze", rev = "f0903489300aea240ffae2e3f1359f8f2b9a0ba4" }
 # Raw-frame capture + lazy symbolization for the per-site allocation profiler
 # in examples/mem_probe_encode.rs (JXL_ALLOC_SITES=1; ported from zenjxl).
 backtrace = "0.3.76"
@@ -428,15 +408,9 @@ fast-ssim2 = { version = "0.8.0", features = ["imgref"] }
 # Butteraugli scoring for the svt-rs quality-step probe (issue #19
 # revalidation); same version as the optional two-pass dep.
 butteraugli = "0.9.3"
-zensim = { git = "https://github.com/imazen/zensimx", rev = "273eff30f32db2ab47ac0f72ba82bbda3516afe9", features = ["imgref", "zenpixels", "feature-regime-v2", "custom-profiles", "classification"] }
-# NOTE (merge of origin/main, 2026-08-11): main carried a second, RENAMED
-# `zensim03` path dep so the `zensim_cq_rd` harness could reach 0.3.0's
-# `ZensimProfile::C` while the main dep stayed pinned to registry 0.2.4.
-# This branch's `zensim` is git `main` and already enables the two features
-# that alias existed for (`custom-profiles`, `feature-regime-v2`), so the
-# alias is redundant here and was dropped — which is exactly the collapse
-# main's own comment asked for (zensim#46). `zensim_cq_rd.rs` now uses the
-# plain `zensim` crate. Both deps must keep tracking the SAME zensim.
+# Dev/test-only perceptual regression & zenpsy-api test oracle (imazen/zensim,
+# not the research fork zensimx). Stripped from published crate manifests.
+zensim = { git = "https://github.com/imazen/zensim", rev = "b092b6484355bd93bcec90c7da2985a1afbced2c", default-features = false, features = ["imgref", "zenpixels", "zenpsy", "classification", "threads"] }
 rayon = "1.12.0"
 # Feature extraction for the rav1e knob predictor MLP training.
 # Path-pinned to the sibling checkout (see the [dependencies] note above);
@@ -561,14 +535,6 @@ required-features = ["auto-tune"]
 name = "drift_reencode"
 required-features = ["__expert"]
 
-# Zensim target-hitting CQ loop harness (benchmarks/zensim_avif_loop_2026-08-07.md;
-# the AVIF analogue of jxl-encoder's zensim_diffmap_rd beats-butter series).
-# `two-pass-butteraugli` is required for the per-SB quantizer hint hook
-# (EncoderConfig::sb_q_scale), not for butteraugli itself.
-[[example]]
-name = "zensim_cq_rd"
-required-features = ["encode-imazen", "two-pass-butteraugli"]
-
 # Heaptrack allocation-profiling harness for the decode-from-bytes path.
 # Decode is in the default feature set (pure-Rust rav1d-safe); no extra features.
 # Apples-to-apples zenav1-aom vs rav1d-safe decode benchmark (interleaved via
@@ -613,7 +579,7 @@ inventory = []
 # Experimental: zencodec-media is an unpublished git dependency.
 media = ["dep:zencodec-media"]
 # `media::Av1VideoEncoder` over zenrav1e.
-media-encode = ["media", "dep:zenrav1e", "dep:svtav1", "dep:num-traits"]
+media-encode = ["media", "dep:zenrav1e", "dep:svtav1", "svtav1/__expert", "dep:num-traits"]
 # Runs tests/media_corpus.rs against the 48-file lossless AV1 corpus, which is
 # not committed: `just media-corpus` points ZENAVIF_AV1_MEDIA_CORPUS at it.
 _media-corpus = ["media"]
@@ -662,8 +628,8 @@ encode = ["zenav1-svt", "dep:ravif", "dep:zenmeta"]
 # Versioned complete route replay and SHA-256 cache identities.
 routing-replay = ["encode", "dep:serde", "dep:serde_json", "dep:sha2"]
 # Precise perceptual-quality targeting: encode->decode->score convergence on
-# a requested SSIMULACRA2 / zensim score (encode_rgb8_with_target).
-target-quality = ["encode", "dep:fast-ssim2", "dep:zensim", "dep:zensim-a"]
+# a requested SSIMULACRA2 score or any injected `zenpsy-api` metric.
+target-quality = ["encode", "dep:fast-ssim2", "dep:zenpsy-api", "dep:how-far"]
 # Butteraugli-diffmap-guided second pass (spatial closed loop): encode,
 # decode, pool the per-pixel butteraugli map per 64×64 superblock, re-encode
 # with per-SB quantizer scaling (encode_rgb8_two_pass). Pulls zenravif's
@@ -690,7 +656,7 @@ two-pass-zensim = ["target-quality", "encode-imazen", "ravif/__expert"]
 # 8-bit RGB/RGBA, and RGB/RGBA animation with independent sync samples. No
 # 12-bit color (select Zenravif or Zenav1Aom). See src/encoder_svt_rs.rs and
 # tests/svt_rs_backend.rs for the checked scope.
-zenav1-svt = ["encode", "dep:svtav1", "dep:zenavif-serialize"]
+zenav1-svt = ["encode", "dep:svtav1", "svtav1/__expert", "dep:zenavif-serialize"]
 # DEPRECATED alias for `zenav1-svt`, kept so existing consumers keep building.
 # Cargo has no `#[deprecated]` for features; this comment and the 0.1.8
 # CHANGELOG entry are the deprecation notice. NOT removed in 0.2.0 — a live
@@ -771,12 +737,7 @@ required-features = ["encode", "zenav1-aom"]
 # Optional research predictor: zenpredict 0.3.0 changed `Predictor::new` to
 # return `Result`; auto-tune (publish-blocked) still targets the 0.2 API.
 zenpredict = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2" }
-# Research dependencies still require the earlier pixel API.
-zenpixels-03 = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-# Workspace member supplies zenavif-serialize 0.2.0 (set_gain_map_alt_icc) to
-# this crate's own registry requirements (the optional `zenav1-svt` dep and
-# the dev-dep) — 0.2.0 is unpublished. Drop at the zenavif-serialize 0.2.0
-# publish.
+# Workspace member supplies zenavif-serialize 0.2.0 during in-repo development.
 zenavif-serialize = { path = "zenavif-serialize" }
 
 [patch."https://github.com/imazen/zenavif"]

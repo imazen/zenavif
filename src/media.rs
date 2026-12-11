@@ -1758,7 +1758,7 @@ mod encode {
         /// zenav1-svt, all-intra: each frame is one temporal unit, out at
         /// once.
         pub(super) struct SvtSession {
-            pub(super) pipeline: EncodePipeline,
+            pub(super) pipeline: EncodePipeline<'static>,
             subsampling: Subsampling,
             intra_period: u64,
             sent: u64,
