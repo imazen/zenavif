@@ -21,7 +21,9 @@ impl EncodingErrorDetail {
     ///
     /// [`Display`]: std::fmt::Display
     fn from_reason(reason: impl fmt::Display) -> Self {
-        Self { reason: reason.to_string() }
+        Self {
+            reason: reason.to_string(),
+        }
     }
 
     /// The preserved rav1e error reason.

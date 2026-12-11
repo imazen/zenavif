@@ -1,15 +1,15 @@
 #![allow(deprecated)]
-use std::borrow::Cow;
+use crate::Result;
 use crate::cancel::CancellationToken;
 use crate::dirtyalpha::blurred_dirty_alpha;
 use crate::error::Error;
-use crate::Result;
-use whereat::{at, ResultAtExt as _};
 #[cfg(not(feature = "threading"))]
 use crate::rayoff as rayon;
 use imgref::{Img, ImgVec};
-use zenrav1e::prelude::*;
 use rgb::{RGB8, RGBA8};
+use std::borrow::Cow;
+use whereat::{ResultAtExt as _, at};
+use zenrav1e::prelude::*;
 
 /// Helper to check cancellation with minimal overhead
 /// Returns Error::Cancelled if cancellation is requested
@@ -140,7 +140,11 @@ fn gain_map_alt_colr_box(
         9 => CP::Bt2020,
         11 => CP::DciP3,
         12 => CP::DisplayP3,
-        _ => return Err(at!(Error::Unsupported("gain map alt colr: color primaries code point"))),
+        _ => {
+            return Err(at!(Error::Unsupported(
+                "gain map alt colr: color primaries code point"
+            )));
+        }
     };
     let transfer_characteristics = match t {
         1 => TC::Bt709,
@@ -171,7 +175,11 @@ fn gain_map_alt_colr_box(
         8 => MC::Ycgco,
         9 => MC::Bt2020Ncl,
         10 => MC::Bt2020Cl,
-        _ => return Err(at!(Error::Unsupported("gain map alt colr: matrix coefficients code point"))),
+        _ => {
+            return Err(at!(Error::Unsupported(
+                "gain map alt colr: matrix coefficients code point"
+            )));
+        }
     };
     // `#[non_exhaustive]` prohibits literal construction outside the
     // defining crate — build via Default + field assignment.
@@ -443,7 +451,17 @@ impl<'exif_slice> Encoder<'exif_slice> {
     #[deprecated(note = "Renamed to with_bit_depth")]
     #[must_use]
     pub fn with_depth(self, depth: Option<u8>) -> Self {
-        self.with_bit_depth(depth.map(|d| if d >= 10 { BitDepth::Ten } else { BitDepth::Eight }).unwrap_or(BitDepth::Auto))
+        self.with_bit_depth(
+            depth
+                .map(|d| {
+                    if d >= 10 {
+                        BitDepth::Ten
+                    } else {
+                        BitDepth::Eight
+                    }
+                })
+                .unwrap_or(BitDepth::Auto),
+        )
     }
 
     /// Internal precision to use in the encoded AV1 data, for both color and alpha. 10-bit depth works best, even for 8-bit inputs/outputs.
@@ -604,29 +622,54 @@ impl<'exif_slice> Encoder<'exif_slice> {
         self.exif = Some(exif_data.into());
     }
 
-    pub(crate) fn animation_speed(&self, quantizer: u8, max_dimension: usize, is_alpha: bool) -> SpeedTweaks {
+    pub(crate) fn animation_speed(
+        &self,
+        quantizer: u8,
+        max_dimension: usize,
+        is_alpha: bool,
+    ) -> SpeedTweaks {
         #[cfg_attr(not(feature = "imazen"), allow(unused_mut))]
         let mut speed = SpeedTweaks::from_my_preset(self.speed, quantizer, max_dimension);
         // Match the still-image policy: explicit color speed overrides do
         // not change the independently configured monochrome alpha track.
         #[cfg(feature = "imazen")]
         if !is_alpha {
-            if let Some(value) = self.override_cdef { speed.cdef = Some(value); }
-            if let Some(value) = self.override_lrf { speed.lrf = Some(value); }
-            if let Some(value) = self.override_rdo_tx_decision { speed.rdo_tx_decision = Some(value); }
-            if let Some(value) = self.override_sgr_complexity { speed.sgr_complexity_full = Some(value); }
-            if let Some(value) = self.override_lru_on_skip { speed.lru_on_skip = Some(value); }
-            if let Some(value) = self.override_segmentation_complex {
-                speed.segmentation = Some(if value { SegmentationLevel::Complex } else { SegmentationLevel::Simple });
+            if let Some(value) = self.override_cdef {
+                speed.cdef = Some(value);
             }
-            if let Some(value) = self.override_encode_bottomup { speed.encode_bottomup = Some(value); }
-            if let Some(value) = self.override_partition_range { speed.partition_range = Some(value); }
+            if let Some(value) = self.override_lrf {
+                speed.lrf = Some(value);
+            }
+            if let Some(value) = self.override_rdo_tx_decision {
+                speed.rdo_tx_decision = Some(value);
+            }
+            if let Some(value) = self.override_sgr_complexity {
+                speed.sgr_complexity_full = Some(value);
+            }
+            if let Some(value) = self.override_lru_on_skip {
+                speed.lru_on_skip = Some(value);
+            }
+            if let Some(value) = self.override_segmentation_complex {
+                speed.segmentation = Some(if value {
+                    SegmentationLevel::Complex
+                } else {
+                    SegmentationLevel::Simple
+                });
+            }
+            if let Some(value) = self.override_encode_bottomup {
+                speed.encode_bottomup = Some(value);
+            }
+            if let Some(value) = self.override_partition_range {
+                speed.partition_range = Some(value);
+            }
             if let Some(value) = self.override_complex_prediction_modes {
                 speed.complex_prediction_modes = Some(value);
                 // An explicit mode override owns this axis, including at s6–s8.
                 speed.intra_top7 = None;
             }
-            if let Some(value) = self.override_fast_deblock { speed.fast_deblock = Some(value); }
+            if let Some(value) = self.override_fast_deblock {
+                speed.fast_deblock = Some(value);
+            }
         }
         #[cfg(not(feature = "imazen"))]
         let _ = is_alpha;
@@ -647,7 +690,11 @@ impl<'exif_slice> Encoder<'exif_slice> {
                 config.vaq_strength = self.vaq_strength;
                 config.seg_boost = self.seg_boost;
                 config.enable_trellis = self.enable_trellis;
-                config.tune = if self.tune_still_image { Tune::StillImage } else { Tune::Psychovisual };
+                config.tune = if self.tune_still_image {
+                    Tune::StillImage
+                } else {
+                    Tune::Psychovisual
+                };
             }
         }
         #[cfg(not(feature = "imazen"))]
@@ -658,9 +705,10 @@ impl<'exif_slice> Encoder<'exif_slice> {
         #[cfg(feature = "imazen")]
         if !is_alpha && FRAME_HINTS_LIVE {
             return FrameParameters {
-                frame_hints: self.override_sb_q_scale.clone().map(|map| {
-                    std::sync::Arc::new(FrameHints::new().with_sb_q_scale(map))
-                }),
+                frame_hints: self
+                    .override_sb_q_scale
+                    .clone()
+                    .map(|map| std::sync::Arc::new(FrameHints::new().with_sb_q_scale(map))),
                 ..Default::default()
             };
         }
@@ -681,10 +729,15 @@ impl<'exif_slice> Encoder<'exif_slice> {
     /// owned token from `with_stop`: the owned token reaches AV1 superblocks,
     /// while this check runs during pixel preparation and between packets.
     #[cfg(feature = "stop")]
-    pub fn with_animation_stop_ref<'call>(self, stop: &'call dyn almost_enough::Stop) -> Encoder<'call>
-    where 'exif_slice: 'call {
+    pub fn with_animation_stop_ref<'call>(
+        self,
+        stop: &'call dyn almost_enough::Stop,
+    ) -> Encoder<'call>
+    where
+        'exif_slice: 'call,
+    {
         let mut encoder: Encoder<'call> = self;
-        encoder.animation_stop=Some(AnimationStopRef(stop));
+        encoder.animation_stop = Some(AnimationStopRef(stop));
         encoder
     }
 
@@ -696,14 +749,18 @@ impl<'exif_slice> Encoder<'exif_slice> {
             (BitDepth::Auto, false) | (BitDepth::Eight, false) => Ok(8),
             (BitDepth::Auto, true) | (BitDepth::Ten, true) => Ok(10),
             (BitDepth::Twelve, true) => Ok(12),
-            _ => Err(Error::Unsupported("animation input type must match the requested code depth; use U16 codes for 10/12-bit output")),
+            _ => Err(Error::Unsupported(
+                "animation input type must match the requested code depth; use U16 codes for 10/12-bit output",
+            )),
         }
     }
 
     pub(crate) fn animation_control(&self) -> crate::animated::AnimationControl<'_> {
         crate::animated::AnimationControl {
             cancellation_token: self.cancellation_token.clone(),
-            deadline: self.timeout.and_then(|t| std::time::Instant::now().checked_add(t)),
+            deadline: self
+                .timeout
+                .and_then(|t| std::time::Instant::now().checked_add(t)),
             #[cfg(feature = "stop")]
             stop_token: self.stop_token.clone(),
             #[cfg(feature = "stop")]
@@ -1046,8 +1103,8 @@ impl<'exif_slice> Encoder<'exif_slice> {
     // returning the bare `ValidationError` (the crate's `Result` alias is the
     // `At<Error>` encode result; spell out `core::result::Result` here).
     pub fn validate(&self) -> core::result::Result<(), crate::ValidationError> {
-        use crate::validate as v;
         use crate::ValidationError as E;
+        use crate::validate as v;
 
         if let Some(q) = self.quality_input
             && !v::QUALITY_RANGE.contains(&q)
@@ -1194,12 +1251,19 @@ impl Encoder<'_> {
     pub fn encode_rgba(&self, in_buffer: Img<&[rgb::RGBA<u8>]>) -> Result<EncodedImage> {
         // Pre-flight: reject oversized dimensions before any pixel work
         // (convert_alpha_8bit below scans the whole buffer).
-        self.check_pixel_limit(in_buffer.width(), in_buffer.height()).at()?;
+        self.check_pixel_limit(in_buffer.width(), in_buffer.height())
+            .at()?;
         let new_alpha = self.convert_alpha_8bit(in_buffer);
         let buffer = new_alpha.as_ref().map(|b| b.as_ref()).unwrap_or(in_buffer);
         let use_alpha = buffer.pixels().any(|px| px.a != 255);
         if !use_alpha {
-            return self.encode_rgb_internal_from_8bit(buffer.width(), buffer.height(), buffer.pixels().map(|px| px.rgb())).at();
+            return self
+                .encode_rgb_internal_from_8bit(
+                    buffer.width(),
+                    buffer.height(),
+                    buffer.pixels().map(|px| px.rgb()),
+                )
+                .at();
         }
 
         let width = buffer.width();
@@ -1216,49 +1280,101 @@ impl Encoder<'_> {
                     ColorModel::RGB => rgb_to_8_bit_gbr(px.rgb()).into(),
                 });
                 let alpha = buffer.pixels().map(|px| px.a);
-                self.encode_raw_planes_8_bit(width, height, planes, Some(alpha), pixel_range, matrix_coefficients).at()
-            },
+                self.encode_raw_planes_8_bit(
+                    width,
+                    height,
+                    planes,
+                    Some(alpha),
+                    pixel_range,
+                    matrix_coefficients,
+                )
+                .at()
+            }
             BitDepth::Ten | BitDepth::Auto => {
                 let planes = buffer.pixels().map(|px| match self.color_model {
                     ColorModel::YCbCr => rgb_to_10_bit_ycbcr(px.rgb(), BT601).into(),
                     ColorModel::RGB => rgb_to_10_bit_gbr(px.rgb()).into(),
                 });
                 let alpha = buffer.pixels().map(|px| to_ten(px.a));
-                self.encode_raw_planes_10_bit(width, height, planes, Some(alpha), pixel_range, matrix_coefficients).at()
-            },
+                self.encode_raw_planes_10_bit(
+                    width,
+                    height,
+                    planes,
+                    Some(alpha),
+                    pixel_range,
+                    matrix_coefficients,
+                )
+                .at()
+            }
             BitDepth::Twelve => {
                 let planes = buffer.pixels().map(|px| match self.color_model {
                     ColorModel::YCbCr => rgb_to_12_bit_ycbcr(px.rgb(), BT601).into(),
                     ColorModel::RGB => rgb_to_12_bit_gbr(px.rgb()).into(),
                 });
                 let alpha = buffer.pixels().map(|px| to_twelve(px.a));
-                self.encode_raw_planes_12_bit(width, height, planes, Some(alpha), pixel_range, matrix_coefficients).at()
-            },
+                self.encode_raw_planes_12_bit(
+                    width,
+                    height,
+                    planes,
+                    Some(alpha),
+                    pixel_range,
+                    matrix_coefficients,
+                )
+                .at()
+            }
         }
     }
 
     /// Configure the animation container from the same metadata as stills.
     /// Color signaling follows the selected animation pixel conversion.
-    pub(crate) fn configure_animation_metadata(&self, image: &mut zenavif_serialize::animated::AnimatedImage, has_alpha: bool) {
+    pub(crate) fn configure_animation_metadata(
+        &self,
+        image: &mut zenavif_serialize::animated::AnimatedImage,
+        has_alpha: bool,
+    ) {
         image.set_color_description(
             self.color_primaries.unwrap_or(ColorPrimaries::BT709) as u16,
-            self.transfer_characteristics.unwrap_or(TransferCharacteristics::SRGB) as u16,
-            if self.color_model == ColorModel::RGB { MatrixCoefficients::Identity } else { MatrixCoefficients::BT601 } as u16,
+            self.transfer_characteristics
+                .unwrap_or(TransferCharacteristics::SRGB) as u16,
+            if self.color_model == ColorModel::RGB {
+                MatrixCoefficients::Identity
+            } else {
+                MatrixCoefficients::BT601
+            } as u16,
             self.pixel_range.unwrap_or(PixelRange::Full) == PixelRange::Full,
         );
         image.set_premultiplied_alpha(has_alpha && self.premultiplied_alpha);
-        if let Some(exif) = &self.exif { image.set_exif(exif.to_vec()); }
-        if let Some(icc) = &self.icc_profile { image.set_icc_profile(icc.clone()); }
-        if let Some(xmp) = &self.xmp { image.set_xmp(xmp.clone()); }
-        if let Some(rotation) = self.rotation { image.set_rotation(rotation); }
-        if let Some(mirror) = self.mirror { image.set_mirror(mirror); }
+        if let Some(exif) = &self.exif {
+            image.set_exif(exif.to_vec());
+        }
+        if let Some(icc) = &self.icc_profile {
+            image.set_icc_profile(icc.clone());
+        }
+        if let Some(xmp) = &self.xmp {
+            image.set_xmp(xmp.clone());
+        }
+        if let Some(rotation) = self.rotation {
+            image.set_rotation(rotation);
+        }
+        if let Some(mirror) = self.mirror {
+            image.set_mirror(mirror);
+        }
         if let Some(cl) = self.content_light {
-            image.set_clli(zenavif_serialize::ClliBox::new(cl.max_content_light_level, cl.max_frame_average_light_level));
+            image.set_clli(zenavif_serialize::ClliBox::new(
+                cl.max_content_light_level,
+                cl.max_frame_average_light_level,
+            ));
         }
         if let Some(md) = self.mastering_display {
             image.set_mdcv(zenavif_serialize::MdcvBox::new(
-                [(md.primaries[0].x, md.primaries[0].y), (md.primaries[1].x, md.primaries[1].y), (md.primaries[2].x, md.primaries[2].y)],
-                (md.white_point.x, md.white_point.y), md.max_luminance, md.min_luminance,
+                [
+                    (md.primaries[0].x, md.primaries[0].y),
+                    (md.primaries[1].x, md.primaries[1].y),
+                    (md.primaries[2].x, md.primaries[2].y),
+                ],
+                (md.white_point.x, md.white_point.y),
+                md.max_luminance,
+                md.min_luminance,
             ));
         }
     }
@@ -1268,14 +1384,21 @@ impl Encoder<'_> {
             AlphaColorMode::UnassociatedDirty => None,
             AlphaColorMode::UnassociatedClean => blurred_dirty_alpha(in_buffer),
             AlphaColorMode::Premultiplied => {
-                let prem = in_buffer.pixels()
+                let prem = in_buffer
+                    .pixels()
                     .map(|px| {
-                        let premultiply = |v: u8| ((u16::from(v) * u16::from(px.a) + 127) / 255) as u8;
-                        RGBA8::new(premultiply(px.r), premultiply(px.g), premultiply(px.b), px.a)
+                        let premultiply =
+                            |v: u8| ((u16::from(v) * u16::from(px.a) + 127) / 255) as u8;
+                        RGBA8::new(
+                            premultiply(px.r),
+                            premultiply(px.g),
+                            premultiply(px.b),
+                            px.a,
+                        )
                     })
                     .collect();
                 Some(ImgVec::new(prem, in_buffer.width(), in_buffer.height()))
-            },
+            }
         }
     }
 
@@ -1298,11 +1421,18 @@ impl Encoder<'_> {
     #[inline]
     pub fn encode_rgb(&self, buffer: Img<&[RGB8]>) -> Result<EncodedImage> {
         // Pre-flight: reject oversized dimensions before any pixel work.
-        self.check_pixel_limit(buffer.width(), buffer.height()).at()?;
-        self.encode_rgb_internal_from_8bit(buffer.width(), buffer.height(), buffer.pixels()).at()
+        self.check_pixel_limit(buffer.width(), buffer.height())
+            .at()?;
+        self.encode_rgb_internal_from_8bit(buffer.width(), buffer.height(), buffer.pixels())
+            .at()
     }
 
-    fn encode_rgb_internal_from_8bit(&self, width: usize, height: usize, pixels: impl Iterator<Item = RGB8> + Send + Sync) -> Result<EncodedImage> {
+    fn encode_rgb_internal_from_8bit(
+        &self,
+        width: usize,
+        height: usize,
+        pixels: impl Iterator<Item = RGB8> + Send + Sync,
+    ) -> Result<EncodedImage> {
         let matrix_coefficients = match self.color_model {
             ColorModel::YCbCr => MatrixCoefficients::BT601,
             ColorModel::RGB => MatrixCoefficients::Identity,
@@ -1318,8 +1448,15 @@ impl Encoder<'_> {
                     };
                     [y, u, v]
                 });
-                self.encode_raw_planes_8_bit(width, height, planes, None::<[_; 0]>, pixel_range, matrix_coefficients)
-            },
+                self.encode_raw_planes_8_bit(
+                    width,
+                    height,
+                    planes,
+                    None::<[_; 0]>,
+                    pixel_range,
+                    matrix_coefficients,
+                )
+            }
             BitDepth::Ten | BitDepth::Auto => {
                 let planes = pixels.map(|px| {
                     let (y, u, v) = match self.color_model {
@@ -1328,8 +1465,15 @@ impl Encoder<'_> {
                     };
                     [y, u, v]
                 });
-                self.encode_raw_planes_10_bit(width, height, planes, None::<[_; 0]>, pixel_range, matrix_coefficients)
-            },
+                self.encode_raw_planes_10_bit(
+                    width,
+                    height,
+                    planes,
+                    None::<[_; 0]>,
+                    pixel_range,
+                    matrix_coefficients,
+                )
+            }
             BitDepth::Twelve => {
                 let planes = pixels.map(|px| {
                     let (y, u, v) = match self.color_model {
@@ -1338,8 +1482,15 @@ impl Encoder<'_> {
                     };
                     [y, u, v]
                 });
-                self.encode_raw_planes_12_bit(width, height, planes, None::<[_; 0]>, pixel_range, matrix_coefficients)
-            },
+                self.encode_raw_planes_12_bit(
+                    width,
+                    height,
+                    planes,
+                    None::<[_; 0]>,
+                    pixel_range,
+                    matrix_coefficients,
+                )
+            }
         }
     }
 
@@ -1361,18 +1512,24 @@ impl Encoder<'_> {
     /// Alpha-related settings are ignored (there is no alpha item).
     pub fn encode_gray8(&self, buffer: Img<&[u8]>) -> Result<EncodedImage> {
         // Pre-flight: reject oversized dimensions before any pixel work.
-        self.check_pixel_limit(buffer.width(), buffer.height()).at()?;
+        self.check_pixel_limit(buffer.width(), buffer.height())
+            .at()?;
         let (width, height) = (buffer.width(), buffer.height());
         match self.output_depth {
-            BitDepth::Eight => {
-                self.encode_gray_planes_internal::<u8>(width, height, buffer.pixels(), 8).at()
-            },
-            BitDepth::Ten | BitDepth::Auto => {
-                self.encode_gray_planes_internal::<u16>(width, height, buffer.pixels().map(to_ten), 10).at()
-            },
-            BitDepth::Twelve => {
-                self.encode_gray_planes_internal::<u16>(width, height, buffer.pixels().map(to_twelve), 12).at()
-            },
+            BitDepth::Eight => self
+                .encode_gray_planes_internal::<u8>(width, height, buffer.pixels(), 8)
+                .at(),
+            BitDepth::Ten | BitDepth::Auto => self
+                .encode_gray_planes_internal::<u16>(width, height, buffer.pixels().map(to_ten), 10)
+                .at(),
+            BitDepth::Twelve => self
+                .encode_gray_planes_internal::<u16>(
+                    width,
+                    height,
+                    buffer.pixels().map(to_twelve),
+                    12,
+                )
+                .at(),
         }
     }
 
@@ -1388,32 +1545,54 @@ impl Encoder<'_> {
         // Monochrome has no chroma to describe; MC is signaled Unspecified
         // (Identity would additionally be rejected for non-4:4:4 layouts).
         let color_description = Some(ColorDescription {
-            transfer_characteristics: self.transfer_characteristics
+            transfer_characteristics: self
+                .transfer_characteristics
                 .unwrap_or(TransferCharacteristics::SRGB),
-            color_primaries: self.color_primaries
-                .unwrap_or(ColorPrimaries::BT709),
+            color_primaries: self.color_primaries.unwrap_or(ColorPrimaries::BT709),
             matrix_coefficients: MatrixCoefficients::Unspecified,
         });
 
         let threads = self.threads.map(|threads| {
-            if threads > 0 { threads } else { rayon::current_num_threads() }
+            if threads > 0 {
+                threads
+            } else {
+                rayon::current_num_threads()
+            }
         });
         let cancel_token = self.cancellation_token.as_ref();
-        let deadline = self.timeout.map(|timeout| std::time::Instant::now() + timeout);
+        let deadline = self
+            .timeout
+            .map(|timeout| std::time::Instant::now() + timeout);
 
         #[cfg_attr(not(feature = "imazen"), allow(unused_mut))]
         let mut speed = SpeedTweaks::from_my_preset(self.speed, self.quantizer, width.max(height));
         #[cfg(feature = "imazen")]
         {
-            if let Some(v) = self.override_cdef { speed.cdef = Some(v); }
-            if let Some(v) = self.override_rdo_tx_decision { speed.rdo_tx_decision = Some(v); }
-            if let Some(v) = self.override_sgr_complexity { speed.sgr_complexity_full = Some(v); }
-            if let Some(v) = self.override_lru_on_skip { speed.lru_on_skip = Some(v); }
-            if let Some(v) = self.override_segmentation_complex {
-                speed.segmentation = Some(if v { SegmentationLevel::Complex } else { SegmentationLevel::Simple });
+            if let Some(v) = self.override_cdef {
+                speed.cdef = Some(v);
             }
-            if let Some(v) = self.override_encode_bottomup { speed.encode_bottomup = Some(v); }
-            if let Some(r) = self.override_partition_range { speed.partition_range = Some(r); }
+            if let Some(v) = self.override_rdo_tx_decision {
+                speed.rdo_tx_decision = Some(v);
+            }
+            if let Some(v) = self.override_sgr_complexity {
+                speed.sgr_complexity_full = Some(v);
+            }
+            if let Some(v) = self.override_lru_on_skip {
+                speed.lru_on_skip = Some(v);
+            }
+            if let Some(v) = self.override_segmentation_complex {
+                speed.segmentation = Some(if v {
+                    SegmentationLevel::Complex
+                } else {
+                    SegmentationLevel::Simple
+                });
+            }
+            if let Some(v) = self.override_encode_bottomup {
+                speed.encode_bottomup = Some(v);
+            }
+            if let Some(r) = self.override_partition_range {
+                speed.partition_range = Some(r);
+            }
             if let Some(v) = self.override_complex_prediction_modes {
                 speed.complex_prediction_modes = Some(v);
                 // An explicit prediction-modes override takes this axis over
@@ -1421,8 +1600,12 @@ impl Encoder<'_> {
                 // must not clobber what the caller asked for.
                 speed.intra_top7 = None;
             }
-            if let Some(v) = self.override_lrf { speed.lrf = Some(v); }
-            if let Some(v) = self.override_fast_deblock { speed.fast_deblock = Some(v); }
+            if let Some(v) = self.override_lrf {
+                speed.lrf = Some(v);
+            }
+            if let Some(v) = self.override_fast_deblock {
+                speed.fast_deblock = Some(v);
+            }
         }
 
         let color = encode_to_av1::<P>(
@@ -1476,14 +1659,17 @@ impl Encoder<'_> {
                     None => Ok(()),
                 }
             },
-        ).at()?;
+        )
+        .at()?;
 
         let mut serializer_config = zenavif_serialize::Aviffy::new();
         serializer_config
             .set_monochrome(true)
             .matrix_coefficients(zenavif_serialize::constants::MatrixCoefficients::Unspecified);
 
-        let tc = self.transfer_characteristics.unwrap_or(TransferCharacteristics::SRGB);
+        let tc = self
+            .transfer_characteristics
+            .unwrap_or(TransferCharacteristics::SRGB);
         serializer_config.set_transfer_characteristics(map_transfer_characteristics(tc));
         let cp = self.color_primaries.unwrap_or(ColorPrimaries::BT709);
         serializer_config.set_color_primaries(map_color_primaries(cp));
@@ -1494,16 +1680,20 @@ impl Encoder<'_> {
         }
         if let Some(md) = self.mastering_display {
             serializer_config.set_mastering_display(
-                [(md.primaries[0].x, md.primaries[0].y),
-                 (md.primaries[1].x, md.primaries[1].y),
-                 (md.primaries[2].x, md.primaries[2].y)],
+                [
+                    (md.primaries[0].x, md.primaries[0].y),
+                    (md.primaries[1].x, md.primaries[1].y),
+                    (md.primaries[2].x, md.primaries[2].y),
+                ],
                 (md.white_point.x, md.white_point.y),
-                md.max_luminance, md.min_luminance,
+                md.max_luminance,
+                md.min_luminance,
             );
         }
         if let Some(cl) = self.content_light {
             serializer_config.set_content_light_level(
-                cl.max_content_light_level, cl.max_frame_average_light_level,
+                cl.max_content_light_level,
+                cl.max_frame_average_light_level,
             );
         }
         if let Some(angle) = self.rotation {
@@ -1528,11 +1718,19 @@ impl Encoder<'_> {
             );
         }
 
-        let avif_file = serializer_config.to_vec(&color, None, width as u32, height as u32, input_pixels_bit_depth);
+        let avif_file = serializer_config.to_vec(
+            &color,
+            None,
+            width as u32,
+            height as u32,
+            input_pixels_bit_depth,
+        );
         let color_byte_size = color.len();
 
         Ok(EncodedImage {
-            avif_file, color_byte_size, alpha_byte_size: 0,
+            avif_file,
+            color_byte_size,
+            alpha_byte_size: 0,
         })
     }
 
@@ -1551,12 +1749,24 @@ impl Encoder<'_> {
     /// returns AVIF file, size of color metadata, size of alpha metadata overhead
     #[inline]
     pub fn encode_raw_planes_8_bit(
-        &self, width: usize, height: usize,
+        &self,
+        width: usize,
+        height: usize,
         planes: impl IntoIterator<Item = [u8; 3]> + Send,
         alpha: Option<impl IntoIterator<Item = u8> + Send>,
-        color_pixel_range: PixelRange, matrix_coefficients: MatrixCoefficients,
+        color_pixel_range: PixelRange,
+        matrix_coefficients: MatrixCoefficients,
     ) -> Result<EncodedImage> {
-        self.encode_raw_planes_internal(width, height, planes, alpha, color_pixel_range, matrix_coefficients, 8).at()
+        self.encode_raw_planes_internal(
+            width,
+            height,
+            planes,
+            alpha,
+            color_pixel_range,
+            matrix_coefficients,
+            8,
+        )
+        .at()
     }
 
     /// Encodes AVIF from 3 planar channels that are in the color space described by `matrix_coefficients`,
@@ -1575,12 +1785,24 @@ impl Encoder<'_> {
     /// returns AVIF file, size of color metadata, size of alpha metadata overhead
     #[inline]
     pub fn encode_raw_planes_10_bit(
-        &self, width: usize, height: usize,
+        &self,
+        width: usize,
+        height: usize,
         planes: impl IntoIterator<Item = [u16; 3]> + Send,
         alpha: Option<impl IntoIterator<Item = u16> + Send>,
-        color_pixel_range: PixelRange, matrix_coefficients: MatrixCoefficients,
+        color_pixel_range: PixelRange,
+        matrix_coefficients: MatrixCoefficients,
     ) -> Result<EncodedImage> {
-        self.encode_raw_planes_internal(width, height, planes, alpha, color_pixel_range, matrix_coefficients, 10).at()
+        self.encode_raw_planes_internal(
+            width,
+            height,
+            planes,
+            alpha,
+            color_pixel_range,
+            matrix_coefficients,
+            10,
+        )
+        .at()
     }
 
     /// Encodes AVIF from 3 planar channels that are in the color space described by `matrix_coefficients`.
@@ -1593,21 +1815,36 @@ impl Encoder<'_> {
     /// returns AVIF file, size of color metadata, size of alpha metadata overhead
     #[inline]
     pub fn encode_raw_planes_12_bit(
-        &self, width: usize, height: usize,
+        &self,
+        width: usize,
+        height: usize,
         planes: impl IntoIterator<Item = [u16; 3]> + Send,
         alpha: Option<impl IntoIterator<Item = u16> + Send>,
-        color_pixel_range: PixelRange, matrix_coefficients: MatrixCoefficients,
+        color_pixel_range: PixelRange,
+        matrix_coefficients: MatrixCoefficients,
     ) -> Result<EncodedImage> {
-        self.encode_raw_planes_internal(width, height, planes, alpha, color_pixel_range, matrix_coefficients, 12).at()
+        self.encode_raw_planes_internal(
+            width,
+            height,
+            planes,
+            alpha,
+            color_pixel_range,
+            matrix_coefficients,
+            12,
+        )
+        .at()
     }
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn encode_raw_planes_internal<P: zenrav1e::Pixel + Default>(
-        &self, width: usize, height: usize,
+        &self,
+        width: usize,
+        height: usize,
         planes: impl IntoIterator<Item = [P; 3]> + Send,
         alpha: Option<impl IntoIterator<Item = P> + Send>,
-        color_pixel_range: PixelRange, matrix_coefficients: MatrixCoefficients,
+        color_pixel_range: PixelRange,
+        matrix_coefficients: MatrixCoefficients,
         input_pixels_bit_depth: u8,
     ) -> Result<EncodedImage> {
         // Pre-flight: the single shared chokepoint for every still encode
@@ -1615,27 +1852,37 @@ impl Encoder<'_> {
         // Rejecting oversized dimensions here — before the rav1e context is
         // built — guarantees no public entry point can bypass the cap.
         self.check_pixel_limit(width, height).at()?;
-        if self.chroma_subsampling == ChromaSubsampling::Yuv420 && matrix_coefficients == MatrixCoefficients::Identity {
-            return Err(at!(Error::Unsupported("4:2:0 chroma subsampling with RGB color model")));
+        if self.chroma_subsampling == ChromaSubsampling::Yuv420
+            && matrix_coefficients == MatrixCoefficients::Identity
+        {
+            return Err(at!(Error::Unsupported(
+                "4:2:0 chroma subsampling with RGB color model"
+            )));
         }
 
         let color_description = Some(ColorDescription {
-            transfer_characteristics: self.transfer_characteristics
+            transfer_characteristics: self
+                .transfer_characteristics
                 .unwrap_or(TransferCharacteristics::SRGB),
-            color_primaries: self.color_primaries
-                .unwrap_or(ColorPrimaries::BT709),
+            color_primaries: self.color_primaries.unwrap_or(ColorPrimaries::BT709),
             matrix_coefficients,
         });
 
         let threads = self.threads.map(|threads| {
-            if threads > 0 { threads } else { rayon::current_num_threads() }
+            if threads > 0 {
+                threads
+            } else {
+                rayon::current_num_threads()
+            }
         });
 
         let cancel_token = self.cancellation_token.as_ref();
         let cancel_token_alpha = self.cancellation_token.as_ref();
 
         // Calculate deadline from timeout if set
-        let deadline = self.timeout.map(|timeout| std::time::Instant::now() + timeout);
+        let deadline = self
+            .timeout
+            .map(|timeout| std::time::Instant::now() + timeout);
 
         let chroma_sampling = match self.chroma_subsampling {
             ChromaSubsampling::Yuv444 => ChromaSampling::Cs444,
@@ -1669,26 +1916,47 @@ impl Encoder<'_> {
         let override_sb_q_scale = self.override_sb_q_scale.clone();
         let encode_color = move || {
             #[cfg_attr(not(feature = "imazen"), allow(unused_mut))]
-            let mut speed = SpeedTweaks::from_my_preset(self.speed, self.quantizer, width.max(height));
+            let mut speed =
+                SpeedTweaks::from_my_preset(self.speed, self.quantizer, width.max(height));
             #[cfg(feature = "imazen")]
             {
-                if let Some(v) = override_cdef { speed.cdef = Some(v); }
-                if let Some(v) = override_rdo_tx_decision { speed.rdo_tx_decision = Some(v); }
-                if let Some(v) = override_sgr_complexity { speed.sgr_complexity_full = Some(v); }
-                if let Some(v) = override_lru_on_skip { speed.lru_on_skip = Some(v); }
-                if let Some(v) = override_segmentation_complex {
-                    speed.segmentation = Some(if v { SegmentationLevel::Complex } else { SegmentationLevel::Simple });
+                if let Some(v) = override_cdef {
+                    speed.cdef = Some(v);
                 }
-                if let Some(v) = override_encode_bottomup { speed.encode_bottomup = Some(v); }
-                if let Some(r) = override_partition_range { speed.partition_range = Some(r); }
+                if let Some(v) = override_rdo_tx_decision {
+                    speed.rdo_tx_decision = Some(v);
+                }
+                if let Some(v) = override_sgr_complexity {
+                    speed.sgr_complexity_full = Some(v);
+                }
+                if let Some(v) = override_lru_on_skip {
+                    speed.lru_on_skip = Some(v);
+                }
+                if let Some(v) = override_segmentation_complex {
+                    speed.segmentation = Some(if v {
+                        SegmentationLevel::Complex
+                    } else {
+                        SegmentationLevel::Simple
+                    });
+                }
+                if let Some(v) = override_encode_bottomup {
+                    speed.encode_bottomup = Some(v);
+                }
+                if let Some(r) = override_partition_range {
+                    speed.partition_range = Some(r);
+                }
                 if let Some(v) = override_complex_prediction_modes {
                     speed.complex_prediction_modes = Some(v);
                     // See the still-image path: an explicit override owns the
                     // axis, so disarm the S6_INTRA7_LIVE table arm.
                     speed.intra_top7 = None;
                 }
-                if let Some(v) = override_lrf { speed.lrf = Some(v); }
-                if let Some(v) = override_fast_deblock { speed.fast_deblock = Some(v); }
+                if let Some(v) = override_lrf {
+                    speed.lrf = Some(v);
+                }
+                if let Some(v) = override_fast_deblock {
+                    speed.fast_deblock = Some(v);
+                }
             }
             encode_to_av1::<P>(
                 &Av1EncodeConfig {
@@ -1759,7 +2027,11 @@ impl Encoder<'_> {
                         height,
                         bit_depth: input_pixels_bit_depth.into(),
                         quantizer: self.alpha_quantizer.into(),
-                        speed: SpeedTweaks::from_my_preset(self.speed, self.alpha_quantizer, width.max(height)),
+                        speed: SpeedTweaks::from_my_preset(
+                            self.speed,
+                            self.alpha_quantizer,
+                            width.max(height),
+                        ),
                         threads,
                         pixel_range: PixelRange::Full,
                         chroma_sampling: ChromaSampling::Cs400,
@@ -1820,18 +2092,34 @@ impl Encoder<'_> {
         let mut serializer_config = zenavif_serialize::Aviffy::new();
         serializer_config
             .matrix_coefficients(match matrix_coefficients {
-                MatrixCoefficients::Identity => zenavif_serialize::constants::MatrixCoefficients::Rgb,
-                MatrixCoefficients::BT709 => zenavif_serialize::constants::MatrixCoefficients::Bt709,
-                MatrixCoefficients::Unspecified => zenavif_serialize::constants::MatrixCoefficients::Unspecified,
-                MatrixCoefficients::BT601 => zenavif_serialize::constants::MatrixCoefficients::Bt601,
-                MatrixCoefficients::YCgCo => zenavif_serialize::constants::MatrixCoefficients::Ycgco,
-                MatrixCoefficients::BT2020NCL => zenavif_serialize::constants::MatrixCoefficients::Bt2020Ncl,
-                MatrixCoefficients::BT2020CL => zenavif_serialize::constants::MatrixCoefficients::Bt2020Cl,
+                MatrixCoefficients::Identity => {
+                    zenavif_serialize::constants::MatrixCoefficients::Rgb
+                }
+                MatrixCoefficients::BT709 => {
+                    zenavif_serialize::constants::MatrixCoefficients::Bt709
+                }
+                MatrixCoefficients::Unspecified => {
+                    zenavif_serialize::constants::MatrixCoefficients::Unspecified
+                }
+                MatrixCoefficients::BT601 => {
+                    zenavif_serialize::constants::MatrixCoefficients::Bt601
+                }
+                MatrixCoefficients::YCgCo => {
+                    zenavif_serialize::constants::MatrixCoefficients::Ycgco
+                }
+                MatrixCoefficients::BT2020NCL => {
+                    zenavif_serialize::constants::MatrixCoefficients::Bt2020Ncl
+                }
+                MatrixCoefficients::BT2020CL => {
+                    zenavif_serialize::constants::MatrixCoefficients::Bt2020Cl
+                }
                 _ => return Err(at!(Error::Unsupported("matrix coefficients"))),
             })
             .premultiplied_alpha(self.premultiplied_alpha);
 
-        let tc = self.transfer_characteristics.unwrap_or(TransferCharacteristics::SRGB);
+        let tc = self
+            .transfer_characteristics
+            .unwrap_or(TransferCharacteristics::SRGB);
         serializer_config.set_transfer_characteristics(map_transfer_characteristics(tc));
 
         let cp = self.color_primaries.unwrap_or(ColorPrimaries::BT709);
@@ -1849,16 +2137,20 @@ impl Encoder<'_> {
         }
         if let Some(md) = self.mastering_display {
             serializer_config.set_mastering_display(
-                [(md.primaries[0].x, md.primaries[0].y),
-                 (md.primaries[1].x, md.primaries[1].y),
-                 (md.primaries[2].x, md.primaries[2].y)],
+                [
+                    (md.primaries[0].x, md.primaries[0].y),
+                    (md.primaries[1].x, md.primaries[1].y),
+                    (md.primaries[2].x, md.primaries[2].y),
+                ],
                 (md.white_point.x, md.white_point.y),
-                md.max_luminance, md.min_luminance,
+                md.max_luminance,
+                md.min_luminance,
             );
         }
         if let Some(cl) = self.content_light {
             serializer_config.set_content_light_level(
-                cl.max_content_light_level, cl.max_frame_average_light_level,
+                cl.max_content_light_level,
+                cl.max_frame_average_light_level,
             );
         }
         if let Some(angle) = self.rotation {
@@ -1896,12 +2188,20 @@ impl Encoder<'_> {
                 serializer_config.set_gain_map_alt_icc(icc.clone());
             }
         }
-        let avif_file = serializer_config.to_vec(&color, alpha.as_deref(), width as u32, height as u32, input_pixels_bit_depth);
+        let avif_file = serializer_config.to_vec(
+            &color,
+            alpha.as_deref(),
+            width as u32,
+            height as u32,
+            input_pixels_bit_depth,
+        );
         let color_byte_size = color.len();
         let alpha_byte_size = alpha.as_ref().map_or(0, |a| a.len());
 
         Ok(EncodedImage {
-            avif_file, color_byte_size, alpha_byte_size,
+            avif_file,
+            color_byte_size,
+            alpha_byte_size,
         })
     }
 }
@@ -1943,9 +2243,16 @@ fn rgb_to_ycbcr(px: rgb::RGB<u8>, depth: u8, matrix: [f32; 3]) -> (f32, f32, f32
     let max_value = ((1 << depth) - 1) as f32;
     let scale = max_value / 255.;
     let shift = (max_value * 0.5).round();
-    let y = (scale * matrix[2]).mul_add(f32::from(px.b), (scale * matrix[0]).mul_add(f32::from(px.r), scale * matrix[1] * f32::from(px.g)));
-    let cb = f32::from(px.b).mul_add(scale, -y).mul_add(0.5 / (1. - matrix[2]), shift);
-    let cr = f32::from(px.r).mul_add(scale, -y).mul_add(0.5 / (1. - matrix[0]), shift);
+    let y = (scale * matrix[2]).mul_add(
+        f32::from(px.b),
+        (scale * matrix[0]).mul_add(f32::from(px.r), scale * matrix[1] * f32::from(px.g)),
+    );
+    let cb = f32::from(px.b)
+        .mul_add(scale, -y)
+        .mul_add(0.5 / (1. - matrix[2]), shift);
+    let cr = f32::from(px.r)
+        .mul_add(scale, -y)
+        .mul_add(0.5 / (1. - matrix[0]), shift);
     (y.round(), cb.round(), cr.round())
 }
 
@@ -1970,11 +2277,11 @@ fn rgb_to_8_bit_ycbcr(px: rgb::RGB<u8>, matrix: [f32; 3]) -> (u8, u8, u8) {
 pub(crate) fn quality_to_quantizer(quality: f32) -> u8 {
     let q = quality.clamp(1., 100.) / 100.;
     let x = if q >= 0.70 {
-        (1. - q) * 1.4          // Q70-100 → qindex 0-107
+        (1. - q) * 1.4 // Q70-100 → qindex 0-107
     } else if q > 0.10 {
-        0.42 + (0.70 - q) * 0.85  // Q10-70 → qindex 107-237
+        0.42 + (0.70 - q) * 0.85 // Q10-70 → qindex 107-237
     } else {
-        0.93 + (0.10 - q) * 0.78  // Q1-10 → qindex 237-255
+        0.93 + (0.10 - q) * 0.78 // Q1-10 → qindex 237-255
     };
     (x.min(1.0) * 255.).round() as u8
 }
@@ -2276,11 +2583,10 @@ impl SpeedTweaks {
     pub fn from_my_preset(speed: u8, quantizer: u8, long_edge: usize) -> Self {
         // Use fixed quantizer thresholds instead of quality_to_quantizer()
         // so these don't shift when the quality curve changes
-        let low_quality = quantizer > 150;  // ~Q50 and below
-        let high_quality = quantizer < 80;   // ~Q80 and above
+        let low_quality = quantizer > 150; // ~Q50 and below
+        let high_quality = quantizer < 80; // ~Q80 and above
         let max_block_size = if high_quality { 16 } else { 64 };
-        let small_px_rdo_tx =
-            Self::SMALL_PX_RDO_TX_LIVE && long_edge < 1024 && long_edge > 0;
+        let small_px_rdo_tx = Self::SMALL_PX_RDO_TX_LIVE && long_edge < 1024 && long_edge > 0;
 
         Self {
             speed_preset: speed,
@@ -2336,7 +2642,6 @@ impl SpeedTweaks {
             reduced_tx_set: Some(speed == 4 || speed >= 9), // It interacts with tx_domain_distortion too?
 
             // 4px blocks disabled at 5
-
             fine_directional_intra: Some(speed <= 6),
             fast_deblock: Some(speed >= 7 && !high_quality), // mixed bag?
 
@@ -2395,16 +2700,14 @@ impl SpeedTweaks {
             // half of the s4->s6 rdo_tx cliff that pays for itself (see
             // S6_TX_SIZE_RDO_LIVE). None elsewhere = follow rdo_tx_decision
             // exactly (s2-s4 coupled behavior unchanged; s9-s10 unmeasured).
-            rdo_tx_size_override: if (Self::S6_TX_SIZE_RDO_LIVE
-                && (6..=8).contains(&speed))
+            rdo_tx_size_override: if (Self::S6_TX_SIZE_RDO_LIVE && (6..=8).contains(&speed))
                 || (Self::S10_RETIER_LIVE && speed == 9)
             {
                 Some(true)
             } else {
                 None
             },
-            rdo_tx_size_depth: if (Self::S6_TX_SIZE_RDO_LIVE
-                && (6..=8).contains(&speed))
+            rdo_tx_size_depth: if (Self::S6_TX_SIZE_RDO_LIVE && (6..=8).contains(&speed))
                 || (Self::S10_RETIER_LIVE && speed == 9)
             {
                 Some(1)
@@ -2420,24 +2723,18 @@ impl SpeedTweaks {
             // 1.75× vs 2.33/2.23/1.91× at s6/s8/s4) at equal RD (see
             // S6_PART_PRUNE_LIVE). All-None elsewhere = historical
             // candidate walk exactly.
-            prune_none_breakout: if Self::S6_PART_PRUNE_LIVE
-                && (4..=8).contains(&speed)
-            {
+            prune_none_breakout: if Self::S6_PART_PRUNE_LIVE && (4..=8).contains(&speed) {
                 Some(1.0)
             } else {
                 None
             },
             prune_rect_margin: None,
-            prune_four_way_margin: if Self::S6_PART_PRUNE_LIVE
-                && (4..=8).contains(&speed)
-            {
+            prune_four_way_margin: if Self::S6_PART_PRUNE_LIVE && (4..=8).contains(&speed) {
                 Some(0.0)
             } else {
                 None
             },
-            prune_homogeneity_gate: if Self::S6_PART_PRUNE_LIVE
-                && (4..=8).contains(&speed)
-            {
+            prune_homogeneity_gate: if Self::S6_PART_PRUNE_LIVE && (4..=8).contains(&speed) {
                 Some(2.0)
             } else {
                 None
@@ -2468,19 +2765,53 @@ impl SpeedTweaks {
         speed_settings.scene_detection_mode = SceneDetectionSpeed::None;
         speed_settings.motion.include_near_mvs = false;
 
-        if let Some(v) = self.fast_deblock { speed_settings.fast_deblock = v; }
-        if let Some(v) = self.reduced_tx_set { speed_settings.transform.reduced_tx_set = v; }
-        if let Some(v) = self.tx_domain_distortion { speed_settings.transform.tx_domain_distortion = v; }
-        if let Some(v) = self.tx_domain_rate { speed_settings.transform.tx_domain_rate = v; }
-        if let Some(v) = self.encode_bottomup { speed_settings.partition.encode_bottomup = v; }
-        if let Some(v) = self.rdo_tx_decision { speed_settings.transform.rdo_tx_decision = v; }
-        if let Some(v) = self.cdef { speed_settings.cdef = v; }
-        if let Some(v) = self.lrf { speed_settings.lrf = v; }
-        if let Some(v) = self.inter_tx_split { speed_settings.transform.enable_inter_tx_split = v; }
-        if let Some(v) = self.sgr_complexity_full { speed_settings.sgr_complexity = if v { SGRComplexityLevel::Full } else { SGRComplexityLevel::Reduced } }
-        if let Some(v) = self.use_satd_subpel { speed_settings.motion.use_satd_subpel = v; }
-        if let Some(v) = self.fine_directional_intra { speed_settings.prediction.fine_directional_intra = v; }
-        if let Some(v) = self.complex_prediction_modes { speed_settings.prediction.prediction_modes = if v { PredictionModesSetting::ComplexAll } else { PredictionModesSetting::Simple} }
+        if let Some(v) = self.fast_deblock {
+            speed_settings.fast_deblock = v;
+        }
+        if let Some(v) = self.reduced_tx_set {
+            speed_settings.transform.reduced_tx_set = v;
+        }
+        if let Some(v) = self.tx_domain_distortion {
+            speed_settings.transform.tx_domain_distortion = v;
+        }
+        if let Some(v) = self.tx_domain_rate {
+            speed_settings.transform.tx_domain_rate = v;
+        }
+        if let Some(v) = self.encode_bottomup {
+            speed_settings.partition.encode_bottomup = v;
+        }
+        if let Some(v) = self.rdo_tx_decision {
+            speed_settings.transform.rdo_tx_decision = v;
+        }
+        if let Some(v) = self.cdef {
+            speed_settings.cdef = v;
+        }
+        if let Some(v) = self.lrf {
+            speed_settings.lrf = v;
+        }
+        if let Some(v) = self.inter_tx_split {
+            speed_settings.transform.enable_inter_tx_split = v;
+        }
+        if let Some(v) = self.sgr_complexity_full {
+            speed_settings.sgr_complexity = if v {
+                SGRComplexityLevel::Full
+            } else {
+                SGRComplexityLevel::Reduced
+            }
+        }
+        if let Some(v) = self.use_satd_subpel {
+            speed_settings.motion.use_satd_subpel = v;
+        }
+        if let Some(v) = self.fine_directional_intra {
+            speed_settings.prediction.fine_directional_intra = v;
+        }
+        if let Some(v) = self.complex_prediction_modes {
+            speed_settings.prediction.prediction_modes = if v {
+                PredictionModesSetting::ComplexAll
+            } else {
+                PredictionModesSetting::Simple
+            }
+        }
         // Must stay AFTER the complex_prediction_modes apply (it refines the
         // forced-Simple guard); see S6_INTRA7_LIVE.
         if self.intra_top7 == Some(true) {
@@ -2502,20 +2833,38 @@ impl SpeedTweaks {
             }
             speed_settings.partition.partition_range = PartitionRange::new(sz(min), sz(max));
         }
-        if let Some(v) = self.segmentation { speed_settings.segmentation = v; }
-        if let Some(v) = self.lru_on_skip { speed_settings.lru_on_skip = v; }
-        if let Some(v) = self.non_square_partition_max_threshold { speed_settings.partition.non_square_partition_max_threshold = v; }
+        if let Some(v) = self.segmentation {
+            speed_settings.segmentation = v;
+        }
+        if let Some(v) = self.lru_on_skip {
+            speed_settings.lru_on_skip = v;
+        }
+        if let Some(v) = self.non_square_partition_max_threshold {
+            speed_settings.partition.non_square_partition_max_threshold = v;
+        }
         // See S1_DEEP_ARMS_LIVE:
-        if let Some(v) = self.mixed_3way_partitions { speed_settings.partition.mixed_3way_partitions = v; }
-        if let Some(v) = self.split_trial_depth { speed_settings.partition.split_trial_depth = v; }
+        if let Some(v) = self.mixed_3way_partitions {
+            speed_settings.partition.mixed_3way_partitions = v;
+        }
+        if let Some(v) = self.split_trial_depth {
+            speed_settings.partition.split_trial_depth = v;
+        }
         // See S6_TX_SIZE_RDO_LIVE (and the s9 row of S10_RETIER_LIVE):
-        if let Some(v) = self.rdo_tx_size_override { speed_settings.transform.rdo_tx_size_override = Some(v); }
-        if let Some(v) = self.rdo_tx_size_depth { speed_settings.transform.rdo_tx_size_depth = Some(v); }
+        if let Some(v) = self.rdo_tx_size_override {
+            speed_settings.transform.rdo_tx_size_override = Some(v);
+        }
+        if let Some(v) = self.rdo_tx_size_depth {
+            speed_settings.transform.rdo_tx_size_depth = Some(v);
+        }
         // See S10_RETIER_LIVE:
-        if let Some(v) = self.num_modes_rdo_override { speed_settings.prediction.num_modes_rdo_override = Some(v); }
+        if let Some(v) = self.num_modes_rdo_override {
+            speed_settings.prediction.num_modes_rdo_override = Some(v);
+        }
         // See S6_PART_PRUNE_LIVE:
-        if self.prune_none_breakout.is_some() || self.prune_rect_margin.is_some()
-            || self.prune_four_way_margin.is_some() || self.prune_homogeneity_gate.is_some()
+        if self.prune_none_breakout.is_some()
+            || self.prune_rect_margin.is_some()
+            || self.prune_four_way_margin.is_some()
+            || self.prune_homogeneity_gate.is_some()
         {
             speed_settings.partition.topdown_prune = Some(TopdownPartitionPrune {
                 none_breakout: self.prune_none_breakout,
@@ -2614,12 +2963,10 @@ fn rav1e_config(p: &Av1EncodeConfig) -> Config {
         // Minimum pixel area per tile before the default policy adds a tile.
         const TILE_RD_MIN_AREA: usize = 1 << 20; // 1 MP
         let px = p.width * p.height;
-        (px / TILE_RD_MIN_AREA)
-            .min(px / (p.speed.min_tile_size as usize).pow(2))
+        (px / TILE_RD_MIN_AREA).min(px / (p.speed.min_tile_size as usize).pow(2))
     };
     let speed_settings = p.speed.speed_settings();
-    let cfg = Config::new()
-        .with_encoder_config(EncoderConfig {
+    let cfg = Config::new().with_encoder_config(EncoderConfig {
         width: p.width,
         height: p.height,
         time_base: Rational::new(1, 1),
@@ -2641,22 +2988,38 @@ fn rav1e_config(p: &Av1EncodeConfig) -> Config {
         low_latency: false,
         quantizer: {
             #[cfg(feature = "imazen")]
-            { if p.lossless { 0 } else { p.quantizer } }
+            {
+                if p.lossless { 0 } else { p.quantizer }
+            }
             #[cfg(not(feature = "imazen"))]
-            { p.quantizer }
+            {
+                p.quantizer
+            }
         },
         min_quantizer: {
             #[cfg(feature = "imazen")]
-            { if p.lossless { 0 } else { p.quantizer as _ } }
+            {
+                if p.lossless { 0 } else { p.quantizer as _ }
+            }
             #[cfg(not(feature = "imazen"))]
-            { p.quantizer as _ }
+            {
+                p.quantizer as _
+            }
         },
         bitrate: 0,
         tune: {
             #[cfg(feature = "imazen")]
-            { if p.tune_still_image { Tune::StillImage } else { Tune::Psychovisual } }
+            {
+                if p.tune_still_image {
+                    Tune::StillImage
+                } else {
+                    Tune::Psychovisual
+                }
+            }
             #[cfg(not(feature = "imazen"))]
-            { Tune::Psychovisual }
+            {
+                Tune::Psychovisual
+            }
         },
         tile_cols: 0,
         tile_rows: 0,
@@ -2665,33 +3028,53 @@ fn rav1e_config(p: &Av1EncodeConfig) -> Config {
         level_idx: None,
         enable_qm: {
             #[cfg(feature = "imazen")]
-            { p.enable_qm }
+            {
+                p.enable_qm
+            }
             #[cfg(not(feature = "imazen"))]
-            { false }
+            {
+                false
+            }
         },
         enable_vaq: {
             #[cfg(feature = "imazen")]
-            { p.enable_vaq }
+            {
+                p.enable_vaq
+            }
             #[cfg(not(feature = "imazen"))]
-            { false }
+            {
+                false
+            }
         },
         vaq_strength: {
             #[cfg(feature = "imazen")]
-            { p.vaq_strength }
+            {
+                p.vaq_strength
+            }
             #[cfg(not(feature = "imazen"))]
-            { 1.0 }
+            {
+                1.0
+            }
         },
         seg_boost: {
             #[cfg(feature = "imazen")]
-            { p.seg_boost }
+            {
+                p.seg_boost
+            }
             #[cfg(not(feature = "imazen"))]
-            { 1.0 }
+            {
+                1.0
+            }
         },
         enable_trellis: {
             #[cfg(feature = "imazen")]
-            { p.enable_trellis }
+            {
+                p.enable_trellis
+            }
             #[cfg(not(feature = "imazen"))]
-            { false }
+            {
+                false
+            }
         },
         // Forward zenravif's pixel cap to zenrav1e's own guard instead of
         // nulling it with u64::MAX. `0` keeps the guard disabled (unlimited),
@@ -2714,7 +3097,9 @@ fn rav1e_config(p: &Av1EncodeConfig) -> Config {
 
 /// Map rav1e TransferCharacteristics to avif-serialize TransferCharacteristics.
 /// Both use CICP values, so this is a 1:1 mapping on the common variants.
-fn map_transfer_characteristics(tc: TransferCharacteristics) -> zenavif_serialize::constants::TransferCharacteristics {
+fn map_transfer_characteristics(
+    tc: TransferCharacteristics,
+) -> zenavif_serialize::constants::TransferCharacteristics {
     use zenavif_serialize::constants::TransferCharacteristics as TC;
     match tc {
         TransferCharacteristics::BT709 => TC::Bt709,
@@ -2776,7 +3161,12 @@ fn init_frame_3<P: zenrav1e::Pixel + Default>(
     let mut pixel_count = 0usize;
     const CHECK_INTERVAL: usize = 1_000_000; // Check every ~1MP
 
-    for ((y, u), v) in y.rows_iter_mut().zip(u.rows_iter_mut()).zip(v.rows_iter_mut()).take(height) {
+    for ((y, u), v) in y
+        .rows_iter_mut()
+        .zip(u.rows_iter_mut())
+        .zip(v.rows_iter_mut())
+        .take(height)
+    {
         let y = &mut y[..width];
         let u = &mut u[..width];
         let v = &mut v[..width];
@@ -2943,7 +3333,9 @@ fn encode_to_av1<P: zenrav1e::Pixel>(
     // TODO(whereat): when this crate bumps to zenrav1e ^0.2.0 (which returns
     // `At<InvalidConfig>`), switch this to `.map_err_at(Error::from)?` to carry
     // zenrav1e's own trace instead of starting a fresh one here.
-    let mut ctx: Context<P> = rav1e_config(p).new_context().map_err(|e| at!(Error::from(e)))?;
+    let mut ctx: Context<P> = rav1e_config(p)
+        .new_context()
+        .map_err(|e| at!(Error::from(e)))?;
 
     // Wire per-superblock cooperative cancellation via zenrav1e's stop feature.
     // This enables cancellation DURING encoding, not just between packets.
@@ -2969,9 +3361,7 @@ fn encode_to_av1<P: zenrav1e::Pixel>(
     // `FrameParameters.frame_hints` field + `FrameHints` type came in with the
     // zenrav1e master (0.2.0) dep. See `FRAME_HINTS_LIVE`.
     #[cfg(feature = "imazen")]
-    if FRAME_HINTS_LIVE
-        && let Some(sb_q_scale) = p.frame_hints_sb_q_scale.clone()
-    {
+    if FRAME_HINTS_LIVE && let Some(sb_q_scale) = p.frame_hints_sb_q_scale.clone() {
         let hints = zenrav1e::prelude::FrameHints::new().with_sb_q_scale(sb_q_scale);
         let params = zenrav1e::prelude::FrameParameters {
             frame_hints: Some(std::sync::Arc::new(hints)),
@@ -3007,7 +3397,7 @@ fn encode_to_av1<P: zenrav1e::Pixel>(
             Ok(mut packet) => match packet.frame_type {
                 FrameType::KEY => {
                     out.append(&mut packet.data);
-                },
+                }
                 _ => continue,
             },
             Err(EncoderStatus::Encoded | EncoderStatus::LimitReached) => break,
@@ -3035,10 +3425,15 @@ mod animation_speed_tests {
                     fast_deblock: Some(value),
                     ..Default::default()
                 };
-                let enc = base.clone().with_internal_params(params)
-                    .with_cdef(Some(value)).with_rdo_tx_decision(Some(value))
-                    .with_sgr_full(Some(value)).with_lru_on_skip(Some(value))
-                    .with_segmentation_complex(Some(value)).with_encode_bottomup(Some(value));
+                let enc = base
+                    .clone()
+                    .with_internal_params(params)
+                    .with_cdef(Some(value))
+                    .with_rdo_tx_decision(Some(value))
+                    .with_sgr_full(Some(value))
+                    .with_lru_on_skip(Some(value))
+                    .with_segmentation_complex(Some(value))
+                    .with_encode_bottomup(Some(value));
                 let speed = enc.animation_speed(enc.quantizer, 67, false);
                 assert_eq!(speed.partition_range, Some((4, 16)));
                 assert_eq!(speed.intra_top7, None);
@@ -3049,12 +3444,41 @@ mod animation_speed_tests {
                 assert_eq!(settings.transform.rdo_tx_decision, value);
                 assert_eq!(settings.lru_on_skip, value);
                 assert_eq!(settings.partition.encode_bottomup, value);
-                assert_eq!(settings.sgr_complexity, if value { SGRComplexityLevel::Full } else { SGRComplexityLevel::Reduced });
-                assert_eq!(settings.segmentation, if value { SegmentationLevel::Complex } else { SegmentationLevel::Simple });
-                assert_eq!(settings.prediction.prediction_modes, if value { PredictionModesSetting::ComplexAll } else { PredictionModesSetting::Simple });
                 assert_eq!(
-                    format!("{:?}", enc.animation_speed(enc.alpha_quantizer, 67, true).speed_settings()),
-                    format!("{:?}", base.animation_speed(base.alpha_quantizer, 67, true).speed_settings()),
+                    settings.sgr_complexity,
+                    if value {
+                        SGRComplexityLevel::Full
+                    } else {
+                        SGRComplexityLevel::Reduced
+                    }
+                );
+                assert_eq!(
+                    settings.segmentation,
+                    if value {
+                        SegmentationLevel::Complex
+                    } else {
+                        SegmentationLevel::Simple
+                    }
+                );
+                assert_eq!(
+                    settings.prediction.prediction_modes,
+                    if value {
+                        PredictionModesSetting::ComplexAll
+                    } else {
+                        PredictionModesSetting::Simple
+                    }
+                );
+                assert_eq!(
+                    format!(
+                        "{:?}",
+                        enc.animation_speed(enc.alpha_quantizer, 67, true)
+                            .speed_settings()
+                    ),
+                    format!(
+                        "{:?}",
+                        base.animation_speed(base.alpha_quantizer, 67, true)
+                            .speed_settings()
+                    ),
                     "color speed overrides must not change alpha settings",
                 );
             }
@@ -3069,13 +3493,21 @@ mod animation_coding_tests {
     #[test]
     fn animation_coding_configuration_matches_color_and_alpha_policy() {
         for enabled in [false, true] {
-            let enc = Encoder::new().with_vaq(enabled, 2.0).with_seg_boost(1.5)
-                .with_still_image_tuning(enabled).with_trellis(enabled).with_lossless(enabled);
+            let enc = Encoder::new()
+                .with_vaq(enabled, 2.0)
+                .with_seg_boost(1.5)
+                .with_still_image_tuning(enabled)
+                .with_trellis(enabled)
+                .with_lossless(enabled);
             for alpha in [false, true] {
                 let mut config = EncoderConfig {
-                    quantizer: 155, min_quantizer: 155,
-                    enable_vaq: false, vaq_strength: 1.0, seg_boost: 1.0,
-                    enable_trellis: false, tune: Tune::Psychovisual,
+                    quantizer: 155,
+                    min_quantizer: 155,
+                    enable_vaq: false,
+                    vaq_strength: 1.0,
+                    seg_boost: 1.0,
+                    enable_trellis: false,
+                    tune: Tune::Psychovisual,
                     ..Default::default()
                 };
                 enc.configure_animation_coding(&mut config, alpha);
@@ -3085,7 +3517,14 @@ mod animation_coding_tests {
                 assert_eq!(config.vaq_strength, if alpha { 1.0 } else { 2.0 });
                 assert_eq!(config.seg_boost, if alpha { 1.0 } else { 1.5 });
                 assert_eq!(config.enable_trellis, enabled && !alpha);
-                assert_eq!(config.tune, if enabled && !alpha { Tune::StillImage } else { Tune::Psychovisual });
+                assert_eq!(
+                    config.tune,
+                    if enabled && !alpha {
+                        Tune::StillImage
+                    } else {
+                        Tune::Psychovisual
+                    }
+                );
             }
         }
     }

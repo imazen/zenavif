@@ -13,9 +13,9 @@
 
 #![cfg(feature = "__expert")]
 
-use zenravif::expert::InternalParams;
-use zenravif::Encoder;
 use rgb::RGBA8;
+use zenravif::Encoder;
+use zenravif::expert::InternalParams;
 
 const W: usize = 256;
 const H: usize = 256;
@@ -68,9 +68,7 @@ fn a_non_neutral_sb_q_scale_map_changes_the_bitstream() {
     // Half the superblocks strongly finer, half strongly coarser. A map this
     // aggressive must move bytes if it is applied at all; asserting only on a
     // subtle map would make a silent no-op hard to distinguish from noise.
-    let skewed: Box<[f32]> = (0..n)
-        .map(|i| if i % 2 == 0 { 0.5 } else { 2.0 })
-        .collect();
+    let skewed: Box<[f32]> = (0..n).map(|i| if i % 2 == 0 { 0.5 } else { 2.0 }).collect();
 
     let baseline = encode(None);
     let hinted = encode(Some(skewed));
@@ -127,6 +125,10 @@ fn frame_hints_live_agrees_with_observed_behaviour() {
          pass is worth running, so a stale value costs them a wasted encode \
          (or a silently ineffective one).",
         zenravif::FRAME_HINTS_LIVE,
-        if moved { "DID change" } else { "did NOT change" }
+        if moved {
+            "DID change"
+        } else {
+            "did NOT change"
+        }
     );
 }

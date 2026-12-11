@@ -49,28 +49,52 @@ use std::ops::RangeInclusive;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidationError {
     /// `quality` (0–100 user scale) outside `1.0..=100.0`.
-    QualityOutOfRange { value: f32, valid: RangeInclusive<f32> },
+    QualityOutOfRange {
+        value: f32,
+        valid: RangeInclusive<f32>,
+    },
     /// `alpha_quality` (0–100 user scale) outside `1.0..=100.0`.
-    AlphaQualityOutOfRange { value: f32, valid: RangeInclusive<f32> },
+    AlphaQualityOutOfRange {
+        value: f32,
+        valid: RangeInclusive<f32>,
+    },
     /// `libavif_quality` (0–100 linear avifenc scale) outside `1.0..=100.0`.
-    LibavifQualityOutOfRange { value: f32, valid: RangeInclusive<f32> },
+    LibavifQualityOutOfRange {
+        value: f32,
+        valid: RangeInclusive<f32>,
+    },
     /// `speed` outside `1..=10` (`with_speed` panics on out-of-range).
-    SpeedOutOfRange { value: u8, valid: RangeInclusive<u8> },
+    SpeedOutOfRange {
+        value: u8,
+        valid: RangeInclusive<u8>,
+    },
     /// `num_threads` was `Some(0)` (panic-asserted in `with_num_threads`).
     NumThreadsZero,
     /// `rotation` outside `0..=3` (AVIF `irot.angle`, multiples of 90°).
     /// Any other value is silently truncated by zenavif-serialize.
-    RotationOutOfRange { value: u8, valid: RangeInclusive<u8> },
+    RotationOutOfRange {
+        value: u8,
+        valid: RangeInclusive<u8>,
+    },
     /// `mirror` axis outside `0..=1`. Other values are truncated to
     /// the low bit by zenavif-serialize, producing an unexpected axis.
-    MirrorOutOfRange { value: u8, valid: RangeInclusive<u8> },
+    MirrorOutOfRange {
+        value: u8,
+        valid: RangeInclusive<u8>,
+    },
     /// `vaq_strength` outside zenrav1e's accepted `0.0..=4.0`. Values
     /// outside this range are clamped at encode time.
-    VaqStrengthOutOfRange { value: f64, valid: RangeInclusive<f64> },
+    VaqStrengthOutOfRange {
+        value: f64,
+        valid: RangeInclusive<f64>,
+    },
     /// `seg_boost` outside zenrav1e's accepted `0.5..=4.0` (when the
     /// boost is non-trivially active). 1.0 is the no-op default and
     /// always passes; anything else outside the range is clamped.
-    SegBoostOutOfRange { value: f64, valid: RangeInclusive<f64> },
+    SegBoostOutOfRange {
+        value: f64,
+        valid: RangeInclusive<f64>,
+    },
     /// `partition_range` invariant violated: each bound must be one of
     /// `{4, 8, 16, 32, 64}` and `min <= max`. zenrav1e currently
     /// rejects 128 via a debug-assert; we surface it as an error here.

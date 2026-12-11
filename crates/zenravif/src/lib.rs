@@ -85,8 +85,8 @@
 //! }
 //! # }
 
-mod av1encoder;
 mod animated;
+mod av1encoder;
 
 #[cfg(feature = "__expert")]
 pub mod expert;
@@ -95,9 +95,9 @@ mod validate;
 pub use validate::ValidationError;
 
 mod cancel;
-pub use cancel::CancellationToken;
 #[cfg(feature = "stop")]
 pub use almost_enough::StopToken;
+pub use cancel::CancellationToken;
 
 // Enables clickable GitHub links in `At<Error>` traces. The crate lives in
 // the `ravif/` subdirectory of the `imazen/cavif-rs` repo, so the path prefix
@@ -121,14 +121,19 @@ pub type Result<T> = core::result::Result<T, At<Error>>;
 #[deprecated = "Renamed to `ColorModel`"]
 pub type ColorSpace = ColorModel;
 
-pub use animated::{AnimFrame, AnimFrame16, AnimFrameRgba, AnimFrameRgba16, TimedAnimFrame, EncodedAnimation};
-pub use av1encoder::{AlphaColorMode, BitDepth, ChromaSubsampling, EncodedImage, Encoder, GainMapData, DEFAULT_MAX_PIXELS};
+pub use animated::{
+    AnimFrame, AnimFrame16, AnimFrameRgba, AnimFrameRgba16, EncodedAnimation, TimedAnimFrame,
+};
 #[cfg(feature = "imazen")]
 pub use av1encoder::FRAME_HINTS_LIVE;
+pub use av1encoder::{
+    AlphaColorMode, BitDepth, ChromaSubsampling, DEFAULT_MAX_PIXELS, EncodedImage, Encoder,
+    GainMapData,
+};
 #[doc(inline)]
 pub use zenrav1e::prelude::{
-    ChromaticityPoint, ColorPrimaries, ContentLight, MasteringDisplay,
-    MatrixCoefficients, PixelRange, TransferCharacteristics,
+    ChromaticityPoint, ColorPrimaries, ContentLight, MasteringDisplay, MatrixCoefficients,
+    PixelRange, TransferCharacteristics,
 };
 
 mod dirtyalpha;
@@ -141,7 +146,9 @@ pub use rgb::{RGB8, RGBA8};
 #[cfg(not(feature = "threading"))]
 mod rayoff {
     pub fn current_num_threads() -> usize {
-        std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1)
+        std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1)
     }
 
     pub fn join<A, B>(a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, B) {
@@ -151,9 +158,13 @@ mod rayoff {
 
 #[test]
 fn encode8_with_alpha() {
-    let img = imgref::ImgVec::new((0..200).flat_map(|y| (0..256).map(move |x| {
-        RGBA8::new(x as u8, y as u8, 255, (x + y) as u8)
-    })).collect(), 256, 200);
+    let img = imgref::ImgVec::new(
+        (0..200)
+            .flat_map(|y| (0..256).map(move |x| RGBA8::new(x as u8, y as u8, 255, (x + y) as u8)))
+            .collect(),
+        256,
+        200,
+    );
 
     let enc = Encoder::new()
         .with_quality(22.0)
@@ -162,7 +173,12 @@ fn encode8_with_alpha() {
         .with_alpha_quality(22.0)
         .with_alpha_color_mode(AlphaColorMode::UnassociatedDirty)
         .with_num_threads(Some(2));
-    let EncodedImage { avif_file, color_byte_size, alpha_byte_size , .. } = enc.encode_rgba(img.as_ref()).unwrap();
+    let EncodedImage {
+        avif_file,
+        color_byte_size,
+        alpha_byte_size,
+        ..
+    } = enc.encode_rgba(img.as_ref()).unwrap();
     assert!(color_byte_size > 50 && color_byte_size < 1000);
     assert!(alpha_byte_size > 50 && alpha_byte_size < 1000); // the image must have alpha
 
@@ -179,9 +195,13 @@ fn encode8_with_alpha() {
 
 #[test]
 fn encode8_opaque() {
-    let img = imgref::ImgVec::new((0..101).flat_map(|y| (0..129).map(move |x| {
-        RGBA8::new(255, 100 + x as u8, y as u8, 255)
-    })).collect(), 129, 101);
+    let img = imgref::ImgVec::new(
+        (0..101)
+            .flat_map(|y| (0..129).map(move |x| RGBA8::new(255, 100 + x as u8, y as u8, 255)))
+            .collect(),
+        129,
+        101,
+    );
 
     let enc = Encoder::new()
         .with_quality(33.0)
@@ -190,13 +210,21 @@ fn encode8_opaque() {
         .with_bit_depth(BitDepth::Auto)
         .with_alpha_color_mode(AlphaColorMode::UnassociatedDirty)
         .with_num_threads(Some(1));
-    let EncodedImage { avif_file, color_byte_size, alpha_byte_size , .. } = enc.encode_rgba(img.as_ref()).unwrap();
+    let EncodedImage {
+        avif_file,
+        color_byte_size,
+        alpha_byte_size,
+        ..
+    } = enc.encode_rgba(img.as_ref()).unwrap();
     assert_eq!(0, alpha_byte_size); // the image must not have alpha
     let tmp_path = format!("/tmp/ravif-encode-test-failure-{color_byte_size}.avif");
     if color_byte_size <= 150 || color_byte_size >= 500 {
         std::fs::write(&tmp_path, &avif_file).expect(&tmp_path);
     }
-    assert!(color_byte_size > 150 && color_byte_size < 500, "size = {color_byte_size}; expected ~= 215; see {tmp_path}");
+    assert!(
+        color_byte_size > 150 && color_byte_size < 500,
+        "size = {color_byte_size}; expected ~= 215; see {tmp_path}"
+    );
 
     let parsed1 = avif_parse::read_avif(&mut avif_file.as_slice()).unwrap();
     assert_eq!(None, parsed1.alpha_item);
@@ -217,7 +245,12 @@ fn encode8_opaque() {
         .with_alpha_color_mode(AlphaColorMode::UnassociatedDirty)
         .with_num_threads(Some(1));
 
-    let EncodedImage { avif_file, color_byte_size, alpha_byte_size , .. } = enc.encode_rgb(img.as_ref()).unwrap();
+    let EncodedImage {
+        avif_file,
+        color_byte_size,
+        alpha_byte_size,
+        ..
+    } = enc.encode_rgb(img.as_ref()).unwrap();
     assert_eq!(0, alpha_byte_size); // the image must not have alpha
     assert!(color_byte_size > 50 && color_byte_size < 1000);
 
@@ -229,9 +262,22 @@ fn encode8_opaque() {
 
 #[test]
 fn encode8_cleans_alpha() {
-    let img = imgref::ImgVec::new((0..200).flat_map(|y| (0..256).map(move |x| {
-        RGBA8::new((((x/ 5 + y ) & 0xF) << 4) as u8, (7 * x + y / 2) as u8, ((x * y) & 0x3) as u8, ((x + y) as u8 & 0x7F).saturating_sub(100))
-    })).collect(), 256, 200);
+    let img = imgref::ImgVec::new(
+        (0..200)
+            .flat_map(|y| {
+                (0..256).map(move |x| {
+                    RGBA8::new(
+                        (((x / 5 + y) & 0xF) << 4) as u8,
+                        (7 * x + y / 2) as u8,
+                        ((x * y) & 0x3) as u8,
+                        ((x + y) as u8 & 0x7F).saturating_sub(100),
+                    )
+                })
+            })
+            .collect(),
+        256,
+        200,
+    );
 
     let enc = Encoder::new()
         .with_quality(66.0)
@@ -240,9 +286,7 @@ fn encode8_cleans_alpha() {
         .with_alpha_color_mode(AlphaColorMode::UnassociatedDirty)
         .with_num_threads(Some(1));
 
-    let dirty = enc
-        .encode_rgba(img.as_ref())
-        .unwrap();
+    let dirty = enc.encode_rgba(img.as_ref()).unwrap();
 
     let clean = enc
         .with_alpha_color_mode(AlphaColorMode::UnassociatedClean)
@@ -257,9 +301,13 @@ fn encode8_cleans_alpha() {
 
 #[test]
 fn test_cancellation_token_precancelled() {
-    let img = imgref::ImgVec::new((0..100).flat_map(|y| (0..128).map(move |x| {
-        RGBA8::new(x as u8, y as u8, 255, 255)
-    })).collect(), 128, 100);
+    let img = imgref::ImgVec::new(
+        (0..100)
+            .flat_map(|y| (0..128).map(move |x| RGBA8::new(x as u8, y as u8, 255, 255)))
+            .collect(),
+        128,
+        100,
+    );
 
     let token = CancellationToken::new();
     token.cancel(); // Cancel before encoding
@@ -270,7 +318,10 @@ fn test_cancellation_token_precancelled() {
         .with_cancellation_token(token);
 
     let result = enc.encode_rgba(img.as_ref());
-    assert!(matches!(result.as_ref().map_err(At::error), Err(Error::Cancelled)));
+    assert!(matches!(
+        result.as_ref().map_err(At::error),
+        Err(Error::Cancelled)
+    ));
 }
 
 #[test]
@@ -279,9 +330,17 @@ fn test_cancellation_token_during_encoding() {
     use std::time::Duration;
 
     // Large image to ensure encoding takes some time
-    let img = imgref::ImgVec::new((0..512).flat_map(|y| (0..512).map(move |x| {
-        RGBA8::new((x ^ y) as u8, (x + y) as u8, ((x * y) >> 8) as u8, 255)
-    })).collect(), 512, 512);
+    let img = imgref::ImgVec::new(
+        (0..512)
+            .flat_map(|y| {
+                (0..512).map(move |x| {
+                    RGBA8::new((x ^ y) as u8, (x + y) as u8, ((x * y) >> 8) as u8, 255)
+                })
+            })
+            .collect(),
+        512,
+        512,
+    );
 
     let token = CancellationToken::new();
     let token_clone = token.clone();
@@ -313,13 +372,15 @@ fn test_cancellation_token_during_encoding() {
 
 #[test]
 fn test_no_cancellation_token_works_normally() {
-    let img = imgref::ImgVec::new((0..100).flat_map(|y| (0..128).map(move |x| {
-        RGBA8::new(x as u8, y as u8, 255, 255)
-    })).collect(), 128, 100);
+    let img = imgref::ImgVec::new(
+        (0..100)
+            .flat_map(|y| (0..128).map(move |x| RGBA8::new(x as u8, y as u8, 255, 255)))
+            .collect(),
+        128,
+        100,
+    );
 
-    let enc = Encoder::new()
-        .with_quality(70.0)
-        .with_speed(10); // No cancellation token
+    let enc = Encoder::new().with_quality(70.0).with_speed(10); // No cancellation token
 
     let result = enc.encode_rgba(img.as_ref());
     assert!(result.is_ok());
@@ -330,9 +391,17 @@ fn test_timeout_expires() {
     use std::time::Duration;
 
     // Large image that takes a while to encode
-    let img = imgref::ImgVec::new((0..1024).flat_map(|y| (0..1024).map(move |x| {
-        RGBA8::new((x ^ y) as u8, (x + y) as u8, ((x * y) >> 8) as u8, 255)
-    })).collect(), 1024, 1024);
+    let img = imgref::ImgVec::new(
+        (0..1024)
+            .flat_map(|y| {
+                (0..1024).map(move |x| {
+                    RGBA8::new((x ^ y) as u8, (x + y) as u8, ((x * y) >> 8) as u8, 255)
+                })
+            })
+            .collect(),
+        1024,
+        1024,
+    );
 
     // Use speed=4 for reasonable packet frequency
     // Speed=1 generates packets too slowly for responsive timeout
@@ -351,10 +420,16 @@ fn test_timeout_expires() {
             // Cancelled — the timeout mechanism works.
             // First packet in pure Rust mode can take 90+ seconds on CI,
             // so we only assert a very generous upper bound.
-            assert!(elapsed >= Duration::from_millis(50),
-                "Cancelled too early: {:?}", elapsed);
-            assert!(elapsed < Duration::from_secs(180),
-                "Timeout took too long: {:?}", elapsed);
+            assert!(
+                elapsed >= Duration::from_millis(50),
+                "Cancelled too early: {:?}",
+                elapsed
+            );
+            assert!(
+                elapsed < Duration::from_secs(180),
+                "Timeout took too long: {:?}",
+                elapsed
+            );
         }
         Ok(_) => {
             // If completed before timeout, that's fine (fast hardware)
@@ -368,9 +443,13 @@ fn test_timeout_does_not_expire() {
     use std::time::Duration;
 
     // Small image that should complete quickly
-    let img = imgref::ImgVec::new((0..128).flat_map(|y| (0..128).map(move |x| {
-        RGBA8::new(x as u8, y as u8, 255, 255)
-    })).collect(), 128, 128);
+    let img = imgref::ImgVec::new(
+        (0..128)
+            .flat_map(|y| (0..128).map(move |x| RGBA8::new(x as u8, y as u8, 255, 255)))
+            .collect(),
+        128,
+        128,
+    );
 
     let enc = Encoder::new()
         .with_quality(70.0)
@@ -385,9 +464,13 @@ fn test_timeout_does_not_expire() {
 fn test_timeout_and_cancellation_token_together() {
     use std::time::Duration;
 
-    let img = imgref::ImgVec::new((0..256).flat_map(|y| (0..256).map(move |x| {
-        RGBA8::new(x as u8, y as u8, 255, 255)
-    })).collect(), 256, 256);
+    let img = imgref::ImgVec::new(
+        (0..256)
+            .flat_map(|y| (0..256).map(move |x| RGBA8::new(x as u8, y as u8, 255, 255)))
+            .collect(),
+        256,
+        256,
+    );
 
     let token = CancellationToken::new();
     let token_clone = token.clone();
@@ -414,18 +497,32 @@ fn test_timeout_and_cancellation_token_together() {
         // Token fires at ~20ms, but cancellation only happens at packet boundaries.
         // Pure Rust encoding of 256x256 at speed 6 can take 90+ seconds for the
         // first packet on slow CI runners, so we use a generous bound.
-        assert!(elapsed < Duration::from_secs(180),
-            "Should cancel sooner: {:?}", elapsed);
+        assert!(
+            elapsed < Duration::from_secs(180),
+            "Should cancel sooner: {:?}",
+            elapsed
+        );
     }
 }
 
 #[test]
 fn encode_420_smaller_than_444() {
-    let img = imgref::ImgVec::new((0..200u32).flat_map(|y| (0..256u32).map(move |x| {
-        RGBA8::new((x.wrapping_mul(7).wrapping_add(y * 3)) as u8,
-                   (x.wrapping_add(y * 5)) as u8,
-                   (x * 3).wrapping_sub(y) as u8, 255)
-    })).collect(), 256, 200);
+    let img = imgref::ImgVec::new(
+        (0..200u32)
+            .flat_map(|y| {
+                (0..256u32).map(move |x| {
+                    RGBA8::new(
+                        (x.wrapping_mul(7).wrapping_add(y * 3)) as u8,
+                        (x.wrapping_add(y * 5)) as u8,
+                        (x * 3).wrapping_sub(y) as u8,
+                        255,
+                    )
+                })
+            })
+            .collect(),
+        256,
+        200,
+    );
 
     let enc_444 = Encoder::new()
         .with_quality(70.0)
@@ -442,26 +539,45 @@ fn encode_420_smaller_than_444() {
     let result_420 = enc_420.encode_rgba(img.as_ref()).unwrap();
 
     // 4:2:0 should produce smaller files
-    assert!(result_420.avif_file.len() < result_444.avif_file.len(),
+    assert!(
+        result_420.avif_file.len() < result_444.avif_file.len(),
         "420 ({}) should be smaller than 444 ({})",
-        result_420.avif_file.len(), result_444.avif_file.len());
+        result_420.avif_file.len(),
+        result_444.avif_file.len()
+    );
 
     // Verify the AVIF container has correct chroma subsampling metadata
     let parsed_420 = avif_parse::read_avif(&mut result_420.avif_file.as_slice()).unwrap();
     let md_420 = parsed_420.primary_item_metadata().unwrap();
-    assert_eq!(md_420.chroma_subsampling, (true, true), "420 should have both subsampling flags set");
+    assert_eq!(
+        md_420.chroma_subsampling,
+        (true, true),
+        "420 should have both subsampling flags set"
+    );
 
     let parsed_444 = avif_parse::read_avif(&mut result_444.avif_file.as_slice()).unwrap();
     let md_444 = parsed_444.primary_item_metadata().unwrap();
-    assert_eq!(md_444.chroma_subsampling, (false, false), "444 should not have subsampling flags set");
+    assert_eq!(
+        md_444.chroma_subsampling,
+        (false, false),
+        "444 should not have subsampling flags set"
+    );
 }
 
 #[test]
 fn encode_420_odd_dimensions() {
     // Test with odd width and height to exercise edge handling
-    let img = imgref::ImgVec::new((0..101).flat_map(|y| (0..129).map(move |x| {
-        RGBA8::new((x * 3) as u8, (y * 5) as u8, ((x + y) * 7) as u8, 255)
-    })).collect(), 129, 101);
+    let img = imgref::ImgVec::new(
+        (0..101)
+            .flat_map(|y| {
+                (0..129).map(move |x| {
+                    RGBA8::new((x * 3) as u8, (y * 5) as u8, ((x + y) * 7) as u8, 255)
+                })
+            })
+            .collect(),
+        129,
+        101,
+    );
 
     let enc = Encoder::new()
         .with_quality(60.0)
@@ -497,26 +613,61 @@ fn test_libavif_quality_produces_expected_quantizers() {
     // Q70 -> qindex 76, Q50 -> qindex 128, Q30 -> qindex 178
 
     // Use a varied pattern that actually compresses differently at different qualities
-    let img = imgref::ImgVec::new((0..128).flat_map(|y| (0..128).map(move |x| {
-        RGBA8::new((x * 3) as u8, (y * 5) as u8, ((x + y) * 7) as u8, 255)
-    })).collect(), 128, 128);
+    let img = imgref::ImgVec::new(
+        (0..128)
+            .flat_map(|y| {
+                (0..128).map(move |x| {
+                    RGBA8::new((x * 3) as u8, (y * 5) as u8, ((x + y) * 7) as u8, 255)
+                })
+            })
+            .collect(),
+        128,
+        128,
+    );
 
-    let r70 = Encoder::new().with_libavif_quality(70.).with_speed(10).encode_rgba(img.as_ref()).unwrap();
-    let r50 = Encoder::new().with_libavif_quality(50.).with_speed(10).encode_rgba(img.as_ref()).unwrap();
-    let r30 = Encoder::new().with_libavif_quality(30.).with_speed(10).encode_rgba(img.as_ref()).unwrap();
+    let r70 = Encoder::new()
+        .with_libavif_quality(70.)
+        .with_speed(10)
+        .encode_rgba(img.as_ref())
+        .unwrap();
+    let r50 = Encoder::new()
+        .with_libavif_quality(50.)
+        .with_speed(10)
+        .encode_rgba(img.as_ref())
+        .unwrap();
+    let r30 = Encoder::new()
+        .with_libavif_quality(30.)
+        .with_speed(10)
+        .encode_rgba(img.as_ref())
+        .unwrap();
 
     // Higher Q = smaller quantizer = larger file
-    assert!(r70.avif_file.len() > r50.avif_file.len(),
-        "Q70 ({}) should be larger than Q50 ({})", r70.avif_file.len(), r50.avif_file.len());
-    assert!(r50.avif_file.len() > r30.avif_file.len(),
-        "Q50 ({}) should be larger than Q30 ({})", r50.avif_file.len(), r30.avif_file.len());
+    assert!(
+        r70.avif_file.len() > r50.avif_file.len(),
+        "Q70 ({}) should be larger than Q50 ({})",
+        r70.avif_file.len(),
+        r50.avif_file.len()
+    );
+    assert!(
+        r50.avif_file.len() > r30.avif_file.len(),
+        "Q50 ({}) should be larger than Q30 ({})",
+        r50.avif_file.len(),
+        r30.avif_file.len()
+    );
 
     // Compare to with_quality at same Q - they should differ due to different curves
-    let old70 = Encoder::new().with_quality(70.).with_speed(10).encode_rgba(img.as_ref()).unwrap();
+    let old70 = Encoder::new()
+        .with_quality(70.)
+        .with_speed(10)
+        .encode_rgba(img.as_ref())
+        .unwrap();
     // The old curve at Q70 gives qindex 107, libavif gives 76 - so libavif should be larger
-    assert!(r70.avif_file.len() > old70.avif_file.len(),
+    assert!(
+        r70.avif_file.len() > old70.avif_file.len(),
         "libavif Q70 ({}) should be larger than old Q70 ({})",
-        r70.avif_file.len(), old70.avif_file.len());
+        r70.avif_file.len(),
+        old70.avif_file.len()
+    );
 }
 
 #[test]
@@ -654,9 +805,17 @@ fn twelve_bit_depth_encodes() {
 
 #[test]
 fn twelve_bit_rgba_encodes() {
-    let img = imgref::ImgVec::new((0..64u32).flat_map(|y| (0..64u32).map(move |x| {
-        RGBA8::new((x * 4) as u8, (y * 4) as u8, 128, ((x + y) * 2) as u8)
-    })).collect::<Vec<_>>(), 64, 64);
+    let img = imgref::ImgVec::new(
+        (0..64u32)
+            .flat_map(|y| {
+                (0..64u32).map(move |x| {
+                    RGBA8::new((x * 4) as u8, (y * 4) as u8, 128, ((x + y) * 2) as u8)
+                })
+            })
+            .collect::<Vec<_>>(),
+        64,
+        64,
+    );
 
     let result = Encoder::new()
         .with_quality(50.0)
@@ -690,12 +849,12 @@ fn hdr10_full_pipeline() {
         .with_mastering_display(MasteringDisplay {
             primaries: [
                 ChromaticityPoint { x: 13250, y: 34500 }, // green
-                ChromaticityPoint { x: 7500,  y: 3000 },  // blue
+                ChromaticityPoint { x: 7500, y: 3000 },   // blue
                 ChromaticityPoint { x: 34000, y: 16000 }, // red
             ],
             white_point: ChromaticityPoint { x: 15635, y: 16450 }, // D65
-            max_luminance: 10000000,  // 10000 cd/m² in 24.8 fixed point
-            min_luminance: 50,        // ~0.0003 cd/m² in 18.14 fixed point
+            max_luminance: 10000000, // 10000 cd/m² in 24.8 fixed point
+            min_luminance: 50,       // ~0.0003 cd/m² in 18.14 fixed point
         })
         .with_content_light(ContentLight {
             max_content_light_level: 1000,
@@ -725,15 +884,17 @@ fn hdr10_full_pipeline() {
     assert_eq!(md.bit_depth, 10);
 
     // Verify container-level HDR metadata (mdcv/clli property boxes)
-    let clli = parser.content_light_level().expect("clli should be present");
+    let clli = parser
+        .content_light_level()
+        .expect("clli should be present");
     assert_eq!(clli.max_content_light_level, 1000);
     assert_eq!(clli.max_pic_average_light_level, 400);
 
     let mdcv = parser.mastering_display().expect("mdcv should be present");
     assert_eq!(mdcv.primaries[0], (13250, 34500)); // green
-    assert_eq!(mdcv.primaries[1], (7500, 3000));   // blue
+    assert_eq!(mdcv.primaries[1], (7500, 3000)); // blue
     assert_eq!(mdcv.primaries[2], (34000, 16000)); // red
-    assert_eq!(mdcv.white_point, (15635, 16450));   // D65
+    assert_eq!(mdcv.white_point, (15635, 16450)); // D65
     assert_eq!(mdcv.max_luminance, 10000000);
     assert_eq!(mdcv.min_luminance, 50);
 }
@@ -754,9 +915,8 @@ mod expert_tests {
         imgref::ImgVec::new(
             (0..96)
                 .flat_map(|y| {
-                    (0..96).map(move |x| {
-                        RGB8::new(x as u8 * 2, y as u8 * 2, ((x ^ y) & 0xFF) as u8)
-                    })
+                    (0..96)
+                        .map(move |x| RGB8::new(x as u8 * 2, y as u8 * 2, ((x ^ y) & 0xFF) as u8))
                 })
                 .collect(),
             96,
@@ -794,7 +954,10 @@ mod expert_tests {
         // partitions, so byte equality is OK — what matters is that
         // the override doesn't crash and produces a valid file.
         let bytes = encode_with(Some(mk(|p| p.partition_range = Some((4, 16)))));
-        assert!(bytes.len() > 100, "(4,16) encode should produce a non-trivial file");
+        assert!(
+            bytes.len() > 100,
+            "(4,16) encode should produce a non-trivial file"
+        );
         assert_eq!(&bytes[4..8], b"ftyp");
     }
 
@@ -969,7 +1132,11 @@ mod expert_tests {
         );
         // Sanity: AVIF starts with an `ftyp` box; first 4 bytes are
         // the box size, bytes 4..8 are 'ftyp'.
-        assert_eq!(&bytes[4..8], b"ftyp", "output should be a valid AVIF/MIAF container");
+        assert_eq!(
+            &bytes[4..8],
+            b"ftyp",
+            "output should be a valid AVIF/MIAF container"
+        );
     }
 
     // --- Default = baseline: passing Default::default() must

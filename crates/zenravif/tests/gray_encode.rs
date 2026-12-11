@@ -16,7 +16,11 @@ fn gray_image(w: usize, h: usize) -> imgref::ImgVec<u8> {
             .flat_map(|y| {
                 (0..w).map(move |x| {
                     let base = (16 + (x * 2 + y) % 224) as u8;
-                    if (x / 4 + y / 4) % 2 == 0 { base.saturating_add(24) } else { base }
+                    if (x / 4 + y / 4) % 2 == 0 {
+                        base.saturating_add(24)
+                    } else {
+                        base
+                    }
                 })
             })
             .collect(),
@@ -41,7 +45,10 @@ fn gray8_encodes_true_monochrome_av1() {
 
     let parsed = avif_parse::read_avif(&mut result.avif_file.as_slice()).unwrap();
     let md = parsed.primary_item_metadata().unwrap();
-    assert!(md.monochrome, "sequence header must signal monochrome (Cs400)");
+    assert!(
+        md.monochrome,
+        "sequence header must signal monochrome (Cs400)"
+    );
     // avif-parse reports (false, false) for mono streams: the subsampling
     // bits are not coded when mono_chrome = 1 (AV1 spec treats them as
     // implicitly 1; the container av1C carries 1,1 via set_monochrome).
@@ -49,7 +56,10 @@ fn gray8_encodes_true_monochrome_av1() {
     assert_eq!(md.bit_depth, 8);
     assert_eq!(md.max_frame_width.get(), 96);
     assert_eq!(md.max_frame_height.get(), 64);
-    assert!(md.seq_profile == 0 || md.seq_profile == 2, "mono is profile 0/2");
+    assert!(
+        md.seq_profile == 0 || md.seq_profile == 2,
+        "mono is profile 0/2"
+    );
 }
 
 #[test]

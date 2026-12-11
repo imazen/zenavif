@@ -1,6 +1,6 @@
-use zenravif::*;
 use std::thread;
 use std::time::{Duration, Instant};
+use zenravif::*;
 
 fn main() {
     println!("AVIF Encoder Cancellation and Timeout Example");
@@ -29,9 +29,7 @@ fn main() {
     // Example 1: Encoding without cancellation (baseline)
     println!("\n1. Encoding without cancellation...");
     let start = Instant::now();
-    let encoder = Encoder::new()
-        .with_quality(70.0)
-        .with_speed(1); // Slow speed to make cancellation more visible
+    let encoder = Encoder::new().with_quality(70.0).with_speed(1); // Slow speed to make cancellation more visible
 
     match encoder.encode_rgba(img) {
         Ok(result) => {
@@ -56,7 +54,10 @@ fn main() {
         Ok(_) => println!("   ✗ Unexpectedly succeeded"),
         Err(e) if matches!(e.error(), Error::Cancelled) => {
             // `At<Error>` carries the file:line where cancellation fired.
-            println!("   ✓ Encoding cancelled as expected in {:?}", start.elapsed());
+            println!(
+                "   ✓ Encoding cancelled as expected in {:?}",
+                start.elapsed()
+            );
             println!("     trace: {}", e.full_trace());
         }
         Err(e) => println!("   ✗ Unexpected error: {:?}", e),
@@ -179,8 +180,10 @@ fn main() {
     ];
 
     for (w, h, name, timeout) in images {
-        println!("\n   Processing {} image ({}x{}) with {:?} timeout...",
-            name, w, h, timeout);
+        println!(
+            "\n   Processing {} image ({}x{}) with {:?} timeout...",
+            name, w, h, timeout
+        );
 
         let img_data: Vec<RGBA8> = (0..h)
             .flat_map(|y| {

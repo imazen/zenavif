@@ -3,14 +3,14 @@
 //! Encodes a sequence of frames into an animated AVIF file using
 //! rav1e's video encoding mode and a minimal ISOBMFF muxer.
 
-use crate::error::Error;
 use crate::Result;
-use whereat::{at, ResultAtExt as _};
-use zenrav1e::prelude::*;
-use zenavif_serialize::animated::{AnimFrame as SerializeFrame, AnimatedImage};
-use zenavif_serialize::Av1CBox;
-use rgb::{RGB8, RGBA8};
+use crate::error::Error;
 use imgref::ImgRef;
+use rgb::{RGB8, RGBA8};
+use whereat::{ResultAtExt as _, at};
+use zenavif_serialize::Av1CBox;
+use zenavif_serialize::animated::{AnimFrame as SerializeFrame, AnimatedImage};
+use zenrav1e::prelude::*;
 
 /// A single frame in an animated sequence (8-bit RGB)
 #[derive(Clone)]
@@ -87,30 +87,48 @@ pub(crate) struct AnimationControl<'a> {
 
 impl AnimationControl<'_> {
     fn check(&self) -> core::result::Result<(), Error> {
-        if self.cancellation_token.as_ref().is_some_and(|t| t.is_cancelled())
-            || self.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        if self
+            .cancellation_token
+            .as_ref()
+            .is_some_and(|t| t.is_cancelled())
+            || self
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
+        {
             return Err(Error::Cancelled);
         }
         #[cfg(feature = "stop")]
-        if self.stop_token.as_ref().is_some_and(|t| almost_enough::Stop::check(t).is_err()) {
+        if self
+            .stop_token
+            .as_ref()
+            .is_some_and(|t| almost_enough::Stop::check(t).is_err())
+        {
             return Err(Error::Cancelled);
         }
         #[cfg(feature = "stop")]
-        if self.call_stop.is_some_and(|t| t.check().is_err()) { return Err(Error::Cancelled); }
+        if self.call_stop.is_some_and(|t| t.check().is_err()) {
+            return Err(Error::Cancelled);
+        }
         Ok(())
     }
 
     #[cfg(feature = "stop")]
     fn owned(&self) -> AnimationControl<'static> {
-        AnimationControl { cancellation_token:self.cancellation_token.clone(),deadline:self.deadline,
-            stop_token:self.stop_token.clone(),call_stop:None,marker:core::marker::PhantomData }
+        AnimationControl {
+            cancellation_token: self.cancellation_token.clone(),
+            deadline: self.deadline,
+            stop_token: self.stop_token.clone(),
+            call_stop: None,
+            marker: core::marker::PhantomData,
+        }
     }
 }
 
 #[cfg(feature = "stop")]
 impl almost_enough::Stop for AnimationControl<'_> {
     fn check(&self) -> core::result::Result<(), almost_enough::StopReason> {
-        self.check().map_err(|_| almost_enough::StopReason::Cancelled)
+        self.check()
+            .map_err(|_| almost_enough::StopReason::Cancelled)
     }
 }
 
@@ -121,7 +139,13 @@ impl crate::Encoder<'_> {
     pub fn encode_animation_rgb(&self, frames: &[AnimFrame<'_>]) -> Result<EncodedAnimation> {
         let control = self.animation_control();
         control.check().map_err(|e| at!(e))?;
-        let timed: Vec<_> = frames.iter().map(|f| TimedAnimFrame { pixels: f.rgb, duration_ticks: f.duration_ms }).collect();
+        let timed: Vec<_> = frames
+            .iter()
+            .map(|f| TimedAnimFrame {
+                pixels: f.rgb,
+                duration_ticks: f.duration_ms,
+            })
+            .collect();
         self.encode_animation_rgb_timed_controlled(&timed, 1000, control)
     }
 
@@ -129,7 +153,13 @@ impl crate::Encoder<'_> {
     pub fn encode_animation_rgba(&self, frames: &[AnimFrameRgba<'_>]) -> Result<EncodedAnimation> {
         let control = self.animation_control();
         control.check().map_err(|e| at!(e))?;
-        let timed: Vec<_> = frames.iter().map(|f| TimedAnimFrame { pixels: f.rgba, duration_ticks: f.duration_ms }).collect();
+        let timed: Vec<_> = frames
+            .iter()
+            .map(|f| TimedAnimFrame {
+                pixels: f.rgba,
+                duration_ticks: f.duration_ms,
+            })
+            .collect();
         self.encode_animation_rgba_timed_controlled(&timed, 1000, control)
     }
 
@@ -137,15 +167,30 @@ impl crate::Encoder<'_> {
     pub fn encode_animation_rgb16(&self, frames: &[AnimFrame16<'_>]) -> Result<EncodedAnimation> {
         let control = self.animation_control();
         control.check().map_err(|e| at!(e))?;
-        let timed: Vec<_> = frames.iter().map(|f| TimedAnimFrame { pixels: f.rgb, duration_ticks: f.duration_ms }).collect();
+        let timed: Vec<_> = frames
+            .iter()
+            .map(|f| TimedAnimFrame {
+                pixels: f.rgb,
+                duration_ticks: f.duration_ms,
+            })
+            .collect();
         self.encode_animation_rgb16_timed_controlled(&timed, 1000, control)
     }
 
     /// Encode RGBA16 frames with millisecond durations.
-    pub fn encode_animation_rgba16(&self, frames: &[AnimFrameRgba16<'_>]) -> Result<EncodedAnimation> {
+    pub fn encode_animation_rgba16(
+        &self,
+        frames: &[AnimFrameRgba16<'_>],
+    ) -> Result<EncodedAnimation> {
         let control = self.animation_control();
         control.check().map_err(|e| at!(e))?;
-        let timed: Vec<_> = frames.iter().map(|f| TimedAnimFrame { pixels: f.rgba, duration_ticks: f.duration_ms }).collect();
+        let timed: Vec<_> = frames
+            .iter()
+            .map(|f| TimedAnimFrame {
+                pixels: f.rgba,
+                duration_ticks: f.duration_ms,
+            })
+            .collect();
         self.encode_animation_rgba16_timed_controlled(&timed, 1000, control)
     }
 
@@ -153,14 +198,25 @@ impl crate::Encoder<'_> {
     ///
     /// Each frame has an exact tick duration; `timescale` gives ticks per second. All frames must have
     /// the same dimensions.
-    pub fn encode_animation_rgb_timed(&self, frames: &[TimedAnimFrame<'_, RGB8>], timescale: u32) -> Result<EncodedAnimation> {
+    pub fn encode_animation_rgb_timed(
+        &self,
+        frames: &[TimedAnimFrame<'_, RGB8>],
+        timescale: u32,
+    ) -> Result<EncodedAnimation> {
         self.encode_animation_rgb_timed_controlled(frames, timescale, self.animation_control())
     }
 
-    fn encode_animation_rgb_timed_controlled(&self, frames: &[TimedAnimFrame<'_, RGB8>], timescale: u32, control: AnimationControl<'_>) -> Result<EncodedAnimation> {
+    fn encode_animation_rgb_timed_controlled(
+        &self,
+        frames: &[TimedAnimFrame<'_, RGB8>],
+        timescale: u32,
+        control: AnimationControl<'_>,
+    ) -> Result<EncodedAnimation> {
         control.check().map_err(|e| at!(e))?;
         let _ = self.animation_depth(false).map_err(|e| at!(e))?;
-        if timescale == 0 { return Err(at!(Error::Unsupported("animation timescale must be > 0"))); }
+        if timescale == 0 {
+            return Err(at!(Error::Unsupported("animation timescale must be > 0")));
+        }
         if frames.is_empty() {
             return Err(at!(Error::Unsupported("empty frame sequence")));
         }
@@ -171,7 +227,9 @@ impl crate::Encoder<'_> {
         for f in frames {
             control.check().map_err(|e| at!(e))?;
             if f.pixels.width() != width || f.pixels.height() != height {
-                return Err(at!(Error::Unsupported("all frames must have the same dimensions")));
+                return Err(at!(Error::Unsupported(
+                    "all frames must have the same dimensions"
+                )));
             }
             if f.duration_ticks == 0 {
                 return Err(at!(Error::Unsupported("frame duration must be > 0")));
@@ -181,7 +239,9 @@ impl crate::Encoder<'_> {
         let durations_ticks: Vec<u32> = frames.iter().map(|f| f.duration_ticks).collect();
 
         let encoded_frames = encode_sequence_av1_timed::<u8>(
-            self, &control, (width, height),
+            self,
+            &control,
+            (width, height),
             frames.len(),
             |frame_idx, rav1e_frame| {
                 let f = &frames[frame_idx];
@@ -190,10 +250,20 @@ impl crate::Encoder<'_> {
             },
             false,
             (8, encoder_time_base(timescale, &durations_ticks)),
-        ).at()?;
+        )
+        .at()?;
 
         control.check().map_err(|e| at!(e))?;
-        let result = assemble_animation(self, width, height, &encoded_frames, &durations_ticks, None, (8, timescale)).at()?;
+        let result = assemble_animation(
+            self,
+            width,
+            height,
+            &encoded_frames,
+            &durations_ticks,
+            None,
+            (8, timescale),
+        )
+        .at()?;
         control.check().map_err(|e| at!(e))?;
         Ok(result)
     }
@@ -201,14 +271,25 @@ impl crate::Encoder<'_> {
     /// Encode a sequence of 8-bit RGBA frames into an animated AVIF.
     ///
     /// If any frame has non-opaque alpha, an alpha track is included.
-    pub fn encode_animation_rgba_timed(&self, frames: &[TimedAnimFrame<'_, RGBA8>], timescale: u32) -> Result<EncodedAnimation> {
+    pub fn encode_animation_rgba_timed(
+        &self,
+        frames: &[TimedAnimFrame<'_, RGBA8>],
+        timescale: u32,
+    ) -> Result<EncodedAnimation> {
         self.encode_animation_rgba_timed_controlled(frames, timescale, self.animation_control())
     }
 
-    fn encode_animation_rgba_timed_controlled(&self, frames: &[TimedAnimFrame<'_, RGBA8>], timescale: u32, control: AnimationControl<'_>) -> Result<EncodedAnimation> {
+    fn encode_animation_rgba_timed_controlled(
+        &self,
+        frames: &[TimedAnimFrame<'_, RGBA8>],
+        timescale: u32,
+        control: AnimationControl<'_>,
+    ) -> Result<EncodedAnimation> {
         control.check().map_err(|e| at!(e))?;
         let _ = self.animation_depth(false).map_err(|e| at!(e))?;
-        if timescale == 0 { return Err(at!(Error::Unsupported("animation timescale must be > 0"))); }
+        if timescale == 0 {
+            return Err(at!(Error::Unsupported("animation timescale must be > 0")));
+        }
         if frames.is_empty() {
             return Err(at!(Error::Unsupported("empty frame sequence")));
         }
@@ -219,7 +300,9 @@ impl crate::Encoder<'_> {
         for f in frames {
             control.check().map_err(|e| at!(e))?;
             if f.pixels.width() != width || f.pixels.height() != height {
-                return Err(at!(Error::Unsupported("all frames must have the same dimensions")));
+                return Err(at!(Error::Unsupported(
+                    "all frames must have the same dimensions"
+                )));
             }
             if f.duration_ticks == 0 {
                 return Err(at!(Error::Unsupported("frame duration must be > 0")));
@@ -240,36 +323,59 @@ impl crate::Encoder<'_> {
 
         // Encode color track
         let color_frames = encode_sequence_av1_timed::<u8>(
-            self, &control, (width, height),
+            self,
+            &control,
+            (width, height),
             frames.len(),
             |frame_idx, rav1e_frame| {
                 let f = &frames[frame_idx];
-                fill_frame_rgba8_color_420(self, rav1e_frame, f.pixels, self.premultiplied_alpha, &control)?;
+                fill_frame_rgba8_color_420(
+                    self,
+                    rav1e_frame,
+                    f.pixels,
+                    self.premultiplied_alpha,
+                    &control,
+                )?;
                 Ok(())
             },
             false,
             (8, encoder_time_base(timescale, &durations_ticks)),
-        ).at()?;
+        )
+        .at()?;
 
         // Encode alpha track if needed
         let alpha_frames = if has_alpha {
-            Some(encode_sequence_av1_timed::<u8>(
-                self, &control, (width, height),
-                frames.len(),
-                |frame_idx, rav1e_frame| {
-                    let f = &frames[frame_idx];
-                    fill_frame_alpha8(rav1e_frame, width, height, f.pixels, &control)?;
-                    Ok(())
-                },
-                true,
-                (8, encoder_time_base(timescale, &durations_ticks)),
-            ).at()?)
+            Some(
+                encode_sequence_av1_timed::<u8>(
+                    self,
+                    &control,
+                    (width, height),
+                    frames.len(),
+                    |frame_idx, rav1e_frame| {
+                        let f = &frames[frame_idx];
+                        fill_frame_alpha8(rav1e_frame, width, height, f.pixels, &control)?;
+                        Ok(())
+                    },
+                    true,
+                    (8, encoder_time_base(timescale, &durations_ticks)),
+                )
+                .at()?,
+            )
         } else {
             None
         };
 
         control.check().map_err(|e| at!(e))?;
-        let result = assemble_animation(self, width, height, &color_frames, &durations_ticks, alpha_frames.as_deref(), (8, timescale)).at()?;
+        let result = assemble_animation(
+            self,
+            width,
+            height,
+            &color_frames,
+            &durations_ticks,
+            alpha_frames.as_deref(),
+            (8, timescale),
+        )
+        .at()?;
         control.check().map_err(|e| at!(e))?;
         Ok(result)
     }
@@ -278,14 +384,25 @@ impl crate::Encoder<'_> {
     ///
     /// Input values are codes: 0–1023 for Auto/Ten, or 0–4095 for Twelve. All frames must have
     /// the same dimensions.
-    pub fn encode_animation_rgb16_timed(&self, frames: &[TimedAnimFrame<'_, rgb::RGB<u16>>], timescale: u32) -> Result<EncodedAnimation> {
+    pub fn encode_animation_rgb16_timed(
+        &self,
+        frames: &[TimedAnimFrame<'_, rgb::RGB<u16>>],
+        timescale: u32,
+    ) -> Result<EncodedAnimation> {
         self.encode_animation_rgb16_timed_controlled(frames, timescale, self.animation_control())
     }
 
-    fn encode_animation_rgb16_timed_controlled(&self, frames: &[TimedAnimFrame<'_, rgb::RGB<u16>>], timescale: u32, control: AnimationControl<'_>) -> Result<EncodedAnimation> {
+    fn encode_animation_rgb16_timed_controlled(
+        &self,
+        frames: &[TimedAnimFrame<'_, rgb::RGB<u16>>],
+        timescale: u32,
+        control: AnimationControl<'_>,
+    ) -> Result<EncodedAnimation> {
         control.check().map_err(|e| at!(e))?;
         let depth = self.animation_depth(true).map_err(|e| at!(e))?;
-        if timescale == 0 { return Err(at!(Error::Unsupported("animation timescale must be > 0"))); }
+        if timescale == 0 {
+            return Err(at!(Error::Unsupported("animation timescale must be > 0")));
+        }
         if frames.is_empty() {
             return Err(at!(Error::Unsupported("empty frame sequence")));
         }
@@ -296,7 +413,9 @@ impl crate::Encoder<'_> {
         for f in frames {
             control.check().map_err(|e| at!(e))?;
             if f.pixels.width() != width || f.pixels.height() != height {
-                return Err(at!(Error::Unsupported("all frames must have the same dimensions")));
+                return Err(at!(Error::Unsupported(
+                    "all frames must have the same dimensions"
+                )));
             }
             if f.duration_ticks == 0 {
                 return Err(at!(Error::Unsupported("frame duration must be > 0")));
@@ -305,7 +424,9 @@ impl crate::Encoder<'_> {
             for row in f.pixels.rows() {
                 control.check().map_err(|e| at!(e))?;
                 if row.iter().any(|p| p.r > max || p.g > max || p.b > max) {
-                    return Err(at!(Error::Unsupported("animation sample exceeds its declared code depth")));
+                    return Err(at!(Error::Unsupported(
+                        "animation sample exceeds its declared code depth"
+                    )));
                 }
             }
         }
@@ -313,7 +434,9 @@ impl crate::Encoder<'_> {
         let durations_ticks: Vec<u32> = frames.iter().map(|f| f.duration_ticks).collect();
 
         let encoded_frames = encode_sequence_av1_timed::<u16>(
-            self, &control, (width, height),
+            self,
+            &control,
+            (width, height),
             frames.len(),
             |frame_idx, rav1e_frame| {
                 let f = &frames[frame_idx];
@@ -322,10 +445,20 @@ impl crate::Encoder<'_> {
             },
             false,
             (depth, encoder_time_base(timescale, &durations_ticks)),
-        ).at()?;
+        )
+        .at()?;
 
         control.check().map_err(|e| at!(e))?;
-        let result = assemble_animation(self, width, height, &encoded_frames, &durations_ticks, None, (depth, timescale)).at()?;
+        let result = assemble_animation(
+            self,
+            width,
+            height,
+            &encoded_frames,
+            &durations_ticks,
+            None,
+            (depth, timescale),
+        )
+        .at()?;
         control.check().map_err(|e| at!(e))?;
         Ok(result)
     }
@@ -334,14 +467,25 @@ impl crate::Encoder<'_> {
     ///
     /// Input values are codes: 0–1023 for Auto/Ten, or 0–4095 for Twelve. If any frame has
     /// non-opaque alpha, an alpha track is included.
-    pub fn encode_animation_rgba16_timed(&self, frames: &[TimedAnimFrame<'_, rgb::RGBA<u16>>], timescale: u32) -> Result<EncodedAnimation> {
+    pub fn encode_animation_rgba16_timed(
+        &self,
+        frames: &[TimedAnimFrame<'_, rgb::RGBA<u16>>],
+        timescale: u32,
+    ) -> Result<EncodedAnimation> {
         self.encode_animation_rgba16_timed_controlled(frames, timescale, self.animation_control())
     }
 
-    fn encode_animation_rgba16_timed_controlled(&self, frames: &[TimedAnimFrame<'_, rgb::RGBA<u16>>], timescale: u32, control: AnimationControl<'_>) -> Result<EncodedAnimation> {
+    fn encode_animation_rgba16_timed_controlled(
+        &self,
+        frames: &[TimedAnimFrame<'_, rgb::RGBA<u16>>],
+        timescale: u32,
+        control: AnimationControl<'_>,
+    ) -> Result<EncodedAnimation> {
         control.check().map_err(|e| at!(e))?;
         let depth = self.animation_depth(true).map_err(|e| at!(e))?;
-        if timescale == 0 { return Err(at!(Error::Unsupported("animation timescale must be > 0"))); }
+        if timescale == 0 {
+            return Err(at!(Error::Unsupported("animation timescale must be > 0")));
+        }
         if frames.is_empty() {
             return Err(at!(Error::Unsupported("empty frame sequence")));
         }
@@ -352,7 +496,9 @@ impl crate::Encoder<'_> {
         for f in frames {
             control.check().map_err(|e| at!(e))?;
             if f.pixels.width() != width || f.pixels.height() != height {
-                return Err(at!(Error::Unsupported("all frames must have the same dimensions")));
+                return Err(at!(Error::Unsupported(
+                    "all frames must have the same dimensions"
+                )));
             }
             if f.duration_ticks == 0 {
                 return Err(at!(Error::Unsupported("frame duration must be > 0")));
@@ -360,8 +506,13 @@ impl crate::Encoder<'_> {
             let max = (1u16 << depth) - 1;
             for row in f.pixels.rows() {
                 control.check().map_err(|e| at!(e))?;
-                if row.iter().any(|p| p.r > max || p.g > max || p.b > max || p.a > max) {
-                    return Err(at!(Error::Unsupported("animation sample exceeds its declared code depth")));
+                if row
+                    .iter()
+                    .any(|p| p.r > max || p.g > max || p.b > max || p.a > max)
+                {
+                    return Err(at!(Error::Unsupported(
+                        "animation sample exceeds its declared code depth"
+                    )));
                 }
             }
         }
@@ -380,36 +531,60 @@ impl crate::Encoder<'_> {
 
         // Encode color track
         let color_frames = encode_sequence_av1_timed::<u16>(
-            self, &control, (width, height),
+            self,
+            &control,
+            (width, height),
             frames.len(),
             |frame_idx, rav1e_frame| {
                 let f = &frames[frame_idx];
-                fill_frame_rgba16_color_420(self, rav1e_frame, f.pixels, self.premultiplied_alpha, depth, &control)?;
+                fill_frame_rgba16_color_420(
+                    self,
+                    rav1e_frame,
+                    f.pixels,
+                    self.premultiplied_alpha,
+                    depth,
+                    &control,
+                )?;
                 Ok(())
             },
             false,
             (depth, encoder_time_base(timescale, &durations_ticks)),
-        ).at()?;
+        )
+        .at()?;
 
         // Encode alpha track if needed
         let alpha_frames = if has_alpha {
-            Some(encode_sequence_av1_timed::<u16>(
-                self, &control, (width, height),
-                frames.len(),
-                |frame_idx, rav1e_frame| {
-                    let f = &frames[frame_idx];
-                    fill_frame_alpha16(rav1e_frame, width, height, f.pixels, &control)?;
-                    Ok(())
-                },
-                true,
-                (depth, encoder_time_base(timescale, &durations_ticks)),
-            ).at()?)
+            Some(
+                encode_sequence_av1_timed::<u16>(
+                    self,
+                    &control,
+                    (width, height),
+                    frames.len(),
+                    |frame_idx, rav1e_frame| {
+                        let f = &frames[frame_idx];
+                        fill_frame_alpha16(rav1e_frame, width, height, f.pixels, &control)?;
+                        Ok(())
+                    },
+                    true,
+                    (depth, encoder_time_base(timescale, &durations_ticks)),
+                )
+                .at()?,
+            )
         } else {
             None
         };
 
         control.check().map_err(|e| at!(e))?;
-        let result = assemble_animation(self, width, height, &color_frames, &durations_ticks, alpha_frames.as_deref(), (depth, timescale)).at()?;
+        let result = assemble_animation(
+            self,
+            width,
+            height,
+            &color_frames,
+            &durations_ticks,
+            alpha_frames.as_deref(),
+            (depth, timescale),
+        )
+        .at()?;
         control.check().map_err(|e| at!(e))?;
         Ok(result)
     }
@@ -420,11 +595,16 @@ impl crate::Encoder<'_> {
 // use the shortest frame interval, bounded by zenrav1e's 65536 fps safety limit.
 // AV1 timing-info is disabled; exact presentation ticks remain in mdhd/stts.
 fn encoder_time_base(timescale: u32, durations: &[u32]) -> Rational {
-    if timescale == 1000 { return Rational::new(1, 1000); }
+    if timescale == 1000 {
+        return Rational::new(1, 1000);
+    }
     let numerator = u64::from(*durations.iter().min().expect("validated nonempty frames"));
     let denominator = u64::from(timescale);
-    if denominator > numerator * 65536 { Rational::new(1, 65536) }
-    else { Rational::new(numerator, denominator) }
+    if denominator > numerator * 65536 {
+        Rational::new(1, 65536)
+    } else {
+        Rational::new(numerator, denominator)
+    }
 }
 
 // ---- Encoding helpers ----
@@ -432,11 +612,23 @@ fn encoder_time_base(timescale: u32, durations: &[u32]) -> Rational {
 // Only the stop tests call it.
 #[cfg(all(test, feature = "stop"))]
 fn encode_sequence_av1<P: Pixel + Default>(
-    enc: &crate::Encoder<'_>, control: &AnimationControl<'_>, dims: (usize, usize), num_frames: usize,
+    enc: &crate::Encoder<'_>,
+    control: &AnimationControl<'_>,
+    dims: (usize, usize),
+    num_frames: usize,
     init_frame: impl Fn(usize, &mut Frame<P>) -> core::result::Result<(), Error>,
-    is_alpha: bool, bit_depth: u8,
+    is_alpha: bool,
+    bit_depth: u8,
 ) -> Result<Vec<Vec<u8>>> {
-    encode_sequence_av1_timed(enc, control, dims, num_frames, init_frame, is_alpha, (bit_depth, Rational::new(1, 1000)))
+    encode_sequence_av1_timed(
+        enc,
+        control,
+        dims,
+        num_frames,
+        init_frame,
+        is_alpha,
+        (bit_depth, Rational::new(1, 1000)),
+    )
 }
 
 fn encode_sequence_av1_timed<P: Pixel + Default>(
@@ -467,10 +659,10 @@ fn encode_sequence_av1_timed<P: Pixel + Default>(
         None
     } else {
         Some(ColorDescription {
-            transfer_characteristics: enc.transfer_characteristics
+            transfer_characteristics: enc
+                .transfer_characteristics
                 .unwrap_or(TransferCharacteristics::SRGB),
-            color_primaries: enc.color_primaries
-                .unwrap_or(ColorPrimaries::BT709),
+            color_primaries: enc.color_primaries.unwrap_or(ColorPrimaries::BT709),
             matrix_coefficients: matrix,
         })
     };
@@ -485,7 +677,11 @@ fn encode_sequence_av1_timed<P: Pixel + Default>(
         chroma_sample_position: ChromaSamplePosition::Unknown,
         pixel_range: range,
         color_description,
-        mastering_display: if is_alpha { None } else { enc.mastering_display },
+        mastering_display: if is_alpha {
+            None
+        } else {
+            enc.mastering_display
+        },
         content_light: if is_alpha { None } else { enc.content_light },
         enable_timing_info: false,
         still_picture: false,
@@ -506,9 +702,13 @@ fn encode_sequence_av1_timed<P: Pixel + Default>(
         level_idx: None,
         enable_qm: {
             #[cfg(feature = "imazen")]
-            { if is_alpha { false } else { enc.enable_qm } }
+            {
+                if is_alpha { false } else { enc.enable_qm }
+            }
             #[cfg(not(feature = "imazen"))]
-            { false }
+            {
+                false
+            }
         },
         enable_vaq: false,
         vaq_strength: 1.0,
@@ -543,9 +743,20 @@ fn encode_sequence_av1_timed<P: Pixel + Default>(
         let mut frame = ctx.new_frame();
         init_frame(i, &mut frame)?;
         if !is_alpha && range == PixelRange::Limited {
-            limit_color_range(&mut frame, width, height, chroma_sampling, bit_depth, control)?;
+            limit_color_range(
+                &mut frame,
+                width,
+                height,
+                chroma_sampling,
+                bit_depth,
+                control,
+            )?;
         }
-        ctx.send_frame((std::sync::Arc::new(frame), enc.animation_frame_parameters(is_alpha))).map_err(Error::from)?;
+        ctx.send_frame((
+            std::sync::Arc::new(frame),
+            enc.animation_frame_parameters(is_alpha),
+        ))
+        .map_err(Error::from)?;
     }
     ctx.flush();
 
@@ -573,7 +784,10 @@ fn encode_sequence_av1_timed<P: Pixel + Default>(
 
     let mut result = Vec::with_capacity(num_frames);
     for p in packets {
-        result.push(p.ok_or(Error::Unsupported("frame was not encoded")).map_err(|e| at!(e))?);
+        result.push(
+            p.ok_or(Error::Unsupported("frame was not encoded"))
+                .map_err(|e| at!(e))?,
+        );
     }
     Ok(result)
 }
@@ -611,10 +825,10 @@ fn make_sequence_header<P: Pixel + Default>(
             None
         } else {
             Some(ColorDescription {
-                transfer_characteristics: enc.transfer_characteristics
+                transfer_characteristics: enc
+                    .transfer_characteristics
                     .unwrap_or(TransferCharacteristics::SRGB),
-                color_primaries: enc.color_primaries
-                    .unwrap_or(ColorPrimaries::BT709),
+                color_primaries: enc.color_primaries.unwrap_or(ColorPrimaries::BT709),
                 matrix_coefficients: matrix,
             })
         },
@@ -669,26 +883,71 @@ fn assemble_animation(
     alpha_frames: Option<&[Vec<u8>]>,
     (bit_depth, timescale): (u8, u32),
 ) -> Result<EncodedAnimation> {
-    let total_duration_ticks = durations_ticks.iter().try_fold(0u64, |sum, &d| sum.checked_add(u64::from(d)))
-        .ok_or(Error::Unsupported("animation duration overflow")).map_err(|e| at!(e))?;
-    let total_duration_ms = u64::try_from(u128::from(total_duration_ticks) * 1000 / u128::from(timescale))
-        .map_err(|_| at!(Error::Unsupported("animation millisecond duration overflow")))?;
+    let total_duration_ticks = durations_ticks
+        .iter()
+        .try_fold(0u64, |sum, &d| sum.checked_add(u64::from(d)))
+        .ok_or(Error::Unsupported("animation duration overflow"))
+        .map_err(|e| at!(e))?;
+    let total_duration_ms = u64::try_from(
+        u128::from(total_duration_ticks) * 1000 / u128::from(timescale),
+    )
+    .map_err(|_| {
+        at!(Error::Unsupported(
+            "animation millisecond duration overflow"
+        ))
+    })?;
     let frame_count = color_frames.len();
 
     let (color_seq_header, alpha_seq_header) = match bit_depth {
         10 | 12 => {
-            let color = make_sequence_header::<u16>(enc, width, height, false, bit_depth, encoder_time_base(timescale, durations_ticks)).at()?;
+            let color = make_sequence_header::<u16>(
+                enc,
+                width,
+                height,
+                false,
+                bit_depth,
+                encoder_time_base(timescale, durations_ticks),
+            )
+            .at()?;
             let alpha = if alpha_frames.is_some() {
-                Some(make_sequence_header::<u16>(enc, width, height, true, bit_depth, encoder_time_base(timescale, durations_ticks)).at()?)
+                Some(
+                    make_sequence_header::<u16>(
+                        enc,
+                        width,
+                        height,
+                        true,
+                        bit_depth,
+                        encoder_time_base(timescale, durations_ticks),
+                    )
+                    .at()?,
+                )
             } else {
                 None
             };
             (color, alpha)
         }
         _ => {
-            let color = make_sequence_header::<u8>(enc, width, height, false, bit_depth, encoder_time_base(timescale, durations_ticks)).at()?;
+            let color = make_sequence_header::<u8>(
+                enc,
+                width,
+                height,
+                false,
+                bit_depth,
+                encoder_time_base(timescale, durations_ticks),
+            )
+            .at()?;
             let alpha = if alpha_frames.is_some() {
-                Some(make_sequence_header::<u8>(enc, width, height, true, bit_depth, encoder_time_base(timescale, durations_ticks)).at()?)
+                Some(
+                    make_sequence_header::<u8>(
+                        enc,
+                        width,
+                        height,
+                        true,
+                        bit_depth,
+                        encoder_time_base(timescale, durations_ticks),
+                    )
+                    .at()?,
+                )
             } else {
                 None
             };
@@ -696,14 +955,20 @@ fn assemble_animation(
         }
     };
 
-    let frames: Vec<SerializeFrame<'_>> = color_frames.iter()
+    let frames: Vec<SerializeFrame<'_>> = color_frames
+        .iter()
         .zip(durations_ticks.iter())
         .enumerate()
         .map(|(i, (color_data, &dur))| {
             let alpha = alpha_frames.and_then(|af| af.get(i).map(|a| a.as_slice()));
             let frame = SerializeFrame::new(color_data, dur).with_sync(i == 0);
-            if let Some(a) = alpha { frame.with_alpha(a) } else { frame }
-        }).collect();
+            if let Some(a) = alpha {
+                frame.with_alpha(a)
+            } else {
+                frame
+            }
+        })
+        .collect();
 
     let mut anim = AnimatedImage::new();
     anim.set_timescale(timescale);
@@ -712,7 +977,14 @@ fn assemble_animation(
         anim.set_alpha_config(make_av1c_config(true, bit_depth, enc.chroma_subsampling));
     }
     enc.configure_animation_metadata(&mut anim, alpha_frames.is_some());
-    let avif_file = anim.try_serialize(width as u32, height as u32, &frames, &color_seq_header, alpha_seq_header.as_deref())
+    let avif_file = anim
+        .try_serialize(
+            width as u32,
+            height as u32,
+            &frames,
+            &color_seq_header,
+            alpha_seq_header.as_deref(),
+        )
         .map_err(|e| e.map_error(|e| Error::SerializationError(e.to_string())))?;
 
     Ok(EncodedAnimation {
@@ -724,19 +996,45 @@ fn assemble_animation(
     })
 }
 
-fn animation_color(enc: &crate::Encoder<'_>, alpha: bool) -> core::result::Result<(ChromaSampling, MatrixCoefficients, PixelRange), Error> {
-    if alpha { return Ok((ChromaSampling::Cs400, MatrixCoefficients::BT601, PixelRange::Full)); }
-    let sampling = if enc.chroma_subsampling == crate::ChromaSubsampling::Yuv420 { ChromaSampling::Cs420 } else { ChromaSampling::Cs444 };
+fn animation_color(
+    enc: &crate::Encoder<'_>,
+    alpha: bool,
+) -> core::result::Result<(ChromaSampling, MatrixCoefficients, PixelRange), Error> {
+    if alpha {
+        return Ok((
+            ChromaSampling::Cs400,
+            MatrixCoefficients::BT601,
+            PixelRange::Full,
+        ));
+    }
+    let sampling = if enc.chroma_subsampling == crate::ChromaSubsampling::Yuv420 {
+        ChromaSampling::Cs420
+    } else {
+        ChromaSampling::Cs444
+    };
     let range = enc.pixel_range.unwrap_or(PixelRange::Full);
-    let matrix = if enc.color_model == crate::ColorModel::RGB { MatrixCoefficients::Identity } else { MatrixCoefficients::BT601 };
-    if matrix == MatrixCoefficients::Identity && (sampling != ChromaSampling::Cs444 || range != PixelRange::Full) {
-        return Err(Error::Unsupported("RGB identity animation requires full-range 4:4:4"));
+    let matrix = if enc.color_model == crate::ColorModel::RGB {
+        MatrixCoefficients::Identity
+    } else {
+        MatrixCoefficients::BT601
+    };
+    if matrix == MatrixCoefficients::Identity
+        && (sampling != ChromaSampling::Cs444 || range != PixelRange::Full)
+    {
+        return Err(Error::Unsupported(
+            "RGB identity animation requires full-range 4:4:4",
+        ));
     }
     Ok((sampling, matrix, range))
 }
 
-fn fill_color_444<P: Pixel>(frame: &mut Frame<P>, (width, height): (usize, usize), depth: u8,
-    model: crate::ColorModel, control: &AnimationControl<'_>, pixel: impl Fn(usize, usize) -> [u16; 3],
+fn fill_color_444<P: Pixel>(
+    frame: &mut Frame<P>,
+    (width, height): (usize, usize),
+    depth: u8,
+    model: crate::ColorModel,
+    control: &AnimationControl<'_>,
+    pixel: impl Fn(usize, usize) -> [u16; 3],
 ) -> core::result::Result<(), Error> {
     let max = f64::from((1u16 << depth) - 1);
     let center = f64::from(1u16 << (depth - 1));
@@ -749,7 +1047,8 @@ fn fill_color_444<P: Pixel>(frame: &mut Frame<P>, (width, height): (usize, usize
                 let value = if model == crate::ColorModel::RGB {
                     [g, b, r][plane_index]
                 } else {
-                    let luma = f64::from(BT601[0]) * r + f64::from(BT601[1]) * g + f64::from(BT601[2]) * b;
+                    let luma =
+                        f64::from(BT601[0]) * r + f64::from(BT601[1]) * g + f64::from(BT601[2]) * b;
                     match plane_index {
                         0 => luma,
                         1 => (b - luma) * 0.5 / (1.0 - f64::from(BT601[2])) + center,
@@ -763,13 +1062,22 @@ fn fill_color_444<P: Pixel>(frame: &mut Frame<P>, (width, height): (usize, usize
     Ok(())
 }
 
-fn limit_color_range<P: Pixel>(frame: &mut Frame<P>, width: usize, height: usize, sampling: ChromaSampling,
-    depth: u8, control: &AnimationControl<'_>,
+fn limit_color_range<P: Pixel>(
+    frame: &mut Frame<P>,
+    width: usize,
+    height: usize,
+    sampling: ChromaSampling,
+    depth: u8,
+    control: &AnimationControl<'_>,
 ) -> core::result::Result<(), Error> {
     let scale = 1u32 << (depth - 8);
     let max = (1u32 << depth) - 1;
     for (p, plane) in frame.planes.iter_mut().enumerate() {
-        let (w, h) = if p != 0 && sampling == ChromaSampling::Cs420 { (width.div_ceil(2), height.div_ceil(2)) } else { (width, height) };
+        let (w, h) = if p != 0 && sampling == ChromaSampling::Cs420 {
+            (width.div_ceil(2), height.div_ceil(2))
+        } else {
+            (width, height)
+        };
         let mut slice = plane.mut_slice(Default::default());
         for row in slice.rows_iter_mut().take(h) {
             control.check()?;
@@ -793,10 +1101,17 @@ fn fill_frame_rgb8_420(
 ) -> core::result::Result<(), Error> {
     let (width, height) = (img.width(), img.height());
     if enc.chroma_subsampling == crate::ChromaSubsampling::Yuv444 {
-        return fill_color_444(frame, (width, height), 8, enc.color_model, control, |x, y| {
-            let px = img[(x, y)];
-            [u16::from(px.r), u16::from(px.g), u16::from(px.b)]
-        });
+        return fill_color_444(
+            frame,
+            (width, height),
+            8,
+            enc.color_model,
+            control,
+            |x, y| {
+                let px = img[(x, y)];
+                [u16::from(px.r), u16::from(px.g), u16::from(px.b)]
+            },
+        );
     }
     let chroma_width = width.div_ceil(2);
     let chroma_height = height.div_ceil(2);
@@ -820,7 +1135,9 @@ fn fill_frame_rgb8_420(
 
         for (col_idx, y_out) in y_row.iter_mut().enumerate() {
             let px = img[(col_idx, row_idx)];
-            let yv = BT601[0] * f32::from(px.r) + BT601[1] * f32::from(px.g) + BT601[2] * f32::from(px.b);
+            let yv = BT601[0] * f32::from(px.r)
+                + BT601[1] * f32::from(px.g)
+                + BT601[2] * f32::from(px.b);
             *y_out = yv.round().clamp(0.0, 255.0) as u8;
 
             let cx = col_idx / 2;
@@ -863,11 +1180,24 @@ fn fill_frame_rgba8_color_420(
 ) -> core::result::Result<(), Error> {
     let (width, height) = (img.width(), img.height());
     if enc.chroma_subsampling == crate::ChromaSubsampling::Yuv444 {
-        return fill_color_444(frame, (width, height), 8, enc.color_model, control, |x, y| {
-            let px = img[(x, y)];
-            let scale = |v| if premultiplied { ((u32::from(v) * u32::from(px.a) + 127) / 255) as u16 } else { u16::from(v) };
-            [scale(px.r), scale(px.g), scale(px.b)]
-        });
+        return fill_color_444(
+            frame,
+            (width, height),
+            8,
+            enc.color_model,
+            control,
+            |x, y| {
+                let px = img[(x, y)];
+                let scale = |v| {
+                    if premultiplied {
+                        ((u32::from(v) * u32::from(px.a) + 127) / 255) as u16
+                    } else {
+                        u16::from(v)
+                    }
+                };
+                [scale(px.r), scale(px.g), scale(px.b)]
+            },
+        );
     }
     let chroma_width = width.div_ceil(2);
     let chroma_height = height.div_ceil(2);
@@ -894,8 +1224,12 @@ fn fill_frame_rgba8_color_420(
             let px = if premultiplied {
                 let multiply = |v| ((u32::from(v) * u32::from(px.a) + 127) / 255) as u8;
                 RGBA8::new(multiply(px.r), multiply(px.g), multiply(px.b), px.a)
-            } else { px };
-            let yv = BT601[0] * f32::from(px.r) + BT601[1] * f32::from(px.g) + BT601[2] * f32::from(px.b);
+            } else {
+                px
+            };
+            let yv = BT601[0] * f32::from(px.r)
+                + BT601[1] * f32::from(px.g)
+                + BT601[2] * f32::from(px.b);
             *y_out = yv.round().clamp(0.0, 255.0) as u8;
 
             let cx = col_idx / 2;
@@ -962,10 +1296,17 @@ fn fill_frame_rgb16_420(
     let maximum = f64::from(max_code);
     let center = f64::from(1u32 << (depth - 1));
     if enc.chroma_subsampling == crate::ChromaSubsampling::Yuv444 {
-        return fill_color_444(frame, (width, height), depth, enc.color_model, control, |x, y| {
-            let px = img[(x, y)];
-            [px.r, px.g, px.b]
-        });
+        return fill_color_444(
+            frame,
+            (width, height),
+            depth,
+            enc.color_model,
+            control,
+            |x, y| {
+                let px = img[(x, y)];
+                [px.r, px.g, px.b]
+            },
+        );
     }
     let chroma_width = width.div_ceil(2);
     let chroma_height = height.div_ceil(2);
@@ -1040,11 +1381,24 @@ fn fill_frame_rgba16_color_420(
     let maximum = f64::from(max_code);
     let center = f64::from(1u32 << (depth - 1));
     if enc.chroma_subsampling == crate::ChromaSubsampling::Yuv444 {
-        return fill_color_444(frame, (width, height), depth, enc.color_model, control, |x, y| {
-            let px = img[(x, y)];
-            let scale = |v| if premultiplied { ((u32::from(v) * u32::from(px.a) + max_code / 2) / max_code) as u16 } else { v };
-            [scale(px.r), scale(px.g), scale(px.b)]
-        });
+        return fill_color_444(
+            frame,
+            (width, height),
+            depth,
+            enc.color_model,
+            control,
+            |x, y| {
+                let px = img[(x, y)];
+                let scale = |v| {
+                    if premultiplied {
+                        ((u32::from(v) * u32::from(px.a) + max_code / 2) / max_code) as u16
+                    } else {
+                        v
+                    }
+                };
+                [scale(px.r), scale(px.g), scale(px.b)]
+            },
+        );
     }
     let chroma_width = width.div_ceil(2);
     let chroma_height = height.div_ceil(2);
@@ -1069,9 +1423,12 @@ fn fill_frame_rgba16_color_420(
         for (col_idx, y_out) in y_row.iter_mut().enumerate() {
             let px = img[(col_idx, row_idx)];
             let px = if premultiplied {
-                let multiply = |v| ((u32::from(v) * u32::from(px.a) + max_code / 2) / max_code) as u16;
+                let multiply =
+                    |v| ((u32::from(v) * u32::from(px.a) + max_code / 2) / max_code) as u16;
                 rgb::RGBA::<u16>::new(multiply(px.r), multiply(px.g), multiply(px.b), px.a)
-            } else { px };
+            } else {
+                px
+            };
             let r = f64::from(px.r);
             let g = f64::from(px.g);
             let b = f64::from(px.b);
@@ -1129,13 +1486,23 @@ fn fill_frame_alpha16(
 }
 
 /// Construct an Av1CBox configuration for the given bit depth.
-fn make_av1c_config(is_alpha: bool, bit_depth: u8, subsampling: crate::ChromaSubsampling) -> Av1CBox {
+fn make_av1c_config(
+    is_alpha: bool,
+    bit_depth: u8,
+    subsampling: crate::ChromaSubsampling,
+) -> Av1CBox {
     let mut config = Av1CBox::default();
     config.monochrome = is_alpha;
     let subsampled = is_alpha || subsampling == crate::ChromaSubsampling::Yuv420;
     config.chroma_subsampling_x = subsampled;
     config.chroma_subsampling_y = subsampled;
-    config.seq_profile = if bit_depth == 12 { 2 } else if subsampled { 0 } else { 1 };
+    config.seq_profile = if bit_depth == 12 {
+        2
+    } else if subsampled {
+        0
+    } else {
+        1
+    };
     if bit_depth > 8 {
         config.high_bitdepth = true;
         if bit_depth > 10 {
@@ -1148,7 +1515,10 @@ fn make_av1c_config(is_alpha: bool, bit_depth: u8, subsampling: crate::ChromaSub
 #[cfg(all(test, feature = "stop"))]
 mod cancellation_tests {
     use super::*;
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     struct StopAfterChecks(Arc<AtomicUsize>);
     impl almost_enough::Stop for StopAfterChecks {
@@ -1163,16 +1533,32 @@ mod cancellation_tests {
 
     fn check_backend<P: Pixel + Default>(bit_depth: u8, is_alpha: bool) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let enc = crate::Encoder::new().with_chroma_subsampling(crate::ChromaSubsampling::Yuv420).with_speed(10)
-            .with_stop(almost_enough::StopToken::new(StopAfterChecks(calls.clone())));
+        let enc = crate::Encoder::new()
+            .with_chroma_subsampling(crate::ChromaSubsampling::Yuv420)
+            .with_speed(10)
+            .with_stop(almost_enough::StopToken::new(StopAfterChecks(
+                calls.clone(),
+            )));
         let control = enc.animation_control();
         // The wrapper polls fewer than twelve times for this single-frame
         // sequence. Sixteen superblocks make the stop fire inside rav1e.
         // No sleep, scheduler deadline, or conversion-loop polling is involved.
-        let result = encode_sequence_av1::<P>(&enc, &control, (256, 256), 1,
-            |_, _| Ok(()), is_alpha, bit_depth);
-        assert!(matches!(result.as_ref().map_err(|e| e.error()), Err(Error::Cancelled)),
-            "backend cancellation must retain Error::Cancelled");
+        let result = encode_sequence_av1::<P>(
+            &enc,
+            &control,
+            (256, 256),
+            1,
+            |_, _| Ok(()),
+            is_alpha,
+            bit_depth,
+        );
+        assert!(
+            matches!(
+                result.as_ref().map_err(|e| e.error()),
+                Err(Error::Cancelled)
+            ),
+            "backend cancellation must retain Error::Cancelled"
+        );
         assert!(calls.load(Ordering::Relaxed) >= 12);
     }
 
@@ -1189,26 +1575,51 @@ mod cancellation_tests {
 mod filter_tests {
     use super::*;
 
-    fn filter_packets<P: Pixel + Default>(depth: u8, alpha: bool, cdef: bool, lrf: bool) -> Vec<u8> {
-        let params = crate::expert::InternalParams { lrf: Some(lrf), ..Default::default() };
-        let enc = crate::Encoder::new().with_chroma_subsampling(crate::ChromaSubsampling::Yuv420).with_speed(10).with_quality(35.0)
-            .with_num_threads(Some(1)).with_cdef(Some(cdef)).with_internal_params(params);
+    fn filter_packets<P: Pixel + Default>(
+        depth: u8,
+        alpha: bool,
+        cdef: bool,
+        lrf: bool,
+    ) -> Vec<u8> {
+        let params = crate::expert::InternalParams {
+            lrf: Some(lrf),
+            ..Default::default()
+        };
+        let enc = crate::Encoder::new()
+            .with_chroma_subsampling(crate::ChromaSubsampling::Yuv420)
+            .with_speed(10)
+            .with_quality(35.0)
+            .with_num_threads(Some(1))
+            .with_cdef(Some(cdef))
+            .with_internal_params(params);
         let control = enc.animation_control();
-        let packets = encode_sequence_av1::<P>(&enc, &control, (65, 67), 2, |index, frame| {
-            for (plane_index, plane) in frame.planes.iter_mut().enumerate() {
-                let width = if plane_index == 0 { 65 } else { 33 };
-                let height = if plane_index == 0 { 67 } else { 34 };
-                if alpha && plane_index != 0 { continue; }
-                let mut slice = plane.mut_slice(Default::default());
-                for (y, row) in slice.rows_iter_mut().take(height).enumerate() {
-                    for (x, out) in row[..width].iter_mut().enumerate() {
-                        let value = ((x * 17 + y * 31 + (x * y % 29) * 7 + index * 13) % 256) << (depth - 8);
-                        *out = P::cast_from(value);
+        let packets = encode_sequence_av1::<P>(
+            &enc,
+            &control,
+            (65, 67),
+            2,
+            |index, frame| {
+                for (plane_index, plane) in frame.planes.iter_mut().enumerate() {
+                    let width = if plane_index == 0 { 65 } else { 33 };
+                    let height = if plane_index == 0 { 67 } else { 34 };
+                    if alpha && plane_index != 0 {
+                        continue;
+                    }
+                    let mut slice = plane.mut_slice(Default::default());
+                    for (y, row) in slice.rows_iter_mut().take(height).enumerate() {
+                        for (x, out) in row[..width].iter_mut().enumerate() {
+                            let value = ((x * 17 + y * 31 + (x * y % 29) * 7 + index * 13) % 256)
+                                << (depth - 8);
+                            *out = P::cast_from(value);
+                        }
                     }
                 }
-            }
-            Ok(())
-        }, alpha, depth).unwrap();
+                Ok(())
+            },
+            alpha,
+            depth,
+        )
+        .unwrap();
         assert_eq!(packets.len(), 2);
         packets.concat()
     }
@@ -1218,15 +1629,30 @@ mod filter_tests {
         let cdef = filter_packets::<P>(depth, false, true, false);
         let lrf = filter_packets::<P>(depth, false, false, true);
         let both = filter_packets::<P>(depth, false, true, true);
-        assert!(off != cdef, "CDEF override must reach encoded packets at depth {depth}");
-        assert!(off != lrf, "restoration override must reach encoded packets at depth {depth}");
+        assert!(
+            off != cdef,
+            "CDEF override must reach encoded packets at depth {depth}"
+        );
+        assert!(
+            off != lrf,
+            "restoration override must reach encoded packets at depth {depth}"
+        );
         let alpha_off = filter_packets::<P>(depth, true, false, false);
         let alpha_on = filter_packets::<P>(depth, true, true, true);
-        assert_eq!(alpha_off, alpha_on, "color filter overrides must preserve the alpha policy");
+        assert_eq!(
+            alpha_off, alpha_on,
+            "color filter overrides must preserve the alpha policy"
+        );
         if let Some(dir) = std::env::var_os("ZENRAVIF_FILTER_ARTIFACTS") {
             let dir = std::path::PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
-            for (name, data) in [("off", off), ("cdef", cdef), ("lrf", lrf), ("both", both), ("alpha", alpha_off)] {
+            for (name, data) in [
+                ("off", off),
+                ("cdef", cdef),
+                ("lrf", lrf),
+                ("both", both),
+                ("alpha", alpha_off),
+            ] {
                 std::fs::write(dir.join(format!("filters-{depth}-{name}.obu")), data).unwrap();
             }
         }
@@ -1248,50 +1674,89 @@ mod coding_tests {
     }
 
     fn packets<P: Pixel + Default>(enc: &crate::Encoder<'_>, depth: u8, alpha: bool) -> Vec<u8> {
-        encode_sequence_av1::<P>(enc, &enc.animation_control(), (65, 67), 2, |index, frame| {
-            for (p, plane) in frame.planes.iter_mut().enumerate() {
-                if alpha && p != 0 { continue; }
-                let (width, height) = if p == 0 { (65, 67) } else { (33, 34) };
-                let mut slice = plane.mut_slice(Default::default());
-                for (y, row) in slice.rows_iter_mut().take(height).enumerate() {
-                    for (x, out) in row[..width].iter_mut().enumerate() {
-                        *out = P::cast_from(sample(index, p, x, y, depth));
+        encode_sequence_av1::<P>(
+            enc,
+            &enc.animation_control(),
+            (65, 67),
+            2,
+            |index, frame| {
+                for (p, plane) in frame.planes.iter_mut().enumerate() {
+                    if alpha && p != 0 {
+                        continue;
+                    }
+                    let (width, height) = if p == 0 { (65, 67) } else { (33, 34) };
+                    let mut slice = plane.mut_slice(Default::default());
+                    for (y, row) in slice.rows_iter_mut().take(height).enumerate() {
+                        for (x, out) in row[..width].iter_mut().enumerate() {
+                            *out = P::cast_from(sample(index, p, x, y, depth));
+                        }
                     }
                 }
-            }
-            Ok(())
-        }, alpha, depth).unwrap().concat()
+                Ok(())
+            },
+            alpha,
+            depth,
+        )
+        .unwrap()
+        .concat()
     }
 
     fn check<P: Pixel + Default>(depth: u8) {
-        let base = crate::Encoder::new().with_chroma_subsampling(crate::ChromaSubsampling::Yuv420).with_speed(10).with_quality(35.0)
-            .with_alpha_quality(35.0).with_num_threads(Some(1));
-        let advanced = base.clone().with_vaq(true, 2.0).with_seg_boost(1.5)
-            .with_still_image_tuning(true).with_trellis(true);
+        let base = crate::Encoder::new()
+            .with_chroma_subsampling(crate::ChromaSubsampling::Yuv420)
+            .with_speed(10)
+            .with_quality(35.0)
+            .with_alpha_quality(35.0)
+            .with_num_threads(Some(1));
+        let advanced = base
+            .clone()
+            .with_vaq(true, 2.0)
+            .with_seg_boost(1.5)
+            .with_still_image_tuning(true)
+            .with_trellis(true);
         for alpha in [false, true] {
             let original = packets::<P>(&base, depth, alpha);
             let lossless = packets::<P>(&base.clone().with_lossless(true), depth, alpha);
             let tuned = packets::<P>(&advanced, depth, alpha);
             let lossless_tuned = packets::<P>(&advanced.clone().with_lossless(true), depth, alpha);
-            assert!(original != lossless, "lossless request ignored: depth={depth} alpha={alpha}");
-            if alpha { assert_eq!(original, tuned, "color quantization controls must preserve alpha"); }
-            else { assert!(original != tuned, "color tuning ignored at depth={depth}"); }
+            assert!(
+                original != lossless,
+                "lossless request ignored: depth={depth} alpha={alpha}"
+            );
+            if alpha {
+                assert_eq!(
+                    original, tuned,
+                    "color quantization controls must preserve alpha"
+                );
+            } else {
+                assert!(original != tuned, "color tuning ignored at depth={depth}");
+            }
             if let Some(dir) = std::env::var_os("ZENRAVIF_CODING_ARTIFACTS") {
                 let dir = std::path::PathBuf::from(dir);
                 std::fs::create_dir_all(&dir).unwrap();
                 let stem = format!("coding-{depth}-{}", if alpha { "alpha" } else { "color" });
-                for (name, data) in [("base", original), ("lossless", lossless), ("tuned", tuned), ("lossless-tuned", lossless_tuned)] {
+                for (name, data) in [
+                    ("base", original),
+                    ("lossless", lossless),
+                    ("tuned", tuned),
+                    ("lossless-tuned", lossless_tuned),
+                ] {
                     std::fs::write(dir.join(format!("{stem}-{name}.obu")), data).unwrap();
                 }
                 let mut expected = Vec::new();
                 for index in 0..2 {
                     for p in 0..if alpha { 1 } else { 3 } {
                         let (width, height) = if p == 0 { (65, 67) } else { (33, 34) };
-                        for y in 0..height { for x in 0..width {
-                            let value = sample(index, p, x, y, depth) as u16;
-                            if depth == 8 { expected.push(value as u8); }
-                            else { expected.extend_from_slice(&value.to_le_bytes()); }
-                        } }
+                        for y in 0..height {
+                            for x in 0..width {
+                                let value = sample(index, p, x, y, depth) as u16;
+                                if depth == 8 {
+                                    expected.push(value as u8);
+                                } else {
+                                    expected.extend_from_slice(&value.to_le_bytes());
+                                }
+                            }
+                        }
                     }
                 }
                 std::fs::write(dir.join(format!("{stem}.source.yuv")), expected).unwrap();
@@ -1310,42 +1775,84 @@ mod coding_tests {
 mod hint_tests {
     use super::*;
 
-    fn packets<P: Pixel + Default>(depth: u8, alpha: bool, map: Option<Box<[f32]>>) -> Vec<Vec<u8>> {
-        let params = crate::expert::InternalParams { sb_q_scale: map, ..Default::default() };
-        let enc = crate::Encoder::new().with_chroma_subsampling(crate::ChromaSubsampling::Yuv420).with_speed(8).with_quality(60.0)
-            .with_num_threads(Some(1)).with_internal_params(params);
-        encode_sequence_av1::<P>(&enc, &enc.animation_control(), (129, 67), 2, |index, frame| {
-            for (p, plane) in frame.planes.iter_mut().enumerate() {
-                if alpha && p != 0 { continue; }
-                let (width, height) = if p == 0 { (129, 67) } else { (65, 34) };
-                let mut slice = plane.mut_slice(Default::default());
-                for (y, row) in slice.rows_iter_mut().take(height).enumerate() {
-                    for (x, out) in row[..width].iter_mut().enumerate() {
-                        *out = P::cast_from((x * 17 + y * 31 + x * y * 7 + index * 13 + p * 47) % (1 << depth));
+    fn packets<P: Pixel + Default>(
+        depth: u8,
+        alpha: bool,
+        map: Option<Box<[f32]>>,
+    ) -> Vec<Vec<u8>> {
+        let params = crate::expert::InternalParams {
+            sb_q_scale: map,
+            ..Default::default()
+        };
+        let enc = crate::Encoder::new()
+            .with_chroma_subsampling(crate::ChromaSubsampling::Yuv420)
+            .with_speed(8)
+            .with_quality(60.0)
+            .with_num_threads(Some(1))
+            .with_internal_params(params);
+        encode_sequence_av1::<P>(
+            &enc,
+            &enc.animation_control(),
+            (129, 67),
+            2,
+            |index, frame| {
+                for (p, plane) in frame.planes.iter_mut().enumerate() {
+                    if alpha && p != 0 {
+                        continue;
+                    }
+                    let (width, height) = if p == 0 { (129, 67) } else { (65, 34) };
+                    let mut slice = plane.mut_slice(Default::default());
+                    for (y, row) in slice.rows_iter_mut().take(height).enumerate() {
+                        for (x, out) in row[..width].iter_mut().enumerate() {
+                            *out = P::cast_from(
+                                (x * 17 + y * 31 + x * y * 7 + index * 13 + p * 47) % (1 << depth),
+                            );
+                        }
                     }
                 }
-            }
-            Ok(())
-        }, alpha, depth).unwrap()
+                Ok(())
+            },
+            alpha,
+            depth,
+        )
+        .unwrap()
     }
 
     fn check<P: Pixel + Default>(depth: u8) {
         for alpha in [false, true] {
             let base = packets::<P>(depth, alpha, None);
             let neutral = packets::<P>(depth, alpha, Some(vec![1.0; 6].into_boxed_slice()));
-            let skewed = packets::<P>(depth, alpha, Some(vec![0.5, 2.0, 0.5, 2.0, 0.5, 2.0].into_boxed_slice()));
+            let skewed = packets::<P>(
+                depth,
+                alpha,
+                Some(vec![0.5, 2.0, 0.5, 2.0, 0.5, 2.0].into_boxed_slice()),
+            );
             if let Some(dir) = std::env::var_os("ZENRAVIF_HINT_ARTIFACTS") {
                 let dir = std::path::PathBuf::from(dir);
                 std::fs::create_dir_all(&dir).unwrap();
-                for (name, packets) in [("base", &base), ("neutral", &neutral), ("skewed", &skewed)] {
-                    std::fs::write(dir.join(format!("hints-{depth}-{}-{name}.obu", if alpha { "alpha" } else { "color" })), packets.concat()).unwrap();
+                for (name, packets) in [("base", &base), ("neutral", &neutral), ("skewed", &skewed)]
+                {
+                    std::fs::write(
+                        dir.join(format!(
+                            "hints-{depth}-{}-{name}.obu",
+                            if alpha { "alpha" } else { "color" }
+                        )),
+                        packets.concat(),
+                    )
+                    .unwrap();
                 }
             }
             assert_eq!(base, neutral, "neutral hints must preserve bytes");
             assert_eq!(base.len(), 2);
             for i in 0..2 {
-                if alpha { assert_eq!(base[i], skewed[i], "color hints must not affect alpha"); }
-                else { assert!(base[i] != skewed[i], "hint ignored: depth={depth} frame={i}"); }
+                if alpha {
+                    assert_eq!(base[i], skewed[i], "color hints must not affect alpha");
+                } else {
+                    assert!(
+                        base[i] != skewed[i],
+                        "hint ignored: depth={depth} frame={i}"
+                    );
+                }
             }
         }
     }
