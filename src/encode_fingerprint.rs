@@ -412,17 +412,11 @@ fn hash_svt(h: &mut Fnv, config: &EncoderConfig) {
 
 #[cfg(feature = "zenav1-svt")]
 fn hash_svt_grain(h: &mut Fnv, grain: &crate::backend_router::SvtFilmGrainConfig) {
-    let crate::backend_router::SvtFilmGrainConfig {
-        denoise_strength,
-        denoise_apply,
-        adaptive,
-        table,
-        ignore_ref,
-    } = grain;
-    h.u8(*denoise_strength);
-    h.u8(u8::from(*denoise_apply));
-    h.u8(u8::from(*adaptive));
-    h.u8(u8::from(*ignore_ref));
+    h.u8(grain.strength());
+    h.u8(u8::from(grain.denoise_apply()));
+    h.u8(u8::from(grain.adaptive()));
+    h.u8(u8::from(grain.ignore_ref()));
+    let table = grain.table();
     h.u8(u8::from(table.is_some()));
     if let Some(table) = table {
         let crate::backend_router::SvtFilmGrainTable {

@@ -1,6 +1,6 @@
 //! AVIF's existing regression checks, using the score and delta classifier
-//! from zensimx. The tolerance and report calculations here are adapted from
-//! zensimx 273eff30, zensim-regress/src/testing.rs (MIT OR Apache-2.0).
+//! from `imazen/zensim`. The tolerance and report calculations here are adapted
+//! from `zensim-regress/src/testing.rs` (MIT OR Apache-2.0).
 //! Using the classifier directly keeps the PNG-dependent report renderer out
 //! of the test graph until it adopts the same pixel API as zenpng.
 

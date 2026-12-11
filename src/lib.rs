@@ -146,20 +146,18 @@ pub mod sweep;
 mod target_quality;
 #[cfg(feature = "target-quality")]
 pub use target_quality::{
-    TargetMetric, TargetOptions, TargetedEncode, encode_rgb8_with_target, encode_rgb16_with_target,
+    TargetMetric, TargetOptions, TargetedEncode, encode_rgb8_with_metric, encode_rgb8_with_target,
+    encode_rgb16_with_metric, encode_rgb16_with_target, encode_rgba8_with_metric,
     encode_rgba8_with_target,
 };
+#[cfg(feature = "target-quality")]
+pub use zenpsy_api;
 /// Superblock pooling primitives shared by the diffmap-guided closed loops.
-#[cfg(any(feature = "two-pass-butteraugli", feature = "target-quality"))]
+#[cfg(any(feature = "two-pass-butteraugli", feature = "two-pass-zensim"))]
 mod sb_pool;
 /// Butteraugli-diffmap-guided two-pass encoding (spatial closed loop).
 #[cfg(feature = "two-pass-butteraugli")]
 pub mod two_pass;
-/// Generation-C zensim scoring (`ZensimProfile::C`) and its attribution
-/// steering map — the 944-feature regime `Zensim::compute` cannot produce.
-#[doc(hidden)]
-#[cfg(feature = "target-quality")]
-pub mod zensim_c;
 #[doc(hidden)]
 #[cfg(feature = "two-pass-butteraugli")]
 pub use two_pass::FRAME_HINTS_LIVE;

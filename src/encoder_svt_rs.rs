@@ -391,7 +391,8 @@ pub(crate) fn validate_still_controls(
         #[cfg(not(feature = "__expert"))]
         return Err("SvtParams::chroma_q needs zenavif's __expert feature to be applied".into());
     }
-    config.svt_film_grain.validate().map_err(str::to_owned)?;
+    svtav1::encoder::film_grain_config::validate_config(&config.svt_film_grain)
+        .map_err(str::to_owned)?;
     if monochrome && config.svt_film_grain.enabled() {
         return Err("C film grain requires 8/10-bit 4:2:0".into());
     }

@@ -24,6 +24,10 @@ fn base_config() -> EncoderConfig {
     EncoderConfig::new().speed(8).threads(Some(1))
 }
 
+fn zensim_b() -> zensim::zenpsy::ZenpsyMetric {
+    zensim::zenpsy::ZenpsyMetric::new(zensim::ZensimProfile::B)
+}
+
 #[test]
 fn converges_on_a_zensim_target() {
     let img = test_image(192, 192);
@@ -32,8 +36,15 @@ fn converges_on_a_zensim_target() {
         max_encodes: 8,
         ..Default::default()
     };
-    let out = encode_rgb8_zensim_loop(img.as_ref(), &base_config(), 80.0, &opts, stop())
-        .expect("zensim loop");
+    let out = encode_rgb8_zensim_loop(
+        img.as_ref(),
+        &base_config(),
+        &mut zensim_b(),
+        80.0,
+        &opts,
+        stop(),
+    )
+    .expect("zensim loop");
     assert!(
         out.converged,
         "should converge on zensim 80: score {:.2} at q {:.1} after {} encodes",
@@ -63,8 +74,15 @@ fn spatial_applied_never_overclaims() {
         max_encodes: 6,
         ..Default::default()
     };
-    let out = encode_rgb8_zensim_loop(img.as_ref(), &base_config(), 70.0, &opts, stop())
-        .expect("zensim loop");
+    let out = encode_rgb8_zensim_loop(
+        img.as_ref(),
+        &base_config(),
+        &mut zensim_b(),
+        70.0,
+        &opts,
+        stop(),
+    )
+    .expect("zensim loop");
     assert_eq!(
         out.spatial_applied, SPATIAL_HINTS_LIVE,
         "spatial_applied must mirror the release gate exactly"
@@ -94,8 +112,15 @@ fn spatial_map_is_computed_and_shaped_like_the_superblock_grid() {
         spatial_strength: 1.0,
         ..Default::default()
     };
-    let out = encode_rgb8_zensim_loop(img.as_ref(), &base_config(), 85.0, &opts, stop())
-        .expect("zensim loop");
+    let out = encode_rgb8_zensim_loop(
+        img.as_ref(),
+        &base_config(),
+        &mut zensim_b(),
+        85.0,
+        &opts,
+        stop(),
+    )
+    .expect("zensim loop");
     assert!(out.encodes >= 2, "seed 20 -> target 85 must need >1 pass");
     // The reported map must describe the RETURNED encode, so a run whose
     // selected encode is a later pass has to carry one.
@@ -125,8 +150,15 @@ fn spatial_strength_zero_disables_the_map_entirely() {
         spatial_strength: 0.0,
         ..Default::default()
     };
-    let out = encode_rgb8_zensim_loop(img.as_ref(), &base_config(), 85.0, &opts, stop())
-        .expect("zensim loop");
+    let out = encode_rgb8_zensim_loop(
+        img.as_ref(),
+        &base_config(),
+        &mut zensim_b(),
+        85.0,
+        &opts,
+        stop(),
+    )
+    .expect("zensim loop");
     assert!(out.encodes >= 2);
     assert!(
         out.sb_q_scale.is_none(),
@@ -143,8 +175,15 @@ fn seed_quality_override_is_the_first_pass() {
         seed_quality: Some(42.0),
         ..Default::default()
     };
-    let out = encode_rgb8_zensim_loop(img.as_ref(), &base_config(), 90.0, &opts, stop())
-        .expect("zensim loop");
+    let out = encode_rgb8_zensim_loop(
+        img.as_ref(),
+        &base_config(),
+        &mut zensim_b(),
+        90.0,
+        &opts,
+        stop(),
+    )
+    .expect("zensim loop");
     assert_eq!(out.encodes, 1);
     assert_eq!(out.pass1_quality, 42.0);
     assert_eq!(out.quality, 42.0);
@@ -167,8 +206,15 @@ fn unreachable_target_reports_not_converged() {
         max_quality: 15.0,
         ..Default::default()
     };
-    let out = encode_rgb8_zensim_loop(img.as_ref(), &base_config(), 97.0, &opts, stop())
-        .expect("zensim loop");
+    let out = encode_rgb8_zensim_loop(
+        img.as_ref(),
+        &base_config(),
+        &mut zensim_b(),
+        97.0,
+        &opts,
+        stop(),
+    )
+    .expect("zensim loop");
     assert!(
         !out.converged,
         "q<=15 cannot reach zensim 97 (got {:.2})",
@@ -189,8 +235,15 @@ fn empty_search_range_is_rejected() {
         max_quality: 80.0,
         ..Default::default()
     };
-    let err = encode_rgb8_zensim_loop(img.as_ref(), &base_config(), 70.0, &opts, stop())
-        .expect_err("an empty range must be an error, not a silent single probe");
+    let err = encode_rgb8_zensim_loop(
+        img.as_ref(),
+        &base_config(),
+        &mut zensim_b(),
+        70.0,
+        &opts,
+        stop(),
+    )
+    .expect_err("an empty range must be an error, not a silent single probe");
     let msg = format!("{err:?}");
     assert!(msg.contains("range"), "unexpected error: {msg}");
 }
@@ -205,8 +258,15 @@ fn handles_an_image_smaller_than_one_superblock() {
         max_encodes: 4,
         ..Default::default()
     };
-    let out = encode_rgb8_zensim_loop(img.as_ref(), &base_config(), 75.0, &opts, stop())
-        .expect("zensim loop on a tiny image");
+    let out = encode_rgb8_zensim_loop(
+        img.as_ref(),
+        &base_config(),
+        &mut zensim_b(),
+        75.0,
+        &opts,
+        stop(),
+    )
+    .expect("zensim loop on a tiny image");
     assert!(!out.encoded.avif_file.is_empty());
     if let Some(map) = out.sb_q_scale {
         assert_eq!(map.len(), 1, "one superblock covers the whole frame");
@@ -221,8 +281,15 @@ fn cancellation_is_honored() {
     let token = StopToken::new(stopper);
     assert!(token.check().is_err(), "token must already be fired");
     let opts = ZensimLoopOptions::default();
-    let err = encode_rgb8_zensim_loop(img.as_ref(), &base_config(), 80.0, &opts, token)
-        .expect_err("a fired stop token must abort the loop");
+    let err = encode_rgb8_zensim_loop(
+        img.as_ref(),
+        &base_config(),
+        &mut zensim_b(),
+        80.0,
+        &opts,
+        token,
+    )
+    .expect_err("a fired stop token must abort the loop");
     let msg = format!("{err:?}");
     assert!(
         msg.to_lowercase().contains("cancel") || msg.to_lowercase().contains("stop"),
@@ -261,6 +328,7 @@ fn two_shot_spends_at_most_two_encodes_and_returns_the_last_one() {
         let out = encode_rgb8_zensim_two_shot(
             img.as_ref(),
             &base_config(),
+            &mut zensim_b(),
             target,
             &TwoShotOptions::default(),
             stop(),
@@ -308,6 +376,7 @@ fn two_shot_lands_closer_than_its_own_seed() {
         let out = encode_rgb8_zensim_two_shot(
             img.as_ref(),
             &base_config(),
+            &mut zensim_b(),
             t,
             &TwoShotOptions::default(),
             stop(),
@@ -339,6 +408,7 @@ fn two_shot_lattice_policy_picks_the_requested_side() {
         let n = encode_rgb8_zensim_two_shot(
             img.as_ref(),
             &base_config(),
+            &mut zensim_b(),
             target,
             &mk(LatticePolicy::Nearest),
             stop(),
@@ -347,6 +417,7 @@ fn two_shot_lattice_policy_picks_the_requested_side() {
         let a = encode_rgb8_zensim_two_shot(
             img.as_ref(),
             &base_config(),
+            &mut zensim_b(),
             target,
             &mk(LatticePolicy::AtLeast),
             stop(),
@@ -355,6 +426,7 @@ fn two_shot_lattice_policy_picks_the_requested_side() {
         let b = encode_rgb8_zensim_two_shot(
             img.as_ref(),
             &base_config(),
+            &mut zensim_b(),
             target,
             &mk(LatticePolicy::AtMost),
             stop(),
@@ -384,6 +456,7 @@ fn two_shot_never_claims_spatial_hints_it_did_not_apply() {
     let out = encode_rgb8_zensim_two_shot(
         img.as_ref(),
         &base_config(),
+        &mut zensim_b(),
         70.0,
         &TwoShotOptions {
             spatial_strength: 1.0,
@@ -404,6 +477,7 @@ fn two_shot_never_claims_spatial_hints_it_did_not_apply() {
     let plain = encode_rgb8_zensim_two_shot(
         img.as_ref(),
         &base_config(),
+        &mut zensim_b(),
         70.0,
         &TwoShotOptions::default(),
         stop(),
@@ -418,6 +492,7 @@ fn two_shot_respects_the_quality_range_and_rejects_an_empty_one() {
     let out = encode_rgb8_zensim_two_shot(
         img.as_ref(),
         &base_config(),
+        &mut zensim_b(),
         97.0,
         &TwoShotOptions {
             min_quality: 1.0,
@@ -438,6 +513,7 @@ fn two_shot_respects_the_quality_range_and_rejects_an_empty_one() {
     let err = encode_rgb8_zensim_two_shot(
         img.as_ref(),
         &base_config(),
+        &mut zensim_b(),
         70.0,
         &TwoShotOptions {
             min_quality: 80.0,
@@ -482,6 +558,7 @@ fn two_shot_keep_closer_never_ships_the_worse_of_the_two() {
         let strict = encode_rgb8_zensim_two_shot(
             img.as_ref(),
             &base_config(),
+            &mut zensim_b(),
             target,
             &TwoShotOptions::default(),
             stop(),
@@ -490,6 +567,7 @@ fn two_shot_keep_closer_never_ships_the_worse_of_the_two() {
         let closer = encode_rgb8_zensim_two_shot(
             img.as_ref(),
             &base_config(),
+            &mut zensim_b(),
             target,
             &TwoShotOptions {
                 keep_closer: true,

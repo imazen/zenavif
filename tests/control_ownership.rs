@@ -75,10 +75,7 @@ fn svt_controls() -> Vec<Control> {
             c.with_svt_tuning(SvtTuning::new().sharpness(3))
         }),
         ("with_svt_film_grain", |c| {
-            c.with_svt_film_grain(zenavif::backend_router::SvtFilmGrainConfig {
-                denoise_strength: 8,
-                ..Default::default()
-            })
+            c.with_svt_film_grain(zenavif::backend_router::SvtFilmGrainConfig::denoise(8))
         }),
     ]
 }

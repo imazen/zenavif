@@ -193,13 +193,9 @@
 //! driver as *mechanism*, which is how aom constants have transferred
 //! throughout this program.
 //!
-//! **This whole derivation is profile-`B` reasoning and does not carry to
-//! generation `C`.** `C` has a per-pixel map too, but it is an *attribution
-//! density*: signed, in score points, absolutely normalized — not a
-//! unitless error intensity. Step 1 above (only ratios are meaningful) is
-//! precisely the premise that fails, and a geometric mean is not defined
-//! over a sign-mixed quantity in any case. See [`crate::zensim_c`] for the
-//! C-side derivation and the measured cost/quality numbers.
+//! **This derivation assumes a non-negative error diffmap** (such as zensim
+//! profile `B`'s SSIM-error map), where ratios across blocks are meaningful.
+//! Signed attribution maps do not transfer to a geometric-mean rule.
 //!
 //! What the 2026-08-06 sweep DOES say about the power law
 //! (`benchmarks/zensim_anchor_2026-08-06.tsv`, 48 cells): the mean diffmap
@@ -217,10 +213,13 @@ use crate::DecoderConfig;
 use crate::encoder::{EncodedImage, EncoderConfig, encode_rgb8_once};
 use crate::error::{Error, Result};
 use crate::pixel::PixelBufExt as _;
+use crate::target_quality::{map_metric_error, packed_rgb8_bytes};
 use almost_enough::{Stop, StopToken};
 use imgref::ImgRef;
 use rgb::Rgb;
 use whereat::at;
+use zenpixels::{PixelView, formats};
+use zenpsy_api::{EvalOpts, FrameView, PrepareReference, PreparedReference, WarmReference};
 
 /// Whether the underlying zenravif build applies the per-superblock
 /// quantizer-scale hints this loop computes (`zenravif::FRAME_HINTS_LIVE`).
@@ -284,12 +283,6 @@ pub struct ZensimLoopOptions {
     /// signal and stays neutral. Default 1e-4 (zensim's own "identical
     /// images" tolerance is ~1e-4 of diffmap magnitude).
     pub map_eps: f64,
-    /// zensim contrast-masking strength for the diffmap (`None` = off, the
-    /// raw SSIM-error signal). Default `None`.
-    pub masking_strength: Option<f32>,
-    /// Include zensim's edge-artifact / edge-detail / MSE per-pixel
-    /// features in the diffmap alongside SSIM error. Default `false`.
-    pub include_edge_mse: bool,
 }
 
 impl Default for ZensimLoopOptions {
@@ -304,8 +297,6 @@ impl Default for ZensimLoopOptions {
             weight_clamp: (0.4, 2.5),
             pool_exponent: 12.0,
             map_eps: 1e-4,
-            masking_strength: None,
-            include_edge_mse: false,
         }
     }
 }
@@ -425,9 +416,10 @@ pub fn anchor_quality_for_zensim(target: f64) -> f32 {
 /// Returns the first encode, decode, or zensim error encountered, or
 /// cancellation via `stop` (the stop token is threaded into zensim itself,
 /// so a long scoring pass is interruptible too).
-pub fn encode_rgb8_zensim_loop(
+pub fn encode_rgb8_zensim_loop<M: PrepareReference + ?Sized>(
     img: ImgRef<'_, Rgb<u8>>,
     config: &EncoderConfig,
+    metric: &mut M,
     target: f64,
     options: &ZensimLoopOptions,
     stop: StopToken,
@@ -448,18 +440,26 @@ pub fn encode_rgb8_zensim_loop(
 
     // The reference pyramid is built ONCE and reused by every pass — the
     // reason a closed loop is cheaper than N independent scorings.
-    let z = zensim::Zensim::new(zensim::ZensimProfile::codec_target()).with_stop(stop.clone());
-    let pre = z.precompute_reference(&img).map_err(|e| {
+    let ref_bytes = packed_rgb8_bytes(img);
+    let ref_view = PixelView::from_bytes(
+        &ref_bytes,
+        img.width() as u32,
+        img.height() as u32,
+        &formats::RGB8_SRGB,
+    )
+    .map_err(|e| {
         at!(Error::Encode(format!(
-            "two-pass-zensim: zensim reference: {e}"
+            "two-pass-zensim: reference view: {e}"
         )))
     })?;
-
-    let dm_opts = zensim::DiffmapOptions {
-        masking_strength: options.masking_strength,
-        include_edge_mse: options.include_edge_mse,
-        ..Default::default()
-    };
+    let pulse = how_far::StopOnly::new(stop.clone());
+    let mut pre = zenpsy_api::prepare_reference(
+        metric,
+        &FrameView::from(ref_view),
+        EvalOpts::new().with_pulse(&pulse),
+    )
+    .map_err(map_metric_error)?;
+    let want_map = options.spatial_strength != 0.0;
 
     let mut q = seed_quality(target, options).clamp(min_q, max_q);
     let (mut pass1_score, mut pass1_quality) = (f64::NAN, q);
@@ -486,22 +486,8 @@ pub fn encode_rgb8_zensim_loop(
         cfg.sb_q_scale = sb_q_scale.clone();
         let enc = encode_rgb8_once(img, &cfg, stop.clone())?;
 
-        let decoded = crate::decode_with(
-            &enc.avif_file,
-            &DecoderConfig::new().prefer_8bit(true),
-            &stop,
-        )?;
-        let dec_img: ImgRef<'_, Rgb<u8>> = decoded.try_as_imgref::<Rgb<u8>>().ok_or_else(|| {
-            at!(Error::Encode(
-                "two-pass-zensim: decoded image not RGB8-viewable".to_string()
-            ))
-        })?;
-
-        // ONE zensim call yields both signals.
-        let dr = z
-            .compute_with_ref_and_diffmap(&pre, &dec_img, dm_opts)
-            .map_err(|e| at!(Error::Encode(format!("two-pass-zensim: zensim: {e}"))))?;
-        let s = dr.score();
+        // ONE metric call yields both signals (map requested only when spatial_strength != 0).
+        let (s, map_opt) = score_encode(&mut pre, &enc, want_map, &stop)?;
         encodes += 1;
         if encodes == 1 {
             pass1_score = s;
@@ -527,8 +513,7 @@ pub fn encode_rgb8_zensim_loop(
         }
 
         // Spatial correction for the NEXT pass, from this pass's map.
-        sb_q_scale = (options.spatial_strength != 0.0)
-            .then(|| pool_sb_q_scale(dr.diffmap(), dr.width(), dr.height(), options));
+        sb_q_scale = map_opt.map(|(dm, mw, mh)| pool_sb_q_scale(&dm, mw, mh, options));
 
         // Global correction for the next pass.
         let Some(next) = next_quality(q, s, target, lo, hi, min_q, max_q) else {
@@ -1021,10 +1006,6 @@ pub struct TwoShotOptions {
     pub pool_exponent: f64,
     /// As [`ZensimLoopOptions::map_eps`].
     pub map_eps: f64,
-    /// As [`ZensimLoopOptions::masking_strength`].
-    pub masking_strength: Option<f32>,
-    /// As [`ZensimLoopOptions::include_edge_mse`].
-    pub include_edge_mse: bool,
 }
 
 impl Default for TwoShotOptions {
@@ -1040,8 +1021,6 @@ impl Default for TwoShotOptions {
             weight_clamp: (0.4, 2.5),
             pool_exponent: 12.0,
             map_eps: 1e-4,
-            masking_strength: None,
-            include_edge_mse: false,
         }
     }
 }
@@ -1137,9 +1116,10 @@ pub struct TwoShotResult {
 ///
 /// Returns the first encode, decode, or zensim error encountered, or
 /// cancellation via `stop`.
-pub fn encode_rgb8_zensim_two_shot(
+pub fn encode_rgb8_zensim_two_shot<M: PrepareReference + ?Sized>(
     img: ImgRef<'_, Rgb<u8>>,
     config: &EncoderConfig,
+    metric: &mut M,
     target: f64,
     options: &TwoShotOptions,
     stop: StopToken,
@@ -1160,15 +1140,22 @@ pub fn encode_rgb8_zensim_two_shot(
     let qi_min = crate::encode_plan::quality_to_quantizer(max_q);
     let qi_max = crate::encode_plan::quality_to_quantizer(min_q);
 
-    let z = zensim::Zensim::new(zensim::ZensimProfile::codec_target()).with_stop(stop.clone());
-    let pre = z
-        .precompute_reference(&img)
-        .map_err(|e| at!(Error::Encode(format!("two-shot: zensim reference: {e}"))))?;
-    let dm_opts = zensim::DiffmapOptions {
-        masking_strength: options.masking_strength,
-        include_edge_mse: options.include_edge_mse,
-        ..Default::default()
-    };
+    let ref_bytes = packed_rgb8_bytes(img);
+    let ref_view = PixelView::from_bytes(
+        &ref_bytes,
+        img.width() as u32,
+        img.height() as u32,
+        &formats::RGB8_SRGB,
+    )
+    .map_err(|e| at!(Error::Encode(format!("two-shot: reference view: {e}"))))?;
+    let pulse = how_far::StopOnly::new(stop.clone());
+    let mut pre = zenpsy_api::prepare_reference(
+        metric,
+        &FrameView::from(ref_view),
+        EvalOpts::new().with_pulse(&pulse),
+    )
+    .map_err(map_metric_error)?;
+    let want_map = options.spatial_strength != 0.0;
 
     // ---- pass 1 -----------------------------------------------------------
     let qi1 = match options.seed_quality.filter(|q| q.is_finite()) {
@@ -1181,8 +1168,7 @@ pub fn encode_rgb8_zensim_two_shot(
     let mut cfg1 = config.clone().quality(q1);
     cfg1.sb_q_scale = None;
     let enc1 = encode_rgb8_once(img, &cfg1, stop.clone())?;
-    let dr1 = score_encode(&z, &pre, &enc1, dm_opts, &stop)?;
-    let s1 = dr1.score();
+    let (s1, map1) = score_encode(&mut pre, &enc1, want_map, &stop)?;
 
     // ---- pass-2 placement -------------------------------------------------
     let shift = anchor_quantizer_for_zensim(target) - anchor_quantizer_for_zensim(s1);
@@ -1224,11 +1210,11 @@ pub fn encode_rgb8_zensim_two_shot(
     }
 
     // ---- pass 2 -----------------------------------------------------------
-    let sb_q_scale = (options.spatial_strength != 0.0).then(|| {
+    let sb_q_scale = map1.map(|(dm, mw, mh)| {
         pool_sb_q_scale(
-            dr1.diffmap(),
-            dr1.width(),
-            dr1.height(),
+            &dm,
+            mw,
+            mh,
             &ZensimLoopOptions {
                 spatial_strength: options.spatial_strength,
                 weight_clamp: options.weight_clamp,
@@ -1242,8 +1228,7 @@ pub fn encode_rgb8_zensim_two_shot(
     let mut cfg2 = config.clone().quality(q2);
     cfg2.sb_q_scale = sb_q_scale.clone();
     let enc2 = encode_rgb8_once(img, &cfg2, stop.clone())?;
-    let dr2 = score_encode(&z, &pre, &enc2, dm_opts, &stop)?;
-    let s2 = dr2.score();
+    let (s2, _) = score_encode(&mut pre, &enc2, false, &stop)?;
 
     // Both encodes are paid for; `keep_closer` only decides which of the
     // two already-produced bitstreams is handed back.
@@ -1325,16 +1310,17 @@ fn addressing_quality(qi: u8, min_q: f32, max_q: f32) -> f32 {
     q
 }
 
+type ErrorMapGrid = (Vec<f32>, usize, usize);
+
 /// Decode `enc` with this crate's own decoder and score it against the
-/// precomputed reference, returning zensim's score **and** diffmap from a
-/// single call.
-fn score_encode(
-    z: &zensim::Zensim,
-    pre: &zensim::PrecomputedReference,
+/// prepared reference, returning the primary score and (when `want_map` is
+/// set) the native error map as row-major `f32` values.
+fn score_encode<P: WarmReference>(
+    pre: &mut PreparedReference<P>,
     enc: &EncodedImage,
-    dm_opts: zensim::DiffmapOptions,
+    want_map: bool,
     stop: &StopToken,
-) -> Result<zensim::DiffmapResult> {
+) -> Result<(f64, Option<ErrorMapGrid>)> {
     let decoded = crate::decode_with(
         &enc.avif_file,
         &DecoderConfig::new().prefer_8bit(true),
@@ -1342,11 +1328,62 @@ fn score_encode(
     )?;
     let dec_img: ImgRef<'_, Rgb<u8>> = decoded.try_as_imgref::<Rgb<u8>>().ok_or_else(|| {
         at!(Error::Encode(
-            "two-shot: decoded image not RGB8-viewable".to_string()
+            "two-pass-zensim: decoded image not RGB8-viewable".to_string()
         ))
     })?;
-    z.compute_with_ref_and_diffmap(pre, &dec_img, dm_opts)
-        .map_err(|e| at!(Error::Encode(format!("two-shot: zensim: {e}"))))
+    let cand_bytes = packed_rgb8_bytes(dec_img);
+    let cand_view = PixelView::from_bytes(
+        &cand_bytes,
+        dec_img.width() as u32,
+        dec_img.height() as u32,
+        &formats::RGB8_SRGB,
+    )
+    .map_err(|e| {
+        at!(Error::Encode(format!(
+            "two-pass-zensim: candidate view: {e}"
+        )))
+    })?;
+    let pulse = how_far::StopOnly::new(stop.clone());
+    let mut opts = EvalOpts::new().with_pulse(&pulse);
+    if want_map {
+        opts = opts.with_native_map();
+    }
+    let mut score_out: Option<f64> = None;
+    let mut map_out: Option<(Vec<f32>, usize, usize)> = None;
+    pre.with_evaluation(
+        &FrameView::from(cand_view),
+        opts,
+        &mut |eval: &zenpsy_api::EvaluationRef<'_>| {
+            score_out = eval.primary_score().map(|s| s.value);
+            if want_map && let Some(m) = eval.primary_map() {
+                let (mw, mh) = (m.width() as usize, m.height() as usize);
+                let mut flat = Vec::with_capacity(mw * mh);
+                for y in 0..m.height() {
+                    if let Some(row) = m.f32_row(y) {
+                        flat.extend_from_slice(&row[..mw]);
+                    } else {
+                        for x in 0..m.width() {
+                            flat.push(m.sample_f64(x, y).unwrap_or(0.0) as f32);
+                        }
+                    }
+                }
+                map_out = Some((flat, mw, mh));
+            }
+            Ok(())
+        },
+    )
+    .map_err(map_metric_error)?;
+    let score = score_out.ok_or_else(|| {
+        at!(Error::Encode(
+            "two-pass-zensim: metric returned no primary score".to_string()
+        ))
+    })?;
+    if want_map && map_out.is_none() {
+        return Err(at!(Error::Encode(
+            "two-pass-zensim: metric returned no native error map".to_string()
+        )));
+    }
+    Ok((score, map_out))
 }
 
 #[cfg(test)]
