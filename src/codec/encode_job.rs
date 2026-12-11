@@ -479,6 +479,8 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
             timing: None,
             retained_bytes: 0,
             descriptor: None,
+            declared_frames: None,
+            begun: false,
         })
     }
 }
