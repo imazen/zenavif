@@ -1239,7 +1239,7 @@ dependencies = [
  "zenmeta",
  "zenpixels",
  "zenpixels-convert",
- "zenrav1e 0.2.0 (git+https://github.com/imazen/zenrav1e?rev=9057c4bacf1d8a23974e32de09fd4446a1cc525a)",
+ "zenrav1e",
  "zenravif",
 ]
 
@@ -1256,7 +1256,7 @@ dependencies = [
  "zencodec-media",
  "zenpixels",
  "zenpixels-convert",
- "zenrav1e 0.2.0 (git+https://github.com/imazen/zenrav1e?rev=9057c4bacf1d8a23974e32de09fd4446a1cc525a)",
+ "zenrav1e",
 ]
 
 [[package]]
@@ -1378,7 +1378,7 @@ dependencies = [
 [[package]]
 name = "zenrav1e"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zenrav1e?rev=1ac9ab56#1ac9ab56f664d88b133df7ee1aa75387116c2eb7"
+source = "git+https://github.com/imazen/zenrav1e?rev=203b6fc5f68032f272f08e496804d4c1e9c450ba#203b6fc5f68032f272f08e496804d4c1e9c450ba"
 dependencies = [
  "aligned-vec",
  "arbitrary",
@@ -1409,41 +1409,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "zenrav1e"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zenrav1e?rev=9057c4bacf1d8a23974e32de09fd4446a1cc525a#9057c4bacf1d8a23974e32de09fd4446a1cc525a"
-dependencies = [
- "aligned-vec",
- "arbitrary",
- "arg_enum_proc_macro",
- "arrayvec",
- "av1-grain",
- "bitstream-io",
- "built",
- "cfg-if",
- "enough",
- "interpolate_name",
- "itertools",
- "libfuzzer-sys",
- "log",
- "maybe-rayon",
- "noop_proc_macro",
- "num-derive",
- "num-traits",
- "pastey 0.1.1",
- "profiling",
- "rand",
- "rand_chacha",
- "simd_helpers",
- "thiserror",
- "v_frame",
- "whereat",
-]
-
-[[package]]
 name = "zenravif"
 version = "0.2.0"
-source = "git+https://github.com/imazen/cavif-rs?rev=214e484#214e484d218e3be0b84ef014f5e327ade5629f56"
 dependencies = [
  "almost-enough",
  "imgref",
@@ -1452,7 +1419,7 @@ dependencies = [
  "rgb",
  "whereat",
  "zenavif-serialize",
- "zenrav1e 0.2.0 (git+https://github.com/imazen/zenrav1e?rev=1ac9ab56)",
+ "zenrav1e",
 ]
 
 [[package]]

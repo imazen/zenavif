@@ -127,7 +127,7 @@ clippy:
 # Package-scoped fmt: `--all` would also reformat the ../ravif and
 # ../zenanalyze path-deps (sibling repos).
 fmt:
-    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4
+    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 -p zenravif
     cargo test --manifest-path apidoc/Cargo.toml
     cargo test --manifest-path zenavif-parse/apidoc/Cargo.toml
     cargo test --manifest-path zenavif-serialize/apidoc/Cargo.toml
@@ -147,7 +147,7 @@ api-doc-check:
 # Format check (same package scoping as fmt)
 fmt-check:
     cargo fmt --manifest-path zenmp4/fuzz/Cargo.toml -- --check
-    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 --check
+    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 -p zenravif --check
 
 # Build with encode feature
 build-encode:
@@ -523,7 +523,7 @@ sibling-doc-check:
     cargo test --workspace --doc --features encode,inventory,media-encode,two-pass-butteraugli,two-pass-zensim,auto-tune,encode-mono
 
 sibling-standalone-check:
-    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 --check
+    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 -p zenravif --check
     cargo check --manifest-path fuzz/Cargo.toml --bins
     cargo check --manifest-path zenavif-parse/fuzz/Cargo.toml --bins
     cargo check --manifest-path zenmp4/fuzz/Cargo.toml --bins

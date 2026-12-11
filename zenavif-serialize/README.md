@@ -269,7 +269,7 @@ This is a fork of [kornelski/avif-serialize](https://github.com/kornelski/avif-s
 [ultrahdr]: https://github.com/imazen/ultrahdr
 [zenrav1e]: https://github.com/imazen/zenrav1e
 [rav1d-safe]: https://github.com/imazen/rav1d-safe
-[zenravif]: https://github.com/imazen/cavif-rs
+[zenravif]: https://github.com/imazen/zenavif
 [zenavif-parse]: https://github.com/imazen/zenavif
 [zenflate]: https://github.com/imazen/zenflate
 [zenzop]: https://github.com/imazen/zenzop
