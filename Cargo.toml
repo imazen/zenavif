@@ -594,7 +594,7 @@ inventory = []
 # Experimental: zencodec-media is an unpublished git dependency.
 media = ["dep:zencodec-media"]
 # `media::Av1VideoEncoder` over zenrav1e.
-media-encode = ["media", "dep:zenrav1e", "dep:svtav1", "dep:num-traits"]
+media-encode = ["media", "dep:zenrav1e", "dep:svtav1", "svtav1/__expert", "dep:num-traits"]
 # Runs tests/media_corpus.rs against the 48-file lossless AV1 corpus, which is
 # not committed: `just media-corpus` points ZENAVIF_AV1_MEDIA_CORPUS at it.
 _media-corpus = ["media"]
