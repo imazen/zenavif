@@ -268,8 +268,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       # Loading ANY workspace manifest parses the whole workspace, including
-      # zenavif's ../ravif and ../zenanalyze path deps — so the siblings are
-      # needed even for member-scoped checks.
+      # zenavif's ../zenanalyze path dep — so the siblings are needed even for
+      # member-scoped checks.
       - uses: ./.github/actions/clone-siblings
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -325,8 +325,8 @@ jobs:
           bash scripts/download-linku-samples.sh
       - name: Test (i686)
         # Mount the workspace parent so cross's Docker container can
-        # see the cloned ../ravif and ../zenanalyze path-deps. Without
-        # this, cargo errors at manifest-load on the missing sources.
+        # see the cloned ../zenanalyze path-dep. Without this, cargo
+        # errors at manifest-load on the missing sources.
         env:
           CROSS_CONTAINER_OPTS: "--security-opt seccomp=unconfined -v ${{ github.workspace }}/..:${{ github.workspace }}/.."
         run: cross test --target i686-unknown-linux-gnu --features inventory
@@ -388,6 +388,7 @@ jobs:
           cargo clippy -p zenavif-parse --all-features --all-targets -- -D warnings
           cargo clippy -p zenavif-serialize --all-targets -- -D warnings
           cargo clippy -p zenmp4 --all-targets -- -D warnings
+          cargo clippy -p zenravif --all-features --all-targets -- -D warnings
 
   fmt:
     name: Format
@@ -400,7 +401,7 @@ jobs:
           components: rustfmt
       - name: Format check
         run: |
-          cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 -- --check
+          cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 -p zenravif -- --check
           cargo fmt --manifest-path zenmp4/fuzz/Cargo.toml -- --check
         # `--all` would recurse into the cloned ../zenanalyze path-dep,
         # which has its own fmt-check pipeline. Stay scoped to the workspace.

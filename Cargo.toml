@@ -18,7 +18,7 @@ include = ["/src/**", "/README.crates.md", "/CHANGELOG.md", "/LICENSE*", "/tests
 # root `exclude` does not reach a package nested inside a member directory);
 # the exclude entries below are documentation + glob-safety only.
 [workspace]
-members = ["zenavif-parse", "zenavif-serialize", "zenmp4"]
+members = ["zenavif-parse", "zenavif-serialize", "zenmp4", "crates/zenravif"]
 exclude = ["fuzz", "zenavif-parse/fuzz"]
 resolver = "3"
 
@@ -203,23 +203,8 @@ bytemuck = { version = "1.25.2", default-features = false, features = ["derive",
 thiserror = { version = "2.0.21", default-features = false }
 whereat = { version = "0.1.5"}
 log = "0.4.29"
-# zenravif 0.2.0 is unpublished (crates.io tops out at 0.1.3), so it is a
-# git-rev pin on imazen/cavif-rs main. It WAS the sibling path `../ravif/ravif`
-# until 2026-08-27; a path that escapes this repo is unresolvable for anyone
-# taking zenavif from git (zencodecs / zenpipe patch `zenavif = { git = … }`,
-# and their CI had failed at resolution since 2026-08-01). At this rev
-# zenravif's own unpublished deps are git-rev pins too — zenrav1e 0.2.0 (was
-# path-only) and zenavif-serialize 0.2.0 (was a root [patch] that no consumer
-# inherited) — so the whole `encode` chain resolves from bare checkouts with no
-# consumer-side patch. Bump `rev` when a newer zenravif is needed; for
-# sibling-lockstep work add an uncommitted
-# `[patch."https://github.com/imazen/cavif-rs"] zenravif = { path = "../ravif/ravif" }`.
-# The [patch."…/zenavif-serialize"] below folds zenravif's copy onto this
-# workspace's member.
-# 2026-09-07: 176ad8ee corrects the fast-preset intra-mode budget after
-# matched-quality corpus verification, retaining the verified animation and
-# alpha corrections. See benchmarks/quality_drift_2026-09-07/README.md.
-ravif = { package = "zenravif", version = "0.2.0", git = "https://github.com/imazen/cavif-rs", rev = "214e484", default-features = false, optional = true, features = ["stop"] }
+# Workspace member (imported into crates/zenravif from imazen/cavif-rs).
+ravif = { package = "zenravif", version = "0.2.0", path = "crates/zenravif", default-features = false, optional = true, features = ["stop"] }
 # zenav1-svt experimental AV1 encode backend (`zenav1-svt` feature).
 # The facade crate lives in the rust/svtav1 subdir of imazen/zenav1-svt and is
 # PACKAGED as `zenav1-svt`; the `svtav1` alias keeps the seam's `use` paths
@@ -392,7 +377,7 @@ linear-srgb = { version = "0.7.1" }
 # zencodec-media 0.1.0 is the published zenpixels 0.6 cohort. The
 # zenrav1e rev is the one zenravif pins, so the graph holds one zenrav1e.
 zencodec-media = { version = "0.1.0", optional = true }
-zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "9057c4bacf1d8a23974e32de09fd4446a1cc525a", default-features = false, features = ["stop"], optional = true }
+zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "203b6fc5f68032f272f08e496804d4c1e9c450ba", default-features = false, features = ["stop"], optional = true }
 num-traits = { version = "0.2.19", default-features = false, optional = true }
 
 [dev-dependencies]

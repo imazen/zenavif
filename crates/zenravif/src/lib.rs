@@ -520,11 +520,10 @@ fn test_libavif_quality_produces_expected_quantizers() {
 }
 
 #[test]
-fn default_encoder_omits_colr_box() {
-    // zenavif-serialize skips the colr box when all values match defaults
-    // (BT.709 primaries, sRGB transfer, BT.601 matrix, full range).
-    // This is correct: the AV1 bitstream already carries the color info,
-    // and decoders can infer the defaults.
+fn default_encoder_signals_default_colr_box() {
+    // zenavif-serialize 0.2.0 tracks explicit colr declarations (`colr_declared`)
+    // and emits the nclx colr box (BT.709 primaries, sRGB transfer, BT.601 matrix,
+    // full range) whenever the encoder declares color properties.
     let img = imgref::ImgVec::new(vec![RGB8::new(128, 128, 128); 64 * 64], 64, 64);
 
     let result = Encoder::new()
@@ -535,9 +534,19 @@ fn default_encoder_omits_colr_box() {
         .unwrap();
 
     let parser = zenavif_parse::AvifParser::from_owned(result.avif_file).unwrap();
-    // Default CICP matches zenavif-serialize's ColrBox::default(), so no colr box is written
-    assert!(parser.color_info().is_none(),
-        "default encoder should omit colr box (defaults match zenavif-serialize)");
+    let Some(zenavif_parse::ColorInformation::Nclx {
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
+    }) = parser.color_info()
+    else {
+        panic!("default encoder should emit explicit nclx colr box");
+    };
+    assert_eq!(*color_primaries, 1, "should be BT.709 (1)");
+    assert_eq!(*transfer_characteristics, 13, "should be sRGB (13)");
+    assert_eq!(*matrix_coefficients, 6, "should be BT.601 (6)");
+    assert!(*full_range, "should default to full range");
 
     // The AV1 bitstream still carries the correct values
     let md = parser.primary_metadata().unwrap();

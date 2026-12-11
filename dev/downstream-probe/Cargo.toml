@@ -53,7 +53,7 @@ zencodec-media = { version = "0.1.0", optional = true }
 zenpixels = { version = ">=0.6.0, <0.7.0", optional = true }
 zenpixels-convert = { version = ">=0.6.0, <0.7.0", default-features = false, optional = true }
 zenavif-serialize = { path = "../../zenavif-serialize", optional = true }
-zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "9057c4bacf1d8a23974e32de09fd4446a1cc525a", default-features = false, optional = true }
+zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "203b6fc5f68032f272f08e496804d4c1e9c450ba", default-features = false, optional = true }
 zenavif = { path = "../..", features = ["encode"] }
 imgref = "1.12.3"
 rgb = "0.8.53"

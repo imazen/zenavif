@@ -9,16 +9,13 @@ readme = "README.md"
 keywords = ["avif", "encoder", "av1", "image", "animation"]
 categories = ["multimedia::images", "multimedia::encoding"]
 homepage = "https://lib.rs/crates/zenravif"
-repository = "https://github.com/imazen/cavif-rs"
-include = ["README.md", "CHANGELOG.md", "LICENSE-AGPL3", "LICENSE-COMMERCIAL", "Cargo.toml", "/src/*.rs", "/examples/*.rs"]
+repository = "https://github.com/imazen/zenavif"
+include = ["README.md", "CHANGELOG.md", "LICENSE-AGPL3", "LICENSE-COMMERCIAL", "Cargo.toml", "/src/*.rs"]
 rust-version = "1.93"
 
 [dependencies]
-# The application root selects the unpublished serializer with a crates.io patch.
-# Keeping this a registry edge avoids a git-revision cycle with zenavif,
-# which contains the serializer and itself depends on zenravif.
-zenavif-serialize = "0.2.0"
-imgref = "1.12.0"
+zenavif-serialize = { version = "0.2.0", path = "../../zenavif-serialize" }
+imgref = "1.12.3"
 # zenrav1e master (0.2.0, unpublished — crates.io tops out at 0.1.4) rather
 # than the registry, because 0.1.4 has no `FrameHints` /
 # `FrameParameters.frame_hints` — the sole reason `FRAME_HINTS_LIVE` was
@@ -40,16 +37,16 @@ imgref = "1.12.0"
 # partition/split-cost RD fixes, so encoded BYTES move vs 0.1.4 across the
 # board. Anything fitted against 0.1.4 must be re-measured. Return to a
 # registry dep at the release past 0.1.4.
-zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "1ac9ab56", default-features = false }
+zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "203b6fc5f68032f272f08e496804d4c1e9c450ba", default-features = false }
 rayon = { version = "1.11.0", optional = true }
-rgb = { version = "0.8", default-features = false }
+rgb = { version = "0.8.53", default-features = false }
 loop9 = "0.1.5"
 quick-error = "2.0.1"
 whereat = "0.1.5"
-almost-enough = { version = "0.4.3", optional = true, default-features = false, features = ["alloc"] }
+almost-enough = { version = "0.4.5", optional = true, default-features = false, features = ["alloc"] }
 
 [target.'cfg(target = "wasm32-unknown-unknown")'.dependencies]
-zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "1ac9ab56", default-features = false, features = ["wasm"] }
+zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "203b6fc5f68032f272f08e496804d4c1e9c450ba", default-features = false, features = ["wasm"] }
 
 [features]
 default = ["asm", "threading"]
@@ -68,8 +65,8 @@ __expert = ["imazen"]
 
 [dev-dependencies]
 avif-parse = "2.0.0"
-zenavif-parse = "0.5.2"
-zenbench = "0.1.11"
+zenavif-parse = { version = "0.7.0", path = "../../zenavif-parse" }
+zenbench = "0.1.12"
 
 [[bench]]
 name = "encode_dispatch"

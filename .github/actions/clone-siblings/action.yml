@@ -70,12 +70,6 @@ runs:
         cd ..
         . "${RUNNER_TEMP}/clone_retry.sh"
         clone_retry https://github.com/imazen/zenanalyze.git zenanalyze
-    - name: Clone imazen/cavif-rs into ../ravif
-      shell: bash
-      run: |
-        cd ..
-        . "${RUNNER_TEMP}/clone_retry.sh"
-        clone_retry https://github.com/imazen/cavif-rs.git ravif
     - name: Clone imazen/zenrav1e into ../zenrav1e
       shell: bash
       run: |
