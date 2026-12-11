@@ -388,7 +388,7 @@ jobs:
           cargo clippy -p zenavif-parse --all-features --all-targets -- -D warnings
           cargo clippy -p zenavif-serialize --all-targets -- -D warnings
           cargo clippy -p zenmp4 --all-targets -- -D warnings
-          cargo clippy -p zenravif --all-features --all-targets -- -D warnings
+          cargo clippy -p zenravif --no-default-features --features threading,stop,imazen,__expert --all-targets -- -D warnings
 
   fmt:
     name: Format

@@ -49,7 +49,9 @@ almost-enough = { version = "0.4.5", optional = true, default-features = false, 
 zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "203b6fc5f68032f272f08e496804d4c1e9c450ba", default-features = false, features = ["wasm"] }
 
 [features]
-default = ["asm", "threading"]
+# Library default is pure-Rust and toolchain-free (matching zenrav1e 0.2):
+# `asm` pulls NASM/cc via zenrav1e/asm and is opt-in.
+default = ["threading"]
 asm = ["zenrav1e/asm"]
 threading = ["dep:rayon", "zenrav1e/threading"]
 stop = ["zenrav1e/stop", "dep:almost-enough"]
