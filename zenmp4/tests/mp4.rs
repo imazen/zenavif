@@ -434,6 +434,19 @@ fn demux_forward(
     chunk: usize,
     len_known: bool,
 ) -> Result<(Vec<TrackInfo>, Vec<Packet>), String> {
+    let mut requests = Vec::new();
+    demux_forward_logged(bytes, chunk, len_known, &mut requests)
+}
+
+/// `demux_forward`, recording every byte request as `(offset, oldest_retained,
+/// length)` before the driver moves its window. The log remains useful when
+/// the drive then rejects a backwards request.
+fn demux_forward_logged(
+    bytes: &[u8],
+    chunk: usize,
+    len_known: bool,
+    request_log: &mut Vec<(u64, u64, u64)>,
+) -> Result<(Vec<TrackInfo>, Vec<Packet>), String> {
     let total = bytes.len() as u64;
     let chunk = chunk.max(1) as u64;
     let mut dem = Mp4Demuxer::new(MediaLimits::default());
@@ -485,6 +498,7 @@ fn demux_forward(
             }
             other => return Err(format!("unsupported request {other:?}")),
         };
+        request_log.push((offset, base, needed));
         if offset < base {
             return Err(format!(
                 "backward request {offset}, oldest retained byte {base}"
@@ -532,6 +546,63 @@ fn supported_fragmented_layouts_read_forward_without_backtracking() {
             assert_eq!(packets.iter().map(got).collect::<Vec<_>>(), want);
         }
     }
+}
+
+fn top_level_box_positions(bytes: &[u8], kind: &[u8; 4]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        assert!(size >= 8, "fixture box at {pos} has invalid size");
+        if &bytes[pos + 4..pos + 8] == kind {
+            out.push((pos, pos + size));
+        }
+        pos += size;
+    }
+    assert_eq!(
+        pos,
+        bytes.len(),
+        "fixture must contain whole top-level boxes"
+    );
+    out
+}
+
+/// The first fragment with its payload before rather than after `moof`, and
+/// no trailing box header after that final `moof`. This is legal input for a
+/// random-access fragmented reader, but not for the supported forward layout.
+fn fragmented_samples_before_final_moof() -> (Vec<u8>, Vec<Want>) {
+    let (file, want) = fragmented();
+    let moof = top_level_box_positions(&file, b"moof")[0];
+    let mdat = top_level_box_positions(&file, b"mdat")[0];
+    assert!(
+        moof.0 < mdat.0,
+        "test fixture must start with moof then mdat"
+    );
+
+    let mut rearranged = file[..moof.0].to_vec();
+    rearranged.extend_from_slice(&file[mdat.0..mdat.1]);
+    let new_moof_start = rearranged.len();
+    let mut first_moof = file[moof.0..moof.1].to_vec();
+    // The payload is the first mdat box immediately after ftyp+moov in the
+    // rearranged file.
+    let payload_start = moof.0 + 8;
+    let data_offset = payload_start as i64 - new_moof_start as i64;
+    let trun = first_moof
+        .windows(4)
+        .position(|w| w == b"trun")
+        .expect("first moof contains trun");
+    first_moof[trun + 12..trun + 16].copy_from_slice(&(data_offset as i32).to_be_bytes());
+    rearranged.extend_from_slice(&first_moof);
+    assert_eq!(top_level_box_positions(&rearranged, b"mdat").len(), 1);
+    (rearranged, want[..3].to_vec())
+}
+
+#[test]
+fn fragmented_samples_before_final_moof_survive_clean_eof_probe() {
+    let (file, want) = fragmented_samples_before_final_moof();
+    let (tracks, packets) = demux(&file).unwrap_or_else(|e| panic!("clean EOF fallback: {e}"));
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(packets.iter().map(got).collect::<Vec<_>>(), want);
 }
 
 #[test]
@@ -879,6 +950,97 @@ fn first_demux_error(file: &[u8]) -> zencodec_media::session::SessionError<zenmp
             Ok(_) => {}
         }
     }
+}
+
+#[test]
+fn leading_empty_edit_does_not_make_final_zero_duration_media_finite_in_fragmented_input() {
+    // Movie timescale 1000, media timescale 90000: a 250-tick leading empty
+    // edit is 22500 media ticks. The final rate-one media edit has duration
+    // zero and is open-ended in a fragmented initialization segment, even
+    // though it is not the sole entry.
+    let edts = bx(
+        b"edts",
+        &full(
+            b"elst",
+            0,
+            0,
+            &u32s(&[2, 250, u32::MAX, 0x0001_0000, 0, 0, 0x0001_0000]),
+        ),
+    );
+    let (file, _) = fragmented_with_edts(Some(edts));
+    let (tracks, packets) = demux(&file).unwrap_or_else(|e| panic!("fragmented edit input: {e}"));
+    assert_eq!(packets.len(), 5);
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(
+        &*tracks[0].timing().edits,
+        &[EditSegment::Empty {
+            duration: FrameDuration::new(250, 1000).unwrap(),
+        }],
+        "the open-ended final media edit must not become a zero-length trim"
+    );
+    assert_eq!(tracks[0].timing().legacy_edit_delay_ticks, Some(-22_500));
+}
+
+#[test]
+fn final_zero_duration_media_after_empty_roundtrips_as_finite_only_in_progressive_mp4() {
+    use zencodec_media::container::{MuxHint, Muxer};
+    use zencodec_media::track::VideoTrackInfo;
+    use zenmp4::Mp4Muxer;
+
+    let tb = TimeBase::new(1, 1000).unwrap();
+    let edits = vec![
+        EditSegment::Empty {
+            duration: FrameDuration::new(250, 1000).unwrap(),
+        },
+        EditSegment::Media {
+            start: Timestamp::new(0, tb),
+            duration: FrameDuration::new(0, 1000).unwrap(),
+            rate: EditRate::UNIT,
+        },
+    ];
+    let track = TrackInfo::video(0, CodecId::Av1, tb, VideoTrackInfo::new(64, 48))
+        .with_codec_private(AV1C.as_slice().into())
+        .with_timing(TrackTiming::empty().with_edits(edits.clone()))
+        .build()
+        .unwrap();
+    let packet = Packet::from_vec(vec![0x12, 0x34, 0x56])
+        .unwrap()
+        .with_track(0)
+        .with_pts(Timestamp::new(0, tb))
+        .with_dts(Timestamp::new(0, tb))
+        .with_duration_ticks(40)
+        .with_random_access(RandomAccess::Yes);
+
+    let mut progressive = Mp4Muxer::new();
+    progressive
+        .begin(core::slice::from_ref(&track), MuxHint::default())
+        .unwrap();
+    progressive
+        .write_packet(packet.clone(), Some(&NoPulse))
+        .unwrap();
+    let mut bytes = Vec::new();
+    progressive.take_output(&mut bytes);
+    progressive
+        .finish(Some(&NoPulse))
+        .unwrap()
+        .apply_to(&mut bytes)
+        .unwrap();
+    let (tracks, packets) =
+        demux(&bytes).unwrap_or_else(|e| panic!("progressive edit roundtrip: {e}"));
+    assert_eq!(packets.len(), 1);
+    assert_eq!(
+        &*tracks[0].timing().edits,
+        edits.as_slice(),
+        "non-fragmented MP4 has no open-ended media-edit representation, so the wire fact roundtrips as finite"
+    );
+
+    let mut fragmented = Mp4Muxer::fragmented();
+    assert!(
+        fragmented
+            .begin(core::slice::from_ref(&track), MuxHint::forward_only())
+            .is_err(),
+        "the same full program is an ambiguous open-ended edit in fragmented output and must stay refused"
+    );
 }
 
 #[test]
@@ -1342,6 +1504,80 @@ mod muxer {
                 reference.iter().map(super::got).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn overlapping_fragment_extents_do_not_claim_forward_mdat_layout() {
+        // Publish a first fragment with one three-byte video sample followed by
+        // one three-byte audio sample, then enlarge the video extent to eight
+        // bytes. Sorted by start, the first extent begins at the mdat payload
+        // and the final (audio) extent still ends exactly at the mdat end, so
+        // the old first-start/last-end check would call this a forward layout.
+        // In fact the video extent both overlaps the audio extent and overruns
+        // the mdat; emitting it first consumes the audio bytes forward.
+        let track_info = exact_tracks();
+        let mut mux = Mp4Muxer::fragmented();
+        mux.begin(&track_info, MuxHint::forward_only()).unwrap();
+        let mut bytes = Vec::new();
+        mux.take_output(&mut bytes);
+        mux.write_packet(timed_packet(0, 0, 40, 0x30, true), Some(&NoPulse))
+            .unwrap();
+        mux.write_packet(timed_packet(1, 0, 960, 0x70, true), Some(&NoPulse))
+            .unwrap();
+        Muxer::release_ready_fragment(&mut mux, Some(&NoPulse)).unwrap();
+        mux.take_output(&mut bytes);
+        mux.write_packet(timed_packet(0, 40, 40, 0x40, false), Some(&NoPulse))
+            .unwrap();
+        mux.write_packet(timed_packet(1, 960, 960, 0x80, true), Some(&NoPulse))
+            .unwrap();
+        mux.finish(Some(&NoPulse))
+            .unwrap()
+            .apply_to(&mut bytes)
+            .unwrap();
+
+        let moof = top_level_box_positions(&bytes, b"moof")[0];
+        let mdat = top_level_box_positions(&bytes, b"mdat")[0];
+        assert!(moof.1 == mdat.0, "fixture must use immediate moof/mdat");
+        let trun = bytes[moof.0..moof.1]
+            .windows(4)
+            .position(|w| w == b"trun")
+            .map(|at| moof.0 + at)
+            .expect("first moof contains trun");
+        assert_eq!(
+            u32::from_be_bytes(bytes[trun + 20..trun + 24].try_into().unwrap()),
+            3,
+            "first trun must start with the three-byte video sample"
+        );
+        bytes[trun + 20..trun + 24].copy_from_slice(&8u32.to_be_bytes());
+        let payload_start = mdat.0 as u64 + 8;
+        assert!(
+            payload_start + 8 > mdat.1 as u64,
+            "fixture must overrun mdat while its final sorted extent remains inside"
+        );
+
+        let mut requests = Vec::new();
+        let error = demux_forward_logged(&bytes, 64, true, &mut requests)
+            .expect_err("overlapping sample ranges cannot be a forward-only layout");
+        assert!(
+            error.contains("backward request"),
+            "expected a backward request once overlap is encountered, got {error:?}"
+        );
+
+        let first_sample = requests
+            .iter()
+            .copied()
+            .find(|(offset, _, length)| *offset == payload_start && *length == 8)
+            .expect("overlapped first sample request");
+        assert_eq!(
+            first_sample.1, mdat.0 as u64,
+            "the fallback must retain the mdat header instead of consuming it as a supported forward layout: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(offset, _, length)| { *offset == payload_start + 3 && *length == 3 }),
+            "the overlapped audio sample must be requested after video consumed its bytes: {requests:?}"
+        );
     }
 
     #[test]

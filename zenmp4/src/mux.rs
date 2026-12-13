@@ -1418,6 +1418,13 @@ fn edit_rate_to_fixed_16_16(rate: EditRate) -> Option<u32> {
     i32::try_from(fixed).ok().map(|v| v as u32)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BeginPreflight {
+    Legacy,
+    ExactTiming,
+    ExactPresentation,
+}
+
 /// [`Mp4Muxer`] wrapped with explicit output-credit backpressure implementing
 /// [`DynMuxer`] and [`BoundedMuxer`].
 #[derive(Debug)]
@@ -1443,22 +1450,64 @@ impl BoundedMp4Muxer {
         &self,
         tracks: &[TrackInfo],
         hint: MuxHint,
-        exact: bool,
+        mode: BeginPreflight,
     ) -> Result<(), SessionError<ErasedError>> {
         let mut dry = match self.inner.want {
             Some(Layout::Fragmented) => Mp4Muxer::fragmented(),
             _ => Mp4Muxer::new(),
         };
-        if exact {
-            dry.begin_exact_timing(tracks, hint)
-                .map_err(erase_mp4_err)?;
-        } else {
-            dry.begin(tracks, hint).map_err(erase_mp4_err)?;
-        }
+        match mode {
+            BeginPreflight::Legacy => dry.begin(tracks, hint).map_err(erase_mp4_err)?,
+            BeginPreflight::ExactTiming => dry
+                .begin_exact_timing(tracks, hint)
+                .map_err(erase_mp4_err)?,
+            BeginPreflight::ExactPresentation => dry
+                .begin_exact_presentation(tracks, hint)
+                .map_err(erase_mp4_err)?,
+        };
         if dry.pending_output().len() > self.max_pending {
             return Err(SessionError::Unsupported(UnsupportedMedia::Container));
         }
         Ok(())
+    }
+
+    /// Upper bound for the output `release_ready_fragment` can publish now:
+    /// per-track sample prefixes whose durations are already known, plus the
+    /// initialization segment when this would be the flush that first writes
+    /// it. Returns zero for the method's no-op case rather than charging fixed
+    /// fragment or initialization headers.
+    fn ready_fragment_upper_bound(&self) -> Result<usize, SessionError<ErasedError>> {
+        let mut active_tracks = 0usize;
+        let mut sample_count = 0usize;
+        let mut payload_bytes = 0usize;
+        for track in &self.inner.tracks {
+            let ready = track
+                .samples
+                .iter()
+                .take_while(|sample| sample.duration.is_some())
+                .count();
+            if ready != 0 {
+                active_tracks += 1;
+                sample_count = sample_count.saturating_add(ready);
+                payload_bytes = payload_bytes
+                    .saturating_add(track.data[..ready].iter().map(Vec::len).sum::<usize>());
+            }
+        }
+        if active_tracks == 0 {
+            return Ok(0);
+        }
+        let init_len = if !self.inner.header_written
+            && self.inner.tracks.iter().all(|track| track.entry.is_some())
+        {
+            self.inner.moov(false).map_err(erase_mp4_err)?.len()
+        } else {
+            0
+        };
+        Ok(init_len.saturating_add(fragment_serialized_upper_bound(
+            active_tracks,
+            sample_count,
+            payload_bytes,
+        )))
     }
 }
 
@@ -1467,12 +1516,23 @@ fn erase_mp4_err(e: SessionError<Mp4Error>) -> SessionError<ErasedError> {
 }
 
 impl DynMuxer for BoundedMp4Muxer {
+    fn begin_exact_presentation(
+        &mut self,
+        tracks: &[TrackInfo],
+        hint: MuxHint,
+    ) -> Result<MuxTiming, SessionError<ErasedError>> {
+        self.preflight_begin(tracks, hint, BeginPreflight::ExactPresentation)?;
+        self.inner
+            .begin_exact_presentation(tracks, hint)
+            .map_err(erase_mp4_err)
+    }
+
     fn begin_exact_timing(
         &mut self,
         tracks: &[TrackInfo],
         hint: MuxHint,
     ) -> Result<MuxTiming, SessionError<ErasedError>> {
-        self.preflight_begin(tracks, hint, true)?;
+        self.preflight_begin(tracks, hint, BeginPreflight::ExactTiming)?;
         self.inner
             .begin_exact_timing(tracks, hint)
             .map_err(erase_mp4_err)
@@ -1483,7 +1543,7 @@ impl DynMuxer for BoundedMp4Muxer {
         tracks: &[TrackInfo],
         hint: MuxHint,
     ) -> Result<MuxTiming, SessionError<ErasedError>> {
-        self.preflight_begin(tracks, hint, false)?;
+        self.preflight_begin(tracks, hint, BeginPreflight::Legacy)?;
         self.inner.begin(tracks, hint).map_err(erase_mp4_err)
     }
 
@@ -1497,6 +1557,36 @@ impl DynMuxer for BoundedMp4Muxer {
             PacketWrite::Accepted => Ok(()),
             _ => Err(SessionError::Unsupported(UnsupportedMedia::Container)),
         }
+    }
+
+    fn release_ready_fragment(
+        &mut self,
+        pulse: Option<&dyn zencodec::Pulse>,
+    ) -> Result<(), SessionError<ErasedError>> {
+        if let Some(p) = pulse {
+            p.check()?;
+        }
+        if !self.inner.begun {
+            return Err(SessionError::Protocol(ProtocolViolation::NoBegin));
+        }
+        if self.inner.layout != Layout::Fragmented {
+            return Err(SessionError::Unsupported(
+                UnsupportedMedia::ReadyFragmentRelease,
+            ));
+        }
+        let additional = self.ready_fragment_upper_bound()?;
+        if additional != 0
+            && self.inner.pending_output().len().saturating_add(additional) > self.max_pending
+        {
+            // Do not mutate or partially publish past the admitted credit. The
+            // write-side admission invariant normally prevents this state; this
+            // is the honest guard for estimates, direct begin calls and future
+            // fragment-format changes.
+            return Err(SessionError::Unsupported(UnsupportedMedia::Container));
+        }
+        self.inner
+            .release_ready_fragment(pulse)
+            .map_err(erase_mp4_err)
     }
 
     fn pending_output(&self) -> &[u8] {

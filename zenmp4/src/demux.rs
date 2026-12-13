@@ -241,6 +241,14 @@ impl Mp4Demuxer {
             return self.need(InputRequest::at_least(self.pos, 16));
         }
         let b = input.bytes;
+        if b.is_empty() && input.reaches_end() {
+            // This probe is only for an optimization. A fragmented file may carry
+            // this moof's samples in earlier media data; clean EOF after it is
+            // not evidence that those indexed ranges are truncated. Fall back to
+            // random-access emission and let each sample's own bounds decide.
+            self.phase = Phase::Emit;
+            return self.emit_or_request(0, input.total_len);
+        }
         let h = match boxes::header(b).map_err(SessionError::Codec)? {
             Some(h) => h,
             None if input.reaches_end() => return err(Mp4Error::Truncated),
@@ -265,12 +273,30 @@ impl Mp4Demuxer {
                     .pos
                     .checked_add(h.header_len as u64)
                     .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
-                if let (Some(first), Some(last)) = (self.pending.front(), self.pending.back()) {
-                    let last_end = last
-                        .offset
-                        .checked_add(u64::from(last.size))
-                        .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
-                    if first.offset >= payload_start && last_end <= end {
+                if !self.pending.is_empty() {
+                    let mut first_start = u64::MAX;
+                    let mut max_end = 0u64;
+                    let mut non_overlapping = true;
+                    let mut previous_end = None;
+                    for sample in &self.pending {
+                        let sample_end = sample
+                            .offset
+                            .checked_add(u64::from(sample.size))
+                            .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
+                        if previous_end.is_some_and(|previous| sample.offset < previous) {
+                            // Samples are emitted in starting-offset order. An overlap
+                            // means a later range can require bytes a forward-only
+                            // driver already consumed with the earlier sample.
+                            non_overlapping = false;
+                        }
+                        previous_end = Some(
+                            previous_end
+                                .map_or(sample_end, |previous: u64| previous.max(sample_end)),
+                        );
+                        first_start = first_start.min(sample.offset);
+                        max_end = max_end.max(sample_end);
+                    }
+                    if non_overlapping && first_start >= payload_start && max_end <= end {
                         self.pos = end;
                         forward = true;
                         header_len = h.header_len;
@@ -799,11 +825,12 @@ fn parse_track(
 /// Parse the full `elst` box into both a legacy scalar delay (first media edit
 /// less leading empty gap) and the full ordered list of [`EditSegment`] entries.
 ///
-/// In the ambiguous fragmented form (one final rate-one media edit with
+/// In the ambiguous fragmented form (a final rate-one media edit with
 /// `segment_duration == 0`), `edits` omits that open-ended edit so downstream
 /// [`PresentationMap`] never mistakes it for a zero-length trim while
-/// `legacy_edit_delay_ticks` preserves the scalar offset. Other zero durations are
-/// retained as finite edit facts.
+/// `legacy_edit_delay_ticks` preserves the scalar offset. This applies after a
+/// leading empty edit as well as when the media edit is the only entry. Other
+/// zero durations are retained as finite edit facts.
 fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         (a, b) = (b, a % b);
@@ -847,7 +874,7 @@ fn parse_elst(
     let mut scalar_compatible = true;
     let mut seen_media = false;
     let mut edits = Vec::new();
-    for _ in 0..n {
+    for entry_index in 0..n {
         let (dur, media_time) = if v == 1 {
             (r.u64().map_err(c)?, r.u64().map_err(c)? as i64)
         } else {
@@ -891,12 +918,12 @@ fn parse_elst(
         } else {
             scalar_compatible = false;
         }
-        if dur == 0 && fragmented && n == 1 && raw_rate == 0x0001_0000 {
-            // W3C fragmented initialization: one rate-one media edit with zero
-            // duration covers future media. The current timing contract has no
-            // open-ended segment, so retain only the scalar compatibility offset
-            // rather than pretending this is a zero-length trim. Other zero
-            // durations remain finite entries below.
+        if dur == 0 && fragmented && entry_index + 1 == n && raw_rate == 0x0001_0000 {
+            // W3C fragmented initialization: a final rate-one media edit with
+            // zero duration covers future media. The current timing contract
+            // has no open-ended segment, so retain only the scalar
+            // compatibility offset rather than pretending this is a zero-length
+            // trim. Other zero durations remain finite entries below.
             continue;
         }
         // The wire format is signed 16.16 fixed point. Normalize the rational
