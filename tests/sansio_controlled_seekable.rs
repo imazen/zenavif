@@ -2847,3 +2847,245 @@ fn decode_details_source_encoding_and_hdr_cll_parity() {
         assert_eq!(budget.reserved_objects(), 0);
     }
 }
+
+#[test]
+fn controlled_cancellation_during_partial_meta_read_reclaims_storage_budget_immediately() {
+    use zencodec::decode::InputRequest;
+
+    let data = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
+    fn offer_for_req<'a>(data: &'a [u8], reqs: &[InputRequest]) -> Input<'a> {
+        let Some(req) = reqs.first() else {
+            return Input::empty().with_total_len(data.len() as u64);
+        };
+        match *req {
+            InputRequest::Range(r) => {
+                let start = r.offset as usize;
+                let end = (start + r.length as usize).min(data.len());
+                Input::new(r.offset, &data[start..end]).with_total_len(data.len() as u64)
+            }
+            InputRequest::AtLeast { offset, min_len } => {
+                let start = offset as usize;
+                let end = (start + min_len).min(data.len());
+                Input::new(offset, &data[start..end]).with_total_len(data.len() as u64)
+            }
+            InputRequest::Len => Input::empty().with_total_len(data.len() as u64),
+            _ => Input::empty().with_total_len(data.len() as u64),
+        }
+    }
+
+    // 1. Step-level pulse cancellation while an admitted meta buffer is live.
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PulseOnSecondCheck(AtomicUsize);
+        impl enough::Stop for PulseOnSecondCheck {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if self.0.fetch_add(1, Ordering::AcqRel) == 0 {
+                    Ok(())
+                } else {
+                    Err(enough::StopReason::Cancelled)
+                }
+            }
+        }
+
+        let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
+        let mut dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let baseline_bytes = budget.reserved_bytes();
+        let mut sink = CollectSink::new();
+        let mut input = Input::empty().with_total_len(data.len() as u64);
+
+        loop {
+            let _ = dec.step_controlled(input, &mut sink, None).unwrap();
+            if budget.reserved_bytes() > baseline_bytes {
+                break;
+            }
+            let reqs = dec.requested().to_vec();
+            assert!(!reqs.is_empty(), "expected coroutine to request meta bytes");
+            input = offer_for_req(&data, &reqs);
+        }
+        assert!(budget.reserved_bytes() > baseline_bytes);
+        assert!(budget.reserved_objects() > 1);
+
+        let cancel_pulse =
+            zencodec::how_far::StopOnly::new(PulseOnSecondCheck(AtomicUsize::new(0)));
+        let err = dec
+            .step_controlled(
+                Input::empty().with_total_len(data.len() as u64),
+                &mut sink,
+                Some(&cancel_pulse),
+            )
+            .expect_err("step_controlled with cancelled pulse must error");
+        assert!(matches!(err, StepError::Cancelled(_)), "got {err:?}");
+        // Must reclaim immediately BEFORE `dec` is dropped!
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+        assert!(dec.requested().is_empty());
+    }
+
+    // 2. Job-level SharedPulse cancellation while an admitted meta buffer is live.
+    {
+        struct FlagStop(Arc<AtomicBool>);
+        impl enough::Stop for FlagStop {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if self.0.load(Ordering::Acquire) {
+                    Err(enough::StopReason::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let pulse = SharedPulse::new(zencodec::how_far::StopOnly::new(FlagStop(Arc::clone(
+            &cancel_flag,
+        ))));
+        let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
+        let mut dec = AvifDecoderConfig::new()
+            .job()
+            .with_pulse(pulse)
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let baseline_bytes = budget.reserved_bytes();
+        let mut sink = CollectSink::new();
+        let mut input = Input::empty().with_total_len(data.len() as u64);
+
+        loop {
+            let _ = dec.step_controlled(input, &mut sink, None).unwrap();
+            if budget.reserved_bytes() > baseline_bytes {
+                break;
+            }
+            let reqs = dec.requested().to_vec();
+            assert!(!reqs.is_empty(), "expected coroutine to request meta bytes");
+            input = offer_for_req(&data, &reqs);
+        }
+        assert!(budget.reserved_bytes() > baseline_bytes);
+        assert!(budget.reserved_objects() > 1);
+
+        cancel_flag.store(true, Ordering::Release);
+        let err = dec
+            .step_controlled(
+                Input::empty().with_total_len(data.len() as u64),
+                &mut sink,
+                None,
+            )
+            .expect_err("step_controlled with cancelled job pulse must error");
+        assert!(matches!(err, StepError::Codec(_)), "got {err:?}");
+        // Must reclaim immediately BEFORE `dec` is dropped!
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+        assert!(dec.requested().is_empty());
+    }
+}
+
+#[test]
+fn controlled_and_incremental_gain_map_enforce_memory_budget() {
+    use zencodec::ErrorCategory;
+    use zencodec::errors::{CodecErrorExt as _, LimitKind, ResourceError};
+
+    let seine = std::fs::read("tests/vectors/libavif/seine_sdr_gainmap_srgb.avif").unwrap();
+    let info = AvifDecoderConfig::new().job().probe(&seine).unwrap();
+    let zencodec::gainmap::GainMapPresence::Available(gm) = info.gain_map else {
+        panic!("seine fixture must carry gain map metadata");
+    };
+    let base_mem = u64::from(info.width) * u64::from(info.height) * 3;
+    let gm_mem = u64::from(gm.width) * u64::from(gm.height) * u64::from(gm.channels);
+    assert!(gm_mem > 0);
+    let tight_mem = ResourceLimits::none().with_max_memory(base_mem + gm_mem - 1);
+    let mem_limit_cat = Some(ErrorCategory::Resource(ResourceError::Limits(
+        LimitKind::Memory,
+    )));
+
+    // BaseOnly succeeds on both incremental and controlled under `tight_mem`.
+    let mut inc_base = AvifDecoderConfig::new()
+        .job()
+        .with_limits(tight_mem)
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut sink = CollectSink::new();
+    drive_from_slice(&mut *inc_base, &seine, &mut sink, None, 4096).unwrap();
+
+    let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
+    let ctrl_base = AvifDecoderConfig::new()
+        .job()
+        .with_limits(tight_mem)
+        .dyn_controlled_decoder(&[], budget.clone())
+        .unwrap();
+    let mut pdec_base = PolicyDecoder::new(ctrl_base, PolicySet::new());
+    let mut src_base = SliceReadAt::new(&seine);
+    let mut sink_base = CollectSink::new();
+    drive_from_read_at(
+        &mut pdec_base,
+        &mut src_base,
+        &mut sink_base,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap();
+    drop(pdec_base);
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    // Components / extract_gain_map / ReconstructHdr must fail with LimitKind::Memory.
+    for render in [
+        GainMapRender::Components,
+        GainMapRender::ReconstructHdr {
+            target_headroom: None,
+        },
+    ] {
+        let mut inc = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_mem)
+            .with_gain_map_render(render)
+            .dyn_incremental_decoder(&[])
+            .unwrap();
+        let mut sink_i = CollectSink::new();
+        let err = drive_from_slice(&mut *inc, &seine, &mut sink_i, None, 4096)
+            .expect_err("incremental gain map must enforce memory budget");
+        let zencodec_io::DriveError::Step(StepError::Codec(ce)) = err else {
+            panic!("expected StepError::Codec, got {err:?}");
+        };
+        assert_eq!(ce.error_category(), mem_limit_cat);
+
+        let ctrl = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_mem)
+            .with_gain_map_render(render)
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut pdec = PolicyDecoder::new(ctrl, PolicySet::new());
+        let mut src = SliceReadAt::new(&seine);
+        let mut sink_c = CollectSink::new();
+        let err = drive_from_read_at(
+            &mut pdec,
+            &mut src,
+            &mut sink_c,
+            None,
+            DriveOptions::default(),
+        )
+        .expect_err("controlled gain map must enforce memory budget");
+        let zencodec_io::DriveError::Step(StepError::Codec(ce)) = err else {
+            panic!("expected StepError::Codec, got {err:?}");
+        };
+        assert_eq!(ce.error_category(), mem_limit_cat);
+        drop(pdec);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+    }
+
+    // extract_gain_map(true) with BaseOnly also enforces the budget via build_decode_details.
+    let mut inc_ext = AvifDecoderConfig::new()
+        .job()
+        .with_limits(tight_mem)
+        .with_extract_gain_map(true)
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut sink_e = CollectSink::new();
+    let err = drive_from_slice(&mut *inc_ext, &seine, &mut sink_e, None, 4096)
+        .expect_err("incremental extract_gain_map must enforce memory budget");
+    let zencodec_io::DriveError::Step(StepError::Codec(ce)) = err else {
+        panic!("expected StepError::Codec, got {err:?}");
+    };
+    assert_eq!(ce.error_category(), mem_limit_cat);
+}

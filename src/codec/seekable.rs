@@ -33,7 +33,9 @@ use super::color::{
     native_source_color, set_cicp_on_pixels, spec_for_source,
 };
 use super::decode_job::AvifDecodeJob;
-use super::gain_map::{convert_gain_map_info, reconstruct_hdr_pixels};
+use super::gain_map::{
+    convert_gain_map_info, decode_gain_map_pixels, prepare_gain_map_config, reconstruct_hdr_pixels,
+};
 use super::info::{apply_decode_policy, convert_native_info};
 use super::negotiate::{
     apply_strip_reduction, negotiate_format, negotiate_strip_descriptor, wants_gray_output,
@@ -1809,6 +1811,32 @@ fn convert_16bit(
     Ok(image)
 }
 
+/// Verify every decoded grid tile has uniform dimensions and pixel format.
+pub(super) fn check_grid_tile_uniformity(
+    expected: &mut Option<(u32, u32, PixelFormat)>,
+    tile: &PixelBuf,
+) -> Result<()> {
+    match expected {
+        None => {
+            *expected = Some((tile.width(), tile.height(), tile.format().clone()));
+            Ok(())
+        }
+        Some((w, h, fmt)) => {
+            if tile.width() != *w || tile.height() != *h {
+                return Err(at!(Error::Malformed(
+                    "grid tiles decoded to non-uniform dimensions"
+                )));
+            }
+            if tile.format() != fmt {
+                return Err(at!(Error::Malformed(
+                    "grid tiles decoded to non-uniform pixel formats"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Stitch one horizontal row of decoded grid tiles into a strip buffer.
 pub(super) fn stitch_tile_row(
     tiles: &[PixelBuf],
@@ -1816,6 +1844,22 @@ pub(super) fn stitch_tile_row(
     strip_h: u32,
     strip_desc: &PixelFormat,
 ) -> Result<PixelBuf> {
+    let Some(first) = tiles.first() else {
+        return Err(at!(Error::Malformed("grid row has no tiles")));
+    };
+    let first_fmt = first.format();
+    if first_fmt.layout() != strip_desc.layout() {
+        return Err(at!(Error::Malformed(
+            "grid tile pixel layout does not match strip format"
+        )));
+    }
+    for tile in tiles {
+        if tile.format() != first_fmt {
+            return Err(at!(Error::Malformed(
+                "grid tiles decoded to non-uniform pixel formats"
+            )));
+        }
+    }
     let bpp = strip_desc.layout().bytes_per_pixel();
     let mut strip = PixelBuf::new(output_width, strip_h, strip_desc.clone())
         .map_err(|_| at!(Error::OutOfMemory))?;
@@ -1976,6 +2020,7 @@ pub(super) fn build_decode_details(
     mut final_info: ImageInfo,
     avif_probe: Option<crate::detect::AvifProbe>,
     reconstructed_cll: Option<(u16, u16)>,
+    reconstructed_gm: Option<PixelBuf>,
     gain_map: Option<AvifGainMap>,
     depth_map: Option<AvifDepthMap>,
 ) -> Result<DecodeDetails> {
@@ -1983,6 +2028,10 @@ pub(super) fn build_decode_details(
         final_info = final_info.with_source_encoding_details(probe.clone());
     }
     let mastering = final_info.source_color.mastering_display;
+    let base_width = final_info.width;
+    let base_height = final_info.height;
+    let base_has_alpha = final_info.has_alpha;
+    let base_bit_depth = final_info.source_color.bit_depth.unwrap_or(8);
     let mut details = DecodeDetails::new(final_info);
     if let Some(probe) = avif_probe {
         details.source_encoding = Some(Box::new(probe));
@@ -2011,9 +2060,25 @@ pub(super) fn build_decode_details(
         && let Some(gm) = gain_map
         && let Some(metadata) = convert_gain_map_info(&gm)
     {
-        let cfg = job.effective_config();
-        let pixels = super::gain_map::decode_gain_map_pixels(&gm.gain_map_data, &cfg, stop)?;
-        let gain = zencodec::decode::DecodedGainMap::try_new(pixels, metadata.clone())
+        let gm_pixels = if let Some(gm_buf) = reconstructed_gm {
+            gm_buf
+        } else {
+            let cfg = job.effective_config();
+            let base_pixels = u64::from(base_width).saturating_mul(u64::from(base_height));
+            let base_bpp: u64 = if reconstructed_cll.is_some() {
+                16
+            } else if base_bit_depth > 8 {
+                if base_has_alpha { 8 } else { 6 }
+            } else if base_has_alpha {
+                4
+            } else {
+                3
+            };
+            let base_mem = base_pixels.saturating_mul(base_bpp);
+            let gm_cfg = prepare_gain_map_config(&gm, base_pixels, base_mem, 0, &job.limits, &cfg)?;
+            decode_gain_map_pixels(&gm.gain_map_data, &gm_cfg, stop)?
+        };
+        let gain = zencodec::decode::DecodedGainMap::try_new(gm_pixels, metadata.clone())
             .map_err(|_| at!(Error::Malformed("invalid gain-map pixels")))?;
         details.extensions.insert(gain);
         let source = zencodec::gainmap::GainMapSource::new(
@@ -2031,6 +2096,13 @@ pub(super) fn build_decode_details(
     Ok(details)
 }
 
+/// Finalized whole-image buffer plus optional HDR light-level and decoded gain-map outputs.
+pub(super) struct FinalizedImage {
+    pub pixels: PixelBuf,
+    pub reconstructed_cll: Option<(u16, u16)>,
+    pub reconstructed_gm: Option<PixelBuf>,
+}
+
 /// Complete whole-image decode + HDR reconstruction / negotiation + orientation
 /// bake from already-decoded primary (+ optional alpha) or grid tile pixels.
 #[allow(clippy::too_many_arguments)]
@@ -2041,26 +2113,34 @@ pub(super) fn finalize_whole_image(
     preferred: &[PixelFormat],
     reconstruct_headroom: Option<Option<f32>>,
     stop: &dyn Stop,
-) -> Result<(PixelBuf, Option<(u16, u16)>)> {
+) -> Result<FinalizedImage> {
     let pixels = set_cicp_on_pixels(pixels, native_info);
     let pixels = attach_source_color_context(pixels, native_info);
     let mono_source = native_info.monochrome && !native_info.has_alpha;
     let mut reconstructed_cll = None;
+    let mut reconstructed_gm = None;
     let pixels = if let Some(target_headroom) = reconstruct_headroom {
-        let (hdr, cll) = reconstruct_hdr_pixels(
+        let cfg = job.effective_config();
+        let (hdr, cll, gm_buf) = reconstruct_hdr_pixels(
             pixels,
             native_info,
             target_headroom,
-            job.config.inner(),
+            &cfg,
+            &job.limits,
             stop,
         )?;
         reconstructed_cll = Some(cll);
+        reconstructed_gm = Some(gm_buf);
         hdr
     } else {
         negotiate_format(pixels, preferred, mono_source)
     };
     let (baked, _orientation, _w, _h) = bake_orientation(pixels, native_info, job.orientation)?;
-    Ok((baked, reconstructed_cll))
+    Ok(FinalizedImage {
+        pixels: baked,
+        reconstructed_cll,
+        reconstructed_gm,
+    })
 }
 
 /// Parse EXIF payload safely, dropping malformed EXIF identically to `ManagedAvifDecoder::exif_for`.
@@ -2599,14 +2679,15 @@ fn push_decoder_from_source_inner(
             )?
         };
 
-        let (final_buf, _cll) = finalize_whole_image(
+        let final_buf = finalize_whole_image(
             &job,
             pixels,
             &native_info,
             preferred,
             plan.reconstruct_headroom,
             stop,
-        )?;
+        )?
+        .pixels;
         let out_fmt = final_buf.format().clone();
         let (w, h) = (final_buf.width(), final_buf.height());
         sink.begin(w, h, out_fmt.clone())
@@ -2629,7 +2710,7 @@ fn push_decoder_from_source_inner(
         let out_w = grid.output_width;
         let out_h = grid.output_height;
         let source_color = native_source_color(&probe_native);
-        let mut expected_tile: Option<(u32, u32)> = None;
+        let mut expected_tile: Option<(u32, u32, PixelFormat)> = None;
         let mut y_offset = 0u32;
         let mut began = false;
         let mut final_fmt = plan.output_format.clone();
@@ -2655,15 +2736,7 @@ fn push_decoder_from_source_inner(
                 let frame = av1.decode_frame(&tile_bytes, "Failed to decode grid tile", stop)?;
                 let (tile_px, _) =
                     av1.convert_frame(&meta, frame, None, false, None, None, None, None, stop)?;
-                match expected_tile {
-                    None => expected_tile = Some((tile_px.width(), tile_px.height())),
-                    Some(dims) if (tile_px.width(), tile_px.height()) != dims => {
-                        return Err(at!(Error::Malformed(
-                            "grid tiles decoded to non-uniform dimensions"
-                        )));
-                    }
-                    Some(_) => {}
-                }
+                check_grid_tile_uniformity(&mut expected_tile, &tile_px)?;
                 row_tiles.push(tile_px);
             }
 
@@ -2755,4 +2828,35 @@ fn push_decoder_from_source_inner(
 
     sink.finish().map_err(|e| at!(Error::Io(e.to_string())))?;
     Ok(OutputInfo::full_decode(w, h, out_fmt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stitch_tile_row_rejects_mismatched_tile_formats() {
+        let tile16 = PixelBuf::new(4, 4, PixelFormat::RGB16_SRGB).unwrap();
+        let tile8 = PixelBuf::new(4, 4, PixelFormat::RGB8_SRGB).unwrap();
+        let err = stitch_tile_row(&[tile16, tile8], 8, 4, &PixelFormat::RGB16_SRGB)
+            .expect_err("mixed 16-bit and 8-bit tiles must error instead of panicking");
+        assert!(
+            matches!(err.error(), Error::Malformed(_)),
+            "expected Malformed error, got {err}"
+        );
+    }
+
+    #[test]
+    fn check_grid_tile_uniformity_rejects_mismatched_formats() {
+        let tile16 = PixelBuf::new(4, 4, PixelFormat::RGB16_SRGB).unwrap();
+        let tile8 = PixelBuf::new(4, 4, PixelFormat::RGB8_SRGB).unwrap();
+        let mut expected = None;
+        check_grid_tile_uniformity(&mut expected, &tile16).unwrap();
+        let err = check_grid_tile_uniformity(&mut expected, &tile8)
+            .expect_err("mixed tile formats must be rejected");
+        assert!(
+            matches!(err.error(), Error::Malformed(_)),
+            "expected Malformed error, got {err}"
+        );
+    }
 }

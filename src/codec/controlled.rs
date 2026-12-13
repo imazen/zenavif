@@ -40,11 +40,11 @@ use super::incremental::{
 use super::seekable::{
     INITIAL_SEQ_HEADER_PEEK_BYTES, IdatFileRange, MAX_SEQ_HEADER_PEEK_BYTES, MdatRange,
     PlannedExtent, SparseAv1Decoder, any_item_needs_mdat_bounds, build_avif_probe,
-    build_decode_details, build_decode_plan, build_probe_native_info, check_input_limit,
-    check_memory_limit, compute_streams_before_eof, decode_exif_lenient, finalize_strip,
-    finalize_whole_image, location_needs_eof_bounds, needs_av1_seq_header_peek, parse_config_from,
-    plan_bounded_prefix_read, plan_item_read, reject_grid_alpha, stitch_tile_row,
-    validate_sparse_backend,
+    build_decode_details, build_decode_plan, build_probe_native_info, check_grid_tile_uniformity,
+    check_input_limit, check_memory_limit, compute_streams_before_eof, decode_exif_lenient,
+    finalize_strip, finalize_whole_image, location_needs_eof_bounds, needs_av1_seq_header_peek,
+    parse_config_from, plan_bounded_prefix_read, plan_item_read, reject_grid_alpha,
+    stitch_tile_row, validate_sparse_backend,
 };
 use crate::convert::descriptor_with_cicp;
 use crate::error::Error;
@@ -156,7 +156,7 @@ pub(super) fn start(
     )?;
 
     Ok(erase_controlled(AvifControlled {
-        inner,
+        inner: Some(inner),
         job_pulse,
         max_input_bytes,
         streams_flag,
@@ -998,7 +998,7 @@ async fn run_controlled(
             )?
         };
 
-        let (final_buf, cll) = finalize_whole_image(
+        let finalized = finalize_whole_image(
             &job,
             pixels,
             &native_info,
@@ -1006,6 +1006,11 @@ async fn run_controlled(
             plan.reconstruct_headroom,
             stop,
         )?;
+        let (final_buf, cll, reconstructed_gm) = (
+            finalized.pixels,
+            finalized.reconstructed_cll,
+            finalized.reconstructed_gm,
+        );
         if final_buf.format() != &adopted_format
             || final_buf.width() != plan.output_width
             || final_buf.height() != plan.output_height
@@ -1049,7 +1054,15 @@ async fn run_controlled(
         if let Some(xmp_bytes) = xmp {
             final_info = final_info.with_xmp(xmp_bytes);
         }
-        let details = build_decode_details(&job, final_info, avif_probe, cll, final_gm, depth_map)?;
+        let details = build_decode_details(
+            &job,
+            final_info,
+            avif_probe,
+            cll,
+            reconstructed_gm,
+            final_gm,
+            depth_map,
+        )?;
         ctx.set_details(details);
         return Ok(
             OutputInfo::full_decode(plan.output_width, plan.output_height, adopted_format)
@@ -1068,7 +1081,7 @@ async fn run_controlled(
         let out_w = grid.output_width;
         let out_h = grid.output_height;
         let source_color = native_source_color(&probe_native);
-        let mut expected_tile: Option<(u32, u32)> = None;
+        let mut expected_tile: Option<(u32, u32, PixelFormat)> = None;
         let mut y_offset = 0u32;
 
         for row in 0..grid_rows {
@@ -1103,16 +1116,7 @@ async fn run_controlled(
                 drop(tile_buf);
                 let (tile_px, _) =
                     av1.convert_frame(&meta, frame, None, false, None, None, None, None, stop)?;
-                match expected_tile {
-                    None => expected_tile = Some((tile_px.width(), tile_px.height())),
-                    Some(dims) if (tile_px.width(), tile_px.height()) != dims => {
-                        return Err(at!(Error::Malformed(
-                            "grid tiles decoded to non-uniform dimensions"
-                        ))
-                        .into());
-                    }
-                    Some(_) => {}
-                }
+                check_grid_tile_uniformity(&mut expected_tile, &tile_px)?;
                 row_tiles.push(tile_px);
             }
 
@@ -1157,7 +1161,8 @@ async fn run_controlled(
         if let Some(xmp_bytes) = xmp {
             final_info = final_info.with_xmp(xmp_bytes);
         }
-        let details = build_decode_details(&job, final_info, None, None, final_gm, depth_map)?;
+        let details =
+            build_decode_details(&job, final_info, None, None, None, final_gm, depth_map)?;
         ctx.set_details(details);
         return Ok(OutputInfo::full_decode(out_w, out_h, adopted_format));
     }
@@ -1264,19 +1269,30 @@ async fn run_controlled(
     if let Some(xmp_bytes) = xmp {
         final_info = final_info.with_xmp(xmp_bytes);
     }
-    let details = build_decode_details(&job, final_info, avif_probe, None, final_gm, depth_map)?;
+    let details = build_decode_details(
+        &job, final_info, avif_probe, None, None, final_gm, depth_map,
+    )?;
     ctx.set_details(details);
     Ok(OutputInfo::full_decode(w, h, adopted_format))
 }
 
 struct AvifControlled {
-    inner: CoroutineDecoder<BoxFuture<ControlledError>, ControlledError>,
+    inner: Option<CoroutineDecoder<BoxFuture<ControlledError>, ControlledError>>,
     job_pulse: Option<zencodec::SharedPulse>,
     max_input_bytes: Option<u64>,
     streams_flag: Arc<AtomicU8>,
     known_total: Arc<AtomicU64>,
     done: bool,
     failed: bool,
+}
+
+impl AvifControlled {
+    /// Mark the session failed and drop the suspended coroutine immediately so
+    /// any admitted `AdmittedBuf`s return their bytes to `StorageBudget`.
+    fn fail(&mut self) {
+        self.failed = true;
+        self.inner = None;
+    }
 }
 
 impl IncrementalDecode for AvifControlled {
@@ -1289,32 +1305,38 @@ impl IncrementalDecode for AvifControlled {
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<Progress, StepError<Self::Error>> {
         // Controlled decoders refuse legacy `step` via `CoroutineDecoder`.
-        self.failed = true;
-        self.inner.step(input, sink, pulse)
+        let res = match self.inner.as_mut() {
+            Some(inner) => inner.step(input, sink, pulse),
+            None => Err(StepError::Finished),
+        };
+        self.fail();
+        res
     }
 
     fn requested(&self) -> &[InputRequest] {
         if self.failed || self.done {
             &[]
         } else {
-            self.inner.requested()
+            self.inner.as_ref().map_or(&[][..], |c| c.requested())
         }
     }
 
     fn info(&self) -> Option<&ImageInfo> {
-        self.inner.info()
+        self.inner.as_ref().and_then(|c| c.info())
     }
 
     fn take_details(&mut self) -> Option<DecodeDetails> {
-        self.inner.take_details()
+        self.inner.as_mut().and_then(|c| c.take_details())
     }
 
     fn output_pixel_format(&self) -> Option<PixelFormat> {
-        self.inner.output_pixel_format()
+        self.inner.as_ref().and_then(|c| c.output_pixel_format())
     }
 
     fn access_pattern(&self) -> AccessPattern {
-        self.inner.access_pattern()
+        self.inner
+            .as_ref()
+            .map_or(AccessPattern::RandomAccess, |c| c.access_pattern())
     }
 
     fn streams_before_eof(&self) -> Option<bool> {
@@ -1334,7 +1356,10 @@ impl ControlledIncrementalDecode for AvifControlled {
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<ControlledProgress, StepError<Self::Error>> {
         if self.done {
-            return self.inner.step_controlled(input, sink, pulse);
+            return match self.inner.as_mut() {
+                Some(inner) => inner.step_controlled(input, sink, pulse),
+                None => Err(StepError::Finished),
+            };
         }
         if self.failed {
             return Err(StepError::Finished);
@@ -1342,13 +1367,13 @@ impl ControlledIncrementalDecode for AvifControlled {
         if let Some(p) = pulse
             && let Err(reason) = p.check()
         {
-            self.failed = true;
+            self.fail();
             return Err(StepError::Cancelled(reason));
         }
         if let Some(ref jp) = self.job_pulse
             && let Err(reason) = jp.check()
         {
-            self.failed = true;
+            self.fail();
             return Err(StepError::Codec(ControlledError::Native(CodecError::of(
                 at!(Error::Cancelled(reason)),
             ))));
@@ -1364,13 +1389,13 @@ impl ControlledIncrementalDecode for AvifControlled {
                 .with_max_input_bytes(limit)
                 .check_input_size(observed)
             {
-                self.failed = true;
+                self.fail();
                 return Err(StepError::Codec(ControlledError::Native(CodecError::of(
                     at!(Error::ResourceLimit(e.to_string())),
                 ))));
             }
         }
-        let reqs = self.inner.requested();
+        let reqs = self.inner.as_ref().map_or(&[][..], |c| c.requested());
         let effective_input = if !reqs.is_empty() && !input.bytes.is_empty() {
             let covers_any = reqs.iter().any(|r| match *r {
                 InputRequest::Range(range) => {
@@ -1394,7 +1419,10 @@ impl ControlledIncrementalDecode for AvifControlled {
             input
         };
 
-        match self.inner.step_controlled(effective_input, sink, pulse) {
+        let Some(inner) = self.inner.as_mut() else {
+            return Err(StepError::Finished);
+        };
+        match inner.step_controlled(effective_input, sink, pulse) {
             Ok(progress) => {
                 if let ControlledProgress::Decode(ref p) = progress
                     && p.event.is_done()
@@ -1404,7 +1432,7 @@ impl ControlledIncrementalDecode for AvifControlled {
                 Ok(progress)
             }
             Err(err) => {
-                self.failed = true;
+                self.fail();
                 Err(err)
             }
         }
@@ -1422,21 +1450,24 @@ impl ControlledIncrementalDecode for AvifControlled {
         if let Some(p) = pulse
             && let Err(reason) = p.check()
         {
-            self.failed = true;
+            self.fail();
             return Err(StepError::Cancelled(reason));
         }
         if let Some(ref jp) = self.job_pulse
             && let Err(reason) = jp.check()
         {
-            self.failed = true;
+            self.fail();
             return Err(StepError::Codec(ControlledError::Native(CodecError::of(
                 at!(Error::Cancelled(reason)),
             ))));
         }
-        match self.inner.resume(id, action, pulse) {
+        let Some(inner) = self.inner.as_mut() else {
+            return Err(StepError::Finished);
+        };
+        match inner.resume(id, action, pulse) {
             Ok(()) => Ok(()),
             Err(err) => {
-                self.failed = true;
+                self.fail();
                 Err(err)
             }
         }
