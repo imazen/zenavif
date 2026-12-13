@@ -564,8 +564,9 @@ mod encode {
         use zencodec::ErrorCategory;
         use zencodec::errors::{CodecErrorExt as _, LimitKind, ResourceError};
 
-        // 16x16 RGB8 base (256 px, 768 bytes) + 64x64 GRAY8 gain map (4096 px, 4096 bytes).
-        let img = TestImage::rgb8_gradient(16, 16);
+        // 32x32 RGB8 base (1024 px, 3072 B; RGBAF32 = 16384 B) + 64x64 GRAY8 gain map
+        // (4096 px; 4096 B YUV + 4096 B raster = 8192 B live conversion peak).
+        let img = TestImage::rgb8_gradient(32, 32);
         let gm_desc = PixelFormat::new(
             SampleLayout::GRAY8,
             ColorSpace::untagged(1, AlphaMode::None),
@@ -602,8 +603,8 @@ mod encode {
             .unwrap();
         let avif_bytes = encoded.into_vec();
 
-        // 2048 bytes admits the 768-byte base easily, but base + 4096-byte gain map exceeds it.
-        let tight_mem = ResourceLimits::none().with_max_memory(2048);
+        // 4096 bytes admits the 3072-byte base, but base + gain-map conversion peak (11264 B) exceeds it.
+        let tight_mem = ResourceLimits::none().with_max_memory(4096);
 
         // BaseOnly without extract_gain_map must still succeed.
         AvifDecoderConfig::new()
@@ -661,8 +662,9 @@ mod encode {
             .expect("streaming ReconstructHdr must enforce max_memory_bytes");
         assert_eq!(stream_err.error_category(), mem_limit_cat);
 
-        // 5000 bytes admits base (768) + gain map (4096) = 4864, but not RGBAF32 reconstruction (8960).
-        let mid_mem = ResourceLimits::none().with_max_memory(5000);
+        // 12,000 bytes admits base (3072) + gain-map conversion peak (8192) = 11264,
+        // but not RGBAF32 reconstruction (3072 + 4096 + 16384 = 23552).
+        let mid_mem = ResourceLimits::none().with_max_memory(12_000);
         assert!(
             AvifDecoderConfig::new()
                 .job()
@@ -686,7 +688,7 @@ mod encode {
         assert_eq!(recon_err.error_category(), mem_limit_cat);
 
         // Roomy budget succeeds for ReconstructHdr too.
-        let roomy_mem = ResourceLimits::none().with_max_memory(10_000);
+        let roomy_mem = ResourceLimits::none().with_max_memory(25_000);
         assert!(
             AvifDecoderConfig::new()
                 .job()
@@ -701,7 +703,7 @@ mod encode {
         );
 
         // Gain-map dimensions also respect max_pixels even when the base fits easily.
-        let tight_px = ResourceLimits::none().with_max_pixels(512);
+        let tight_px = ResourceLimits::none().with_max_pixels(2048);
         assert!(
             AvifDecoderConfig::new()
                 .job()
