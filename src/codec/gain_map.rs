@@ -11,6 +11,319 @@ use zencodec::gainmap::{GainMapInfo, GainMapMetadata, GainMapPresence};
 
 use crate::error::Error;
 
+pub(super) struct GainMapDecodeEstimate {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: u64,
+    pub yuv_bytes: u64,
+    pub raster_bytes: u64,
+    pub decode_peak_bytes: u64,
+}
+
+struct FootprintSpec {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    monochrome: bool,
+    sub_h: bool,
+    sub_v: bool,
+    is_identity: bool,
+    backend: crate::DecodeBackend,
+}
+
+fn estimate_footprint(spec: FootprintSpec) -> GainMapDecodeEstimate {
+    let FootprintSpec {
+        width,
+        height,
+        bit_depth,
+        monochrome,
+        sub_h,
+        sub_v,
+        is_identity,
+        backend,
+    } = spec;
+    let pixels = u64::from(width) * u64::from(height);
+    let channels: u64 = if monochrome { 1 } else { 3 };
+    let is_aom = {
+        #[cfg(feature = "zenav1-aom")]
+        {
+            matches!(backend, crate::DecodeBackend::Zenav1Aom)
+        }
+        #[cfg(not(feature = "zenav1-aom"))]
+        {
+            let _ = backend;
+            false
+        }
+    };
+    let yuv_sample_bytes: u64 = if bit_depth > 8 || is_aom { 2 } else { 1 };
+    let raster_sample_bytes: u64 = if bit_depth > 8 { 2 } else { 1 };
+    let y_bytes = pixels.saturating_mul(yuv_sample_bytes);
+    let uv_bytes = if monochrome {
+        0
+    } else {
+        let uv_w = if sub_h {
+            u64::from(width).div_ceil(2)
+        } else {
+            u64::from(width)
+        };
+        let uv_h = if sub_v {
+            u64::from(height).div_ceil(2)
+        } else {
+            u64::from(height)
+        };
+        uv_w.saturating_mul(uv_h)
+            .saturating_mul(2)
+            .saturating_mul(yuv_sample_bytes)
+    };
+    let yuv_bytes = y_bytes.saturating_add(uv_bytes);
+    let raster_bytes = pixels
+        .saturating_mul(channels)
+        .saturating_mul(raster_sample_bytes);
+    let needs_aom_strip_scratch =
+        is_aom && bit_depth <= 8 && (monochrome || !is_identity || sub_h || sub_v);
+    let aom_scratch_bytes = if needs_aom_strip_scratch {
+        u64::from(width)
+            .saturating_mul(u64::from(height.min(16)))
+            .saturating_mul(channels)
+            .saturating_mul(2)
+    } else {
+        0
+    };
+    let decode_peak_bytes = yuv_bytes
+        .saturating_add(raster_bytes)
+        .saturating_add(aom_scratch_bytes);
+    GainMapDecodeEstimate {
+        width,
+        height,
+        pixels,
+        yuv_bytes,
+        raster_bytes,
+        decode_peak_bytes,
+    }
+}
+
+fn estimate_av1_footprint(
+    meta: &zenavif_parse::AV1Metadata,
+    backend: crate::DecodeBackend,
+) -> GainMapDecodeEstimate {
+    let is_identity = !meta.monochrome
+        && matches!(
+            crate::cicp_resolve::resolve(
+                meta.matrix_coefficients,
+                meta.color_primaries,
+                Some(crate::cicp_resolve::AVIF_DEFAULT_MC),
+            ),
+            Ok(crate::cicp_resolve::ResolvedMatrix::Identity)
+        );
+    estimate_footprint(FootprintSpec {
+        width: meta.max_frame_width.get(),
+        height: meta.max_frame_height.get(),
+        bit_depth: meta.bit_depth,
+        monochrome: meta.monochrome,
+        sub_h: meta.chroma_subsampling.horizontal,
+        sub_v: meta.chroma_subsampling.vertical,
+        is_identity,
+        backend,
+    })
+}
+
+/// Parse the AV1 sequence header of a gain map and return its dimensions and
+/// estimated decoded raster and conversion-peak footprint in bytes.
+pub(super) fn estimate_gain_map_decode(
+    av1: &[u8],
+    backend: crate::DecodeBackend,
+) -> Result<GainMapDecodeEstimate, At<Error>> {
+    let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(av1)
+        .map_err(|e| e.map_error(Error::Parse))?;
+    Ok(estimate_av1_footprint(&meta, backend))
+}
+
+/// Enforce dimension, pixel-count, and combined memory budgets for decoding a
+/// gain map while `already_allocated_bytes` are live, and return a
+/// `DecoderConfig` whose `parser_peak_memory_limit` reflects the remaining
+/// budget.
+pub(super) fn prepare_gain_map_config(
+    gm: &crate::image::AvifGainMap,
+    base_pixels: u64,
+    already_allocated_bytes: u64,
+    extra_peak_bytes: u64,
+    will_bake_orientation: bool,
+    limits: &zencodec::ResourceLimits,
+    config: &crate::DecoderConfig,
+) -> Result<crate::DecoderConfig, At<Error>> {
+    let est = estimate_gain_map_decode(&gm.gain_map_data, config.decode_backend)?;
+    limits
+        .check_dimensions(est.width, est.height)
+        .map_err(|_| {
+            at!(Error::ImageTooLarge {
+                width: est.width,
+                height: est.height,
+            })
+        })?;
+    if config.frame_size_limit > 0 && est.pixels > u64::from(config.frame_size_limit) {
+        return Err(at!(Error::ImageTooLarge {
+            width: est.width,
+            height: est.height,
+        }));
+    }
+    limits
+        .check_total_pixels(base_pixels.saturating_add(est.pixels))
+        .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
+    // Enforce peak live memory across all three stages:
+    // (a) gain-map decode+convert (`already_allocated_bytes + yuv + raster`),
+    // (b) HDR reconstruction (`already_allocated_bytes + raster + hdr`), and
+    // (c) non-identity orientation bake after HDR reconstruction (`raster + 2*hdr`,
+    //     since `base_buf` is dropped inside `reconstruct_hdr_pixels` while
+    //     `reconstructed_gm`, input `RGBAF32`, and rotated `RGBAF32` are live).
+    let stage_a = already_allocated_bytes.saturating_add(est.decode_peak_bytes);
+    let stage_b = already_allocated_bytes
+        .saturating_add(est.raster_bytes)
+        .saturating_add(extra_peak_bytes);
+    let stage_c = if extra_peak_bytes > 0 && will_bake_orientation {
+        est.raster_bytes
+            .saturating_add(extra_peak_bytes.saturating_mul(2))
+    } else {
+        0
+    };
+    let total_mem = stage_a.max(stage_b).max(stage_c);
+    limits
+        .check_memory(total_mem)
+        .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
+
+    let mut gm_cfg = config.clone();
+    gm_cfg.parser_peak_memory_limit =
+        match (limits.max_memory_bytes, config.parser_peak_memory_limit) {
+            (Some(a), Some(b)) => Some(a.min(b).saturating_sub(already_allocated_bytes)),
+            (Some(a), None) => Some(a.saturating_sub(already_allocated_bytes)),
+            (None, Some(b)) => Some(b.saturating_sub(already_allocated_bytes)),
+            (None, None) => None,
+        };
+    Ok(gm_cfg)
+}
+
+pub(super) fn decode_gain_map_pixels(
+    av1: &[u8],
+    config: &crate::DecoderConfig,
+    stop: &dyn Stop,
+) -> Result<zenpixels::PixelBuf, At<Error>> {
+    use zenpixels::{AlphaMode, ColorSpace, PixelBuf, PixelFormat, SampleLayout};
+
+    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+    let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(av1)
+        .map_err(|e| e.map_error(Error::Parse))?;
+    let est = estimate_av1_footprint(&meta, config.decode_backend);
+    if config.frame_size_limit > 0 && est.pixels > u64::from(config.frame_size_limit) {
+        return Err(at!(Error::ImageTooLarge {
+            width: est.width,
+            height: est.height,
+        }));
+    }
+    if let Some(mem_limit) = config.parser_peak_memory_limit
+        && est.decode_peak_bytes > mem_limit
+    {
+        return Err(at!(Error::ResourceLimit(format!(
+            "gain-map decode+conversion requires {} bytes ({} YUV + {} raster), exceeding remaining {mem_limit}-byte memory budget",
+            est.decode_peak_bytes, est.yuv_bytes, est.raster_bytes
+        ))));
+    }
+    let format = |layout, channels| {
+        PixelFormat::new_const(layout, ColorSpace::untagged(channels, AlphaMode::None))
+    };
+    let bad_buffer = |_| at!(Error::Malformed("invalid gain-map pixel buffer"));
+    if meta.bit_depth == 8 {
+        let (bytes, w, h, channels) =
+            crate::decode_av1::decode_av1_obu_with_config(av1, config, stop)?;
+        let layout = if channels == 1 {
+            SampleLayout::GRAY8
+        } else {
+            SampleLayout::RGB8
+        };
+        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        return PixelBuf::from_bytes(bytes, w, h, format(layout, channels)).map_err(bad_buffer);
+    }
+
+    // Keep high-depth gain codes through the same AV1 matrix and range
+    // conversion used for the base, then normalize them to full U16.
+    use crate::yuv_convert as yc;
+    let frame = crate::decode_av1_obu_yuv_with(av1, config.decode_backend, config, stop)?;
+    let (w, h) = (frame.width, frame.height);
+    let depth = frame.bit_depth as u8;
+    let range = if meta.full_range {
+        yc::YuvRange::Full
+    } else {
+        yc::YuvRange::Limited
+    };
+    let mut pixels = if frame.monochrome {
+        let mut gray = crate::alloc_util::alloc_zeroed::<rgb::Gray<u16>>(
+            config.alloc_pref,
+            true,
+            frame.y.len(),
+        )?;
+        yc::yuv400_to_rgbx_strip(&frame.y, w, w, 0, h, range, depth, &mut gray);
+        crate::pixel::from_pixels(gray, w as u32, h as u32)
+            .map(|pixels| pixels.retag(format(SampleLayout::GRAY16, 1)))
+    } else {
+        let matrix = crate::cicp_resolve::resolve(
+            meta.matrix_coefficients,
+            meta.color_primaries,
+            Some(crate::cicp_resolve::AVIF_DEFAULT_MC),
+        )?;
+        let mut rgb = crate::alloc_util::alloc_zeroed::<rgb::Rgb<u16>>(
+            config.alloc_pref,
+            true,
+            frame.y.len(),
+        )?;
+        if let Some(matrix) = matrix.to_our() {
+            let sampling = match (frame.subsampling_x, frame.subsampling_y) {
+                (0, 0) => yc::ChromaSubsampling::Cs444,
+                (1, 0) => yc::ChromaSubsampling::Cs422,
+                _ => yc::ChromaSubsampling::Cs420,
+            };
+            yc::yuv16_to_rgbx_strip(
+                sampling,
+                &frame.y,
+                w,
+                &frame.u,
+                frame.width_uv,
+                &frame.v,
+                frame.width_uv,
+                w,
+                h,
+                0,
+                h,
+                range,
+                matrix,
+                depth,
+                &mut rgb,
+            );
+        } else {
+            if (frame.subsampling_x, frame.subsampling_y) != (0, 0) {
+                return Err(at!(Error::Malformed("subsampled identity gain-map image")));
+            }
+            let start = 16u32 << (depth - 8);
+            let span = 219u32 << (depth - 8);
+            let max = (1u32 << depth) - 1;
+            let expand = |code: u16| {
+                if meta.full_range {
+                    code
+                } else {
+                    let limited = u32::from(code).saturating_sub(start).min(span);
+                    ((limited * max + span / 2) / span) as u16
+                }
+            };
+            for (i, pixel) in rgb.iter_mut().enumerate() {
+                *pixel = rgb::Rgb::new(expand(frame.v[i]), expand(frame.y[i]), expand(frame.u[i]));
+            }
+        }
+        crate::pixel::from_pixels(rgb, w as u32, h as u32)
+            .map(|pixels| pixels.retag(format(SampleLayout::RGB16, 3)))
+    }
+    .map_err(bad_buffer)?;
+    crate::convert::scale_pixels_to_u16(&mut pixels, depth);
+    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+    Ok(pixels)
+}
+
 /// Convert native AVIF gain map metadata to zencodec's `GainMapPresence`.
 ///
 /// Parses the AV1 sequence header from the gain map data to extract dimensions,
@@ -46,8 +359,10 @@ pub(super) fn reconstruct_hdr_pixels(
     native_info: &crate::image::ImageInfo,
     target_headroom: Option<f32>,
     decode_config: &crate::DecoderConfig,
+    limits: &zencodec::ResourceLimits,
+    will_bake_orientation: bool,
     stop: &dyn Stop,
-) -> Result<(zenpixels::PixelBuf, (u16, u16)), At<Error>> {
+) -> Result<(zenpixels::PixelBuf, (u16, u16), zenpixels::PixelBuf), At<Error>> {
     let gm = native_info
         .gain_map
         .as_ref()
@@ -80,21 +395,22 @@ pub(super) fn reconstruct_hdr_pixels(
     })?;
     let params = &metadata.params;
     stop.check().map_err(|r| at!(Error::Cancelled(r)))?;
-    let (gpx, gw, gh, gch) =
-        crate::decode_av1::decode_av1_obu_with_config(&gm.gain_map_data, decode_config)?;
-    let gm_layout = match gch {
-        1 => zenpixels::SampleLayout::GRAY8,
-        3 => zenpixels::SampleLayout::RGB8,
-        _ => {
-            return Err(at!(Error::Malformed("invalid gain-map channel count")));
-        }
-    };
-    let gm_spec = zenpixels::PixelFormat::new_const(
-        gm_layout,
-        zenpixels::ColorSpace::untagged(gch, zenpixels::AlphaMode::None),
-    );
-    let gm_buf = zenpixels::PixelBuf::from_bytes(gpx, gw, gh, gm_spec)
-        .map_err(|_| at!(Error::Malformed("invalid gain-map pixel buffer")))?;
+    let base_pixels_count = u64::from(pixels.width()).saturating_mul(u64::from(pixels.height()));
+    let base_bytes =
+        base_pixels_count.saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
+    // HDR reconstruction produces an RGBAF32 (16 bpp) buffer while both `base_pixels`
+    // and `gm_buf` are live.
+    let hdr_bytes = base_pixels_count.saturating_mul(16);
+    let gm_cfg = prepare_gain_map_config(
+        gm,
+        base_pixels_count,
+        base_bytes,
+        hdr_bytes,
+        will_bake_orientation,
+        limits,
+        decode_config,
+    )?;
+    let gm_buf = decode_gain_map_pixels(&gm.gain_map_data, &gm_cfg, stop)?;
     let alternate_color = resolve_alternate_color(&metadata)?;
     let base_origin = pixels.origin().clone();
     let base_hdr = pixels.hdr();
@@ -139,7 +455,7 @@ pub(super) fn reconstruct_hdr_pixels(
     let mut hdr_meta = base_hdr;
     hdr_meta.content_light_level = Some(zenpixels::ContentLightLevel::new(cll.0, cll.1));
     let hdr = hdr.with_origin(base_origin).with_hdr(hdr_meta);
-    Ok((hdr, cll))
+    Ok((hdr, cll, gm_buf))
 }
 
 fn normalize_base_color_for_gainmap(pixels: zenpixels::PixelBuf) -> zenpixels::PixelBuf {
@@ -285,18 +601,15 @@ fn measure_cll_linear(pixels: &zenpixels::PixelBuf) -> (u16, u16) {
 
 pub(super) fn convert_gain_map_info(gm: &crate::image::AvifGainMap) -> Option<GainMapInfo> {
     // Parse AV1 sequence header to get gain map image dimensions.
-    let (width, height, gm_channels_from_av1) =
-        match zenavif_parse::AV1Metadata::parse_av1_bitstream(&gm.gain_map_data) {
-            Ok(meta) => (
-                meta.max_frame_width.get(),
-                meta.max_frame_height.get(),
-                if meta.monochrome { 1u8 } else { 3u8 },
-            ),
-            Err(_) => return None,
-        };
-
+    let av1 = zenavif_parse::AV1Metadata::parse_av1_bitstream(&gm.gain_map_data).ok()?;
     let params = GainMapMetadata::try_from(&gm.metadata).ok()?;
-    let mut gm_info = GainMapInfo::new(params, width, height, gm_channels_from_av1);
+    let mut gm_info = GainMapInfo::new(
+        params,
+        av1.max_frame_width.get(),
+        av1.max_frame_height.get(),
+        if av1.monochrome { 1 } else { 3 },
+    )
+    .with_bit_depth(av1.bit_depth);
 
     // Convert alternate rendition color info to CICP / ICC.
     match &gm.alt_color_info {
@@ -419,5 +732,107 @@ fn default_headroom_rounds_once_after_exact_fraction_exponentiation() {
         (roundtripped.base_hdr_headroom().to_f64() as f32)
             .exp2()
             .to_bits()
+    );
+}
+
+#[test]
+fn estimate_footprint_accounts_for_live_yuv_plus_raster() {
+    let est = estimate_footprint(FootprintSpec {
+        width: 1024,
+        height: 1024,
+        bit_depth: 10,
+        monochrome: false,
+        sub_h: false,
+        sub_v: false,
+        is_identity: false,
+        backend: crate::DecodeBackend::Rav1dSafe,
+    });
+    assert_eq!(est.yuv_bytes, 6 * 1024 * 1024);
+    assert_eq!(est.raster_bytes, 6 * 1024 * 1024);
+    assert_eq!(est.decode_peak_bytes, 12 * 1024 * 1024);
+}
+
+#[test]
+fn estimate_footprint_charges_aom_u16_planes_on_8bit_mono() {
+    let rav1d = estimate_footprint(FootprintSpec {
+        width: 1024,
+        height: 1024,
+        bit_depth: 8,
+        monochrome: true,
+        sub_h: false,
+        sub_v: false,
+        is_identity: false,
+        backend: crate::DecodeBackend::Rav1dSafe,
+    });
+    assert_eq!(rav1d.yuv_bytes, 1024 * 1024);
+    assert_eq!(rav1d.raster_bytes, 1024 * 1024);
+    assert_eq!(rav1d.decode_peak_bytes, 2 * 1024 * 1024);
+
+    #[cfg(feature = "zenav1-aom")]
+    {
+        let aom = estimate_footprint(FootprintSpec {
+            width: 1024,
+            height: 1024,
+            bit_depth: 8,
+            monochrome: true,
+            sub_h: false,
+            sub_v: false,
+            is_identity: false,
+            backend: crate::DecodeBackend::Zenav1Aom,
+        });
+        assert_eq!(aom.yuv_bytes, 2 * 1024 * 1024);
+        assert_eq!(aom.raster_bytes, 1024 * 1024);
+        assert_eq!(aom.decode_peak_bytes, 3 * 1024 * 1024 + 1024 * 16 * 2);
+
+        let aom_strip = estimate_footprint(FootprintSpec {
+            width: 1024,
+            height: 16,
+            bit_depth: 8,
+            monochrome: true,
+            sub_h: false,
+            sub_v: false,
+            is_identity: false,
+            backend: crate::DecodeBackend::Zenav1Aom,
+        });
+        assert_eq!(aom_strip.yuv_bytes, 32 * 1024);
+        assert_eq!(aom_strip.raster_bytes, 16 * 1024);
+        assert_eq!(aom_strip.decode_peak_bytes, 80 * 1024);
+
+        let aom_identity = estimate_footprint(FootprintSpec {
+            width: 1024,
+            height: 16,
+            bit_depth: 8,
+            monochrome: false,
+            sub_h: false,
+            sub_v: false,
+            is_identity: true,
+            backend: crate::DecodeBackend::Zenav1Aom,
+        });
+        assert_eq!(aom_identity.yuv_bytes, 96 * 1024);
+        assert_eq!(aom_identity.raster_bytes, 48 * 1024);
+        assert_eq!(aom_identity.decode_peak_bytes, 144 * 1024);
+    }
+}
+
+#[test]
+fn decode_gain_map_pixels_enforces_yuv_plus_raster_conversion_peak() {
+    let path = format!(
+        "{}/tests/vectors/zenavif/mono_gradient_8b_full.avif",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let file = std::fs::read(&path).unwrap();
+    let parser = zenavif_parse::AvifParser::from_bytes(&file).unwrap();
+    let payload = parser.primary_data().unwrap();
+    let est = estimate_gain_map_decode(&payload, crate::DecodeBackend::Rav1dSafe).unwrap();
+    assert!(est.decode_peak_bytes > est.raster_bytes);
+    let between = est.raster_bytes + (est.decode_peak_bytes - est.raster_bytes) / 2;
+    let cfg = crate::DecoderConfig {
+        parser_peak_memory_limit: Some(between),
+        ..Default::default()
+    };
+    let err = decode_gain_map_pixels(&payload, &cfg, &enough::Unstoppable).unwrap_err();
+    assert!(
+        matches!(err.error(), Error::ResourceLimit(_)),
+        "expected ResourceLimit, got {err}"
     );
 }

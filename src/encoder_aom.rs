@@ -654,6 +654,9 @@ fn mux_aom(
             md.min_luminance,
         );
     }
+    if config.square_pixels {
+        aviffy.set_pixel_aspect_ratio(1, 1);
+    }
     crate::encoder::mux_gain_map(config, &mut aviffy)?;
     let color_byte_size = payload.len();
     // `bit_depth`, not a literal 8: `zenavif-serialize` derives the `av1C`

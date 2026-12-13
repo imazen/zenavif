@@ -18,7 +18,7 @@ use super::color::{
 };
 use super::decode_config::AvifDecoderConfig;
 use super::decoder::AvifDecoder;
-use super::gain_map::reconstruct_hdr_pixels;
+use super::gain_map::{estimate_gain_map_decode, prepare_gain_map_config, reconstruct_hdr_pixels};
 use super::info::{apply_decode_policy, convert_native_info};
 use super::negotiate::{
     apply_strip_reduction, negotiate_format, negotiate_strip_descriptor, wants_gray_output,
@@ -38,6 +38,8 @@ pub struct AvifDecodeJob {
     pub(super) pulse: Option<zencodec::SharedPulse>,
     pub(super) limits: ResourceLimits,
     pub(super) start_frame_index: u32,
+    // This hint is advisory. AVIF currently decodes the full canvas.
+    pub(super) crop_hint: Option<zenpixels::PixelRect>,
     pub(super) policy: Option<zencodec::decode::DecodePolicy>,
     /// When true, attach gain map and depth map data to `DecodeOutput` extras.
     /// Default: false. Metadata (supplements, `GainMapPresence`) is always
@@ -91,10 +93,8 @@ impl AvifDecodeJob {
     /// Enable extraction of gain map and depth map data into `DecodeOutput`
     /// extras.
     ///
-    /// When enabled, the gain map is converted to a normalized
-    /// [`GainMapSource`](zencodec::gainmap::GainMapSource) and attached to
-    /// decode output so callers can retrieve it via
-    /// `output.extras::<zencodec::gainmap::GainMapSource>()`.
+    /// When enabled, both the encoded `GainMapSource` and the
+    /// `DecodedGainMap` are attached as decode extras.
     /// Depth maps (when available) are attached as
     /// [`AvifDepthMap`](crate::AvifDepthMap). Default: **false**.
     ///
@@ -199,6 +199,15 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
     /// [`zencodec::gainmap::GainMapRender::Components`] and apply downstream for those.
     fn with_gain_map_render(mut self, render: zencodec::decode::GainMapRender) -> Self {
         self.gain_map_render = render;
+        self
+    }
+
+    fn with_extract_gain_map(self, extract: bool) -> Self {
+        AvifDecodeJob::with_extract_gain_map(self, extract)
+    }
+
+    fn with_crop_hint(mut self, crop: zenpixels::PixelRect) -> Self {
+        self.crop_hint = Some(crop);
         self
     }
 
@@ -517,14 +526,42 @@ impl AvifDecodeJob {
             self.gain_map_render
             && native_info.gain_map.is_some()
         {
+            let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
+                && !super::orientation::intrinsic_orientation(&native_info).is_identity();
+            if let Some(ref gm) = native_info.gain_map
+                && estimate_gain_map_decode(&gm.gain_map_data, cfg.decode_backend).is_ok()
+            {
+                let base_pixels =
+                    u64::from(native_info.width).saturating_mul(u64::from(native_info.height));
+                let bpp: u64 = if native_info.bit_depth > 8 {
+                    if native_info.has_alpha { 8 } else { 6 }
+                } else if native_info.has_alpha {
+                    4
+                } else {
+                    3
+                };
+                prepare_gain_map_config(
+                    gm,
+                    base_pixels,
+                    base_pixels.saturating_mul(bpp),
+                    0,
+                    will_bake_orientation,
+                    &self.limits,
+                    &cfg,
+                )?;
+            }
             let (pixels, native_info) = decoder.decode_full(&pulse)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
-            let (hdr, (max_cll, max_fall)) = reconstruct_hdr_pixels(
+            let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
+                && !super::orientation::intrinsic_orientation(&native_info).is_identity();
+            let (hdr, (max_cll, max_fall), _gm_buf) = reconstruct_hdr_pixels(
                 pixels,
                 &native_info,
                 target_headroom,
-                self.config.inner(),
+                &cfg,
+                &self.limits,
+                will_bake_orientation,
                 &pulse,
             )?;
             let (baked, _orientation, w, h) =

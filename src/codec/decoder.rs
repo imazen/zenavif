@@ -12,7 +12,10 @@ use zencodec::{CodecError, ResourceLimits};
 use zenpixels::PixelFormat;
 
 use super::color::{attach_source_color_context, icc_allows_native_gray, set_cicp_on_pixels};
-use super::gain_map::{convert_gain_map_info, reconstruct_hdr_pixels};
+use super::gain_map::{
+    convert_gain_map_info, decode_gain_map_pixels, estimate_gain_map_decode,
+    prepare_gain_map_config, reconstruct_hdr_pixels,
+};
 use super::info::{apply_decode_policy, convert_native_info};
 use super::negotiate::{negotiate_format, wants_gray_output};
 use super::orientation::{apply_reported_orientation, bake_orientation};
@@ -37,12 +40,87 @@ pub struct AvifDecoder<'a> {
 impl zencodec::decode::Decode for AvifDecoder<'_> {
     type Error = At<CodecError>;
 
+    fn prepare_output(&mut self) -> Result<Option<zenpixels::PixelFormat>, Self::Error> {
+        self.prepare_output_inner().map_err(CodecError::of)
+    }
+
     fn decode(self) -> Result<DecodeOutput, At<CodecError>> {
         self.decode_inner().map_err(zencodec::CodecError::of)
     }
 }
 
 impl AvifDecoder<'_> {
+    fn prepare_output_inner(&self) -> Result<Option<zenpixels::PixelFormat>, At<Error>> {
+        use zenavif_parse::ColorInformation;
+        use zenpixels::PixelFormat;
+
+        let stop: &dyn Stop = self.pulse.as_ref().map_or(&enough::Unstoppable, |p| p);
+        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        // Preferred formats can depend on the decoded pixels (for example
+        // an RGB-to-gray request). HDR reconstruction also changes the
+        // descriptor, so neither case has an early answer here.
+        if !self.preferred.is_empty()
+            || !matches!(
+                self.gain_map_render,
+                zencodec::gainmap::GainMapRender::BaseOnly
+                    | zencodec::gainmap::GainMapRender::Components
+            )
+        {
+            return Ok(None);
+        }
+        let mut config = zenavif_parse::DecodeConfig::default();
+        if let Some(mem) = self.config.parser_peak_memory_limit {
+            config = config.with_peak_memory_limit(mem);
+        }
+        if let Some(mp) = self.config.parser_total_megapixels_limit {
+            config = config.with_total_megapixels_limit(mp);
+        }
+        if let Some(frames) = self.config.parser_max_animation_frames {
+            config = config.with_max_animation_frames(frames);
+        }
+        let parser = zenavif_parse::AvifParser::from_bytes_with_config(&self.data, &config, stop)
+            .map_err(|e| e.map_error(Error::Parse))?;
+        if parser.grid_config().is_some()
+            || parser.animation_info().is_some()
+            || parser.has_alpha_aux_items()
+            || parser.alpha_data().is_some()
+        {
+            return Ok(None);
+        }
+        let Some(ColorInformation::Nclx {
+            color_primaries,
+            transfer_characteristics,
+            ..
+        }) = parser.color_info()
+        else {
+            return Ok(None);
+        };
+        let av1 = parser
+            .primary_metadata()
+            .map_err(|e| e.map_error(Error::Parse))?;
+        if av1.monochrome {
+            return Ok(None);
+        }
+        let desc = if av1.bit_depth == 8 || self.config.prefer_8bit {
+            PixelFormat::RGB8_SRGB
+        } else {
+            PixelFormat::RGB16_SRGB
+        };
+        let color = desc
+            .color()
+            .clone()
+            .with_primaries(
+                zenpixels::Primaries::from_cicp(*color_primaries as u8)
+                    .unwrap_or(zenpixels::Primaries::Unknown),
+            )
+            .with_transfer(
+                zenpixels::Transfer::from_cicp(*transfer_characteristics as u8)
+                    .unwrap_or(zenpixels::Transfer::Unknown),
+            );
+        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        Ok(PixelFormat::new(desc.layout(), color).ok())
+    }
+
     fn decode_inner(self) -> Result<DecodeOutput, At<Error>> {
         let stop: &dyn Stop = match &self.pulse {
             Some(p) => p,
@@ -67,10 +145,39 @@ impl AvifDecoder<'_> {
         } else {
             3
         };
-        let estimated_mem = native_info.width as u64 * native_info.height as u64 * bpp;
+        let base_pixels =
+            u64::from(native_info.width).saturating_mul(u64::from(native_info.height));
+        let estimated_mem = base_pixels * bpp;
         self.limits
             .check_memory(estimated_mem)
             .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
+
+        let surface_components = match self.gain_map_render {
+            zencodec::decode::GainMapRender::BaseOnly => self.extract_gain_map,
+            zencodec::decode::GainMapRender::Components
+            | zencodec::decode::GainMapRender::ReconstructHdr { .. } => true,
+            _ => {
+                return Err(at!(Error::InvalidParameters(
+                    "unrecognized GainMapRender mode".into()
+                )));
+            }
+        };
+        let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
+            && !super::orientation::intrinsic_orientation(&native_info).is_identity();
+        if surface_components
+            && let Some(ref gm) = native_info.gain_map
+            && estimate_gain_map_decode(&gm.gain_map_data, self.config.decode_backend).is_ok()
+        {
+            prepare_gain_map_config(
+                gm,
+                base_pixels,
+                estimated_mem,
+                0,
+                will_bake_orientation,
+                &self.limits,
+                &self.config,
+            )?;
+        }
 
         // Native grayscale opt-in (zenavif#5): alpha-free monochrome
         // decodes straight to Gray8/Gray16 (1-2 bytes/pixel) when
@@ -109,6 +216,7 @@ impl AvifDecoder<'_> {
         // SDR white / 203 nits). MaxCLL/MaxFALL are MEASURED from the
         // reconstructed pixels per the zencodec contract.
         let mut reconstructed_cll: Option<(u16, u16)> = None;
+        let mut reconstructed_gm: Option<zenpixels::PixelBuf> = None;
         let reconstruct_target = match self.gain_map_render {
             zencodec::decode::GainMapRender::ReconstructHdr { target_headroom }
                 if native_info.gain_map.is_some() =>
@@ -118,9 +226,19 @@ impl AvifDecoder<'_> {
             _ => None,
         };
         let pixels = if let Some(target_headroom) = reconstruct_target {
-            let (hdr, cll) =
-                reconstruct_hdr_pixels(pixels, &native_info, target_headroom, &self.config, stop)?;
+            let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
+                && !super::orientation::intrinsic_orientation(&native_info).is_identity();
+            let (hdr, cll, gm_buf) = reconstruct_hdr_pixels(
+                pixels,
+                &native_info,
+                target_headroom,
+                &self.config,
+                &self.limits,
+                will_bake_orientation,
+                stop,
+            )?;
             reconstructed_cll = Some(cll);
+            reconstructed_gm = Some(gm_buf);
             hdr
         } else {
             // BaseOnly / Components — or ReconstructHdr on a file with
@@ -135,6 +253,9 @@ impl AvifDecoder<'_> {
         // preserve view, so only the bake path rewrites it.
         let (pixels, _orientation, _w, _h) =
             bake_orientation(pixels, &native_info, self.orientation)?;
+        let output_bytes = u64::from(pixels.width())
+            .saturating_mul(u64::from(pixels.height()))
+            .saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
         let mut info = apply_reported_orientation(
             convert_native_info(&native_info),
             &native_info,
@@ -157,55 +278,30 @@ impl AvifDecoder<'_> {
         if let Ok(probe) = crate::detect::probe(&self.data) {
             output = output.with_source_encoding_details(probe);
         }
-        // Gain-map rendition intent. Components decodes the gain-map AV1
-        // payload into a DecodedGainMap; ReconstructHdr ADDITIONALLY
-        // applies it to the base via zenpixels-convert (above) — the output
-        // pixels are linear f32 RGBA with 1.0 = SDR white, and the
-        // components are still surfaced for transcode use. Unknown
-        // future modes are refused, never mis-rendered.
-        let surface_components = match self.gain_map_render {
-            zencodec::decode::GainMapRender::BaseOnly => false,
-            zencodec::decode::GainMapRender::Components
-            | zencodec::decode::GainMapRender::ReconstructHdr { .. } => true,
-            _ => {
-                return Err(at!(Error::InvalidParameters(
-                    "unrecognized GainMapRender mode".into()
-                )));
-            }
-        };
-
         // Attach gain map / depth map as typed extras only when opted in.
         // Metadata (`ImageInfo.supplements`, `GainMapPresence`) is always
         // populated regardless — only the heavy data blobs are gated.
-        if (self.extract_gain_map || surface_components)
+        if surface_components
             && let Some(gm) = native_info.gain_map
             && let Some(metadata) = convert_gain_map_info(&gm)
         {
-            // Components: decode the AV1-coded gain-map image into pixels.
-            // Errors only when a present gain map is malformed.
-            if surface_components {
-                let (px, gw, gh, channels) =
-                    crate::decode_av1::decode_av1_obu_with_config(&gm.gain_map_data, &self.config)?;
-                let layout = if channels == 1 {
-                    zenpixels::SampleLayout::GRAY8
-                } else {
-                    zenpixels::SampleLayout::RGB8
-                };
-                let desc = PixelFormat::new(
-                    layout,
-                    zenpixels::ColorSpace::untagged(channels, zenpixels::AlphaMode::None),
-                )
-                .map_err(|_| at!(Error::Malformed("invalid gain-map pixel format")))?;
-                let pixels = zenpixels::PixelBuf::from_bytes(px, gw, gh, desc).map_err(|_| {
-                    at!(Error::Decode {
-                        code: -1,
-                        msg: "gain-map pixel buffer creation failed",
-                    })
-                })?;
-                let gain = zencodec::decode::DecodedGainMap::try_new(pixels, metadata.clone())
-                    .map_err(|_| at!(Error::Malformed("invalid gain-map pixels")))?;
-                output = output.with_extras(gain);
-            }
+            let gm_pixels = if let Some(gm_buf) = reconstructed_gm {
+                gm_buf
+            } else {
+                let gm_cfg = prepare_gain_map_config(
+                    &gm,
+                    base_pixels,
+                    output_bytes,
+                    0,
+                    false,
+                    &self.limits,
+                    &self.config,
+                )?;
+                decode_gain_map_pixels(&gm.gain_map_data, &gm_cfg, stop)?
+            };
+            let gain = zencodec::decode::DecodedGainMap::try_new(gm_pixels, metadata.clone())
+                .map_err(|_| at!(Error::Malformed("invalid gain-map pixels")))?;
+            output = output.with_extras(gain);
             let source = zencodec::gainmap::GainMapSource::new(
                 gm.gain_map_data,
                 zencodec::ImageFormat::Avif,

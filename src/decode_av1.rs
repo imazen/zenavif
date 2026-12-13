@@ -51,7 +51,7 @@ fn narrow_code<D: Into<u32>>(v: u32, bit_depth: D) -> u8 {
 /// }
 /// ```
 pub fn decode_av1_obu(data: &[u8]) -> Result<(Vec<u8>, u32, u32, u8)> {
-    decode_av1_obu_with_config(data, &crate::DecoderConfig::default())
+    decode_av1_obu_with_config(data, &crate::DecoderConfig::default(), &enough::Unstoppable)
 }
 
 /// [`decode_av1_obu`] with the decode backend + caps taken from a
@@ -59,25 +59,50 @@ pub fn decode_av1_obu(data: &[u8]) -> Result<(Vec<u8>, u32, u32, u8)> {
 /// `decode_backend` like the primary/alpha item decodes do.
 pub(crate) fn decode_av1_obu_with_config(
     data: &[u8],
-    #[cfg_attr(not(feature = "zenav1-aom"), allow(unused_variables))] config: &crate::DecoderConfig,
+    config: &crate::DecoderConfig,
+    stop: &dyn enough::Stop,
 ) -> Result<(Vec<u8>, u32, u32, u8)> {
-    #[cfg(feature = "zenav1-aom")]
-    if config.decode_backend == crate::DecodeBackend::Zenav1Aom {
-        return decode_av1_obu_aom_8bit(data, config);
-    }
+    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
     if data.is_empty() {
         return Err(at!(Error::UnexpectedEof("empty AV1 OBU data")));
+    }
+    if let Ok(meta) = zenavif_parse::AV1Metadata::parse_av1_bitstream(data) {
+        let (w, h) = (meta.max_frame_width.get(), meta.max_frame_height.get());
+        let pixels = u64::from(w) * u64::from(h);
+        if config.frame_size_limit > 0 && pixels > u64::from(config.frame_size_limit) {
+            return Err(at!(Error::ImageTooLarge {
+                width: w,
+                height: h,
+            }));
+        }
+        if let Some(mem_limit) = config.parser_peak_memory_limit {
+            let channels: u64 = if meta.monochrome { 1 } else { 3 };
+            let out_bytes = pixels.saturating_mul(channels);
+            if out_bytes > mem_limit {
+                return Err(at!(Error::ResourceLimit(format!(
+                    "AV1 OBU decode requires {out_bytes} bytes, exceeding the {mem_limit}-byte memory limit"
+                ))));
+            }
+        }
+    }
+    #[cfg(feature = "zenav1-aom")]
+    if config.decode_backend == crate::DecodeBackend::Zenav1Aom {
+        return decode_av1_obu_aom_8bit(data, config, stop);
     }
 
     let mut settings = Settings::default();
     settings.threads = 1;
+    settings.frame_size_limit = config.frame_size_limit;
 
     let mut decoder = Rav1dDecoder::with_settings(settings).map_err(|e| {
         e.map_error(|re| error_from_rav1d(re, "failed to create AV1 decoder"))
             .at()
     })?;
 
-    let frame = decode_single_frame(&mut decoder, data)?;
+    let frame = crate::cancel::with_relayed_stop(stop, |token| {
+        decoder.set_stop(token);
+        decode_single_frame(&mut decoder, data)
+    })?;
 
     let bit_depth = frame.bit_depth();
     let layout = frame.pixel_layout();
@@ -545,8 +570,8 @@ pub fn decode_av1_obu_yuv(data: &[u8], backend: DecodeBackend) -> Result<Decoded
 /// What each backend receives:
 /// * **Rav1dSafe** — `config.frame_size_limit` via the managed
 ///   `Settings::frame_size_limit` (header-rejected before frame allocation);
-///   `stop` is polled at the phase boundary (the managed single-frame call
-///   has no in-loop hook on this seam).
+///   `stop` is checked at entry and relayed to native frame decoding on
+///   platforms with threads.
 /// * **Zenav1Aom** — the full upstream `DecodeConfig`: `frame_size_limit` as
 ///   `DecodeLimits::max_pixels`, `stop` polled in-loop at SB-row/tile/frame
 ///   cadence, and `config.alloc_pref` as the `AllocMode`
@@ -561,8 +586,35 @@ pub fn decode_av1_obu_yuv_with(
     stop: &(impl enough::Stop + ?Sized),
 ) -> Result<DecodedYuv> {
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+    if let Some(mem_limit) = config.parser_peak_memory_limit
+        && let Ok(meta) = zenavif_parse::AV1Metadata::parse_av1_bitstream(data)
+    {
+        let (w, h) = (meta.max_frame_width.get(), meta.max_frame_height.get());
+        let luma_pixels = u64::from(w) * u64::from(h);
+        let chroma_pixels = if meta.monochrome {
+            0
+        } else {
+            let uv_w = if meta.chroma_subsampling.horizontal {
+                w.div_ceil(2)
+            } else {
+                w
+            };
+            let uv_h = if meta.chroma_subsampling.vertical {
+                h.div_ceil(2)
+            } else {
+                h
+            };
+            u64::from(uv_w) * u64::from(uv_h) * 2
+        };
+        let yuv_bytes = luma_pixels.saturating_add(chroma_pixels).saturating_mul(2);
+        if yuv_bytes > mem_limit {
+            return Err(at!(Error::ResourceLimit(format!(
+                "AV1 YUV decode requires {yuv_bytes} bytes, exceeding the {mem_limit}-byte memory limit"
+            ))));
+        }
+    }
     match backend {
-        DecodeBackend::Rav1dSafe => decode_av1_obu_yuv_rav1d_with(data, config),
+        DecodeBackend::Rav1dSafe => decode_av1_obu_yuv_rav1d_with(data, config, stop),
         #[cfg(feature = "zenav1-aom")]
         DecodeBackend::Zenav1Aom => decode_av1_obu_yuv_aomrs_with(data, config, stop),
         #[cfg(feature = "unsafe-asm")]
@@ -573,12 +625,27 @@ pub fn decode_av1_obu_yuv_with(
 /// rav1d-safe backend: managed decode, then copy the decoded planes into tight
 /// (unpadded) `u16` buffers (widening 8-bit samples) so the output matches the
 /// zenav1-aom backend's shape exactly.
-fn decode_av1_obu_yuv_rav1d_with(data: &[u8], config: &crate::DecoderConfig) -> Result<DecodedYuv> {
+fn decode_av1_obu_yuv_rav1d_with(
+    data: &[u8],
+    config: &crate::DecoderConfig,
+    stop: &(impl enough::Stop + ?Sized),
+) -> Result<DecodedYuv> {
     if data.is_empty() {
         return Err(at!(Error::Decode {
             code: -1,
             msg: "empty AV1 OBU data",
         }));
+    }
+    if config.frame_size_limit > 0
+        && let Ok(meta) = zenavif_parse::AV1Metadata::parse_av1_bitstream(data)
+    {
+        let (w, h) = (meta.max_frame_width.get(), meta.max_frame_height.get());
+        if u64::from(w) * u64::from(h) > u64::from(config.frame_size_limit) {
+            return Err(at!(Error::ImageTooLarge {
+                width: w,
+                height: h,
+            }));
+        }
     }
     let mut settings = Settings::default();
     settings.threads = 1;
@@ -591,7 +658,10 @@ fn decode_av1_obu_yuv_rav1d_with(data: &[u8], config: &crate::DecoderConfig) -> 
             msg: "failed to create AV1 decoder",
         })
     })?;
-    let frame = decode_single_frame(&mut decoder, data)?;
+    let frame = crate::cancel::with_relayed_stop(stop, |token| {
+        decoder.set_stop(token);
+        decode_single_frame(&mut decoder, data)
+    })?;
 
     let width = frame.width() as usize;
     let height = frame.height() as usize;
@@ -682,9 +752,10 @@ fn decode_av1_obu_yuv_rav1d_with(data: &[u8], config: &crate::DecoderConfig) -> 
 fn decode_av1_obu_aom_8bit(
     data: &[u8],
     config: &crate::DecoderConfig,
+    stop: &dyn enough::Stop,
 ) -> Result<(Vec<u8>, u32, u32, u8)> {
     use crate::yuv_convert as yc;
-    let aom_config = aom_config_from(config);
+    let aom_config = aom_config_from(config).with_stop(stop);
     let fd = aom_decode::frame::decode_frame_obus_with(data, &aom_config).map_err(map_aom_error)?;
     let (w, h) = (fd.width, fd.height);
     let bd = fd.bit_depth as u8;
@@ -695,13 +766,34 @@ fn decode_av1_obu_aom_8bit(
     } else {
         yc::YuvRange::Limited
     };
+    const STRIP_H: usize = 16;
     if fd.monochrome {
-        let mut gray = vec![rgb::Gray::<u16>::new(0); px];
-        yc::yuv400_to_rgbx_strip::<u16, rgb::Gray<u16>>(&fd.y, w, w, 0, h, range, bd, &mut gray);
-        let out: Vec<u8> = gray
-            .iter()
-            .map(|g| narrow_code(u32::from(g.value()), bd))
-            .collect();
+        let mut out = crate::alloc_util::alloc_zeroed::<u8>(config.alloc_pref, true, px)?;
+        let strip_max = STRIP_H.min(h);
+        let strip_px = w
+            .checked_mul(strip_max)
+            .ok_or_else(|| at!(Error::OutOfMemory))?;
+        let mut gray = vec![rgb::Gray::<u16>::new(0); strip_px];
+        let mut y0 = 0usize;
+        while y0 < h {
+            let strip_h = STRIP_H.min(h - y0);
+            let n = w * strip_h;
+            yc::yuv400_to_rgbx_strip::<u16, rgb::Gray<u16>>(
+                &fd.y,
+                w,
+                w,
+                y0,
+                strip_h,
+                range,
+                bd,
+                &mut gray[..n],
+            );
+            let dst = &mut out[y0 * w..][..n];
+            for (d, g) in dst.iter_mut().zip(&gray[..n]) {
+                *d = narrow_code(u32::from(g.value()), bd);
+            }
+            y0 += strip_h;
+        }
         return Ok((out, w as u32, h as u32, 1));
     }
     let hint = Some(crate::cicp_resolve::AVIF_DEFAULT_MC);
@@ -746,33 +838,44 @@ fn decode_av1_obu_aom_8bit(
         (1, 0) => yc::ChromaSubsampling::Cs422,
         _ => yc::ChromaSubsampling::Cs420,
     };
-    let mut wide = vec![rgb::Rgb::<u16> { r: 0, g: 0, b: 0 }; px];
-    yc::yuv16_to_rgbx_strip::<rgb::Rgb<u16>>(
-        sampling,
-        &fd.y,
-        w,
-        &fd.u,
-        fd.width_uv,
-        &fd.v,
-        fd.width_uv,
-        w,
-        h,
-        0,
-        h,
-        range,
-        matrix,
-        bd,
-        &mut wide,
-    );
     let mut out = crate::alloc_util::alloc_zeroed::<u8>(
         config.alloc_pref,
         true,
         px.checked_mul(3).ok_or_else(|| at!(Error::OutOfMemory))?,
     )?;
-    for (i, p) in wide.iter().enumerate() {
-        out[i * 3] = narrow_code(u32::from(p.r), bd);
-        out[i * 3 + 1] = narrow_code(u32::from(p.g), bd);
-        out[i * 3 + 2] = narrow_code(u32::from(p.b), bd);
+    let strip_max = STRIP_H.min(h);
+    let strip_px = w
+        .checked_mul(strip_max)
+        .ok_or_else(|| at!(Error::OutOfMemory))?;
+    let mut wide = vec![rgb::Rgb::<u16> { r: 0, g: 0, b: 0 }; strip_px];
+    let mut y0 = 0usize;
+    while y0 < h {
+        let strip_h = STRIP_H.min(h - y0);
+        let n = w * strip_h;
+        yc::yuv16_to_rgbx_strip::<rgb::Rgb<u16>>(
+            sampling,
+            &fd.y,
+            w,
+            &fd.u,
+            fd.width_uv,
+            &fd.v,
+            fd.width_uv,
+            w,
+            h,
+            y0,
+            strip_h,
+            range,
+            matrix,
+            bd,
+            &mut wide[..n],
+        );
+        let dst = &mut out[y0 * w * 3..][..n * 3];
+        for (chunk, p) in dst.as_chunks_mut::<3>().0.iter_mut().zip(&wide[..n]) {
+            chunk[0] = narrow_code(u32::from(p.r), bd);
+            chunk[1] = narrow_code(u32::from(p.g), bd);
+            chunk[2] = narrow_code(u32::from(p.b), bd);
+        }
+        y0 += strip_h;
     }
     Ok((out, w as u32, h as u32, 3))
 }
@@ -868,6 +971,35 @@ mod tests {
     fn empty_data_returns_error() {
         let result = decode_av1_obu(&[]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn decode_av1_obu_with_config_enforces_frame_size_and_memory_limits() {
+        let path = format!(
+            "{}/tests/vectors/zenavif/mono_gradient_8b_full.avif",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let file = std::fs::read(&path).unwrap();
+        let parser = zenavif_parse::AvifParser::from_bytes(&file).unwrap();
+        let payload = parser.primary_data().unwrap();
+
+        let tiny_px = crate::DecoderConfig::default().frame_size_limit(1);
+        let err = decode_av1_obu_with_config(&payload, &tiny_px, &enough::Unstoppable).unwrap_err();
+        assert!(
+            matches!(err.error(), Error::ImageTooLarge { .. }),
+            "expected ImageTooLarge, got {err}"
+        );
+
+        let tiny_mem = crate::DecoderConfig {
+            parser_peak_memory_limit: Some(1),
+            ..Default::default()
+        };
+        let err =
+            decode_av1_obu_with_config(&payload, &tiny_mem, &enough::Unstoppable).unwrap_err();
+        assert!(
+            matches!(err.error(), Error::ResourceLimit(_)),
+            "expected ResourceLimit, got {err}"
+        );
     }
 
     /// zenavif#18 (3): the `pixel_count * 3` RGB byte length must be a

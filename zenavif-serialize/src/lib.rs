@@ -76,6 +76,7 @@ fn add_gain_map<'data>(
     base_size: (u32, u32),
     gm: &'data GainMapConfig,
 ) -> io::Result<u16> {
+    let sequence = seq_header::parse(&gm.av1_data);
     let gm_depth = gm.bit_depth;
     let gain_map_id = *next_item_id;
     *next_item_id += 1;
@@ -92,8 +93,8 @@ fn add_gain_map<'data>(
     // MIAF: coded items carry a mandatory pixi (strict readers reject
     // the gain-map item without one).
     let gm_pixi = push_prop(ipco, IpcoProp::Pixi(PixiBox {
-        channels: if gm.monochrome { 1 } else { 3 },
-        depth: gm.bit_depth,
+        channels: if sequence.map_or(gm.monochrome, |h| h.monochrome) { 1 } else { 3 },
+        depth: sequence.map_or(gm_depth, |h| h.bit_depth),
     }))?;
     // AV1 seq_profile rules: 0 (Main) = 8/10-bit 4:2:0 or mono;
     // 1 (High) = 8/10-bit 4:4:4; 2 (Professional) = 12-bit anything,
@@ -108,7 +109,7 @@ fn add_gain_map<'data>(
     } else {
         0 // 4:2:0 or monochrome
     };
-    let gm_av1c = push_prop(ipco, IpcoProp::Av1C(Av1CBox {
+    let declared_av1c = Av1CBox {
         seq_profile: gm_profile,
         seq_level_idx_0: 31,
         seq_tier_0: false,
@@ -118,10 +119,32 @@ fn add_gain_map<'data>(
         chroma_subsampling_x: gm.chroma_subsampling.horizontal,
         chroma_subsampling_y: gm.chroma_subsampling.vertical,
         chroma_sample_position: 0,
-    }))?;
+    };
+    let gm_av1c = push_prop(
+        ipco,
+        IpcoProp::Av1C(sequence.map_or(declared_av1c, seq_header::SeqHeader::to_av1c)),
+    )?;
+    let mut gm_props = from_array([gm_ispe, gm_pixi, gm_av1c | ESSENTIAL_BIT]);
+    if let Some(header) = sequence {
+        use constants::{ColorPrimaries, MatrixCoefficients, TransferCharacteristics};
+        // Readers can use the item's matrix before consulting the AV1 header.
+        // Keep identity RGB gain codes out of the YUV conversion path.
+        let colr = header.agreeing_colr(ColrBox {
+            color_primaries: ColorPrimaries::Unspecified,
+            transfer_characteristics: TransferCharacteristics::Unspecified,
+            matrix_coefficients: MatrixCoefficients::Unspecified,
+            full_range_flag: header.color_range,
+        });
+        if colr.color_primaries as u8 == header.color_primaries
+            && colr.transfer_characteristics as u8 == header.transfer_characteristics
+            && colr.matrix_coefficients as u8 == header.matrix_coefficients
+        {
+            gm_props.push(push_prop(ipco, IpcoProp::Colr(colr))?);
+        }
+    }
     ipma_entries.push(IpmaEntry {
         item_id: gain_map_id,
-        prop_ids: from_array([gm_ispe, gm_pixi, gm_av1c | ESSENTIAL_BIT]),
+        prop_ids: gm_props,
     });
     iloc_items.push(IlocItem {
         id: gain_map_id,
