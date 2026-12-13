@@ -1099,7 +1099,7 @@ impl AvifEncoderConfig {
             svt_tuning: (config.backend == Av1Backend::Zenav1Svt).then(|| config.svt_tuning()),
             replay: Some(ReplayQuality {
                 color: config.quality.to_bits(),
-                reported_quality: self.trait_quality.unwrap_or(config.quality).to_bits(),
+                reported_quality: config.quality.to_bits(),
                 alpha: config.alpha_quality.map(f32::to_bits),
                 lossless: config.lossless,
             }),
@@ -1209,7 +1209,7 @@ impl AvifEncoderConfig {
         let resolved = if self.inner.lossless && available_fidelity(&self.inner) {
             Fidelity::Lossless
         } else {
-            Fidelity::codec_quality(self.trait_quality.unwrap_or(self.inner.quality))
+            Fidelity::codec_quality(self.inner.quality)
         };
         point = point.with_effective_fidelity(resolved);
         if let Some(level) = option.native_level() {

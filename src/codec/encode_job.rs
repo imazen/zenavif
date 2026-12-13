@@ -37,6 +37,8 @@ pub struct AvifEncodeJob {
     pub(super) policy: Option<zencodec::encode::EncodePolicy>,
     pub(super) required_metadata: Option<Metadata>,
     pub(super) canvas_size: Option<(u32, u32)>,
+    pub(super) gain_map: Option<super::gain_map_encode::GainMapInput>,
+    pub(super) square_pixels: bool,
     pub(super) loop_count: Option<Option<u32>>,
 }
 
@@ -109,6 +111,58 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
         self
     }
 
+    fn resource_limits(&self) -> Option<ResourceLimits> {
+        Some(self.limits)
+    }
+
+    fn try_set_resolution(
+        &mut self,
+        resolution: zencodec::Resolution,
+    ) -> Result<(), zencodec::errors::ResolutionError> {
+        use zencodec::{ResolutionUnit, errors::ResolutionError};
+        resolution.validate()?;
+        if resolution.unit != ResolutionUnit::Unknown {
+            return Err(ResolutionError::Unsupported);
+        }
+        if self
+            .required_metadata
+            .as_ref()
+            .is_some_and(|meta| meta.exif.is_some() || meta.xmp.is_some())
+        {
+            return Err(ResolutionError::Unsupported);
+        }
+        // AVIF 1.2 §9.1.2 permits only square pixels in pasp.
+        if resolution.try_integer_density(ResolutionUnit::Unknown, u32::MAX)? != (1, 1) {
+            return Err(ResolutionError::NotRepresentable);
+        }
+        self.square_pixels = true;
+        Ok(())
+    }
+
+    fn with_gain_map_pixels(
+        mut self,
+        gain_map: zencodec::gainmap::DecodedGainMap,
+    ) -> Result<Self, Self::Error> {
+        self.gain_map =
+            Some(super::gain_map_encode::GainMapInput::pixels(gain_map).map_err(CodecError::of)?);
+        Ok(self)
+    }
+
+    fn with_gain_map_encoded(
+        mut self,
+        gain_map: zencodec::gainmap::GainMapSource,
+    ) -> Result<Self, Self::Error> {
+        self.gain_map = Some(
+            super::gain_map_encode::GainMapInput::encoded(
+                gain_map,
+                &self.limits,
+                self.pulse.as_ref(),
+            )
+            .map_err(CodecError::of)?,
+        );
+        Ok(self)
+    }
+
     fn try_set_metadata_policy(
         &mut self,
         meta: Metadata,
@@ -118,6 +172,7 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
         if meta.diffuse_white.is_some()
             || meta.mastering_display.is_some()
             || meta.orientation != zencodec::Orientation::Identity
+            || self.square_pixels && (meta.exif.is_some() || meta.xmp.is_some())
             || meta.icc_profile.as_deref().is_some_and(|icc| {
                 !matches!(&icc.get(36..40), Some(signature) if *signature == b"acsp")
                     || !matches!(
@@ -189,6 +244,7 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
         declaration: &zencodec::encode::EncodeDeclaration,
     ) -> Result<zencodec::encode::EncodePlan, zencodec::encode::BoxedError> {
         if self.required_metadata.is_some()
+            || self.gain_map.is_some()
             || !super::declared::color_supported(&self.config.inner)
             || self.icc_profile.is_some()
             || self.cicp.is_some_and(|c| c != zencodec::Cicp::SRGB)
@@ -335,6 +391,17 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
             }
             // threads == 0 only from future unknown variants; leave default
         }
+        if let Some(gain_map) = self.gain_map {
+            if orientation != zencodec::Orientation::Identity {
+                return Err(CodecError::of(whereat::at!(crate::Error::Unsupported(
+                    "gain map embedding requires the base and gain map to share stored orientation"
+                ))));
+            }
+            config = gain_map
+                .attach(config, &self.limits, self.pulse.as_ref())
+                .map_err(CodecError::of)?;
+        }
+        config.square_pixels = self.square_pixels;
         let icc_profile = plan_icc;
         Ok(AvifEncoder {
             controls: self.config.controls,
@@ -364,6 +431,11 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
     }
 
     fn animation_frame_encoder(self) -> Result<AvifAnimationFrameEncoder, At<CodecError>> {
+        if self.gain_map.is_some() || self.config.inner.gain_map.is_some() {
+            return Err(CodecError::of(whereat::at!(
+                crate::Error::UnsupportedOperation(zencodec::UnsupportedOperation::GainMapEncode)
+            )));
+        }
         if self.required_metadata.is_some() {
             return Err(crate::Error::UnsupportedOperation(
                 zencodec::UnsupportedOperation::MetadataRetention,
@@ -383,6 +455,7 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
             )));
         }
         let mut config = self.config.inner.clone();
+        config.square_pixels = self.square_pixels;
         // Resolve color description the same way as the still path (single source
         // of truth): lower the resolved CICP to nclx and carry the resolved ICC.
         let AvifColorCarriers {

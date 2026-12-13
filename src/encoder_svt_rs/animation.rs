@@ -204,6 +204,9 @@ fn encode_frames<F>(
     if let Some(axis) = config.mirror {
         mux.set_mirror(axis);
     }
+    if config.square_pixels {
+        mux.set_pixel_aspect_ratio(1, 1);
+    }
     if let Some((cll, fall)) = config.content_light_level {
         mux.set_clli(zenavif_serialize::ClliBox::new(cll, fall));
     }

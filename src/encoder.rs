@@ -21,7 +21,7 @@ use whereat::{ResultAtExt, at};
 /// (a config fault) vs `EncoderStatus` (a runtime-state fault) into one
 /// string, losing which — falls back to the opaque `Encode` bucket
 /// (`Internal(Dependency)`; see `Error::category`).
-fn error_from_ravif(e: ravif::Error) -> Error {
+pub(crate) fn error_from_ravif(e: ravif::Error) -> Error {
     match e {
         ravif::Error::TooFewPixels => {
             Error::InvalidBuffer("provided buffer is smaller than width * height".into())
@@ -390,6 +390,7 @@ pub struct EncoderConfig {
     pub(crate) chroma_subsampling: EncodeChromaSubsampling,
     pub(crate) alpha_color_mode: EncodeAlphaMode,
     pub(crate) threads: Option<usize>,
+    pub(crate) square_pixels: bool,
     pub(crate) exif: Option<Vec<u8>>,
     /// XMP metadata to embed
     pub(crate) xmp: Option<Vec<u8>>,
@@ -543,6 +544,7 @@ impl Default for EncoderConfig {
             transfer_characteristics: None,
             matrix_coefficients: None,
             pixel_range: None,
+            square_pixels: false,
             gain_map: None,
             gain_map_alt_colr: None,
             gain_map_alt_icc: None,
@@ -1424,6 +1426,9 @@ fn build_ravif_encoder(
         .with_alpha_quality(effective_alpha_quality(config));
     if let Some(ref exif_data) = config.exif {
         enc = enc.with_exif(exif_data.as_slice());
+    }
+    if config.square_pixels {
+        enc = enc.with_square_pixels();
     }
     if let Some(ref xmp_data) = config.xmp {
         enc = enc.with_xmp(xmp_data.clone());

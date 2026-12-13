@@ -226,6 +226,14 @@ impl AvifEncoderConfig {
         self.trait_quality
     }
 
+    fn with_native_fidelity_quality(self, quality: f32) -> Self {
+        let mut config = self
+            .with_lossless(false)
+            .with_quality(quality.clamp(0.0, 100.0));
+        config.quality_pinned = false;
+        config
+    }
+
     /// Enable or disable lossless encoding.
     #[must_use]
     pub fn with_lossless(self, lossless: bool) -> Self {
@@ -368,7 +376,8 @@ pub(super) static AVIF_ENCODE_CAPABILITIES: zencodec::encode::EncodeCapabilities
         .with_gain_map(true)
         .with_animation(true)
         .with_animation_timing(true)
-        .with_native_gray(false)
+        .with_push_rows(true)
+        .with_native_gray(cfg!(feature = "encode-mono"))
         .with_native_16bit(true)
         .with_native_f32(false)
         .with_native_alpha(true)
@@ -561,18 +570,16 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
                 if super::operating_point::available_fidelity(&self.inner) {
                     self.with_lossless(true)
                 } else {
-                    self.with_lossless(false).with_generic_quality(100.0)
+                    self.with_native_fidelity_quality(100.0)
                 }
             }
             Fidelity::Lossy(LossyTarget::CodecSpecificQuality(q)) => {
-                self.with_lossless(false).with_generic_quality(q)
+                self.with_native_fidelity_quality(q)
             }
-            Fidelity::Lossy(LossyTarget::ApproxSsim2(s)) => {
-                self.with_lossless(false).with_generic_quality(s)
-            }
+            Fidelity::Lossy(LossyTarget::ApproxSsim2(s)) => self.with_native_fidelity_quality(s),
             Fidelity::Lossy(LossyTarget::ApproxButteraugli(d)) => {
                 let q = (96.0 - d * 12.0).clamp(0.0, 100.0);
-                self.with_lossless(false).with_generic_quality(q)
+                self.with_native_fidelity_quality(q)
             }
             // `Fidelity` / `LossyTarget` are `#[non_exhaustive]`.
             _ => self.with_lossless(false),
@@ -581,10 +588,10 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
 
     fn resolved_target_fidelity(&self) -> Option<zencodec::encode::Fidelity> {
         use zencodec::encode::Fidelity;
-        if self.lossless {
+        if self.inner.lossless && super::operating_point::available_fidelity(&self.inner) {
             Some(Fidelity::Lossless)
         } else {
-            self.trait_quality.map(Fidelity::codec_quality)
+            Some(Fidelity::codec_quality(self.inner.quality))
         }
     }
 
@@ -681,6 +688,8 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
             policy: None,
             required_metadata: None,
             canvas_size: None,
+            gain_map: None,
+            square_pixels: false,
             loop_count: None,
         }
     }

@@ -967,6 +967,9 @@ impl CodedSvtFrame {
             },
             self.monochrome,
         );
+        if config.square_pixels {
+            aviffy.set_pixel_aspect_ratio(1, 1);
+        }
         crate::encoder::mux_gain_map(config, &mut aviffy)?;
         aviffy.set_premultiplied_alpha(
             self.alpha.is_some()

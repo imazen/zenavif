@@ -278,6 +278,7 @@ pub struct Encoder<'exif_slice> {
     xmp: Option<Vec<u8>>,
     /// Pre-encoded gain map for UltraHDR / ISO 21496-1
     gain_map: Option<GainMapData>,
+    square_pixels: bool,
     /// Enable AV1 quantization matrices (imazen/rav1e fork)
     #[cfg(feature = "imazen")]
     pub(crate) enable_qm: bool,
@@ -378,6 +379,7 @@ impl<'exif_slice> Default for Encoder<'exif_slice> {
             icc_profile: None,
             xmp: None,
             gain_map: None,
+            square_pixels: false,
             #[cfg(feature = "imazen")]
             enable_qm: true,
             #[cfg(feature = "imazen")]
@@ -943,6 +945,12 @@ impl<'exif_slice> Encoder<'exif_slice> {
         self
     }
 
+    #[doc(hidden)]
+    pub fn with_square_pixels(mut self) -> Self {
+        self.square_pixels = true;
+        self
+    }
+
     /// Enable/disable AV1 quantization matrices (imazen/rav1e fork).
     ///
     /// QM applies frequency-dependent quantization weights based on contrast
@@ -1359,6 +1367,9 @@ impl Encoder<'_> {
         if let Some(mirror) = self.mirror {
             image.set_mirror(mirror);
         }
+        if self.square_pixels {
+            image.set_pixel_aspect_ratio(1, 1);
+        }
         if let Some(cl) = self.content_light {
             image.set_clli(zenavif_serialize::ClliBox::new(
                 cl.max_content_light_level,
@@ -1530,6 +1541,29 @@ impl Encoder<'_> {
                     12,
                 )
                 .at(),
+        }
+    }
+
+    /// Encode native luma codes at the configured AV1 bit depth.
+    #[doc(hidden)]
+    pub fn encode_gray_codes(
+        &self,
+        width: usize,
+        height: usize,
+        codes: impl Iterator<Item = u16> + Send,
+    ) -> Result<EncodedImage> {
+        self.check_pixel_limit(width, height).at()?;
+        match self.output_depth {
+            BitDepth::Eight => self.encode_gray_planes_internal::<u8>(
+                width,
+                height,
+                codes.map(|code| code as u8),
+                8,
+            ),
+            BitDepth::Auto | BitDepth::Ten => {
+                self.encode_gray_planes_internal::<u16>(width, height, codes, 10)
+            }
+            BitDepth::Twelve => self.encode_gray_planes_internal::<u16>(width, height, codes, 12),
         }
     }
 
@@ -1708,15 +1742,7 @@ impl Encoder<'_> {
         if let Some(ref xmp) = self.xmp {
             serializer_config.set_xmp(xmp.clone());
         }
-        if let Some(ref gm) = self.gain_map {
-            serializer_config.set_gain_map(
-                gm.av1_data.clone(),
-                gm.width,
-                gm.height,
-                gm.bit_depth,
-                gm.metadata.clone(),
-            );
-        }
+        self.set_still_properties(&mut serializer_config)?;
 
         let avif_file = serializer_config.to_vec(
             &color,
@@ -2165,29 +2191,7 @@ impl Encoder<'_> {
         if let Some(ref xmp) = self.xmp {
             serializer_config.set_xmp(xmp.clone());
         }
-        if let Some(ref gm) = self.gain_map {
-            serializer_config.set_gain_map(
-                gm.av1_data.clone(),
-                gm.width,
-                gm.height,
-                gm.bit_depth,
-                gm.metadata.clone(),
-            );
-            // The gain-map item's av1C must describe its actual payload.
-            serializer_config.set_gain_map_chroma_subsampling(
-                zenavif_serialize::ChromaSubsampling {
-                    horizontal: gm.chroma_subsampling.0,
-                    vertical: gm.chroma_subsampling.1,
-                },
-            );
-            serializer_config.set_gain_map_monochrome(gm.monochrome);
-            if let Some((p, t, m, full)) = gm.alt_colr_cicp {
-                serializer_config.set_gain_map_alt_colr(gain_map_alt_colr_box(p, t, m, full)?);
-            }
-            if let Some(ref icc) = gm.alt_icc {
-                serializer_config.set_gain_map_alt_icc(icc.clone());
-            }
-        }
+        self.set_still_properties(&mut serializer_config)?;
         let avif_file = serializer_config.to_vec(
             &color,
             alpha.as_deref(),
@@ -2203,6 +2207,34 @@ impl Encoder<'_> {
             color_byte_size,
             alpha_byte_size,
         })
+    }
+
+    fn set_still_properties(&self, mux: &mut zenavif_serialize::Aviffy) -> Result<()> {
+        if self.square_pixels {
+            mux.set_pixel_aspect_ratio(1, 1);
+        }
+        if let Some(ref gm) = self.gain_map {
+            mux.set_gain_map(
+                gm.av1_data.clone(),
+                gm.width,
+                gm.height,
+                gm.bit_depth,
+                gm.metadata.clone(),
+            );
+            // The gain-map item's av1C must describe its actual payload.
+            mux.set_gain_map_chroma_subsampling(zenavif_serialize::ChromaSubsampling {
+                horizontal: gm.chroma_subsampling.0,
+                vertical: gm.chroma_subsampling.1,
+            });
+            mux.set_gain_map_monochrome(gm.monochrome);
+            if let Some((p, t, m, full)) = gm.alt_colr_cicp {
+                mux.set_gain_map_alt_colr(gain_map_alt_colr_box(p, t, m, full)?);
+            }
+            if let Some(ref icc) = gm.alt_icc {
+                mux.set_gain_map_alt_icc(icc.clone());
+            }
+        }
+        Ok(())
     }
 }
 
