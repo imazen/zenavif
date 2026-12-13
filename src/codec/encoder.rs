@@ -155,6 +155,8 @@ impl AvifEncoder {
             });
             if parsed.exif().transpose().map_err(parse_error)?.as_deref() != meta.exif.as_deref()
                 || parsed.xmp().transpose().map_err(parse_error)?.as_deref() != meta.xmp.as_deref()
+                || super::orientation::avif_to_orientation(parsed.rotation(), parsed.mirror())
+                    != meta.orientation
                 || icc != meta.icc_profile.as_deref()
                 || meta.cicp.is_some_and(|required| cicp != Some(required))
                 || cll != meta.content_light_level
