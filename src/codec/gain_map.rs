@@ -15,26 +15,70 @@ pub(super) struct GainMapDecodeEstimate {
     pub width: u32,
     pub height: u32,
     pub pixels: u64,
+    pub yuv_bytes: u64,
     pub raster_bytes: u64,
+    pub decode_peak_bytes: u64,
 }
 
-/// Parse the AV1 sequence header of a gain map and return its dimensions and
-/// estimated decoded raster footprint in bytes.
-pub(super) fn estimate_gain_map_decode(av1: &[u8]) -> Result<GainMapDecodeEstimate, At<Error>> {
-    let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(av1)
-        .map_err(|e| e.map_error(Error::Parse))?;
-    let width = meta.max_frame_width.get();
-    let height = meta.max_frame_height.get();
+fn estimate_footprint(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    monochrome: bool,
+    sub_h: bool,
+    sub_v: bool,
+) -> GainMapDecodeEstimate {
     let pixels = u64::from(width) * u64::from(height);
-    let channels: u64 = if meta.monochrome { 1 } else { 3 };
-    let sample_bytes: u64 = if meta.bit_depth > 8 { 2 } else { 1 };
+    let channels: u64 = if monochrome { 1 } else { 3 };
+    let sample_bytes: u64 = if bit_depth > 8 { 2 } else { 1 };
+    let y_bytes = pixels.saturating_mul(sample_bytes);
+    let uv_bytes = if monochrome {
+        0
+    } else {
+        let uv_w = if sub_h {
+            u64::from(width).div_ceil(2)
+        } else {
+            u64::from(width)
+        };
+        let uv_h = if sub_v {
+            u64::from(height).div_ceil(2)
+        } else {
+            u64::from(height)
+        };
+        uv_w.saturating_mul(uv_h)
+            .saturating_mul(2)
+            .saturating_mul(sample_bytes)
+    };
+    let yuv_bytes = y_bytes.saturating_add(uv_bytes);
     let raster_bytes = pixels.saturating_mul(channels).saturating_mul(sample_bytes);
-    Ok(GainMapDecodeEstimate {
+    let decode_peak_bytes = yuv_bytes.saturating_add(raster_bytes);
+    GainMapDecodeEstimate {
         width,
         height,
         pixels,
+        yuv_bytes,
         raster_bytes,
-    })
+        decode_peak_bytes,
+    }
+}
+
+fn estimate_av1_footprint(meta: &zenavif_parse::AV1Metadata) -> GainMapDecodeEstimate {
+    estimate_footprint(
+        meta.max_frame_width.get(),
+        meta.max_frame_height.get(),
+        meta.bit_depth,
+        meta.monochrome,
+        meta.chroma_subsampling.horizontal,
+        meta.chroma_subsampling.vertical,
+    )
+}
+
+/// Parse the AV1 sequence header of a gain map and return its dimensions and
+/// estimated decoded raster and conversion-peak footprint in bytes.
+pub(super) fn estimate_gain_map_decode(av1: &[u8]) -> Result<GainMapDecodeEstimate, At<Error>> {
+    let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(av1)
+        .map_err(|e| e.map_error(Error::Parse))?;
+    Ok(estimate_av1_footprint(&meta))
 }
 
 /// Enforce dimension, pixel-count, and combined memory budgets for decoding a
@@ -67,9 +111,12 @@ pub(super) fn prepare_gain_map_config(
     limits
         .check_total_pixels(base_pixels.saturating_add(est.pixels))
         .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
-    let total_mem = already_allocated_bytes
-        .saturating_add(est.raster_bytes)
-        .saturating_add(extra_peak_bytes);
+    // Both decoded YUV planes and output raster are live during YUV->RGB conversion,
+    // and `extra_peak_bytes` (HDR reconstruction) overlaps with `est.raster_bytes`.
+    let peak_additional = est
+        .decode_peak_bytes
+        .max(est.raster_bytes.saturating_add(extra_peak_bytes));
+    let total_mem = already_allocated_bytes.saturating_add(peak_additional);
     limits
         .check_memory(total_mem)
         .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
@@ -95,24 +142,19 @@ pub(super) fn decode_gain_map_pixels(
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
     let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(av1)
         .map_err(|e| e.map_error(Error::Parse))?;
-    let (w, h) = (meta.max_frame_width.get(), meta.max_frame_height.get());
-    let pixels_count = u64::from(w) * u64::from(h);
-    if config.frame_size_limit > 0 && pixels_count > u64::from(config.frame_size_limit) {
+    let est = estimate_av1_footprint(&meta);
+    if config.frame_size_limit > 0 && est.pixels > u64::from(config.frame_size_limit) {
         return Err(at!(Error::ImageTooLarge {
-            width: w,
-            height: h,
+            width: est.width,
+            height: est.height,
         }));
     }
-    let channels: u64 = if meta.monochrome { 1 } else { 3 };
-    let sample_bytes: u64 = if meta.bit_depth > 8 { 2 } else { 1 };
-    let raster_bytes = pixels_count
-        .saturating_mul(channels)
-        .saturating_mul(sample_bytes);
     if let Some(mem_limit) = config.parser_peak_memory_limit
-        && raster_bytes > mem_limit
+        && est.decode_peak_bytes > mem_limit
     {
         return Err(at!(Error::ResourceLimit(format!(
-            "gain-map raster requires {raster_bytes} bytes, exceeding remaining {mem_limit}-byte memory budget"
+            "gain-map decode+conversion requires {} bytes ({} YUV + {} raster), exceeding remaining {mem_limit}-byte memory budget",
+            est.decode_peak_bytes, est.yuv_bytes, est.raster_bytes
         ))));
     }
     let format = |layout, channels| {
@@ -619,5 +661,36 @@ fn default_headroom_rounds_once_after_exact_fraction_exponentiation() {
         (roundtripped.base_hdr_headroom().to_f64() as f32)
             .exp2()
             .to_bits()
+    );
+}
+
+#[test]
+fn estimate_footprint_accounts_for_live_yuv_plus_raster() {
+    let est = estimate_footprint(1024, 1024, 10, false, false, false);
+    assert_eq!(est.yuv_bytes, 6 * 1024 * 1024);
+    assert_eq!(est.raster_bytes, 6 * 1024 * 1024);
+    assert_eq!(est.decode_peak_bytes, 12 * 1024 * 1024);
+}
+
+#[test]
+fn decode_gain_map_pixels_enforces_yuv_plus_raster_conversion_peak() {
+    let path = format!(
+        "{}/tests/vectors/zenavif/mono_gradient_8b_full.avif",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let file = std::fs::read(&path).unwrap();
+    let parser = zenavif_parse::AvifParser::from_bytes(&file).unwrap();
+    let payload = parser.primary_data().unwrap();
+    let est = estimate_gain_map_decode(&payload).unwrap();
+    assert!(est.decode_peak_bytes > est.raster_bytes);
+    let between = est.raster_bytes + (est.decode_peak_bytes - est.raster_bytes) / 2;
+    let cfg = crate::DecoderConfig {
+        parser_peak_memory_limit: Some(between),
+        ..Default::default()
+    };
+    let err = decode_gain_map_pixels(&payload, &cfg, &enough::Unstoppable).unwrap_err();
+    assert!(
+        matches!(err.error(), Error::ResourceLimit(_)),
+        "expected ResourceLimit, got {err}"
     );
 }
