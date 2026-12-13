@@ -4398,12 +4398,25 @@ fn parse_tone_map_image(data: &[u8]) -> Result<GainMapMetadata> {
 /// an error otherwise.
 /// See ISO 14496-12:2015 § 8.11.1
 fn read_avif_meta(src: &mut BMFFBox<'_, '_>, options: &ParseOptions) -> Result<AvifInternalMeta> {
-    read_avif_meta_scoped(src, options, true)
+    read_avif_meta_scoped_inner(src, options, true, true)
+}
+
+fn read_avif_meta_sparse(src: &mut BMFFBox<'_, '_>, options: &ParseOptions) -> Result<AvifInternalMeta> {
+    read_avif_meta_scoped_inner(src, options, true, false)
 }
 
 // Track-local meta need not identify a primary image; its descriptive items
 // belong to the track. Keep primary-image validation for the top-level meta.
 fn read_avif_meta_scoped(src: &mut BMFFBox<'_, '_>, options: &ParseOptions, require_primary: bool) -> Result<AvifInternalMeta> {
+    read_avif_meta_scoped_inner(src, options, require_primary, true)
+}
+
+fn read_avif_meta_scoped_inner(
+    src: &mut BMFFBox<'_, '_>,
+    options: &ParseOptions,
+    require_primary: bool,
+    copy_idat: bool,
+) -> Result<AvifInternalMeta> {
     let version = read_fullbox_version_no_flags(src, options)?;
 
     if version != 0 {
@@ -4416,6 +4429,7 @@ fn read_avif_meta_scoped(src: &mut BMFFBox<'_, '_>, options: &ParseOptions, requ
     let mut item_references = TryVec::new();
     let mut properties = TryVec::new();
     let mut idat = None;
+    let mut saw_idat = false;
     let mut entity_groups = TryVec::new();
 
     let mut iter = src.box_iter();
@@ -4446,10 +4460,15 @@ fn read_avif_meta_scoped(src: &mut BMFFBox<'_, '_>, options: &ParseOptions, requ
                 properties = read_iprp(&mut b, options)?;
             },
             BoxType::ItemDataBox => {
-                if idat.is_some() {
+                if saw_idat {
                     return Err(at!(Error::InvalidData("There should be zero or one idat boxes")));
                 }
-                idat = Some(b.read_into_try_vec().map_err(|e| at!(Error::from(e)))?);
+                saw_idat = true;
+                if copy_idat {
+                    idat = Some(b.read_into_try_vec().map_err(|e| at!(Error::from(e)))?);
+                } else {
+                    skip_box_content(&mut b)?;
+                }
             },
             BoxType::GroupsListBox => {
                 entity_groups.append(&mut read_grpl(&mut b)?).map_err(|e| at!(Error::from(e)))?;

@@ -16,36 +16,75 @@ use crate::{
     MasteringDisplayColourVolume, OffsetReader, OperatingPointSelector, ParseOptions,
     PixelAspectRatio, RawBoxHeader, ResourceTracker, Result, Stop, TryVec, check_parser_state,
     is_depth_auxiliary_urn, item_color_properties, parse_grid_descriptor, parse_tone_map_image,
-    read_avif_meta, read_ftyp, ToU64 as _,
+    read_avif_meta_sparse, read_ftyp, ToU64 as _,
 };
 use std::io::Read;
 use whereat::at;
 
 /// Top-level ISOBMFF box header parsed from 8 or 16 leading bytes.
+///
+/// Construct via [`parse_box_header`], which validates size and offset
+/// arithmetic invariants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BoxHeader {
-    /// Four-character box type code (e.g. `ftyp`, `meta`, `mdat`, `moov`).
-    pub fourcc: FourCC,
-    /// Absolute byte offset of the start of this box in the container stream.
-    pub offset: u64,
-    /// Total box size in bytes, including its header.
-    ///
-    /// When `is_eof_sized` is `true` and `total_len` was `None` when parsing,
-    /// this is `0`; use [`Self::payload_len`] or [`Self::end_offset`] once
-    /// `total_len` is known.
-    pub size: u64,
-    /// Header length in bytes (`8` for standard or EOF-sized boxes, `16` for
-    /// 64-bit extended-size boxes).
-    pub header_size: u8,
-    /// `true` when the wire 32-bit size field was `0` (box extends to EOF).
-    pub is_eof_sized: bool,
+    fourcc: FourCC,
+    offset: u64,
+    size: u64,
+    header_size: u8,
+    is_eof_sized: bool,
 }
 
 impl BoxHeader {
-    /// Byte offset where the box payload begins (`offset + header_size`).
+    /// Four-character box type code (e.g. `ftyp`, `meta`, `mdat`, `moov`).
+    #[inline]
+    pub const fn fourcc(&self) -> FourCC {
+        self.fourcc
+    }
+
+    /// Absolute byte offset of the start of this box in the container stream.
+    #[inline]
+    pub const fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Total box size in bytes, including its header.
+    ///
+    /// When [`Self::is_eof_sized`] is `true` and `total_len` was `None` when
+    /// parsing, this is `0`; use [`Self::payload_len`] or [`Self::end_offset`]
+    /// once `total_len` is known.
+    #[inline]
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Header length in bytes (`8` for standard or EOF-sized boxes, `16` for
+    /// 64-bit extended-size boxes).
+    #[inline]
+    pub const fn header_size(&self) -> u8 {
+        self.header_size
+    }
+
+    /// `true` when the wire 32-bit size field was `0` (box extends to EOF).
+    #[inline]
+    pub const fn is_eof_sized(&self) -> bool {
+        self.is_eof_sized
+    }
+
+    /// Byte offset where the box payload begins (`offset + header_size`),
+    /// computed with checked arithmetic (infallible for validated headers).
     #[inline]
     pub const fn payload_offset(&self) -> u64 {
-        self.offset + self.header_size as u64
+        match self.offset.checked_add(self.header_size as u64) {
+            Some(off) => off,
+            None => u64::MAX,
+        }
+    }
+
+    /// Checked byte offset where the box payload begins (`offset + header_size`).
+    #[inline]
+    pub const fn checked_payload_offset(&self) -> Option<u64> {
+        self.offset.checked_add(self.header_size as u64)
     }
 
     /// Payload length in bytes.
@@ -59,9 +98,9 @@ impl BoxHeader {
         if !self.is_eof_sized || self.size >= hdr {
             self.size.checked_sub(hdr)
         } else {
-            match total_len {
-                Some(total) => total.checked_sub(self.payload_offset()),
-                None => None,
+            match (total_len, self.checked_payload_offset()) {
+                (Some(total), Some(payload_off)) => total.checked_sub(payload_off),
+                _ => None,
             }
         }
     }
@@ -202,9 +241,15 @@ pub enum ExtentSource {
         /// Absolute byte offset from the start of the container file.
         offset: u64,
     },
-    /// Inline item bytes resolved from the `meta` box's `idat`
-    /// (`construction_method == 1`).
-    Inline(std::vec::Vec<u8>),
+    /// Byte range inside the `meta` box's `idat` payload
+    /// (`construction_method == 1`), stored without copying coded bytes during
+    /// metadata parsing so callers can admit the read through their own budget.
+    IdatRange {
+        /// Byte offset relative to the start of the `idat` box payload.
+        offset: u64,
+        /// Byte length of this extent within `idat`.
+        len: u64,
+    },
 }
 
 /// Ordered list of extents for one ISOBMFF item.
@@ -226,13 +271,12 @@ impl ItemLocation {
         self.extents.is_empty()
     }
 
-    /// If this item is stored as a single inline `idat` slice, return it directly.
+    /// `true` if any extent references the `meta` box's `idat` payload.
     #[inline]
-    pub fn inline_bytes(&self) -> Option<&[u8]> {
-        match self.extents.as_slice() {
-            [ExtentSource::Inline(bytes)] => Some(bytes.as_slice()),
-            _ => None,
-        }
+    pub fn has_idat_extents(&self) -> bool {
+        self.extents
+            .iter()
+            .any(|e| matches!(e, ExtentSource::IdatRange { .. }))
     }
 
     /// Sum of all known extent lengths, or `None` if any extent is
@@ -241,8 +285,7 @@ impl ItemLocation {
         let mut total = 0u64;
         for ext in &self.extents {
             let len = match ext {
-                ExtentSource::FileRange { len, .. } => *len,
-                ExtentSource::Inline(bytes) => bytes.len() as u64,
+                ExtentSource::FileRange { len, .. } | ExtentSource::IdatRange { len, .. } => *len,
                 ExtentSource::FileRangeToEnd { .. } => return None,
             };
             total = total.checked_add(len)?;
@@ -695,7 +738,25 @@ pub(crate) fn extract_meta_items(
     })
 }
 
-fn item_extents_to_location(item: &ItemExtents, idat: Option<&[u8]>) -> Result<ItemLocation> {
+fn find_idat_range_in_meta(meta_payload: &[u8]) -> Option<(usize, usize)> {
+    // `meta` is a FullBox: 4 bytes version+flags followed by child boxes.
+    let total = meta_payload.len() as u64;
+    let mut pos = 4u64;
+    while pos < total {
+        let rem = meta_payload.get(pos as usize..)?;
+        let hdr = parse_box_header(rem, pos, Some(total)).ok()?;
+        let end = hdr.end_offset()?;
+        if hdr.fourcc() == *b"idat" {
+            let start = usize::try_from(hdr.payload_offset()).ok()?;
+            let end_usize = usize::try_from(end).ok()?;
+            return Some((start, end_usize));
+        }
+        pos = end;
+    }
+    None
+}
+
+fn item_extents_to_location(item: &ItemExtents, idat_len: Option<u64>) -> Result<ItemLocation> {
     match item.construction_method {
         ConstructionMethod::File => {
             let mut extents = std::vec::Vec::new();
@@ -722,16 +783,99 @@ fn item_extents_to_location(item: &ItemExtents, idat: Option<&[u8]>) -> Result<I
             Ok(ItemLocation { extents })
         }
         ConstructionMethod::Idat => {
-            let resolved = AvifParser::resolve_idat_extents(idat, &item.extents)?;
+            let idat_total = idat_len.ok_or_else(|| {
+                at!(Error::InvalidData(
+                    "idat box missing but construction_method is Idat"
+                ))
+            })?;
             let mut extents = std::vec::Vec::new();
-            extents.try_reserve(1).map_err(|_| at!(Error::OutOfMemory))?;
-            extents.push(ExtentSource::Inline(resolved.into_owned()));
+            extents
+                .try_reserve(item.extents.len())
+                .map_err(|_| at!(Error::OutOfMemory))?;
+            for ext in &item.extents {
+                match ext {
+                    ExtentRange::WithLength(range) => {
+                        let len = range
+                            .end
+                            .checked_sub(range.start)
+                            .ok_or_else(|| at!(Error::InvalidData("idat extent start > end")))?;
+                        if range.end > idat_total {
+                            return Err(at!(Error::InvalidData("idat extent out of bounds")));
+                        }
+                        extents.push(ExtentSource::IdatRange {
+                            offset: range.start,
+                            len,
+                        });
+                    }
+                    ExtentRange::ToEnd(rf) => {
+                        let len = idat_total
+                            .checked_sub(rf.start)
+                            .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?;
+                        extents.push(ExtentSource::IdatRange {
+                            offset: rf.start,
+                            len,
+                        });
+                    }
+                }
+            }
             Ok(ItemLocation { extents })
         }
         ConstructionMethod::Item => Err(at!(Error::Unsupported(
             "construction_method 'item' not supported"
         ))),
     }
+}
+
+/// Resolve a tiny metadata item (such as `tmap` or a `grid` descriptor) that
+/// lives in `idat` directly from the borrowed `idat_slice`, capped at `max_bytes`.
+fn resolve_small_idat_metadata<'a>(
+    loc: &ItemLocation,
+    idat_slice: Option<&'a [u8]>,
+    max_bytes: usize,
+) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
+    if !loc.has_idat_extents() {
+        return Ok(None);
+    }
+    let idat = idat_slice.ok_or_else(|| {
+        at!(Error::InvalidData(
+            "idat box missing but construction_method is Idat"
+        ))
+    })?;
+    let total = loc
+        .total_known_len()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| at!(Error::InvalidData("idat metadata extent length overflow")))?;
+    if total > max_bytes {
+        return Ok(None);
+    }
+    if let [ExtentSource::IdatRange { offset, len }] = loc.extents() {
+        let start = usize::try_from(*offset).map_err(|_| at!(Error::InvalidData("idat offset")))?;
+        let end = start
+            .checked_add(usize::try_from(*len).map_err(|_| at!(Error::InvalidData("idat len")))?)
+            .ok_or_else(|| at!(Error::InvalidData("idat range overflow")))?;
+        let slice = idat
+            .get(start..end)
+            .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?;
+        return Ok(Some(std::borrow::Cow::Borrowed(slice)));
+    }
+    let mut out = std::vec::Vec::new();
+    out.try_reserve(total).map_err(|_| at!(Error::OutOfMemory))?;
+    for ext in loc.extents() {
+        if let ExtentSource::IdatRange { offset, len } = ext {
+            let start =
+                usize::try_from(*offset).map_err(|_| at!(Error::InvalidData("idat offset")))?;
+            let end = start
+                .checked_add(
+                    usize::try_from(*len).map_err(|_| at!(Error::InvalidData("idat len")))?,
+                )
+                .ok_or_else(|| at!(Error::InvalidData("idat range overflow")))?;
+            let slice = idat
+                .get(start..end)
+                .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?;
+            out.extend_from_slice(slice);
+        }
+    }
+    Ok(Some(std::borrow::Cow::Owned(out)))
 }
 
 /// Sparse AVIF container index parsed solely from `ftyp` + `meta` without
@@ -743,6 +887,7 @@ fn item_extents_to_location(item: &ItemExtents, idat: Option<&[u8]>) -> Result<I
 #[derive(Debug, Clone)]
 pub struct SparseAvifMeta {
     meta_file_offset: u64,
+    idat_range_in_meta: Option<(usize, usize)>,
     major_brand: [u8; 4],
     compatible_brands: std::vec::Vec<[u8; 4]>,
     primary: ItemLocation,
@@ -837,7 +982,7 @@ impl SparseAvifMeta {
 
         stop.check().map_err(|e| at!(Error::from(e)))?;
 
-        // Parse `meta` using the shared `read_avif_meta` parser.
+        // Parse `meta` using the shared parser without copying `idat` payload bytes.
         let parse_opts = ParseOptions {
             lenient: config.lenient,
         };
@@ -854,47 +999,50 @@ impl SparseAvifMeta {
                 },
                 content: <_ as Read>::take(&mut reader as &mut dyn BoxRead, payload_len),
             };
-            let m = read_avif_meta(&mut b, &parse_opts)?;
+            let m = read_avif_meta_sparse(&mut b, &parse_opts)?;
             check_parser_state(&b.head, &b.content)?;
             m
         };
 
         stop.check().map_err(|e| at!(Error::from(e)))?;
 
+        let idat_range_in_meta = find_idat_range_in_meta(meta_payload);
+        let idat_slice = idat_range_in_meta.and_then(|(s, e)| meta_payload.get(s..e));
+        let idat_len = idat_slice.map(|s| s.len() as u64);
+
         let tracker = ResourceTracker::new(config);
         let extracted = extract_meta_items(&meta, &tracker)?;
-        let idat = meta.idat.as_deref();
 
-        let primary = item_extents_to_location(&extracted.primary, idat)?;
+        let primary = item_extents_to_location(&extracted.primary, idat_len)?;
         let alpha = extracted
             .alpha
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat))
+            .map(|e| item_extents_to_location(e, idat_len))
             .transpose()?;
         let exif_item = extracted
             .exif_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat))
+            .map(|e| item_extents_to_location(e, idat_len))
             .transpose()?;
         let xmp_item = extracted
             .xmp_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat))
+            .map(|e| item_extents_to_location(e, idat_len))
             .transpose()?;
         let tmap_item = extracted
             .tmap_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat))
+            .map(|e| item_extents_to_location(e, idat_len))
             .transpose()?;
         let gain_map = extracted
             .gain_map
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat))
+            .map(|e| item_extents_to_location(e, idat_len))
             .transpose()?;
         let depth_item = extracted
             .depth_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat))
+            .map(|e| item_extents_to_location(e, idat_len))
             .transpose()?;
 
         let mut tiles = std::vec::Vec::new();
@@ -902,7 +1050,7 @@ impl SparseAvifMeta {
             .try_reserve(extracted.tiles.len())
             .map_err(|_| at!(Error::OutOfMemory))?;
         for tile in extracted.tiles.iter() {
-            tiles.push(item_extents_to_location(tile, idat)?);
+            tiles.push(item_extents_to_location(tile, idat_len)?);
         }
 
         let mut alpha_tiles = std::vec::Vec::new();
@@ -910,17 +1058,22 @@ impl SparseAvifMeta {
             .try_reserve(extracted.alpha_tiles.len())
             .map_err(|_| at!(Error::OutOfMemory))?;
         for tile in extracted.alpha_tiles.iter() {
-            alpha_tiles.push(item_extents_to_location(tile, idat)?);
+            alpha_tiles.push(item_extents_to_location(tile, idat_len)?);
         }
 
-        // If `tmap` is already inline in `idat`, parse it immediately.
-        let gain_map_metadata = match tmap_item.as_ref().and_then(ItemLocation::inline_bytes) {
-            Some(bytes) => Some(parse_tone_map_image(bytes)?),
+        // If `tmap` is a small inline `idat` item (<= 4 KiB), parse it straight
+        // from the borrowed `meta_payload` slice with zero retained copy.
+        let gain_map_metadata = match tmap_item.as_ref() {
+            Some(loc) => match resolve_small_idat_metadata(loc, idat_slice, 4096)? {
+                Some(bytes) => Some(parse_tone_map_image(&bytes)?),
+                None => None,
+            },
             None => None,
         };
 
         let mut sparse = Self {
             meta_file_offset,
+            idat_range_in_meta,
             major_brand,
             compatible_brands,
             primary,
@@ -965,10 +1118,10 @@ impl SparseAvifMeta {
         };
 
         // If this is a grid and the layout is already available from an explicit
-        // `ImageGrid` property or an inline `idat` grid descriptor, resolve now.
+        // `ImageGrid` property or a small inline `idat` grid descriptor, resolve now.
         if sparse.is_grid {
-            if let Some(inline) = sparse.primary.inline_bytes().map(|b| b.to_vec()) {
-                sparse.resolve_grid(&inline)?;
+            if let Some(bytes) = resolve_small_idat_metadata(&sparse.primary, idat_slice, 256)? {
+                sparse.resolve_grid(&bytes)?;
             } else if sparse.explicit_grid_prop.is_some() {
                 sparse.resolve_grid(&[])?;
             }
@@ -1064,6 +1217,18 @@ impl SparseAvifMeta {
     #[inline]
     pub fn meta_file_offset(&self) -> u64 {
         self.meta_file_offset
+    }
+
+    /// Byte range `(start, end)` of the `idat` box payload within the
+    /// `meta_payload` slice passed to [`Self::parse`], if an `idat` box was
+    /// present.
+    ///
+    /// Combine with the `meta` box's [`BoxHeader::payload_offset`] to obtain
+    /// the absolute file offset of the `idat` payload without retaining a copy
+    /// of `meta_payload` or `idat`.
+    #[inline]
+    pub fn idat_range_in_meta(&self) -> Option<(usize, usize)> {
+        self.idat_range_in_meta
     }
 
     /// Major brand from the `ftyp` box (e.g. `b"avif"` or `b"avis"`).
@@ -1340,12 +1505,13 @@ mod tests {
         buf[0..4].copy_from_slice(&32u32.to_be_bytes());
         buf[4..8].copy_from_slice(b"ftyp");
         let h = parse_box_header(&buf[..8], 0, Some(100)).unwrap();
-        assert_eq!(h.fourcc, *b"ftyp");
-        assert_eq!(h.offset, 0);
-        assert_eq!(h.size, 32);
-        assert_eq!(h.header_size, 8);
-        assert!(!h.is_eof_sized);
+        assert_eq!(h.fourcc(), *b"ftyp");
+        assert_eq!(h.offset(), 0);
+        assert_eq!(h.size(), 32);
+        assert_eq!(h.header_size(), 8);
+        assert!(!h.is_eof_sized());
         assert_eq!(h.payload_offset(), 8);
+        assert_eq!(h.checked_payload_offset(), Some(8));
         assert_eq!(h.payload_len(None), Some(24));
         assert_eq!(h.end_offset(), Some(32));
 
@@ -1355,11 +1521,11 @@ mod tests {
         buf[8..16].copy_from_slice(&4096u64.to_be_bytes());
         assert!(parse_box_header(&buf[..8], 32, None).is_err());
         let h = parse_box_header(&buf, 32, Some(5000)).unwrap();
-        assert_eq!(h.fourcc, *b"mdat");
-        assert_eq!(h.offset, 32);
-        assert_eq!(h.size, 4096);
-        assert_eq!(h.header_size, 16);
-        assert!(!h.is_eof_sized);
+        assert_eq!(h.fourcc(), *b"mdat");
+        assert_eq!(h.offset(), 32);
+        assert_eq!(h.size(), 4096);
+        assert_eq!(h.header_size(), 16);
+        assert!(!h.is_eof_sized());
         assert_eq!(h.payload_offset(), 48);
         assert_eq!(h.payload_len(None), Some(4080));
         assert_eq!(h.end_offset(), Some(4128));
@@ -1368,8 +1534,8 @@ mod tests {
         buf[0..4].copy_from_slice(&0u32.to_be_bytes());
         buf[4..8].copy_from_slice(b"mdat");
         let h = parse_box_header(&buf[..8], 100, None).unwrap();
-        assert!(h.is_eof_sized);
-        assert_eq!(h.size, 0);
+        assert!(h.is_eof_sized());
+        assert_eq!(h.size(), 0);
         assert_eq!(h.payload_offset(), 108);
         assert_eq!(h.payload_len(None), None);
         assert_eq!(h.payload_len(Some(250)), Some(142));
@@ -1377,8 +1543,8 @@ mod tests {
 
         // size == 0 with total_len
         let h = parse_box_header(&buf[..8], 100, Some(250)).unwrap();
-        assert!(h.is_eof_sized);
-        assert_eq!(h.size, 150);
+        assert!(h.is_eof_sized());
+        assert_eq!(h.size(), 150);
         assert_eq!(h.payload_len(None), Some(142));
         assert_eq!(h.end_offset(), Some(250));
 
@@ -1416,7 +1582,7 @@ mod tests {
         out
     }
 
-    fn read_location(data: &[u8], loc: &ItemLocation) -> std::vec::Vec<u8> {
+    fn read_location(data: &[u8], loc: &ItemLocation, idat_file_offset: Option<u64>) -> std::vec::Vec<u8> {
         let mut out = std::vec::Vec::new();
         for ext in loc.extents() {
             match ext {
@@ -1427,7 +1593,11 @@ mod tests {
                 ExtentSource::FileRangeToEnd { offset } => {
                     out.extend_from_slice(&data[*offset as usize..]);
                 }
-                ExtentSource::Inline(bytes) => out.extend_from_slice(bytes),
+                ExtentSource::IdatRange { offset, len } => {
+                    let base = idat_file_offset.expect("idat_file_offset required for IdatRange");
+                    let s = (base + *offset) as usize;
+                    out.extend_from_slice(&data[s..s + *len as usize]);
+                }
             }
         }
         out
@@ -1445,23 +1615,26 @@ mod tests {
         ] {
             let path = format!("{}/{rel}", env!("CARGO_MANIFEST_DIR"));
             let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-            let full = AvifParser::from_bytes(&data).unwrap();
+            let full = crate::AvifParser::from_bytes(&data).unwrap();
             let boxes = scan_boxes(&data);
-            let ftyp = boxes.iter().find(|b| b.fourcc == *b"ftyp").unwrap();
-            let meta_box = boxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
+            let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+            let meta_box = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
             let ftyp_payload = &data[ftyp.payload_offset() as usize..ftyp.end_offset().unwrap() as usize];
             let meta_payload = &data[meta_box.payload_offset() as usize..meta_box.end_offset().unwrap() as usize];
 
             let mut sparse = SparseAvifMeta::parse(
                 ftyp_payload,
                 meta_payload,
-                meta_box.offset,
+                meta_box.offset(),
                 &DecodeConfig::default(),
                 &Unstoppable,
             )
             .unwrap();
+            let idat_file_off = sparse
+                .idat_range_in_meta()
+                .map(|(s, _)| meta_box.payload_offset() + s as u64);
 
-            assert_eq!(sparse.meta_file_offset(), meta_box.offset);
+            assert_eq!(sparse.meta_file_offset(), meta_box.offset());
             assert_eq!(sparse.major_brand(), full.major_brand());
             assert_eq!(sparse.spatial_extents(), full.spatial_extents());
             assert_eq!(sparse.av1_config(), full.av1_config());
@@ -1479,45 +1652,47 @@ mod tests {
 
             if sparse.is_grid() {
                 let grid_loc = sparse.grid_descriptor_extents().unwrap().clone();
-                let grid_bytes = read_location(&data, &grid_loc);
+                let grid_bytes = read_location(&data, &grid_loc, idat_file_off);
                 let grid_cfg = sparse.resolve_grid(&grid_bytes).unwrap();
                 assert_eq!(Some(&grid_cfg), full.grid_config());
                 assert_eq!(sparse.grid_tile_count(), full.grid_tile_count());
                 for i in 0..sparse.grid_tile_count() {
-                    let sparse_tile = read_location(&data, sparse.tile_extents(i).unwrap());
+                    let sparse_tile =
+                        read_location(&data, sparse.tile_extents(i).unwrap(), idat_file_off);
                     let full_tile = full.tile_data(i).unwrap();
                     assert_eq!(sparse_tile.as_slice(), full_tile.as_ref(), "{rel} tile {i}");
                 }
             } else {
-                let sparse_primary = read_location(&data, sparse.primary_extents());
+                let sparse_primary =
+                    read_location(&data, sparse.primary_extents(), idat_file_off);
                 let full_primary = full.primary_data().unwrap();
                 assert_eq!(sparse_primary.as_slice(), full_primary.as_ref(), "{rel} primary");
             }
 
             if let Some(alpha_loc) = sparse.alpha_extents() {
-                let sparse_alpha = read_location(&data, alpha_loc);
+                let sparse_alpha = read_location(&data, alpha_loc, idat_file_off);
                 let full_alpha = full.alpha_data().unwrap().unwrap();
                 assert_eq!(sparse_alpha.as_slice(), full_alpha.as_ref(), "{rel} alpha");
             }
 
             if let Some(exif_loc) = sparse.exif_extents() {
-                let raw = read_location(&data, exif_loc);
+                let raw = read_location(&data, exif_loc, idat_file_off);
                 let sparse_exif = parse_exif_payload(&raw).unwrap();
                 let full_exif = full.exif().unwrap().unwrap();
                 assert_eq!(sparse_exif, full_exif.as_ref(), "{rel} exif");
             }
 
             if let Some(xmp_loc) = sparse.xmp_extents() {
-                let sparse_xmp = read_location(&data, xmp_loc);
+                let sparse_xmp = read_location(&data, xmp_loc, idat_file_off);
                 let full_xmp = full.xmp().unwrap().unwrap();
                 assert_eq!(sparse_xmp.as_slice(), full_xmp.as_ref(), "{rel} xmp");
             }
 
             if let Some(tmap_loc) = sparse.gain_map_tmap_extents().cloned() {
-                let tmap_bytes = read_location(&data, &tmap_loc);
+                let tmap_bytes = read_location(&data, &tmap_loc, idat_file_off);
                 let parsed = sparse.parse_gain_map_metadata(&tmap_bytes).unwrap();
                 assert_eq!(Some(&parsed), full.gain_map_metadata(), "{rel} tmap");
-                let gmap = read_location(&data, sparse.gain_map_extents().unwrap());
+                let gmap = read_location(&data, sparse.gain_map_extents().unwrap(), idat_file_off);
                 assert_eq!(gmap.as_slice(), full.gain_map_data().unwrap().unwrap().as_ref());
             }
         }
@@ -1528,18 +1703,18 @@ mod tests {
         let path = format!("{}/tests/hdr-clli-mdcv.avif", env!("CARGO_MANIFEST_DIR"));
         let data = std::fs::read(&path).unwrap();
         let boxes = scan_boxes(&data);
-        let ftyp = boxes.iter().find(|b| b.fourcc == *b"ftyp").unwrap();
-        let meta_box = boxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
+        let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+        let meta_box = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
         let ftyp_payload = &data[ftyp.payload_offset() as usize..ftyp.end_offset().unwrap() as usize];
         let meta_payload = &data[meta_box.payload_offset() as usize..meta_box.end_offset().unwrap() as usize];
 
         // Peak memory limit
         let cfg = DecodeConfig::default().with_peak_memory_limit(16);
-        assert!(SparseAvifMeta::parse(ftyp_payload, meta_payload, meta_box.offset, &cfg, &Unstoppable).is_err());
+        assert!(SparseAvifMeta::parse(ftyp_payload, meta_payload, meta_box.offset(), &cfg, &Unstoppable).is_err());
 
         // Bad ftyp brand
         let bad_ftyp = b"isom\x00\x00\x00\x00isom";
-        assert!(SparseAvifMeta::parse(bad_ftyp, meta_payload, meta_box.offset, &DecodeConfig::default(), &Unstoppable).is_err());
+        assert!(SparseAvifMeta::parse(bad_ftyp, meta_payload, meta_box.offset(), &DecodeConfig::default(), &Unstoppable).is_err());
 
         // Cancellation via Stop
         struct AlreadyStopped;
@@ -1548,7 +1723,7 @@ mod tests {
                 Err(enough::StopReason::Cancelled)
             }
         }
-        assert!(SparseAvifMeta::parse(ftyp_payload, meta_payload, meta_box.offset, &DecodeConfig::default(), &AlreadyStopped).is_err());
+        assert!(SparseAvifMeta::parse(ftyp_payload, meta_payload, meta_box.offset(), &DecodeConfig::default(), &AlreadyStopped).is_err());
     }
 
     /// Shift `iloc` file offsets (`construction_method == 0`) inside a `meta` box payload
@@ -1631,27 +1806,27 @@ mod tests {
         let path = format!("{}/tests/hdr-clli-mdcv.avif", env!("CARGO_MANIFEST_DIR"));
         let orig = std::fs::read(&path).unwrap();
         let boxes = scan_boxes(&orig);
-        let ftyp = boxes.iter().find(|b| b.fourcc == *b"ftyp").unwrap();
-        let meta_box = boxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
-        let mdat = boxes.iter().find(|b| b.fourcc == *b"mdat").unwrap();
-        assert!(meta_box.offset < mdat.offset);
+        let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+        let meta_box = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
+        let mdat = boxes.iter().find(|b| b.fourcc() == *b"mdat").unwrap();
+        assert!(meta_box.offset() < mdat.offset());
 
         // Rearrange as [ftyp][mdat][meta], shifting iloc offsets by -(meta.size).
-        let meta_size = meta_box.size as i64;
-        let mut new_meta_box = orig[meta_box.offset as usize..meta_box.end_offset().unwrap() as usize].to_vec();
-        shift_iloc_offsets_in_meta_payload(&mut new_meta_box[meta_box.header_size as usize..], -meta_size);
+        let meta_size = meta_box.size() as i64;
+        let mut new_meta_box = orig[meta_box.offset() as usize..meta_box.end_offset().unwrap() as usize].to_vec();
+        shift_iloc_offsets_in_meta_payload(&mut new_meta_box[meta_box.header_size() as usize..], -meta_size);
 
         let mut rearranged = std::vec::Vec::new();
-        rearranged.extend_from_slice(&orig[ftyp.offset as usize..ftyp.end_offset().unwrap() as usize]);
-        rearranged.extend_from_slice(&orig[mdat.offset as usize..mdat.end_offset().unwrap() as usize]);
+        rearranged.extend_from_slice(&orig[ftyp.offset() as usize..ftyp.end_offset().unwrap() as usize]);
+        rearranged.extend_from_slice(&orig[mdat.offset() as usize..mdat.end_offset().unwrap() as usize]);
         let new_meta_offset = rearranged.len() as u64;
         rearranged.extend_from_slice(&new_meta_box);
 
-        let full = AvifParser::from_bytes(&rearranged).unwrap();
+        let full = crate::AvifParser::from_bytes(&rearranged).unwrap();
         let new_boxes = scan_boxes(&rearranged);
-        assert_eq!(new_boxes[0].fourcc, *b"ftyp");
-        assert_eq!(new_boxes[1].fourcc, *b"mdat");
-        assert_eq!(new_boxes[2].fourcc, *b"meta");
+        assert_eq!(new_boxes[0].fourcc(), *b"ftyp");
+        assert_eq!(new_boxes[1].fourcc(), *b"mdat");
+        assert_eq!(new_boxes[2].fourcc(), *b"meta");
 
         let sparse = SparseAvifMeta::parse(
             &rearranged[new_boxes[0].payload_offset() as usize..new_boxes[0].end_offset().unwrap() as usize],
@@ -1663,7 +1838,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(sparse.meta_file_offset(), new_meta_offset);
-        assert_eq!(read_location(&rearranged, sparse.primary_extents()), full.primary_data().unwrap().as_ref());
+        assert_eq!(read_location(&rearranged, sparse.primary_extents(), None), full.primary_data().unwrap().as_ref());
     }
 
     #[test]
@@ -1672,11 +1847,11 @@ mod tests {
         // its primary payload in `meta/idat` with `iloc` construction_method = 1.
         let path = format!("{}/tests/hdr-clli-mdcv.avif", env!("CARGO_MANIFEST_DIR"));
         let orig = std::fs::read(&path).unwrap();
-        let orig_full = AvifParser::from_bytes(&orig).unwrap();
+        let orig_full = crate::AvifParser::from_bytes(&orig).unwrap();
         let primary_bytes = orig_full.primary_data().unwrap().into_owned();
         let boxes = scan_boxes(&orig);
-        let ftyp = boxes.iter().find(|b| b.fourcc == *b"ftyp").unwrap();
-        let meta_box = boxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
+        let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+        let meta_box = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
         let meta_payload = &orig[meta_box.payload_offset() as usize..meta_box.end_offset().unwrap() as usize];
 
         // Rebuild meta children replacing `iloc` with v1 construction_method=1 and adding `idat`.
@@ -1714,14 +1889,14 @@ mod tests {
         new_meta_payload.extend_from_slice(&primary_bytes);
 
         let mut idat_avif = std::vec::Vec::new();
-        idat_avif.extend_from_slice(&orig[ftyp.offset as usize..ftyp.end_offset().unwrap() as usize]);
+        idat_avif.extend_from_slice(&orig[ftyp.offset() as usize..ftyp.end_offset().unwrap() as usize]);
         let meta_offset = idat_avif.len() as u64;
         let new_meta_total = (8 + new_meta_payload.len()) as u32;
         idat_avif.extend_from_slice(&new_meta_total.to_be_bytes());
         idat_avif.extend_from_slice(b"meta");
         idat_avif.extend_from_slice(&new_meta_payload);
 
-        let full = AvifParser::from_bytes(&idat_avif).unwrap();
+        let full = crate::AvifParser::from_bytes(&idat_avif).unwrap();
         let sparse = SparseAvifMeta::parse(
             &orig[ftyp.payload_offset() as usize..ftyp.end_offset().unwrap() as usize],
             &new_meta_payload,
@@ -1730,8 +1905,21 @@ mod tests {
             &Unstoppable,
         )
         .unwrap();
-        assert_eq!(sparse.primary_extents().inline_bytes(), Some(primary_bytes.as_slice()));
-        assert_eq!(full.primary_data().unwrap().as_ref(), primary_bytes.as_slice());
+        assert!(sparse.primary_extents().has_idat_extents());
+        let (idat_start, idat_end) = sparse.idat_range_in_meta().expect("idat range");
+        assert_eq!(&new_meta_payload[idat_start..idat_end], primary_bytes.as_slice());
+        assert_eq!(
+            sparse.primary_extents().extents(),
+            &[ExtentSource::IdatRange {
+                offset: 0,
+                len: primary_bytes.len() as u64
+            }]
+        );
+        let idat_file_off = meta_offset + 8 + idat_start as u64;
+        assert_eq!(
+            read_location(&idat_avif, sparse.primary_extents(), Some(idat_file_off)),
+            full.primary_data().unwrap().as_ref()
+        );
 
         // Test 2: resolve_grid error & limit checks on a real grid fixture.
         let grid_path = format!(
@@ -1740,8 +1928,8 @@ mod tests {
         );
         let grid_data = std::fs::read(&grid_path).unwrap();
         let gboxes = scan_boxes(&grid_data);
-        let gftyp = gboxes.iter().find(|b| b.fourcc == *b"ftyp").unwrap();
-        let gmeta = gboxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
+        let gftyp = gboxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+        let gmeta = gboxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
         let gftyp_p = &grid_data[gftyp.payload_offset() as usize..gftyp.end_offset().unwrap() as usize];
         let gmeta_p = &grid_data[gmeta.payload_offset() as usize..gmeta.end_offset().unwrap() as usize];
 
@@ -1750,7 +1938,7 @@ mod tests {
             SparseAvifMeta::parse(
                 gftyp_p,
                 gmeta_p,
-                gmeta.offset,
+                gmeta.offset(),
                 &DecodeConfig::default().with_max_grid_tiles(1),
                 &Unstoppable,
             )
@@ -1760,7 +1948,7 @@ mod tests {
         let mut gsparse = SparseAvifMeta::parse(
             gftyp_p,
             gmeta_p,
-            gmeta.offset,
+            gmeta.offset(),
             &DecodeConfig::default().with_total_megapixels_limit(1),
             &Unstoppable,
         )

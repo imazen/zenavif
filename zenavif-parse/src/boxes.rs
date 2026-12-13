@@ -54,7 +54,7 @@ macro_rules! box_database {
 
 #[derive(Default, PartialEq, Eq, Hash, Clone, Copy)]
 pub struct FourCC {
-    pub value: [u8; 4],
+    pub(crate) value: [u8; 4],
 }
 
 impl FourCC {

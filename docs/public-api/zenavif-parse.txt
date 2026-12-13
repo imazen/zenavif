@@ -6,16 +6,16 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif-parse.txt 337 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 45 lines (45 hidden + 0 excluded-feature)
+# files: zenavif-parse.txt 340 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 45 lines (45 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 1
 #   pub types (struct/enum/trait/alias)        37
-#   pub consts/statics                          8
+#   pub consts/statics                         14
 #   free functions                              3
-#   inherent methods                          109
-#   struct fields                             122
+#   inherent methods                          110
+#   struct fields                             118
 #   enum variants                              13
 #   re-exports                                  3
 #   trait roster entries (type × trait)       164
@@ -23,9 +23,9 @@
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                          296
+#   (root)                          299
 
-## items (296 lines)
+## items (299 lines)
 
 pub mod zenavif_parse
 pub use Stop
@@ -53,7 +53,9 @@ pub ExtentSource::FileRange::len: u64
 pub ExtentSource::FileRange::offset: u64
 pub ExtentSource::FileRangeToEnd
 pub ExtentSource::FileRangeToEnd::offset: u64
-pub ExtentSource::Inline(alloc::vec::Vec<u8>)
+pub ExtentSource::IdatRange
+pub ExtentSource::IdatRange::len: u64
+pub ExtentSource::IdatRange::offset: u64
 pub struct AV1Config
 pub AV1Config::bit_depth: u8
 pub AV1Config::chroma_sample_position: u8
@@ -167,15 +169,16 @@ pub fn AvifParser<'data>::rotation(&self) -> core::option::Option<&ImageRotation
 pub fn AvifParser<'data>::spatial_extents(&self) -> core::option::Option<&ImageSpatialExtents>
 pub fn AvifParser<'data>::tile_data(&self, usize) -> Result<alloc::borrow::Cow<'_, [u8]>>
 pub fn AvifParser<'data>::xmp(&self) -> core::option::Option<Result<alloc::borrow::Cow<'_, [u8]>>>
-pub struct BoxHeader
-pub BoxHeader::fourcc: FourCC
-pub BoxHeader::header_size: u8
-pub BoxHeader::is_eof_sized: bool
-pub BoxHeader::offset: u64
-pub BoxHeader::size: u64
+#[non_exhaustive] pub struct BoxHeader
+pub const fn BoxHeader::checked_payload_offset(&self) -> core::option::Option<u64>
 pub const fn BoxHeader::end_offset(&self) -> core::option::Option<u64>
+pub const fn BoxHeader::fourcc(&self) -> FourCC
+pub const fn BoxHeader::header_size(&self) -> u8
+pub const fn BoxHeader::is_eof_sized(&self) -> bool
+pub const fn BoxHeader::offset(&self) -> u64
 pub const fn BoxHeader::payload_len(&self, core::option::Option<u64>) -> core::option::Option<u64>
 pub const fn BoxHeader::payload_offset(&self) -> u64
+pub const fn BoxHeader::size(&self) -> u64
 pub struct ChromaSubsampling
 pub ChromaSubsampling::horizontal: bool
 pub ChromaSubsampling::vertical: bool
@@ -213,7 +216,6 @@ pub fn DecodeConfig::with_max_grid_tiles(self, u32) -> Self
 pub fn DecodeConfig::with_peak_memory_limit(self, u64) -> Self
 pub fn DecodeConfig::with_total_megapixels_limit(self, u32) -> Self
 pub struct FourCC
-pub FourCC::value: [u8; 4]
 pub const fn FourCC::as_bytes(&self) -> &[u8; 4]
 pub const fn FourCC::new([u8; 4]) -> Self
 pub struct FrameIterator<'a>
@@ -257,7 +259,7 @@ pub ImageSpatialExtents::height: u32
 pub ImageSpatialExtents::width: u32
 pub struct ItemLocation
 pub fn ItemLocation::extents(&self) -> &[ExtentSource]
-pub fn ItemLocation::inline_bytes(&self) -> core::option::Option<&[u8]>
+pub fn ItemLocation::has_idat_extents(&self) -> bool
 pub fn ItemLocation::is_empty(&self) -> bool
 pub fn ItemLocation::total_known_len(&self) -> core::option::Option<u64>
 pub struct LayerSelector
@@ -300,6 +302,7 @@ pub fn SparseAvifMeta::has_alpha(&self) -> bool
 pub fn SparseAvifMeta::has_alpha_aux_items(&self) -> bool
 pub fn SparseAvifMeta::has_depth_map(&self) -> bool
 pub fn SparseAvifMeta::has_gain_map(&self) -> bool
+pub fn SparseAvifMeta::idat_range_in_meta(&self) -> core::option::Option<(usize, usize)>
 pub fn SparseAvifMeta::is_grid(&self) -> bool
 pub fn SparseAvifMeta::layer_selector(&self) -> core::option::Option<&LayerSelector>
 pub fn SparseAvifMeta::layered_image_indexing(&self) -> core::option::Option<&AV1LayeredImageIndexing>
