@@ -1994,38 +1994,28 @@ pub(super) fn build_decode_details(
             .extensions
             .insert(zenpixels::HdrMetadata::new(Some(cll), mastering));
     }
-    let surface_components = matches!(
-        job.gain_map_render,
-        GainMapRender::Components | GainMapRender::ReconstructHdr { .. }
-    );
-    if (job.extract_gain_map || surface_components)
+    let stop: &dyn enough::Stop = match &job.pulse {
+        Some(p) => p,
+        None => &enough::Unstoppable,
+    };
+    let surface_components = match job.gain_map_render {
+        GainMapRender::BaseOnly => job.extract_gain_map,
+        GainMapRender::Components | GainMapRender::ReconstructHdr { .. } => true,
+        _ => {
+            return Err(at!(Error::InvalidParameters(
+                "unrecognized GainMapRender mode".into()
+            )));
+        }
+    };
+    if surface_components
         && let Some(gm) = gain_map
         && let Some(metadata) = convert_gain_map_info(&gm)
     {
-        if surface_components {
-            let cfg = job.effective_config();
-            let (px, gw, gh, channels) =
-                crate::decode_av1::decode_av1_obu_with_config(&gm.gain_map_data, &cfg)?;
-            let layout = if channels == 1 {
-                zenpixels::SampleLayout::GRAY8
-            } else {
-                zenpixels::SampleLayout::RGB8
-            };
-            let desc = PixelFormat::new(
-                layout,
-                zenpixels::ColorSpace::untagged(channels, zenpixels::AlphaMode::None),
-            )
-            .map_err(|_| at!(Error::Malformed("invalid gain-map pixel format")))?;
-            let pixels = zenpixels::PixelBuf::from_bytes(px, gw, gh, desc).map_err(|_| {
-                at!(Error::Decode {
-                    code: -1,
-                    msg: "gain-map pixel buffer creation failed",
-                })
-            })?;
-            let gain = zencodec::decode::DecodedGainMap::try_new(pixels, metadata.clone())
-                .map_err(|_| at!(Error::Malformed("invalid gain-map pixels")))?;
-            details.extensions.insert(gain);
-        }
+        let cfg = job.effective_config();
+        let pixels = super::gain_map::decode_gain_map_pixels(&gm.gain_map_data, &cfg, stop)?;
+        let gain = zencodec::decode::DecodedGainMap::try_new(pixels, metadata.clone())
+            .map_err(|_| at!(Error::Malformed("invalid gain-map pixels")))?;
+        details.extensions.insert(gain);
         let source = zencodec::gainmap::GainMapSource::new(
             gm.gain_map_data,
             zencodec::ImageFormat::Avif,
