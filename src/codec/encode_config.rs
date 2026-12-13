@@ -860,12 +860,13 @@ mod tests {
 
     #[cfg(feature = "encode")]
     #[test]
-    fn encode_capabilities_no_native_gray_or_f32() {
+    fn encode_capabilities_match_native_gray_and_f32() {
         use zencodec::encode::EncoderConfig;
         let caps = AvifEncoderConfig::capabilities();
-        assert!(
-            !caps.native_gray(),
-            "native_gray should be false: Gray8 expands to RGB"
+        assert_eq!(
+            caps.native_gray(),
+            cfg!(feature = "encode-mono"),
+            "native_gray is true iff encode-mono encodes Cs400 directly"
         );
         assert!(
             !caps.native_f32(),
