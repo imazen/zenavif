@@ -18,7 +18,7 @@ use super::color::{
 };
 use super::decode_config::AvifDecoderConfig;
 use super::decoder::AvifDecoder;
-use super::gain_map::reconstruct_hdr_pixels;
+use super::gain_map::{estimate_gain_map_decode, prepare_gain_map_config, reconstruct_hdr_pixels};
 use super::info::{apply_decode_policy, convert_native_info};
 use super::negotiate::{
     apply_strip_reduction, negotiate_format, negotiate_strip_descriptor, wants_gray_output,
@@ -551,14 +551,36 @@ impl AvifDecodeJob {
             self.gain_map_render
             && native_info.gain_map.is_some()
         {
+            if let Some(ref gm) = native_info.gain_map
+                && estimate_gain_map_decode(&gm.gain_map_data).is_ok()
+            {
+                let base_pixels =
+                    u64::from(native_info.width).saturating_mul(u64::from(native_info.height));
+                let bpp: u64 = if native_info.bit_depth > 8 {
+                    if native_info.has_alpha { 8 } else { 6 }
+                } else if native_info.has_alpha {
+                    4
+                } else {
+                    3
+                };
+                prepare_gain_map_config(
+                    gm,
+                    base_pixels,
+                    base_pixels.saturating_mul(bpp),
+                    0,
+                    &self.limits,
+                    &cfg,
+                )?;
+            }
             let (pixels, native_info) = decoder.decode_full(&pulse)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
-            let (hdr, (max_cll, max_fall)) = reconstruct_hdr_pixels(
+            let (hdr, (max_cll, max_fall), _gm_buf) = reconstruct_hdr_pixels(
                 pixels,
                 &native_info,
                 target_headroom,
-                self.config.inner(),
+                &cfg,
+                &self.limits,
                 &pulse,
             )?;
             let (baked, _orientation, w, h) =

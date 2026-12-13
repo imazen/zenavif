@@ -558,4 +558,172 @@ mod encode {
             }
         }
     }
+
+    #[test]
+    fn gain_map_decode_enforces_memory_and_pixel_budgets() {
+        use zencodec::ErrorCategory;
+        use zencodec::errors::{CodecErrorExt as _, LimitKind, ResourceError};
+
+        // 16x16 RGB8 base (256 px, 768 bytes) + 64x64 GRAY8 gain map (4096 px, 4096 bytes).
+        let img = TestImage::rgb8_gradient(16, 16);
+        let gm_desc = PixelFormat::new(
+            SampleLayout::GRAY8,
+            ColorSpace::untagged(1, AlphaMode::None),
+        )
+        .unwrap();
+        let gm_samples: Vec<u8> = (0..64 * 64).map(|i| ((i * 7) % 256) as u8).collect();
+        let gm_pixels = PixelBuf::from_bytes(gm_samples, 64, 64, gm_desc).unwrap();
+        let channel = GainMapComponent::new(
+            SignedFraction::ZERO,
+            SignedFraction::try_new(2, 1).unwrap(),
+            UnsignedFraction::try_new(1, 1).unwrap(),
+            SignedFraction::ZERO,
+            SignedFraction::ZERO,
+        )
+        .unwrap();
+        let params = GainMapMetadata::new(
+            GainMapChannels::Shared(channel),
+            UnsignedFraction::ZERO,
+            UnsignedFraction::try_new(2, 1).unwrap(),
+            GainMapColorSpace::Base,
+        )
+        .unwrap();
+        let gain_map =
+            DecodedGainMap::try_new(gm_pixels, GainMapInfo::new(params, 64, 64, 1)).unwrap();
+
+        let encoded = config()
+            .with_quality(80.0)
+            .job()
+            .with_gain_map_pixels(gain_map)
+            .unwrap()
+            .encoder()
+            .unwrap()
+            .encode(img.as_slice())
+            .unwrap();
+        let avif_bytes = encoded.into_vec();
+
+        // 2048 bytes admits the 768-byte base easily, but base + 4096-byte gain map exceeds it.
+        let tight_mem = ResourceLimits::none().with_max_memory(2048);
+
+        // BaseOnly without extract_gain_map must still succeed.
+        AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_mem)
+            .decoder(Cow::Borrowed(&avif_bytes), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+
+        let mem_limit_cat = Some(ErrorCategory::Resource(ResourceError::Limits(
+            LimitKind::Memory,
+        )));
+
+        let err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_mem)
+            .with_extract_gain_map(true)
+            .decoder(Cow::Borrowed(&avif_bytes), &[])
+            .unwrap()
+            .decode()
+            .expect_err("extract_gain_map must enforce max_memory_bytes");
+        assert_eq!(err.error_category(), mem_limit_cat);
+
+        let err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_mem)
+            .with_gain_map_render(GainMapRender::Components)
+            .decoder(Cow::Borrowed(&avif_bytes), &[])
+            .unwrap()
+            .decode()
+            .expect_err("GainMapRender::Components must enforce max_memory_bytes");
+        assert_eq!(err.error_category(), mem_limit_cat);
+
+        let err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_mem)
+            .with_gain_map_render(GainMapRender::ReconstructHdr {
+                target_headroom: None,
+            })
+            .decoder(Cow::Borrowed(&avif_bytes), &[])
+            .unwrap()
+            .decode()
+            .expect_err("ReconstructHdr must enforce max_memory_bytes");
+        assert_eq!(err.error_category(), mem_limit_cat);
+
+        let stream_err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_mem)
+            .with_gain_map_render(GainMapRender::ReconstructHdr {
+                target_headroom: None,
+            })
+            .streaming_decoder(Cow::Borrowed(&avif_bytes), &[])
+            .err()
+            .expect("streaming ReconstructHdr must enforce max_memory_bytes");
+        assert_eq!(stream_err.error_category(), mem_limit_cat);
+
+        // 5000 bytes admits base (768) + gain map (4096) = 4864, but not RGBAF32 reconstruction (8960).
+        let mid_mem = ResourceLimits::none().with_max_memory(5000);
+        assert!(
+            AvifDecoderConfig::new()
+                .job()
+                .with_limits(mid_mem)
+                .with_gain_map_render(GainMapRender::Components)
+                .decoder(Cow::Borrowed(&avif_bytes), &[])
+                .unwrap()
+                .decode()
+                .is_ok()
+        );
+        let recon_err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(mid_mem)
+            .with_gain_map_render(GainMapRender::ReconstructHdr {
+                target_headroom: None,
+            })
+            .decoder(Cow::Borrowed(&avif_bytes), &[])
+            .unwrap()
+            .decode()
+            .expect_err("ReconstructHdr must account for RGBAF32 reconstruction buffer");
+        assert_eq!(recon_err.error_category(), mem_limit_cat);
+
+        // Roomy budget succeeds for ReconstructHdr too.
+        let roomy_mem = ResourceLimits::none().with_max_memory(10_000);
+        assert!(
+            AvifDecoderConfig::new()
+                .job()
+                .with_limits(roomy_mem)
+                .with_gain_map_render(GainMapRender::ReconstructHdr {
+                    target_headroom: None,
+                })
+                .decoder(Cow::Borrowed(&avif_bytes), &[])
+                .unwrap()
+                .decode()
+                .is_ok()
+        );
+
+        // Gain-map dimensions also respect max_pixels even when the base fits easily.
+        let tight_px = ResourceLimits::none().with_max_pixels(512);
+        assert!(
+            AvifDecoderConfig::new()
+                .job()
+                .with_limits(tight_px)
+                .decoder(Cow::Borrowed(&avif_bytes), &[])
+                .unwrap()
+                .decode()
+                .is_ok()
+        );
+        let px_err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_px)
+            .with_gain_map_render(GainMapRender::Components)
+            .decoder(Cow::Borrowed(&avif_bytes), &[])
+            .unwrap()
+            .decode()
+            .expect_err("gain map must enforce max_pixels");
+        assert_eq!(
+            px_err.error_category(),
+            Some(ErrorCategory::Resource(ResourceError::Limits(
+                LimitKind::Pixels
+            )))
+        );
+    }
 }

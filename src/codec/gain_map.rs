@@ -11,6 +11,80 @@ use zencodec::gainmap::{GainMapInfo, GainMapMetadata, GainMapPresence};
 
 use crate::error::Error;
 
+pub(super) struct GainMapDecodeEstimate {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: u64,
+    pub raster_bytes: u64,
+}
+
+/// Parse the AV1 sequence header of a gain map and return its dimensions and
+/// estimated decoded raster footprint in bytes.
+pub(super) fn estimate_gain_map_decode(av1: &[u8]) -> Result<GainMapDecodeEstimate, At<Error>> {
+    let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(av1)
+        .map_err(|e| e.map_error(Error::Parse))?;
+    let width = meta.max_frame_width.get();
+    let height = meta.max_frame_height.get();
+    let pixels = u64::from(width) * u64::from(height);
+    let channels: u64 = if meta.monochrome { 1 } else { 3 };
+    let sample_bytes: u64 = if meta.bit_depth > 8 { 2 } else { 1 };
+    let raster_bytes = pixels.saturating_mul(channels).saturating_mul(sample_bytes);
+    Ok(GainMapDecodeEstimate {
+        width,
+        height,
+        pixels,
+        raster_bytes,
+    })
+}
+
+/// Enforce dimension, pixel-count, and combined memory budgets for decoding a
+/// gain map while `already_allocated_bytes` are live, and return a
+/// `DecoderConfig` whose `parser_peak_memory_limit` reflects the remaining
+/// budget.
+pub(super) fn prepare_gain_map_config(
+    gm: &crate::image::AvifGainMap,
+    base_pixels: u64,
+    already_allocated_bytes: u64,
+    extra_peak_bytes: u64,
+    limits: &zencodec::ResourceLimits,
+    config: &crate::DecoderConfig,
+) -> Result<crate::DecoderConfig, At<Error>> {
+    let est = estimate_gain_map_decode(&gm.gain_map_data)?;
+    limits
+        .check_dimensions(est.width, est.height)
+        .map_err(|_| {
+            at!(Error::ImageTooLarge {
+                width: est.width,
+                height: est.height,
+            })
+        })?;
+    if config.frame_size_limit > 0 && est.pixels > u64::from(config.frame_size_limit) {
+        return Err(at!(Error::ImageTooLarge {
+            width: est.width,
+            height: est.height,
+        }));
+    }
+    limits
+        .check_total_pixels(base_pixels.saturating_add(est.pixels))
+        .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
+    let total_mem = already_allocated_bytes
+        .saturating_add(est.raster_bytes)
+        .saturating_add(extra_peak_bytes);
+    limits
+        .check_memory(total_mem)
+        .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
+
+    let mut gm_cfg = config.clone();
+    gm_cfg.parser_peak_memory_limit =
+        match (limits.max_memory_bytes, config.parser_peak_memory_limit) {
+            (Some(a), Some(b)) => Some(a.min(b).saturating_sub(already_allocated_bytes)),
+            (Some(a), None) => Some(a.saturating_sub(already_allocated_bytes)),
+            (None, Some(b)) => Some(b.saturating_sub(already_allocated_bytes)),
+            (None, None) => None,
+        };
+    Ok(gm_cfg)
+}
+
 pub(super) fn decode_gain_map_pixels(
     av1: &[u8],
     config: &crate::DecoderConfig,
@@ -21,6 +95,26 @@ pub(super) fn decode_gain_map_pixels(
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
     let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(av1)
         .map_err(|e| e.map_error(Error::Parse))?;
+    let (w, h) = (meta.max_frame_width.get(), meta.max_frame_height.get());
+    let pixels_count = u64::from(w) * u64::from(h);
+    if config.frame_size_limit > 0 && pixels_count > u64::from(config.frame_size_limit) {
+        return Err(at!(Error::ImageTooLarge {
+            width: w,
+            height: h,
+        }));
+    }
+    let channels: u64 = if meta.monochrome { 1 } else { 3 };
+    let sample_bytes: u64 = if meta.bit_depth > 8 { 2 } else { 1 };
+    let raster_bytes = pixels_count
+        .saturating_mul(channels)
+        .saturating_mul(sample_bytes);
+    if let Some(mem_limit) = config.parser_peak_memory_limit
+        && raster_bytes > mem_limit
+    {
+        return Err(at!(Error::ResourceLimit(format!(
+            "gain-map raster requires {raster_bytes} bytes, exceeding remaining {mem_limit}-byte memory budget"
+        ))));
+    }
     let format = |layout, channels| {
         PixelFormat::new_const(layout, ColorSpace::untagged(channels, AlphaMode::None))
     };
@@ -154,8 +248,9 @@ pub(super) fn reconstruct_hdr_pixels(
     native_info: &crate::image::ImageInfo,
     target_headroom: Option<f32>,
     decode_config: &crate::DecoderConfig,
+    limits: &zencodec::ResourceLimits,
     stop: &dyn Stop,
-) -> Result<(zenpixels::PixelBuf, (u16, u16)), At<Error>> {
+) -> Result<(zenpixels::PixelBuf, (u16, u16), zenpixels::PixelBuf), At<Error>> {
     let gm = native_info
         .gain_map
         .as_ref()
@@ -188,7 +283,21 @@ pub(super) fn reconstruct_hdr_pixels(
     })?;
     let params = &metadata.params;
     stop.check().map_err(|r| at!(Error::Cancelled(r)))?;
-    let gm_buf = decode_gain_map_pixels(&gm.gain_map_data, decode_config, stop)?;
+    let base_pixels_count = u64::from(pixels.width()).saturating_mul(u64::from(pixels.height()));
+    let base_bytes =
+        base_pixels_count.saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
+    // HDR reconstruction produces an RGBAF32 (16 bpp) buffer while both `base_pixels`
+    // and `gm_buf` are live.
+    let hdr_bytes = base_pixels_count.saturating_mul(16);
+    let gm_cfg = prepare_gain_map_config(
+        gm,
+        base_pixels_count,
+        base_bytes,
+        hdr_bytes,
+        limits,
+        decode_config,
+    )?;
+    let gm_buf = decode_gain_map_pixels(&gm.gain_map_data, &gm_cfg, stop)?;
     let alternate_color = resolve_alternate_color(&metadata)?;
     let base_origin = pixels.origin().clone();
     let base_hdr = pixels.hdr();
@@ -233,7 +342,7 @@ pub(super) fn reconstruct_hdr_pixels(
     let mut hdr_meta = base_hdr;
     hdr_meta.content_light_level = Some(zenpixels::ContentLightLevel::new(cll.0, cll.1));
     let hdr = hdr.with_origin(base_origin).with_hdr(hdr_meta);
-    Ok((hdr, cll))
+    Ok((hdr, cll, gm_buf))
 }
 
 fn normalize_base_color_for_gainmap(pixels: zenpixels::PixelBuf) -> zenpixels::PixelBuf {

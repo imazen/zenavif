@@ -63,12 +63,31 @@ pub(crate) fn decode_av1_obu_with_config(
     stop: &dyn enough::Stop,
 ) -> Result<(Vec<u8>, u32, u32, u8)> {
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+    if data.is_empty() {
+        return Err(at!(Error::UnexpectedEof("empty AV1 OBU data")));
+    }
+    if let Ok(meta) = zenavif_parse::AV1Metadata::parse_av1_bitstream(data) {
+        let (w, h) = (meta.max_frame_width.get(), meta.max_frame_height.get());
+        let pixels = u64::from(w) * u64::from(h);
+        if config.frame_size_limit > 0 && pixels > u64::from(config.frame_size_limit) {
+            return Err(at!(Error::ImageTooLarge {
+                width: w,
+                height: h,
+            }));
+        }
+        if let Some(mem_limit) = config.parser_peak_memory_limit {
+            let channels: u64 = if meta.monochrome { 1 } else { 3 };
+            let out_bytes = pixels.saturating_mul(channels);
+            if out_bytes > mem_limit {
+                return Err(at!(Error::ResourceLimit(format!(
+                    "AV1 OBU decode requires {out_bytes} bytes, exceeding the {mem_limit}-byte memory limit"
+                ))));
+            }
+        }
+    }
     #[cfg(feature = "zenav1-aom")]
     if config.decode_backend == crate::DecodeBackend::Zenav1Aom {
         return decode_av1_obu_aom_8bit(data, config, stop);
-    }
-    if data.is_empty() {
-        return Err(at!(Error::UnexpectedEof("empty AV1 OBU data")));
     }
 
     let mut settings = Settings::default();
@@ -567,6 +586,33 @@ pub fn decode_av1_obu_yuv_with(
     stop: &(impl enough::Stop + ?Sized),
 ) -> Result<DecodedYuv> {
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+    if let Some(mem_limit) = config.parser_peak_memory_limit
+        && let Ok(meta) = zenavif_parse::AV1Metadata::parse_av1_bitstream(data)
+    {
+        let (w, h) = (meta.max_frame_width.get(), meta.max_frame_height.get());
+        let luma_pixels = u64::from(w) * u64::from(h);
+        let chroma_pixels = if meta.monochrome {
+            0
+        } else {
+            let uv_w = if meta.chroma_subsampling.horizontal {
+                w.div_ceil(2)
+            } else {
+                w
+            };
+            let uv_h = if meta.chroma_subsampling.vertical {
+                h.div_ceil(2)
+            } else {
+                h
+            };
+            u64::from(uv_w) * u64::from(uv_h) * 2
+        };
+        let yuv_bytes = luma_pixels.saturating_add(chroma_pixels).saturating_mul(2);
+        if yuv_bytes > mem_limit {
+            return Err(at!(Error::ResourceLimit(format!(
+                "AV1 YUV decode requires {yuv_bytes} bytes, exceeding the {mem_limit}-byte memory limit"
+            ))));
+        }
+    }
     match backend {
         DecodeBackend::Rav1dSafe => decode_av1_obu_yuv_rav1d_with(data, config, stop),
         #[cfg(feature = "zenav1-aom")]
@@ -589,6 +635,17 @@ fn decode_av1_obu_yuv_rav1d_with(
             code: -1,
             msg: "empty AV1 OBU data",
         }));
+    }
+    if config.frame_size_limit > 0
+        && let Ok(meta) = zenavif_parse::AV1Metadata::parse_av1_bitstream(data)
+    {
+        let (w, h) = (meta.max_frame_width.get(), meta.max_frame_height.get());
+        if u64::from(w) * u64::from(h) > u64::from(config.frame_size_limit) {
+            return Err(at!(Error::ImageTooLarge {
+                width: w,
+                height: h,
+            }));
+        }
     }
     let mut settings = Settings::default();
     settings.threads = 1;
@@ -882,6 +939,35 @@ mod tests {
     fn empty_data_returns_error() {
         let result = decode_av1_obu(&[]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn decode_av1_obu_with_config_enforces_frame_size_and_memory_limits() {
+        let path = format!(
+            "{}/tests/vectors/zenavif/mono_gradient_8b_full.avif",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let file = std::fs::read(&path).unwrap();
+        let parser = zenavif_parse::AvifParser::from_bytes(&file).unwrap();
+        let payload = parser.primary_data().unwrap();
+
+        let tiny_px = crate::DecoderConfig::default().frame_size_limit(1);
+        let err = decode_av1_obu_with_config(&payload, &tiny_px, &enough::Unstoppable).unwrap_err();
+        assert!(
+            matches!(err.error(), Error::ImageTooLarge { .. }),
+            "expected ImageTooLarge, got {err}"
+        );
+
+        let tiny_mem = crate::DecoderConfig {
+            parser_peak_memory_limit: Some(1),
+            ..Default::default()
+        };
+        let err =
+            decode_av1_obu_with_config(&payload, &tiny_mem, &enough::Unstoppable).unwrap_err();
+        assert!(
+            matches!(err.error(), Error::ResourceLimit(_)),
+            "expected ResourceLimit, got {err}"
+        );
     }
 
     /// zenavif#18 (3): the `pixel_count * 3` RGB byte length must be a
