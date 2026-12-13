@@ -1338,6 +1338,12 @@ impl Muxer for Mp4Muxer {
                 let t = &mut self.tracks[index];
                 Self::close_previous(t, dts)?;
                 self.flush_fragment_with_defer(false, !over_fragment_cap)?;
+                if over_fragment_cap && !self.header_written {
+                    self.write_header()?;
+                    if !self.header_written {
+                        return err(Mp4Error::Missing("av1C"));
+                    }
+                }
             }
         }
         let next_fragment_bytes = if self.layout == Layout::Fragmented {
@@ -2238,6 +2244,64 @@ mod tests {
             .with_pts(Timestamp::new(1024, audio_clock))
             .with_duration_ticks(1024);
         let err = muxer.write_packet(over, None).unwrap_err();
+        assert!(matches!(
+            err,
+            SessionError::Codec(Mp4Error::Missing("av1C"))
+        ));
+    }
+
+    #[test]
+    fn two_audio_tracks_without_durations_past_cap_before_av1c_is_refused() {
+        use zencodec_media::track::{AudioTrackInfo, ChannelOrder};
+
+        let audio_clock = TimeBase::new(1, 48_000).unwrap();
+        let video = TrackInfo::video(
+            0,
+            CodecId::Av1,
+            TimeBase::MILLIS,
+            VideoTrackInfo::new(64, 48),
+        )
+        .build()
+        .unwrap();
+        let opus_head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".as_slice();
+        let audio1 = TrackInfo::audio(
+            1,
+            CodecId::Opus,
+            audio_clock,
+            AudioTrackInfo::new(48_000, ChannelOrder::new(2)),
+        )
+        .with_codec_private(Arc::from(opus_head))
+        .build()
+        .unwrap();
+        let audio2 = TrackInfo::audio(
+            2,
+            CodecId::Opus,
+            audio_clock,
+            AudioTrackInfo::new(48_000, ChannelOrder::new(2)),
+        )
+        .with_codec_private(Arc::from(opus_head))
+        .build()
+        .unwrap();
+
+        let mut muxer = Mp4Muxer::fragmented().with_max_fragment_bytes(1024);
+        muxer
+            .begin(&[video, audio1, audio2], MuxHint::default())
+            .unwrap();
+
+        // First audio packet on track 1 without explicit duration stays open.
+        let p1 = Packet::from_vec(vec![0xDE; 600])
+            .unwrap()
+            .with_track(1)
+            .with_pts(Timestamp::new(0, audio_clock));
+        muxer.write_packet(p1, None).unwrap();
+
+        // Second audio packet on track 2 without explicit duration pushes past
+        // max_fragment_bytes while `taken` is still empty and `av1C` is missing.
+        let p2 = Packet::from_vec(vec![0xAD; 600])
+            .unwrap()
+            .with_track(2)
+            .with_pts(Timestamp::new(0, audio_clock));
+        let err = muxer.write_packet(p2, None).unwrap_err();
         assert!(matches!(
             err,
             SessionError::Codec(Mp4Error::Missing("av1C"))
