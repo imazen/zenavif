@@ -625,6 +625,9 @@ impl Mp4Muxer {
         }
         self.write_header()?;
         if !self.header_written {
+            if !last {
+                return Ok(());
+            }
             return err(Mp4Error::Missing("av1C"));
         }
         let next_sequence = self
@@ -1549,6 +1552,11 @@ impl BoundedMp4Muxer {
     /// it. Returns zero for the method's no-op case rather than charging fixed
     /// fragment or initialization headers.
     fn ready_fragment_upper_bound(&self) -> Result<u128, SessionError<ErasedError>> {
+        if !self.inner.header_written
+            && !self.inner.tracks.iter().all(|track| track.entry.is_some())
+        {
+            return Ok(0);
+        }
         let mut active_tracks = 0usize;
         let mut sample_count = 0usize;
         let mut payload_bytes = 0u128;

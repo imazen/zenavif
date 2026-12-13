@@ -2053,6 +2053,103 @@ mod muxer {
     }
 
     #[test]
+    fn audio_first_release_before_av1_header_leaves_audio_queued() {
+        use zencodec_media::container::{DynMuxer, MuxOffer, MuxTiming, Muxer};
+        use zenmp4::BoundedMp4Muxer;
+
+        let track_info = tracks(None);
+        let khz48 = TimeBase::new(1, 48_000).unwrap();
+        let ms = TimeBase::new(1, 1000).unwrap();
+
+        let make_audio = |idx: usize| {
+            Packet::from_vec(vec![0xfc, idx as u8, 0x10, 0x20])
+                .unwrap()
+                .with_track(1)
+                .with_pts(Timestamp::new((idx as i64) * 960, khz48))
+                .with_duration_ticks(960)
+                .with_random_access(RandomAccess::Yes)
+        };
+        let mut video_body = vec![0x12, 0x00];
+        video_body.extend_from_slice(&SEQ);
+        video_body.extend_from_slice(&[0x32, 0x01, 0x00]);
+        let video_pkt = Packet::from_vec(video_body)
+            .unwrap()
+            .with_track(0)
+            .with_pts(Timestamp::new(80, ms))
+            .with_dts(Timestamp::new(0, ms))
+            .with_duration_ticks(40)
+            .with_random_access(RandomAccess::Yes);
+
+        // 1. Direct Mp4Muxer::fragmented()
+        let mut mux = Mp4Muxer::fragmented();
+        mux.begin(&track_info, MuxHint::forward_only()).unwrap();
+        let mut bytes = Vec::new();
+        mux.take_output(&mut bytes);
+        assert_eq!(&bytes[4..8], b"ftyp");
+        let ftyp_len = bytes.len();
+
+        mux.write_packet(make_audio(0), Some(&NoPulse)).unwrap();
+        mux.write_packet(make_audio(1), Some(&NoPulse)).unwrap();
+        // Explicit release before any AV1 packet arrives must succeed without
+        // emitting moof/mdat or losing the queued audio packets.
+        Muxer::release_ready_fragment(&mut mux, Some(&NoPulse)).unwrap();
+        mux.take_output(&mut bytes);
+        assert_eq!(bytes.len(), ftyp_len);
+
+        // First AV1 keyframe provides av1C; release now writes moov + queued audio + video.
+        mux.write_packet(video_pkt.clone(), Some(&NoPulse)).unwrap();
+        Muxer::release_ready_fragment(&mut mux, Some(&NoPulse)).unwrap();
+        mux.take_output(&mut bytes);
+        assert!(bytes.len() > ftyp_len);
+        assert!(!top_level_box_positions(&bytes, b"moov").is_empty());
+        assert!(!top_level_box_positions(&bytes, b"moof").is_empty());
+
+        mux.finish(Some(&NoPulse))
+            .unwrap()
+            .apply_to(&mut bytes)
+            .unwrap();
+
+        let (demuxed_tracks, demuxed_packets) = demux(&bytes).unwrap();
+        assert_eq!(
+            demuxed_tracks[0].codec_private().map(|c| c.to_vec()),
+            Some([&[0x81u8, 0x00, 0x0c, 0x00][..], &SEQ].concat())
+        );
+        let audio_count = demuxed_packets.iter().filter(|p| p.track() == 1).count();
+        let video_count = demuxed_packets.iter().filter(|p| p.track() == 0).count();
+        assert_eq!(audio_count, 2);
+        assert_eq!(video_count, 1);
+
+        // 2. BoundedMp4Muxer behaves consistently via DynMuxer::release_ready_fragment.
+        let cap = 64 * 1024;
+        let offer = MuxOffer::new(
+            MuxTiming::streaming(),
+            zencodec::source::NativeBound::UpperBound(cap as u64),
+            zencodec::source::NativeBound::UpperBound(cap as u64 * 2),
+            zencodec::source::NativeBound::UpperBound(cap as u64),
+        );
+        let mut bm = BoundedMp4Muxer::new(Mp4Muxer::fragmented(), offer, cap);
+        DynMuxer::begin(&mut bm, &track_info, MuxHint::forward_only()).unwrap();
+        let mut bbytes = Vec::new();
+        DynMuxer::take_output(&mut bm, &mut bbytes);
+        let bftyp_len = bbytes.len();
+        DynMuxer::write_packet(&mut bm, make_audio(0), Some(&NoPulse)).unwrap();
+        DynMuxer::release_ready_fragment(&mut bm, Some(&NoPulse)).unwrap();
+        DynMuxer::take_output(&mut bm, &mut bbytes);
+        assert_eq!(bbytes.len(), bftyp_len);
+        DynMuxer::write_packet(&mut bm, video_pkt, Some(&NoPulse)).unwrap();
+        DynMuxer::release_ready_fragment(&mut bm, Some(&NoPulse)).unwrap();
+        DynMuxer::take_output(&mut bm, &mut bbytes);
+        assert!(bbytes.len() > bftyp_len);
+        Box::new(bm)
+            .finish(Some(&NoPulse))
+            .unwrap()
+            .apply_to(&mut bbytes)
+            .unwrap();
+        let (_, bpackets) = demux(&bbytes).unwrap();
+        assert_eq!(bpackets.len(), 2);
+    }
+
+    #[test]
     fn the_muxer_output_is_honest() {
         let av1c = [&[0x81u8, 0x00, 0x0c, 0x00][..], &SEQ].concat();
         for make in [Mp4Muxer::new as fn() -> Mp4Muxer, Mp4Muxer::fragmented] {
