@@ -728,4 +728,126 @@ mod encode {
             )))
         );
     }
+
+    #[test]
+    fn gain_map_reconstruct_hdr_with_rotation_enforces_bake_budget() {
+        use zencodec::ErrorCategory;
+        use zencodec::errors::{CodecErrorExt as _, LimitKind, ResourceError};
+
+        // 32x32 RGB8 base (3072 B; RGBAF32 = 16384 B) + 64x64 GRAY8 gain map
+        // (4096 B raster) + irot=90 deg CCW (non-identity orientation).
+        // Preserve peaks at 3072 + 4096 + 16384 = 23552 B.
+        // Correct peaks during bake_orientation at gm_raster + 2 * hdr_f32 = 4096 + 32768 = 36864 B.
+        let img = TestImage::rgb8_gradient(32, 32);
+        let gm_desc = PixelFormat::new(
+            SampleLayout::GRAY8,
+            ColorSpace::untagged(1, AlphaMode::None),
+        )
+        .unwrap();
+        let gm_samples: Vec<u8> = (0..64 * 64).map(|i| ((i * 7) % 256) as u8).collect();
+        let gm_pixels = PixelBuf::from_bytes(gm_samples, 64, 64, gm_desc).unwrap();
+        let channel = GainMapComponent::new(
+            SignedFraction::ZERO,
+            SignedFraction::try_new(2, 1).unwrap(),
+            UnsignedFraction::try_new(1, 1).unwrap(),
+            SignedFraction::ZERO,
+            SignedFraction::ZERO,
+        )
+        .unwrap();
+        let params = GainMapMetadata::new(
+            GainMapChannels::Shared(channel),
+            UnsignedFraction::ZERO,
+            UnsignedFraction::try_new(2, 1).unwrap(),
+            GainMapColorSpace::Base,
+        )
+        .unwrap();
+        let gain_map =
+            DecodedGainMap::try_new(gm_pixels, GainMapInfo::new(params, 64, 64, 1)).unwrap();
+
+        let mut cfg = config().with_quality(80.0);
+        *cfg.inner_mut() = cfg.inner().clone().rotation(1);
+        let avif_bytes = cfg
+            .job()
+            .with_gain_map_pixels(gain_map)
+            .unwrap()
+            .encoder()
+            .unwrap()
+            .encode(img.as_slice())
+            .unwrap()
+            .into_vec();
+
+        let mem_limit_cat = Some(ErrorCategory::Resource(ResourceError::Limits(
+            LimitKind::Memory,
+        )));
+
+        // Preserve skips orientation bake, so 25_000 B succeeds.
+        let preserve_mem = ResourceLimits::none().with_max_memory(25_000);
+        assert!(
+            AvifDecoderConfig::new()
+                .job()
+                .with_limits(preserve_mem)
+                .with_orientation(zencodec::OrientationHint::Preserve)
+                .with_gain_map_render(GainMapRender::ReconstructHdr {
+                    target_headroom: None,
+                })
+                .decoder(Cow::Borrowed(&avif_bytes), &[])
+                .unwrap()
+                .decode()
+                .is_ok()
+        );
+
+        // Correct bakes orientation after HDR reconstruction: 36_863 B (< 4096 + 2 * 16384) must fail.
+        let just_under = ResourceLimits::none().with_max_memory(36_863);
+        let err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(just_under)
+            .with_orientation(zencodec::OrientationHint::Correct)
+            .with_gain_map_render(GainMapRender::ReconstructHdr {
+                target_headroom: None,
+            })
+            .decoder(Cow::Borrowed(&avif_bytes), &[])
+            .unwrap()
+            .decode()
+            .expect_err("ReconstructHdr + Correct must enforce gm_raster + 2 * hdr_f32");
+        assert_eq!(err.error_category(), mem_limit_cat);
+
+        let stream_err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(just_under)
+            .with_orientation(zencodec::OrientationHint::Correct)
+            .with_gain_map_render(GainMapRender::ReconstructHdr {
+                target_headroom: None,
+            })
+            .streaming_decoder(Cow::Borrowed(&avif_bytes), &[])
+            .err()
+            .expect("streaming ReconstructHdr + Correct must enforce gm_raster + 2 * hdr_f32");
+        assert_eq!(stream_err.error_category(), mem_limit_cat);
+
+        // Exact 36_864 B admits both buffered and streaming decode with Correct.
+        let exact_bake = ResourceLimits::none().with_max_memory(36_864);
+        assert!(
+            AvifDecoderConfig::new()
+                .job()
+                .with_limits(exact_bake)
+                .with_orientation(zencodec::OrientationHint::Correct)
+                .with_gain_map_render(GainMapRender::ReconstructHdr {
+                    target_headroom: None,
+                })
+                .decoder(Cow::Borrowed(&avif_bytes), &[])
+                .unwrap()
+                .decode()
+                .is_ok()
+        );
+        assert!(
+            AvifDecoderConfig::new()
+                .job()
+                .with_limits(exact_bake)
+                .with_orientation(zencodec::OrientationHint::Correct)
+                .with_gain_map_render(GainMapRender::ReconstructHdr {
+                    target_headroom: None,
+                })
+                .streaming_decoder(Cow::Borrowed(&avif_bytes), &[])
+                .is_ok()
+        );
+    }
 }

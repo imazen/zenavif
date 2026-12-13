@@ -162,15 +162,18 @@ impl AvifDecoder<'_> {
                 )));
             }
         };
+        let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
+            && !super::orientation::intrinsic_orientation(&native_info).is_identity();
         if surface_components
             && let Some(ref gm) = native_info.gain_map
-            && estimate_gain_map_decode(&gm.gain_map_data).is_ok()
+            && estimate_gain_map_decode(&gm.gain_map_data, self.config.decode_backend).is_ok()
         {
             prepare_gain_map_config(
                 gm,
                 base_pixels,
                 estimated_mem,
                 0,
+                will_bake_orientation,
                 &self.limits,
                 &self.config,
             )?;
@@ -223,12 +226,15 @@ impl AvifDecoder<'_> {
             _ => None,
         };
         let pixels = if let Some(target_headroom) = reconstruct_target {
+            let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
+                && !super::orientation::intrinsic_orientation(&native_info).is_identity();
             let (hdr, cll, gm_buf) = reconstruct_hdr_pixels(
                 pixels,
                 &native_info,
                 target_headroom,
                 &self.config,
                 &self.limits,
+                will_bake_orientation,
                 stop,
             )?;
             reconstructed_cll = Some(cll);
@@ -287,6 +293,7 @@ impl AvifDecoder<'_> {
                     base_pixels,
                     output_bytes,
                     0,
+                    false,
                     &self.limits,
                     &self.config,
                 )?;
