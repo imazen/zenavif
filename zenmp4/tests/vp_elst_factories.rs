@@ -773,6 +773,142 @@ fn vpcc_color_fallback_and_factories_and_bounded_backpressure() {
     ));
 }
 
+fn write_with_credit(
+    muxer: &mut dyn zencodec_media::container::DynMuxer,
+    packet: Packet,
+    out: &mut Vec<u8>,
+    max_pending: usize,
+) {
+    let mut packet = Some(packet);
+    for _ in 0..32 {
+        let action = {
+            let bounded = muxer
+                .as_bounded_mut()
+                .expect("factory plan advertises bounded writes");
+            bounded.try_write_packet(&mut packet, None).unwrap()
+        };
+        match action {
+            PacketWrite::Accepted => {
+                assert!(packet.is_none());
+                assert!(muxer.pending_output().len() <= max_pending);
+                return;
+            }
+            PacketWrite::DrainOutput => {
+                assert!(packet.is_some(), "DrainOutput must not take the packet");
+                assert!(
+                    !muxer.pending_output().is_empty(),
+                    "DrainOutput must name existing credit"
+                );
+                muxer.take_output(out);
+            }
+            other => panic!("unexpected bounded write outcome: {other:?}"),
+        }
+    }
+    panic!("bounded write did not admit after repeated drains");
+}
+
+#[test]
+fn factory_erased_muxer_forwards_exact_begin_and_ready_release_with_credit() {
+    use zencodec_media::container::DynMuxer;
+
+    let tb = TimeBase::new(1, 1000).unwrap();
+    let edits = vec![
+        EditSegment::Empty {
+            duration: FrameDuration::new(250, 1000).unwrap(),
+        },
+        EditSegment::Media {
+            start: Timestamp::new(0, tb),
+            duration: FrameDuration::new(80, 1000).unwrap(),
+            rate: EditRate::UNIT,
+        },
+    ];
+    let track = TrackInfo::video(0, CodecId::Vp8, tb, VideoTrackInfo::new(64, 48))
+        .with_timing(TrackTiming::empty().with_edits(edits))
+        .build()
+        .unwrap();
+    let needs = MuxNeeds::new(vec![track.clone()], MuxHint::forward_only())
+        .with_timing(TimingPolicy::Exact)
+        .with_maximum_packets(4);
+
+    let mut limits = ResourceLimits::none();
+    limits.max_memory_bytes = Some(2048);
+    let run = JobResources::new(
+        limits,
+        StorageBudget::new(64 << 20, 1024),
+        NoPulse.share().unwrap(),
+    );
+    let factory = Mp4MuxFactory::new();
+    let plan = factory.quote(&needs, &run).unwrap();
+    assert!(plan.supports_bounded_writes);
+    let max_pending = plan
+        .offer
+        .maximum_pending
+        .known()
+        .and_then(|n| usize::try_from(n).ok())
+        .expect("factory quote must prove a finite pending-output cap");
+    assert!(
+        max_pending < 2048,
+        "test must exercise a caller-tightened cap, got {max_pending}"
+    );
+
+    // First routed session: exact timing is implemented by the erased bounded
+    // muxer, not by DynMuxer's default refusal. Use only bounded writes so the
+    // cap is part of the tested route.
+    let mut muxer = factory.open(&plan, &run).unwrap();
+    DynMuxer::begin_exact_timing(
+        &mut *muxer,
+        core::slice::from_ref(&track),
+        MuxHint::forward_only(),
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    muxer.take_output(&mut bytes);
+    for i in 0..2 {
+        let packet = Packet::from_vec(vec![0x30 + i as u8; 8])
+            .unwrap()
+            .with_track(0)
+            .with_pts(Timestamp::new(40 * i, tb))
+            .with_dts(Timestamp::new(40 * i, tb))
+            .with_duration_ticks(40)
+            .with_random_access(if i == 0 {
+                RandomAccess::Yes
+            } else {
+                RandomAccess::No
+            });
+        write_with_credit(&mut *muxer, packet, &mut bytes, max_pending);
+    }
+    muxer.take_output(&mut bytes);
+    let before_release = bytes.len();
+    DynMuxer::release_ready_fragment(&mut *muxer, Some(&NoPulse)).unwrap();
+    assert!(muxer.pending_output().len() <= max_pending);
+    muxer.take_output(&mut bytes);
+    let fragment = &bytes[before_release..];
+    assert!(
+        fragment.windows(4).any(|w| w == b"moof"),
+        "erased release_ready_fragment must publish a fragment: {fragment:02x?}"
+    );
+    let finish = DynMuxer::finish(muxer, Some(&NoPulse)).unwrap();
+    assert!(finish.tail.len() <= max_pending);
+    finish.apply_to(&mut bytes).unwrap();
+    let (demuxed_tracks, packets) = demux_all(&bytes);
+    assert_eq!(demuxed_tracks.len(), 1);
+    assert_eq!(packets.len(), 2);
+    assert_eq!(packets[0].duration_ticks(), Some(40));
+    assert_eq!(packets[1].duration_ticks(), Some(40));
+
+    // A second routed session proves exact-presentation forwarding and its
+    // preflight. The edit program is finite and exactly representable, so this
+    // must not inherit the erased trait's default unsupported refusal.
+    let mut presentation = factory.open(&plan, &run).unwrap();
+    let timing = DynMuxer::begin_exact_presentation(
+        &mut *presentation,
+        core::slice::from_ref(&track),
+        MuxHint::forward_only(),
+    )
+    .unwrap();
+    assert!(!timing.patches_at_finish());
+}
+
 struct ParsedIvf {
     width: u32,
     height: u32,

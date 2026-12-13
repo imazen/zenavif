@@ -15,14 +15,19 @@
 //!   Codec configuration records become `codec_private`: `av1C`, `vpcC`,
 //!   `avcC` and `hvcC` payloads as they are, Opus `dOps` as an `OpusHead`,
 //!   AAC `esds` as its AudioSpecificConfig, FLAC `dfLa` as `fLaC` plus its
-//!   metadata blocks. Seeking works in both layouts: a fragmented file's
-//!   first seek indexes every `moof`, skipping each `mdat`.
+//!   metadata blocks. Supported fragmented layouts are traversed forward after
+//!   sample data starts: validated sample extents within each `mdat` let the
+//!   demuxer continue at the next top-level box without rewinding. Seeking works
+//!   in both layouts: a fragmented file's first seek indexes every `moof`,
+//!   skipping each `mdat`.
 //! - [`Mp4Muxer`] writes progressive files (`mdat` streamed, `moov` at the
 //!   end, one patch for the `mdat` size) or, for destinations that cannot
 //!   seek back, fragmented ones (`moov` first, a fragment per video
-//!   random-access point, no patches). Sample durations come from the next
-//!   sample's decode time, so they are exact; the last uses its packet's
-//!   duration or the step before. AV1 tracks without an `av1C` and VP9 tracks
+//!   random-access point, no patches). `Muxer::release_ready_fragment` can
+//!   publish complete queued fragments explicitly before finish; samples whose
+//!   durations are not yet known remain queued. Sample durations otherwise come
+//!   from the next sample's decode time, so they are exact; the last uses its
+//!   packet's duration or the step before. AV1 tracks without an `av1C` and VP9 tracks
 //!   without a complete `vpcC` derive their configuration record from the
 //!   first keyframe packet (the fragmented `moov` waits for it); VP8 tracks
 //!   synthesize canonical v1 `vpcC` automatically.

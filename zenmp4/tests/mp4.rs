@@ -2,12 +2,16 @@
 //! fragmented, the media testkit's contract and seek checks, and malformed
 //! input. FFmpeg-written files are covered by `scripts/ffmpeg-oracle.sh`.
 
+use core::num::NonZeroU32;
 use zencodec::NoPulse;
-use zencodec::time::{TimeBase, Timestamp};
+use zencodec::time::{FrameDuration, TimeBase, Timestamp};
 use zencodec_io::SliceCursor;
-use zencodec_media::container::{DemuxEvent, DemuxStage, SeekMode, SeekScope, SeekTarget};
+use zencodec_media::container::{
+    DemuxEvent, DemuxStage, Demuxer, Input, InputRequest, SeekMode, SeekScope, SeekTarget,
+};
 use zencodec_media::limits::MediaLimits;
 use zencodec_media::packet::{Packet, RandomAccess};
+use zencodec_media::timeline::{EditRate, EditSegment, TrackTiming};
 use zencodec_media::track::{CodecId, TrackInfo, TrackKind};
 use zencodec_media_testkit::{check_demuxer_contract, check_demuxer_seek};
 use zenmp4::Mp4Demuxer;
@@ -279,6 +283,10 @@ fn progressive(moov_first: bool) -> (Vec<u8>, Vec<Want>) {
 /// first-sample flags (sync) and per-sample sizes and composition offsets,
 /// the second with a tfhd default size.
 fn fragmented() -> (Vec<u8>, Vec<Want>) {
+    fragmented_with_edts(None)
+}
+
+fn fragmented_with_edts(edts: Option<Vec<u8>>) -> (Vec<u8>, Vec<Want>) {
     let ftyp = bx(b"ftyp", b"iso5\0\0\0\0iso5");
     let mut trex = 1u32.to_be_bytes().to_vec();
     trex.extend_from_slice(&u32s(&[1, 3000, 0, 0x0001_0000]));
@@ -286,7 +294,7 @@ fn fragmented() -> (Vec<u8>, Vec<Want>) {
         b"moov",
         &cat(&[
             mvhd(1000),
-            trak(1, b"vide", 90_000, video_entry(), &[], None),
+            trak(1, b"vide", 90_000, video_entry(), &[], edts),
             bx(b"mvex", &full(b"trex", 0, 0, &trex)),
         ]),
     );
@@ -415,6 +423,186 @@ fn demux_with(
 
 fn demux(bytes: &[u8]) -> Result<(Vec<TrackInfo>, Vec<Packet>), String> {
     demux_with(bytes, MediaLimits::default(), 64)
+}
+
+/// Drive the sans-I/O demuxer like a forward-only reader. Unconsumed input is
+/// retained, but a request before its oldest retained byte is a hard failure:
+/// satisfying it would require rewinding the source. Reads are capped at
+/// `chunk` bytes and never prefetch beyond the currently requested span.
+fn demux_forward(
+    bytes: &[u8],
+    chunk: usize,
+    len_known: bool,
+) -> Result<(Vec<TrackInfo>, Vec<Packet>), String> {
+    let mut requests = Vec::new();
+    demux_forward_logged(bytes, chunk, len_known, &mut requests)
+}
+
+/// `demux_forward`, recording every byte request as `(offset, oldest_retained,
+/// length)` before the driver moves its window. The log remains useful when
+/// the drive then rejects a backwards request.
+fn demux_forward_logged(
+    bytes: &[u8],
+    chunk: usize,
+    len_known: bool,
+    request_log: &mut Vec<(u64, u64, u64)>,
+) -> Result<(Vec<TrackInfo>, Vec<Packet>), String> {
+    let total = bytes.len() as u64;
+    let chunk = chunk.max(1) as u64;
+    let mut dem = Mp4Demuxer::new(MediaLimits::default());
+    let mut packets = Vec::new();
+    let mut base = 0u64;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut source_pos = 0u64;
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > 100_000 {
+            return Err("forward drive did not finish".into());
+        }
+        let mut input = Input::new(base, &buf);
+        if len_known || source_pos == total {
+            input.total_len = Some(total);
+        }
+        let progress = dem.step(input, None).map_err(|e| format!("{e:?}"))?;
+        if progress.consumed > buf.len() {
+            return Err(format!(
+                "consumed {} from only {} retained bytes",
+                progress.consumed,
+                buf.len()
+            ));
+        }
+        buf.drain(..progress.consumed);
+        base += progress.consumed as u64;
+        let done = matches!(progress.event, DemuxEvent::Done);
+        let need = matches!(progress.event, DemuxEvent::Need);
+        if let DemuxEvent::Packet(p) = progress.event {
+            packets.push(p);
+        }
+        if done {
+            return Ok((dem.tracks().to_vec(), packets));
+        }
+        if !need {
+            continue;
+        }
+        let Some(&request) = dem.requested().first() else {
+            return Err("Need without a request".into());
+        };
+        let (offset, needed) = match request {
+            InputRequest::AtLeast { offset, min_len } => (offset, min_len.max(1) as u64),
+            InputRequest::Range(range) => (range.offset, range.length),
+            InputRequest::Len => {
+                // The fixtures use explicit box sizes. A forward live stream cannot
+                // know its total length before EOF, so there is no byte range to serve.
+                continue;
+            }
+            other => return Err(format!("unsupported request {other:?}")),
+        };
+        request_log.push((offset, base, needed));
+        if offset < base {
+            return Err(format!(
+                "backward request {offset}, oldest retained byte {base}"
+            ));
+        }
+        let retained_end = base + buf.len() as u64;
+        if offset > retained_end {
+            // Skipping forward is legal: discard retained bytes and jump the read
+            // position. Backwards movement remains impossible.
+            buf.clear();
+            base = offset;
+            source_pos = source_pos.max(offset);
+        } else if offset > base {
+            let skip = (offset - base) as usize;
+            buf.drain(..skip);
+            base = offset;
+        }
+        let want_end = offset.saturating_add(needed);
+        let retained_end = base + buf.len() as u64;
+        if retained_end < want_end {
+            if retained_end != source_pos {
+                return Err(format!(
+                    "retained bytes are not contiguous with the source: retained end {retained_end}, source {source_pos}"
+                ));
+            }
+            let read = chunk
+                .min(want_end - retained_end)
+                .min(total.saturating_sub(source_pos));
+            let start = source_pos as usize;
+            let end = (source_pos + read) as usize;
+            buf.extend_from_slice(&bytes[start..end]);
+            source_pos += read;
+        }
+    }
+}
+
+#[test]
+fn supported_fragmented_layouts_read_forward_without_backtracking() {
+    let (file, want) = fragmented();
+    for len_known in [true, false] {
+        for chunk in [1, 7, 16, 64, 4096] {
+            let (tracks, packets) = demux_forward(&file, chunk, len_known)
+                .unwrap_or_else(|e| panic!("chunk {chunk}, len_known {len_known}: {e}"));
+            assert_eq!(tracks.len(), 1);
+            assert_eq!(packets.iter().map(got).collect::<Vec<_>>(), want);
+        }
+    }
+}
+
+fn top_level_box_positions(bytes: &[u8], kind: &[u8; 4]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= bytes.len() {
+        let size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        assert!(size >= 8, "fixture box at {pos} has invalid size");
+        if &bytes[pos + 4..pos + 8] == kind {
+            out.push((pos, pos + size));
+        }
+        pos += size;
+    }
+    assert_eq!(
+        pos,
+        bytes.len(),
+        "fixture must contain whole top-level boxes"
+    );
+    out
+}
+
+/// The first fragment with its payload before rather than after `moof`, and
+/// no trailing box header after that final `moof`. This is legal input for a
+/// random-access fragmented reader, but not for the supported forward layout.
+fn fragmented_samples_before_final_moof() -> (Vec<u8>, Vec<Want>) {
+    let (file, want) = fragmented();
+    let moof = top_level_box_positions(&file, b"moof")[0];
+    let mdat = top_level_box_positions(&file, b"mdat")[0];
+    assert!(
+        moof.0 < mdat.0,
+        "test fixture must start with moof then mdat"
+    );
+
+    let mut rearranged = file[..moof.0].to_vec();
+    rearranged.extend_from_slice(&file[mdat.0..mdat.1]);
+    let new_moof_start = rearranged.len();
+    let mut first_moof = file[moof.0..moof.1].to_vec();
+    // The payload is the first mdat box immediately after ftyp+moov in the
+    // rearranged file.
+    let payload_start = moof.0 + 8;
+    let data_offset = payload_start as i64 - new_moof_start as i64;
+    let trun = first_moof
+        .windows(4)
+        .position(|w| w == b"trun")
+        .expect("first moof contains trun");
+    first_moof[trun + 12..trun + 16].copy_from_slice(&(data_offset as i32).to_be_bytes());
+    rearranged.extend_from_slice(&first_moof);
+    assert_eq!(top_level_box_positions(&rearranged, b"mdat").len(), 1);
+    (rearranged, want[..3].to_vec())
+}
+
+#[test]
+fn fragmented_samples_before_final_moof_survive_clean_eof_probe() {
+    let (file, want) = fragmented_samples_before_final_moof();
+    let (tracks, packets) = demux(&file).unwrap_or_else(|e| panic!("clean EOF fallback: {e}"));
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(packets.iter().map(got).collect::<Vec<_>>(), want);
 }
 
 #[test]
@@ -713,11 +901,309 @@ fn combined_seek_index_and_crafted_counts_obey_limits() {
     }
 }
 
+fn single_edit_list(version: u8, flags: u32, entries: &[u32]) -> Vec<u8> {
+    bx(b"edts", &full(b"elst", version, flags, &u32s(entries)))
+}
+
+#[test]
+fn edit_programs_preserve_negative_rates_and_zero_duration_facts() {
+    // Fragmented W3C form: one rate-one media edit with zero duration is
+    // open-ended future media, not a zero-length trim. The current timing
+    // contract carries that evidence through the scalar compatibility slot.
+    let (file, _) = fragmented_with_edts(Some(single_edit_list(0, 0, &[1, 0, 80, 0x0001_0000])));
+    let (tracks, _) = demux(&file).unwrap();
+    assert!(tracks[0].timing().edits.is_empty());
+    assert_eq!(tracks[0].edit_delay_ticks(), Some(80));
+
+    // Any other rate makes zero duration a finite fact that must not vanish.
+    // 0xffff_8000 is signed 16.16 fixed point for -1/2.
+    let (file, _) = fragmented_with_edts(Some(single_edit_list(0, 0, &[1, 0, 80, 0xffff_8000])));
+    let (tracks, _) = demux(&file).unwrap();
+    assert_eq!(tracks[0].edit_delay_ticks(), None);
+    assert_eq!(tracks[0].timing().edits.len(), 1);
+    match tracks[0].timing().edits[0] {
+        EditSegment::Media {
+            start,
+            duration,
+            rate,
+        } => {
+            assert_eq!(start.ticks(), 80);
+            assert_eq!(duration, FrameDuration::new(0, 1).unwrap());
+            assert_eq!(
+                rate,
+                EditRate::new(-1, NonZeroU32::new(2).unwrap()),
+                "negative fixed-point rates must round-trip semantically"
+            );
+        }
+        other => panic!("expected media edit, got {other:?}"),
+    }
+}
+
+fn first_demux_error(file: &[u8]) -> zencodec_media::session::SessionError<zenmp4::Mp4Error> {
+    let mut demuxer = Mp4Demuxer::new(MediaLimits::default());
+    let mut cursor = SliceCursor::new(64);
+    loop {
+        match cursor.next(file, &mut DemuxStage(&mut demuxer), Some(&NoPulse)) {
+            Err(zencodec_io::DriveFailure::Step(error)) => return error,
+            Err(other) => panic!("driver failed before the codec error: {other:?}"),
+            Ok(y) if y.is_finished() => panic!("file demuxed without the expected error"),
+            Ok(_) => {}
+        }
+    }
+}
+
+#[test]
+fn leading_empty_edit_does_not_make_final_zero_duration_media_finite_in_fragmented_input() {
+    use zencodec::storage::StorageBudget;
+    use zencodec::{Pulse as _, ResourceLimits};
+    use zencodec_media::container::{MuxHint, Muxer};
+    use zencodec_media::resources::JobResources;
+    use zencodec_media::session::{SessionError, UnsupportedMedia};
+    use zencodec_media::timeline::{PresentationMap, TimelineError, TimingEvidence};
+    use zenmp4::Mp4Muxer;
+
+    // Movie timescale 1000, media timescale 90000: a 250-tick leading empty
+    // edit is 22500 media ticks. The final rate-one media edit has duration
+    // zero and is open-ended in a fragmented initialization segment, even
+    // though it is not the sole entry.
+    let edts = bx(
+        b"edts",
+        &full(
+            b"elst",
+            0,
+            0,
+            &u32s(&[2, 250, u32::MAX, 0x0001_0000, 0, 0, 0x0001_0000]),
+        ),
+    );
+    let (file, _) = fragmented_with_edts(Some(edts));
+    let (tracks, packets) = demux(&file).unwrap_or_else(|e| panic!("fragmented edit input: {e}"));
+    assert_eq!(packets.len(), 5);
+    assert_eq!(tracks.len(), 1);
+    assert!(
+        tracks[0].timing().edits.is_empty(),
+        "leading Empty entries must be cleared when the trailing open-ended Media edit is omitted, got {:?}",
+        tracks[0].timing().edits
+    );
+    assert_eq!(tracks[0].timing().legacy_edit_delay_ticks, Some(-22_500));
+
+    let resources = JobResources::new(
+        ResourceLimits::none(),
+        StorageBudget::new(64 << 20, 1024),
+        NoPulse.share().unwrap(),
+    );
+    assert!(matches!(
+        PresentationMap::prepare(&tracks[0], TimingEvidence::already_applied(), &resources),
+        Err(TimelineError::IncompleteLegacyEdit)
+    ));
+    let mut exact = Mp4Muxer::fragmented();
+    assert!(matches!(
+        exact.begin_exact_presentation(&tracks, MuxHint::forward_only()),
+        Err(SessionError::Unsupported(
+            UnsupportedMedia::PresentationTimeline
+        ))
+    ));
+}
+
+#[test]
+fn fragmented_open_ended_elst_after_media_or_overflow_is_refused() {
+    use zencodec_media::session::{SessionError, UnsupportedMedia};
+
+    // Multiple media edits followed by a trailing open-ended zero-duration
+    // unit-rate media edit cannot be projected to a single scalar delay.
+    let multi_media = bx(
+        b"edts",
+        &full(
+            b"elst",
+            0,
+            0,
+            &u32s(&[
+                2,
+                100,
+                0,
+                0x0001_0000, // finite Media
+                0,
+                200,
+                0x0001_0000, // trailing open-ended Media
+            ]),
+        ),
+    );
+    let (file, _) = fragmented_with_edts(Some(multi_media));
+    assert!(matches!(
+        first_demux_error(&file),
+        SessionError::Unsupported(UnsupportedMedia::PresentationTimeline)
+    ));
+
+    // Media + Empty + trailing open-ended Media must also be refused.
+    let media_empty_open = bx(
+        b"edts",
+        &full(
+            b"elst",
+            0,
+            0,
+            &u32s(&[
+                3,
+                100,
+                0,
+                0x0001_0000,
+                50,
+                u32::MAX,
+                0x0001_0000,
+                0,
+                200,
+                0x0001_0000,
+            ]),
+        ),
+    );
+    let (file, _) = fragmented_with_edts(Some(media_empty_open));
+    assert!(matches!(
+        first_demux_error(&file),
+        SessionError::Unsupported(UnsupportedMedia::PresentationTimeline)
+    ));
+
+    // Version-1 elst where the leading Empty delay overflows i64 when negated
+    // or rescaled (movie_ts=1000 -> media_ts=90000) before a trailing
+    // open-ended zero-duration unit-rate Media edit must be refused cleanly.
+    for huge_empty in [i64::MAX as u64 + 2, (i64::MAX as u64) / 45] {
+        let mut elst_v1 = 2u32.to_be_bytes().to_vec();
+        elst_v1.extend_from_slice(&huge_empty.to_be_bytes());
+        elst_v1.extend_from_slice(&(-1i64).to_be_bytes());
+        elst_v1.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        elst_v1.extend_from_slice(&0u64.to_be_bytes());
+        elst_v1.extend_from_slice(&0i64.to_be_bytes());
+        elst_v1.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        let edts = bx(b"edts", &full(b"elst", 1, 0, &elst_v1));
+        let (file, _) = fragmented_with_edts(Some(edts));
+        assert!(
+            matches!(
+                first_demux_error(&file),
+                SessionError::Unsupported(UnsupportedMedia::PresentationTimeline)
+            ),
+            "overflowing delay {huge_empty} must be refused"
+        );
+    }
+}
+
+#[test]
+fn final_zero_duration_media_after_empty_roundtrips_as_finite_only_in_progressive_mp4() {
+    use zencodec_media::container::{MuxHint, Muxer};
+    use zencodec_media::track::VideoTrackInfo;
+    use zenmp4::Mp4Muxer;
+
+    let tb = TimeBase::new(1, 1000).unwrap();
+    let edits = vec![
+        EditSegment::Empty {
+            duration: FrameDuration::new(250, 1000).unwrap(),
+        },
+        EditSegment::Media {
+            start: Timestamp::new(0, tb),
+            duration: FrameDuration::new(0, 1000).unwrap(),
+            rate: EditRate::UNIT,
+        },
+    ];
+    let track = TrackInfo::video(0, CodecId::Av1, tb, VideoTrackInfo::new(64, 48))
+        .with_codec_private(AV1C.as_slice().into())
+        .with_timing(TrackTiming::empty().with_edits(edits.clone()))
+        .build()
+        .unwrap();
+    let packet = Packet::from_vec(vec![0x12, 0x34, 0x56])
+        .unwrap()
+        .with_track(0)
+        .with_pts(Timestamp::new(0, tb))
+        .with_dts(Timestamp::new(0, tb))
+        .with_duration_ticks(40)
+        .with_random_access(RandomAccess::Yes);
+
+    let mut progressive = Mp4Muxer::new();
+    progressive
+        .begin(core::slice::from_ref(&track), MuxHint::default())
+        .unwrap();
+    progressive
+        .write_packet(packet.clone(), Some(&NoPulse))
+        .unwrap();
+    let mut bytes = Vec::new();
+    progressive.take_output(&mut bytes);
+    progressive
+        .finish(Some(&NoPulse))
+        .unwrap()
+        .apply_to(&mut bytes)
+        .unwrap();
+    let (tracks, packets) =
+        demux(&bytes).unwrap_or_else(|e| panic!("progressive edit roundtrip: {e}"));
+    assert_eq!(packets.len(), 1);
+    assert_eq!(
+        &*tracks[0].timing().edits,
+        edits.as_slice(),
+        "non-fragmented MP4 has no open-ended media-edit representation, so the wire fact roundtrips as finite"
+    );
+
+    let mut fragmented = Mp4Muxer::fragmented();
+    assert!(
+        fragmented
+            .begin(core::slice::from_ref(&track), MuxHint::forward_only())
+            .is_err(),
+        "the same full program is an ambiguous open-ended edit in fragmented output and must stay refused"
+    );
+}
+
+#[test]
+fn malformed_edit_lists_are_refused_before_entry_reading() {
+    // A dwell/empty edit must use unit rate.
+    let (file, _) = fragmented_with_edts(Some(single_edit_list(0, 0, &[1, 10, u32::MAX, 0])));
+    assert!(
+        demux(&file).unwrap_err().contains("InconsistentTable"),
+        "zero empty-edit rate must be inconsistent"
+    );
+
+    // Unsupported full-box versions/flags are presentation-timeline
+    // unsupported media, not silent passthrough.
+    let (mut file, _) = progressive(true);
+    let at = file.windows(4).position(|w| w == b"elst").unwrap();
+    file[at + 4] = 2;
+    let error = first_demux_error(&file);
+    assert!(
+        matches!(
+            error,
+            zencodec_media::session::SessionError::Unsupported(
+                zencodec_media::session::UnsupportedMedia::PresentationTimeline
+            )
+        ),
+        "version 2: {error:?}"
+    );
+
+    let (mut file, _) = progressive(true);
+    let at = file.windows(4).position(|w| w == b"elst").unwrap();
+    file[at + 7] = 1;
+    let error = first_demux_error(&file);
+    assert!(
+        matches!(
+            error,
+            zencodec_media::session::SessionError::Unsupported(
+                zencodec_media::session::UnsupportedMedia::PresentationTimeline
+            )
+        ),
+        "nonzero flags: {error:?}"
+    );
+
+    // The declared count is checked against the remaining bytes before entry
+    // iteration, so a one-entry overrun is Truncated rather than a partial read.
+    let (mut file, _) = progressive(true);
+    let at = file.windows(4).position(|w| w == b"elst").unwrap();
+    file[at + 8..at + 12].copy_from_slice(&3u32.to_be_bytes());
+    let error = first_demux_error(&file);
+    assert!(
+        matches!(
+            error,
+            zencodec_media::session::SessionError::Codec(zenmp4::Mp4Error::Truncated)
+        ),
+        "truncated count: {error:?}"
+    );
+}
+
 mod muxer {
     use super::*;
     use std::sync::Arc;
     use zencodec_media::container::{MuxHint, Muxer};
-    use zencodec_media::session::SessionError;
+    use zencodec_media::session::{SessionError, UnsupportedMedia};
     use zencodec_media::track::{AudioTrackInfo, ChannelOrder, VideoTrackInfo};
     use zencodec_media_testkit::check_muxer_output_honesty;
     use zenmp4::{Mp4Error, Mp4Muxer};
@@ -804,6 +1290,48 @@ mod muxer {
         out
     }
 
+    fn exact_tracks() -> Vec<TrackInfo> {
+        vec![
+            TrackInfo::video(
+                0,
+                CodecId::Av1,
+                TimeBase::new(1, 1000).unwrap(),
+                VideoTrackInfo::new(64, 48),
+            )
+            .with_codec_private(Arc::from(AV1C.as_slice()))
+            .build()
+            .unwrap(),
+            TrackInfo::audio(
+                1,
+                CodecId::Opus,
+                TimeBase::new(1, 48_000).unwrap(),
+                AudioTrackInfo::new(48_000, ChannelOrder::new(2)),
+            )
+            .with_codec_private(Arc::from(opus_head()))
+            .build()
+            .unwrap(),
+        ]
+    }
+
+    fn timed_packet(track: u32, ticks: i64, duration: u64, byte: u8, key: bool) -> Packet {
+        let base = if track == 0 {
+            TimeBase::new(1, 1000).unwrap()
+        } else {
+            TimeBase::new(1, 48_000).unwrap()
+        };
+        Packet::from_vec(vec![byte, byte.wrapping_add(1), byte.wrapping_add(2)])
+            .unwrap()
+            .with_track(track)
+            .with_pts(Timestamp::new(ticks, base))
+            .with_dts(Timestamp::new(ticks, base))
+            .with_duration_ticks(duration)
+            .with_random_access(if key {
+                RandomAccess::Yes
+            } else {
+                RandomAccess::No
+            })
+    }
+
     fn mux(
         m: Mp4Muxer,
         tracks: &[TrackInfo],
@@ -833,6 +1361,557 @@ mod muxer {
             p.bytes().to_vec(),
             p.random_access() == RandomAccess::Yes,
         )
+    }
+
+    #[test]
+    fn explicit_ready_fragment_is_self_contained_before_finish() {
+        let tracks = exact_tracks();
+        let packets = [
+            timed_packet(0, 0, 40, 0x30, true),
+            timed_packet(1, 0, 960, 0x70, true),
+        ];
+        let mut mux = Mp4Muxer::fragmented();
+        Muxer::begin_exact_timing(&mut mux, &tracks, MuxHint::forward_only()).unwrap();
+        let mut bytes = Vec::new();
+        mux.take_output(&mut bytes);
+        for packet in packets.iter().cloned() {
+            mux.write_packet(packet, Some(&NoPulse)).unwrap();
+        }
+        mux.take_output(&mut bytes);
+        let before = bytes.len();
+        Muxer::release_ready_fragment(&mut mux, Some(&NoPulse)).unwrap();
+        mux.take_output(&mut bytes);
+        assert!(bytes.len() > before, "explicit release emitted no bytes");
+        assert!(bytes.windows(4).any(|w| w == b"moof"));
+        assert!(bytes.windows(4).any(|w| w == b"mdat"));
+
+        // The prefix is independently readable before finish: headers and both
+        // published packets are complete, with native timing preserved.
+        let mut dem = Mp4Demuxer::new(MediaLimits::default());
+        let mut cursor = SliceCursor::new(1);
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            let y = cursor
+                .next(&bytes, &mut DemuxStage(&mut dem), Some(&NoPulse))
+                .unwrap();
+            if let DemuxEvent::Packet(p) = y.into_inner() {
+                got.push(p);
+            }
+        }
+        assert_eq!(got.len(), 2);
+        for (actual, expected) in got.iter().zip(packets.iter()) {
+            assert_eq!(actual.bytes(), expected.bytes());
+            assert_eq!(actual.pts(), expected.pts());
+            assert_eq!(actual.dts(), expected.dts());
+            assert_eq!(actual.duration_ticks(), expected.duration_ticks());
+        }
+
+        // Release is not finish: the same muxer remains usable and finalizes cleanly.
+        mux.write_packet(timed_packet(0, 40, 40, 0x40, false), Some(&NoPulse))
+            .unwrap();
+        mux.write_packet(timed_packet(1, 960, 960, 0x80, true), Some(&NoPulse))
+            .unwrap();
+        let mut final_bytes = bytes.clone();
+        mux.take_output(&mut final_bytes);
+        mux.finish(Some(&NoPulse))
+            .unwrap()
+            .apply_to(&mut final_bytes)
+            .unwrap();
+        let (_, all) = demux(&final_bytes).unwrap();
+        assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn ready_fragment_waits_for_known_durations_and_is_noop_when_empty() {
+        let track = exact_tracks().remove(0);
+        let mut mux = Mp4Muxer::fragmented();
+        mux.begin(core::slice::from_ref(&track), MuxHint::forward_only())
+            .unwrap();
+        let ms = TimeBase::new(1, 1000).unwrap();
+        let untimed = |ticks, byte| {
+            Packet::from_vec(vec![byte, 1, 2])
+                .unwrap()
+                .with_track(0)
+                .with_pts(Timestamp::new(ticks, ms))
+                .with_dts(Timestamp::new(ticks, ms))
+                .with_random_access(if ticks == 0 {
+                    RandomAccess::Yes
+                } else {
+                    RandomAccess::No
+                })
+        };
+        mux.write_packet(untimed(0, 0x20), Some(&NoPulse)).unwrap();
+        let mut bytes = Vec::new();
+        mux.take_output(&mut bytes);
+        Muxer::release_ready_fragment(&mut mux, Some(&NoPulse)).unwrap();
+        mux.take_output(&mut bytes);
+        assert!(
+            !bytes.windows(4).any(|w| w == b"moof"),
+            "an unknown-duration tail must stay queued"
+        );
+        mux.write_packet(untimed(40, 0x30), Some(&NoPulse)).unwrap();
+        Muxer::release_ready_fragment(&mut mux, Some(&NoPulse)).unwrap();
+        mux.take_output(&mut bytes);
+        assert!(
+            bytes.windows(4).any(|w| w == b"moof"),
+            "the first sample is publishable once the next DTS proves its duration"
+        );
+        let moof_count = bytes.windows(4).filter(|w| *w == b"moof").count();
+        Muxer::release_ready_fragment(&mut mux, Some(&NoPulse)).unwrap();
+        let mut more = Vec::new();
+        mux.take_output(&mut more);
+        assert!(more.is_empty(), "an empty explicit release must be a no-op");
+        assert_eq!(
+            bytes.windows(4).filter(|w| *w == b"moof").count(),
+            moof_count
+        );
+    }
+
+    #[test]
+    fn negative_edit_rates_round_trip_through_mux_and_demux() {
+        let ms = TimeBase::new(1, 1000).unwrap();
+        let rate = EditRate::new(-1, NonZeroU32::new(2).unwrap());
+        let timing = TrackTiming::empty().with_edits(vec![EditSegment::Media {
+            start: Timestamp::new(0, ms),
+            duration: FrameDuration::new(40, 1000).unwrap(),
+            rate,
+        }]);
+        let track = TrackInfo::video(0, CodecId::Av1, ms, VideoTrackInfo::new(64, 48))
+            .with_codec_private(Arc::from(AV1C.as_slice()))
+            .with_timing(timing)
+            .build()
+            .unwrap();
+        let bytes = mux(
+            Mp4Muxer::new(),
+            core::slice::from_ref(&track),
+            &[timed_packet(0, 0, 40, 0x55, true)],
+            MuxHint::forward_only(),
+        )
+        .unwrap();
+        let (tracks, packets) = demux(&bytes).unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(tracks[0].timing().edits.len(), 1);
+        match tracks[0].timing().edits[0] {
+            EditSegment::Media {
+                start,
+                duration,
+                rate: got,
+            } => {
+                assert_eq!(start.ticks(), 0);
+                assert_eq!(duration, FrameDuration::new(40, 1000).unwrap());
+                assert_eq!(got, rate);
+            }
+            other => panic!("expected media edit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_duration_edits_distinguish_finite_facts_from_open_end() {
+        let ms = TimeBase::new(1, 1000).unwrap();
+        let make_track = |edits: Vec<EditSegment>| {
+            TrackInfo::video(0, CodecId::Av1, ms, VideoTrackInfo::new(64, 48))
+                .with_codec_private(Arc::from(AV1C.as_slice()))
+                .with_timing(TrackTiming::empty().with_edits(edits))
+                .build()
+                .unwrap()
+        };
+        let media = |duration, rate| EditSegment::Media {
+            start: Timestamp::new(0, ms),
+            duration,
+            rate,
+        };
+
+        // A zero-duration custom-rate edit is finite evidence and round-trips.
+        let finite = media(
+            FrameDuration::new(0, 1).unwrap(),
+            EditRate::new(-1, NonZeroU32::new(2).unwrap()),
+        );
+        let track = make_track(vec![finite]);
+        let bytes = mux(
+            Mp4Muxer::new(),
+            core::slice::from_ref(&track),
+            &[timed_packet(0, 0, 40, 0x55, true)],
+            MuxHint::default(),
+        )
+        .unwrap();
+        let (tracks, _) = demux(&bytes).unwrap();
+        assert_eq!(tracks[0].timing().edits, vec![finite].into());
+
+        // In a fragmented file, a final rate-one zero-duration media edit is the
+        // open-ended W3C form. The complete contract cannot represent that open
+        // end, so exact writing refuses instead of inventing a finite trim.
+        let open_ended = media(FrameDuration::new(0, 1).unwrap(), EditRate::UNIT);
+        let track = make_track(vec![open_ended]);
+        let mut muxer = Mp4Muxer::fragmented();
+        let error = muxer
+            .begin(core::slice::from_ref(&track), MuxHint::forward_only())
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SessionError::Unsupported(UnsupportedMedia::Container)
+            ),
+            "{error:?}"
+        );
+
+        // The same zero duration followed by another segment is unambiguously
+        // finite, so fragmented output accepts it.
+        let track = make_track(vec![
+            open_ended,
+            media(FrameDuration::new(40, 1000).unwrap(), EditRate::UNIT),
+        ]);
+        let mut muxer = Mp4Muxer::fragmented();
+        muxer
+            .begin(core::slice::from_ref(&track), MuxHint::forward_only())
+            .unwrap();
+    }
+
+    #[test]
+    fn exact_presentation_refuses_scalar_only_legacy_edit_evidence() {
+        let mut mux = Mp4Muxer::fragmented();
+        let error = Muxer::begin_exact_presentation(
+            &mut mux,
+            &tracks(Some(&AV1C)),
+            MuxHint::forward_only(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SessionError::Unsupported(
+                    zencodec_media::session::UnsupportedMedia::PresentationTimeline
+                )
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn exact_presentation_fragmented_roundtrips_multi_segment_edits_through_presentation_map() {
+        use zencodec::frame::{
+            Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlanes, Picture,
+            Presentation,
+        };
+        use zencodec::storage::StorageBudget;
+        use zencodec::{Pulse as _, ResourceLimits};
+        use zencodec_media::resources::JobResources;
+        use zencodec_media::timeline::{
+            PresentationMap, PresentationSink, TimelineError, TimingEvidence,
+        };
+        use zenpixels::{ChromaSiting, PlanarLayout, PlaneFormat, PlaneRole, SampleType};
+
+        struct CollectSink {
+            events: Vec<(bool, i64, u64)>,
+        }
+        impl PresentationSink for CollectSink {
+            fn presentation(&mut self, frame: Frame) -> Result<(), TimelineError> {
+                let pts = frame.timing().pts.unwrap().ticks();
+                let dur = frame.timing().duration_ticks.unwrap();
+                self.events.push((true, pts, dur));
+                Ok(())
+            }
+            fn gap(
+                &mut self,
+                start: Timestamp,
+                duration: FrameDuration,
+            ) -> Result<(), TimelineError> {
+                let ticks = zencodec::time::duration_to_ticks(duration, TimeBase::MILLIS).unwrap();
+                self.events.push((false, start.ticks(), ticks));
+                Ok(())
+            }
+        }
+
+        let ms = TimeBase::MILLIS;
+        let edits = vec![
+            EditSegment::Empty {
+                duration: FrameDuration::new(250, 1000).unwrap(),
+            },
+            EditSegment::Media {
+                start: Timestamp::new(40, ms),
+                duration: FrameDuration::new(80, 1000).unwrap(),
+                rate: EditRate::UNIT,
+            },
+        ];
+        let track = TrackInfo::video(0, CodecId::Av1, ms, VideoTrackInfo::new(64, 48))
+            .with_codec_private(Arc::from(AV1C.as_slice()))
+            .with_timing(TrackTiming::empty().with_edits(edits.clone()))
+            .build()
+            .unwrap();
+        let input = [
+            timed_packet(0, 0, 40, 0x10, true),
+            timed_packet(0, 40, 40, 0x20, false),
+            timed_packet(0, 80, 40, 0x30, false),
+        ];
+
+        for hint in [MuxHint::default(), MuxHint::forward_only()] {
+            let mut mux = Mp4Muxer::new();
+            let timing =
+                Muxer::begin_exact_presentation(&mut mux, core::slice::from_ref(&track), hint)
+                    .unwrap();
+            assert!(!timing.patches_at_finish());
+            let mut bytes = Vec::new();
+            mux.take_output(&mut bytes);
+            for pkt in &input {
+                mux.write_packet(pkt.clone(), Some(&NoPulse)).unwrap();
+                mux.take_output(&mut bytes);
+            }
+            mux.finish(Some(&NoPulse))
+                .unwrap()
+                .apply_to(&mut bytes)
+                .unwrap();
+
+            let (demuxed_tracks, demuxed_packets) = demux(&bytes).unwrap();
+            assert_eq!(&*demuxed_tracks[0].timing().edits, edits.as_slice());
+            assert_eq!(demuxed_packets.len(), 3);
+            for (got, want) in demuxed_packets.iter().zip(&input) {
+                assert_eq!(got.pts(), want.pts());
+                assert_eq!(got.dts(), want.dts());
+                assert_eq!(got.duration_ticks(), want.duration_ticks());
+            }
+
+            let resources = JobResources::new(
+                ResourceLimits::none(),
+                StorageBudget::new(64 << 20, 1024),
+                NoPulse.share().unwrap(),
+            );
+            let mut map = PresentationMap::prepare(
+                &demuxed_tracks[0],
+                TimingEvidence::already_applied(),
+                &resources,
+            )
+            .unwrap();
+            let pic: Arc<dyn Picture> = Arc::new(OwnedPlanes::new(Vec::new()));
+            let layout = PlanarLayout::from_planes(
+                &[PlaneFormat::new(PlaneRole::Y, SampleType::U8)],
+                ChromaSiting::Unknown,
+            )
+            .unwrap();
+            let interp = Arc::new(FrameInterpretation::new(
+                FrameGeometry::full(64, 48),
+                layout,
+            ));
+            let mut sink = CollectSink { events: Vec::new() };
+            for pkt in &demuxed_packets {
+                let ft = FrameTiming::at(pkt.pts().unwrap())
+                    .with_duration_ticks(pkt.duration_ticks().unwrap());
+                let frame = Frame::new(
+                    Arc::clone(&pic),
+                    Arc::clone(&interp),
+                    ft,
+                    Presentation::default(),
+                );
+                map.map_frame(frame, &mut sink).unwrap();
+            }
+            map.finish(&mut sink).unwrap();
+            assert_eq!(
+                sink.events,
+                vec![
+                    (false, 0, 250), // leading Empty gap
+                    (true, 250, 40), // media [40..80) -> presentation [250..290)
+                    (true, 290, 40), // media [80..120) -> presentation [290..330)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_muxer_begin_exact_timing_honors_cap_and_checks_begin_twice() {
+        use zencodec_media::container::{BoundedMuxer, DynMuxer, MuxOffer, PacketWrite};
+        use zencodec_media::session::ProtocolViolation;
+        use zenmp4::BoundedMp4Muxer;
+
+        let track = TrackInfo::audio(
+            0,
+            CodecId::Opus,
+            TimeBase::hz(48_000).unwrap(),
+            AudioTrackInfo::new(48_000, ChannelOrder::new(2)),
+        )
+        .with_codec_private(Arc::from(opus_head()))
+        .build()
+        .unwrap();
+        let bad_track = TrackInfo::audio(
+            0,
+            CodecId::Pcm,
+            TimeBase::hz(48_000).unwrap(),
+            AudioTrackInfo::new(48_000, ChannelOrder::new(2)),
+        )
+        .build()
+        .unwrap();
+
+        let cap = 1600usize;
+        let offer = MuxOffer::new(
+            zencodec_media::container::MuxTiming::streaming(),
+            zencodec::source::NativeBound::UpperBound(cap as u64),
+            zencodec::source::NativeBound::UpperBound(cap as u64 * 2),
+            zencodec::source::NativeBound::UpperBound(cap as u64),
+        );
+        let mut bounded = BoundedMp4Muxer::new(Mp4Muxer::new(), offer, cap);
+        DynMuxer::begin_exact_timing(
+            &mut bounded,
+            core::slice::from_ref(&track),
+            MuxHint::default(),
+        )
+        .unwrap();
+
+        // Calling any begin variant twice must return BeginTwice before checking
+        // track validity or cap limits.
+        for res in [
+            DynMuxer::begin(
+                &mut bounded,
+                core::slice::from_ref(&bad_track),
+                MuxHint::default(),
+            ),
+            DynMuxer::begin_exact_timing(
+                &mut bounded,
+                core::slice::from_ref(&bad_track),
+                MuxHint::default(),
+            ),
+            DynMuxer::begin_exact_presentation(
+                &mut bounded,
+                core::slice::from_ref(&bad_track),
+                MuxHint::default(),
+            ),
+        ] {
+            assert!(matches!(
+                res,
+                Err(SessionError::Protocol(ProtocolViolation::BeginTwice))
+            ));
+        }
+
+        // Write packets whose combined size exceeds `cap`: with `max_fragment_bytes`
+        // preserved across `begin_exact_timing`, the inner muxer splits fragments
+        // rather than buffering everything in one fragment.
+        let mut out = Vec::new();
+        DynMuxer::take_output(&mut bounded, &mut out);
+        for i in 0..8i64 {
+            let mut pkt = Some(
+                Packet::from_vec(vec![0x42 + i as u8; 250])
+                    .unwrap()
+                    .with_track(0)
+                    .with_pts(Timestamp::new(i * 960, TimeBase::hz(48_000).unwrap()))
+                    .with_dts(Timestamp::new(i * 960, TimeBase::hz(48_000).unwrap()))
+                    .with_duration_ticks(960)
+                    .with_random_access(RandomAccess::Yes),
+            );
+            loop {
+                match BoundedMuxer::try_write_packet(&mut bounded, &mut pkt, None).unwrap() {
+                    PacketWrite::Accepted => break,
+                    PacketWrite::DrainOutput => {
+                        assert!(DynMuxer::pending_output(&bounded).len() <= cap);
+                        DynMuxer::take_output(&mut bounded, &mut out);
+                    }
+                    other => panic!("unexpected bounded write result: {other:?}"),
+                }
+            }
+            assert!(DynMuxer::pending_output(&bounded).len() <= cap);
+        }
+        let finish = DynMuxer::finish(Box::new(bounded), None).unwrap();
+        assert!(finish.tail.len() <= cap);
+        finish.apply_to(&mut out).unwrap();
+
+        let moof_count = out.windows(4).filter(|w| *w == b"moof").count();
+        assert!(
+            moof_count >= 2,
+            "expected multiple fragments under cap={cap}, got {moof_count}"
+        );
+        let (_, got) = demux(&out).unwrap();
+        assert_eq!(got.len(), 8);
+    }
+
+    #[test]
+    fn muxed_multitrack_fragments_read_forward_without_backtracking() {
+        let input = packets(5);
+        let bytes = mux(
+            Mp4Muxer::fragmented(),
+            &tracks(Some(&AV1C)),
+            &input,
+            MuxHint::forward_only(),
+        )
+        .unwrap();
+        let reference = demux(&bytes).unwrap().1;
+        for chunk in [1, 7, 64, 4096] {
+            let (_, got) = demux_forward(&bytes, chunk, false)
+                .unwrap_or_else(|e| panic!("chunk {chunk}: {e}"));
+            assert_eq!(got.len(), reference.len());
+            assert_eq!(
+                got.iter().map(super::got).collect::<Vec<_>>(),
+                reference.iter().map(super::got).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_fragment_extents_do_not_claim_forward_mdat_layout() {
+        // Publish a first fragment with one three-byte video sample followed by
+        // one three-byte audio sample, then enlarge the video extent to eight
+        // bytes. Sorted by start, the first extent begins at the mdat payload
+        // and the final (audio) extent still ends exactly at the mdat end, so
+        // the old first-start/last-end check would call this a forward layout.
+        // In fact the video extent both overlaps the audio extent and overruns
+        // the mdat; emitting it first consumes the audio bytes forward.
+        let track_info = exact_tracks();
+        let mut mux = Mp4Muxer::fragmented();
+        mux.begin(&track_info, MuxHint::forward_only()).unwrap();
+        let mut bytes = Vec::new();
+        mux.take_output(&mut bytes);
+        mux.write_packet(timed_packet(0, 0, 40, 0x30, true), Some(&NoPulse))
+            .unwrap();
+        mux.write_packet(timed_packet(1, 0, 960, 0x70, true), Some(&NoPulse))
+            .unwrap();
+        Muxer::release_ready_fragment(&mut mux, Some(&NoPulse)).unwrap();
+        mux.take_output(&mut bytes);
+        mux.write_packet(timed_packet(0, 40, 40, 0x40, false), Some(&NoPulse))
+            .unwrap();
+        mux.write_packet(timed_packet(1, 960, 960, 0x80, true), Some(&NoPulse))
+            .unwrap();
+        mux.finish(Some(&NoPulse))
+            .unwrap()
+            .apply_to(&mut bytes)
+            .unwrap();
+
+        let moof = top_level_box_positions(&bytes, b"moof")[0];
+        let mdat = top_level_box_positions(&bytes, b"mdat")[0];
+        assert!(moof.1 == mdat.0, "fixture must use immediate moof/mdat");
+        let trun = bytes[moof.0..moof.1]
+            .windows(4)
+            .position(|w| w == b"trun")
+            .map(|at| moof.0 + at)
+            .expect("first moof contains trun");
+        assert_eq!(
+            u32::from_be_bytes(bytes[trun + 20..trun + 24].try_into().unwrap()),
+            3,
+            "first trun must start with the three-byte video sample"
+        );
+        bytes[trun + 20..trun + 24].copy_from_slice(&8u32.to_be_bytes());
+        let payload_start = mdat.0 as u64 + 8;
+        assert!(
+            payload_start + 8 > mdat.1 as u64,
+            "fixture must overrun mdat while its final sorted extent remains inside"
+        );
+
+        let mut requests = Vec::new();
+        let error = demux_forward_logged(&bytes, 64, true, &mut requests)
+            .expect_err("overlapping sample ranges cannot be a forward-only layout");
+        assert!(
+            error.contains("backward request"),
+            "expected a backward request once overlap is encountered, got {error:?}"
+        );
+
+        let first_sample = requests
+            .iter()
+            .copied()
+            .find(|(offset, _, length)| *offset == payload_start && *length == 8)
+            .expect("overlapped first sample request");
+        assert_eq!(
+            first_sample.1, mdat.0 as u64,
+            "the fallback must retain the mdat header instead of consuming it as a supported forward layout: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|(offset, _, length)| { *offset == payload_start + 3 && *length == 3 }),
+            "the overlapped audio sample must be requested after video consumed its bytes: {requests:?}"
+        );
     }
 
     #[test]
@@ -971,6 +2050,103 @@ mod muxer {
             .with_pts(Timestamp::new(0, TimeBase::new(1, 1000).unwrap()));
         let e = mux(Mp4Muxer::new(), &tracks(None), &bare, MuxHint::default()).unwrap_err();
         assert!(e.contains("Missing(\"av1C\")"), "{e}");
+    }
+
+    #[test]
+    fn audio_first_release_before_av1_header_leaves_audio_queued() {
+        use zencodec_media::container::{DynMuxer, MuxOffer, MuxTiming, Muxer};
+        use zenmp4::BoundedMp4Muxer;
+
+        let track_info = tracks(None);
+        let khz48 = TimeBase::new(1, 48_000).unwrap();
+        let ms = TimeBase::new(1, 1000).unwrap();
+
+        let make_audio = |idx: usize| {
+            Packet::from_vec(vec![0xfc, idx as u8, 0x10, 0x20])
+                .unwrap()
+                .with_track(1)
+                .with_pts(Timestamp::new((idx as i64) * 960, khz48))
+                .with_duration_ticks(960)
+                .with_random_access(RandomAccess::Yes)
+        };
+        let mut video_body = vec![0x12, 0x00];
+        video_body.extend_from_slice(&SEQ);
+        video_body.extend_from_slice(&[0x32, 0x01, 0x00]);
+        let video_pkt = Packet::from_vec(video_body)
+            .unwrap()
+            .with_track(0)
+            .with_pts(Timestamp::new(80, ms))
+            .with_dts(Timestamp::new(0, ms))
+            .with_duration_ticks(40)
+            .with_random_access(RandomAccess::Yes);
+
+        // 1. Direct Mp4Muxer::fragmented()
+        let mut mux = Mp4Muxer::fragmented();
+        mux.begin(&track_info, MuxHint::forward_only()).unwrap();
+        let mut bytes = Vec::new();
+        mux.take_output(&mut bytes);
+        assert_eq!(&bytes[4..8], b"ftyp");
+        let ftyp_len = bytes.len();
+
+        mux.write_packet(make_audio(0), Some(&NoPulse)).unwrap();
+        mux.write_packet(make_audio(1), Some(&NoPulse)).unwrap();
+        // Explicit release before any AV1 packet arrives must succeed without
+        // emitting moof/mdat or losing the queued audio packets.
+        Muxer::release_ready_fragment(&mut mux, Some(&NoPulse)).unwrap();
+        mux.take_output(&mut bytes);
+        assert_eq!(bytes.len(), ftyp_len);
+
+        // First AV1 keyframe provides av1C; release now writes moov + queued audio + video.
+        mux.write_packet(video_pkt.clone(), Some(&NoPulse)).unwrap();
+        Muxer::release_ready_fragment(&mut mux, Some(&NoPulse)).unwrap();
+        mux.take_output(&mut bytes);
+        assert!(bytes.len() > ftyp_len);
+        assert!(!top_level_box_positions(&bytes, b"moov").is_empty());
+        assert!(!top_level_box_positions(&bytes, b"moof").is_empty());
+
+        mux.finish(Some(&NoPulse))
+            .unwrap()
+            .apply_to(&mut bytes)
+            .unwrap();
+
+        let (demuxed_tracks, demuxed_packets) = demux(&bytes).unwrap();
+        assert_eq!(
+            demuxed_tracks[0].codec_private().map(|c| c.to_vec()),
+            Some([&[0x81u8, 0x00, 0x0c, 0x00][..], &SEQ].concat())
+        );
+        let audio_count = demuxed_packets.iter().filter(|p| p.track() == 1).count();
+        let video_count = demuxed_packets.iter().filter(|p| p.track() == 0).count();
+        assert_eq!(audio_count, 2);
+        assert_eq!(video_count, 1);
+
+        // 2. BoundedMp4Muxer behaves consistently via DynMuxer::release_ready_fragment.
+        let cap = 64 * 1024;
+        let offer = MuxOffer::new(
+            MuxTiming::streaming(),
+            zencodec::source::NativeBound::UpperBound(cap as u64),
+            zencodec::source::NativeBound::UpperBound(cap as u64 * 2),
+            zencodec::source::NativeBound::UpperBound(cap as u64),
+        );
+        let mut bm = BoundedMp4Muxer::new(Mp4Muxer::fragmented(), offer, cap);
+        DynMuxer::begin(&mut bm, &track_info, MuxHint::forward_only()).unwrap();
+        let mut bbytes = Vec::new();
+        DynMuxer::take_output(&mut bm, &mut bbytes);
+        let bftyp_len = bbytes.len();
+        DynMuxer::write_packet(&mut bm, make_audio(0), Some(&NoPulse)).unwrap();
+        DynMuxer::release_ready_fragment(&mut bm, Some(&NoPulse)).unwrap();
+        DynMuxer::take_output(&mut bm, &mut bbytes);
+        assert_eq!(bbytes.len(), bftyp_len);
+        DynMuxer::write_packet(&mut bm, video_pkt, Some(&NoPulse)).unwrap();
+        DynMuxer::release_ready_fragment(&mut bm, Some(&NoPulse)).unwrap();
+        DynMuxer::take_output(&mut bm, &mut bbytes);
+        assert!(bbytes.len() > bftyp_len);
+        Box::new(bm)
+            .finish(Some(&NoPulse))
+            .unwrap()
+            .apply_to(&mut bbytes)
+            .unwrap();
+        let (_, bpackets) = demux(&bbytes).unwrap();
+        assert_eq!(bpackets.len(), 2);
     }
 
     #[test]
@@ -1157,7 +2333,6 @@ mod muxer {
 
     #[test]
     fn mux_negative_decode_times_are_refused_instead_of_clamped() {
-        use zencodec_media::session::UnsupportedMedia;
         for make in [Mp4Muxer::new as fn() -> Mp4Muxer, Mp4Muxer::fragmented] {
             let mut muxer = make();
             muxer
@@ -1174,7 +2349,6 @@ mod muxer {
     fn mux_track_delays_and_packet_additions_are_not_silently_lost() {
         use zencodec::time::FrameDuration;
         use zencodec_media::packet::{PacketAddition, PacketPayload};
-        use zencodec_media::session::UnsupportedMedia;
         let delay = FrameDuration::new(1, 1000).unwrap();
         for make in [Mp4Muxer::new as fn() -> Mp4Muxer, Mp4Muxer::fragmented] {
             for track in [
@@ -1220,7 +2394,6 @@ mod muxer {
     #[test]
     fn opus_delay_must_match_the_record_it_will_write() {
         use zencodec::time::FrameDuration;
-        use zencodec_media::session::UnsupportedMedia;
         let track = |samples| {
             TrackInfo::audio(
                 0,
@@ -1250,7 +2423,6 @@ mod muxer {
 
     #[test]
     fn mux_nonzero_decode_origin_is_preserved_or_refused() {
-        use zencodec_media::session::UnsupportedMedia;
         let input = [timing_packet(40, 40, Some(40))];
         let mut progressive = Mp4Muxer::new();
         progressive
@@ -1277,7 +2449,6 @@ mod muxer {
 
     #[test]
     fn mux_inconsistent_explicit_durations_are_refused() {
-        use zencodec_media::session::UnsupportedMedia;
         for make in [Mp4Muxer::new as fn() -> Mp4Muxer, Mp4Muxer::fragmented] {
             for dts in [20, 60] {
                 let mut muxer = make();
