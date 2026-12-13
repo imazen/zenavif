@@ -66,7 +66,17 @@ fn estimate_footprint(
     let raster_bytes = pixels
         .saturating_mul(channels)
         .saturating_mul(raster_sample_bytes);
-    let decode_peak_bytes = yuv_bytes.saturating_add(raster_bytes);
+    let aom_scratch_bytes = if is_aom && bit_depth <= 8 {
+        u64::from(width)
+            .saturating_mul(u64::from(height.min(16)))
+            .saturating_mul(channels)
+            .saturating_mul(2)
+    } else {
+        0
+    };
+    let decode_peak_bytes = yuv_bytes
+        .saturating_add(raster_bytes)
+        .saturating_add(aom_scratch_bytes);
     GainMapDecodeEstimate {
         width,
         height,
@@ -744,7 +754,20 @@ fn estimate_footprint_charges_aom_u16_planes_on_8bit_mono() {
         );
         assert_eq!(aom.yuv_bytes, 2 * 1024 * 1024);
         assert_eq!(aom.raster_bytes, 1024 * 1024);
-        assert_eq!(aom.decode_peak_bytes, 3 * 1024 * 1024);
+        assert_eq!(aom.decode_peak_bytes, 3 * 1024 * 1024 + 1024 * 16 * 2);
+
+        let aom_strip = estimate_footprint(
+            1024,
+            16,
+            8,
+            true,
+            false,
+            false,
+            crate::DecodeBackend::Zenav1Aom,
+        );
+        assert_eq!(aom_strip.yuv_bytes, 32 * 1024);
+        assert_eq!(aom_strip.raster_bytes, 16 * 1024);
+        assert_eq!(aom_strip.decode_peak_bytes, 80 * 1024);
     }
 }
 
