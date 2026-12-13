@@ -551,8 +551,10 @@ impl AvifDecodeJob {
             self.gain_map_render
             && native_info.gain_map.is_some()
         {
+            let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
+                && !super::orientation::intrinsic_orientation(&native_info).is_identity();
             if let Some(ref gm) = native_info.gain_map
-                && estimate_gain_map_decode(&gm.gain_map_data).is_ok()
+                && estimate_gain_map_decode(&gm.gain_map_data, cfg.decode_backend).is_ok()
             {
                 let base_pixels =
                     u64::from(native_info.width).saturating_mul(u64::from(native_info.height));
@@ -568,6 +570,7 @@ impl AvifDecodeJob {
                     base_pixels,
                     base_pixels.saturating_mul(bpp),
                     0,
+                    will_bake_orientation,
                     &self.limits,
                     &cfg,
                 )?;
@@ -575,12 +578,15 @@ impl AvifDecodeJob {
             let (pixels, native_info) = decoder.decode_full(&pulse)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
+            let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
+                && !super::orientation::intrinsic_orientation(&native_info).is_identity();
             let (hdr, (max_cll, max_fall), _gm_buf) = reconstruct_hdr_pixels(
                 pixels,
                 &native_info,
                 target_headroom,
                 &cfg,
                 &self.limits,
+                will_bake_orientation,
                 &pulse,
             )?;
             let (baked, _orientation, w, h) =

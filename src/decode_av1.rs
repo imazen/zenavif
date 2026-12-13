@@ -766,13 +766,34 @@ fn decode_av1_obu_aom_8bit(
     } else {
         yc::YuvRange::Limited
     };
+    const STRIP_H: usize = 16;
     if fd.monochrome {
-        let mut gray = vec![rgb::Gray::<u16>::new(0); px];
-        yc::yuv400_to_rgbx_strip::<u16, rgb::Gray<u16>>(&fd.y, w, w, 0, h, range, bd, &mut gray);
-        let out: Vec<u8> = gray
-            .iter()
-            .map(|g| narrow_code(u32::from(g.value()), bd))
-            .collect();
+        let mut out = crate::alloc_util::alloc_zeroed::<u8>(config.alloc_pref, true, px)?;
+        let strip_max = STRIP_H.min(h);
+        let strip_px = w
+            .checked_mul(strip_max)
+            .ok_or_else(|| at!(Error::OutOfMemory))?;
+        let mut gray = vec![rgb::Gray::<u16>::new(0); strip_px];
+        let mut y0 = 0usize;
+        while y0 < h {
+            let strip_h = STRIP_H.min(h - y0);
+            let n = w * strip_h;
+            yc::yuv400_to_rgbx_strip::<u16, rgb::Gray<u16>>(
+                &fd.y,
+                w,
+                w,
+                y0,
+                strip_h,
+                range,
+                bd,
+                &mut gray[..n],
+            );
+            let dst = &mut out[y0 * w..][..n];
+            for (d, g) in dst.iter_mut().zip(&gray[..n]) {
+                *d = narrow_code(u32::from(g.value()), bd);
+            }
+            y0 += strip_h;
+        }
         return Ok((out, w as u32, h as u32, 1));
     }
     let hint = Some(crate::cicp_resolve::AVIF_DEFAULT_MC);
@@ -817,33 +838,44 @@ fn decode_av1_obu_aom_8bit(
         (1, 0) => yc::ChromaSubsampling::Cs422,
         _ => yc::ChromaSubsampling::Cs420,
     };
-    let mut wide = vec![rgb::Rgb::<u16> { r: 0, g: 0, b: 0 }; px];
-    yc::yuv16_to_rgbx_strip::<rgb::Rgb<u16>>(
-        sampling,
-        &fd.y,
-        w,
-        &fd.u,
-        fd.width_uv,
-        &fd.v,
-        fd.width_uv,
-        w,
-        h,
-        0,
-        h,
-        range,
-        matrix,
-        bd,
-        &mut wide,
-    );
     let mut out = crate::alloc_util::alloc_zeroed::<u8>(
         config.alloc_pref,
         true,
         px.checked_mul(3).ok_or_else(|| at!(Error::OutOfMemory))?,
     )?;
-    for (i, p) in wide.iter().enumerate() {
-        out[i * 3] = narrow_code(u32::from(p.r), bd);
-        out[i * 3 + 1] = narrow_code(u32::from(p.g), bd);
-        out[i * 3 + 2] = narrow_code(u32::from(p.b), bd);
+    let strip_max = STRIP_H.min(h);
+    let strip_px = w
+        .checked_mul(strip_max)
+        .ok_or_else(|| at!(Error::OutOfMemory))?;
+    let mut wide = vec![rgb::Rgb::<u16> { r: 0, g: 0, b: 0 }; strip_px];
+    let mut y0 = 0usize;
+    while y0 < h {
+        let strip_h = STRIP_H.min(h - y0);
+        let n = w * strip_h;
+        yc::yuv16_to_rgbx_strip::<rgb::Rgb<u16>>(
+            sampling,
+            &fd.y,
+            w,
+            &fd.u,
+            fd.width_uv,
+            &fd.v,
+            fd.width_uv,
+            w,
+            h,
+            y0,
+            strip_h,
+            range,
+            matrix,
+            bd,
+            &mut wide[..n],
+        );
+        let dst = &mut out[y0 * w * 3..][..n * 3];
+        for (chunk, p) in dst.as_chunks_mut::<3>().0.iter_mut().zip(&wide[..n]) {
+            chunk[0] = narrow_code(u32::from(p.r), bd);
+            chunk[1] = narrow_code(u32::from(p.g), bd);
+            chunk[2] = narrow_code(u32::from(p.b), bd);
+        }
+        y0 += strip_h;
     }
     Ok((out, w as u32, h as u32, 3))
 }
