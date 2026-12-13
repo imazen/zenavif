@@ -82,6 +82,33 @@ pub struct AvifAnimationFrameEncoder {
 
 #[cfg(feature = "encode")]
 impl AvifAnimationFrameEncoder {
+    /// Account for tightly packed storage of same-sized frames with one layout.
+    fn check_buffered_frames(
+        &self,
+        width: u32,
+        height: u32,
+        layout: zenpixels::SampleLayout,
+        count: u32,
+    ) -> Result<u64, At<Error>> {
+        let pixels = (u64::from(width) * u64::from(height))
+            .checked_mul(u64::from(count))
+            .ok_or_else(|| {
+                at!(Error::ResourceLimit(
+                    "animation pixel count overflow".into()
+                ))
+            })?;
+        let bytes = pixels
+            .checked_mul(layout.bytes_per_pixel() as u64)
+            .ok_or_else(|| at!(Error::ResourceLimit("animation size overflow".into())))?;
+        self.limits
+            .check_memory(bytes)
+            .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
+        self.limits
+            .check_total_pixels(pixels)
+            .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
+        Ok(bytes)
+    }
+
     /// Append a frame with an exact positive tick duration.
     ///
     /// `timescale` is ticks per second. Mixed clocks are rescaled exactly to
@@ -343,6 +370,7 @@ impl AvifAnimationFrameEncoder {
             self.limits
                 .check_frames(n)
                 .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
+            self.check_buffered_frames(width, height, descriptor.layout(), n)?;
         }
         self.canvas_width = Some(width);
         self.canvas_height = Some(height);
@@ -392,23 +420,13 @@ impl AvifAnimationFrameEncoder {
                 "more frames than begin declared".into()
             )));
         }
-        let bytes = u64::from(w) * u64::from(h) * desc.layout().bytes_per_pixel() as u64;
-        let retained = self
-            .retained_bytes
-            .checked_add(bytes)
-            .ok_or_else(|| at!(Error::ResourceLimit("animation size overflow".into())))?;
         self.limits
             .check_dimensions(w, h)
             .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
         self.limits
             .check_frames(count)
             .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
-        self.limits
-            .check_memory(retained)
-            .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
-        self.limits
-            .check_total_pixels(u64::from(w) * u64::from(h) * u64::from(count))
-            .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
+        let retained = self.check_buffered_frames(w, h, fmt, count)?;
         let mut config = self.config.clone();
         if self.frames.is_empty() {
             if let zenpixels::ColorSpace::Icc { profile, .. } = &desc.color()
