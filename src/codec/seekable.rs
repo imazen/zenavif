@@ -2075,7 +2075,8 @@ pub(super) fn build_decode_details(
                 3
             };
             let base_mem = base_pixels.saturating_mul(base_bpp);
-            let gm_cfg = prepare_gain_map_config(&gm, base_pixels, base_mem, 0, &job.limits, &cfg)?;
+            let gm_cfg =
+                prepare_gain_map_config(&gm, base_pixels, base_mem, 0, false, &job.limits, &cfg)?;
             decode_gain_map_pixels(&gm.gain_map_data, &gm_cfg, stop)?
         };
         let gain = zencodec::decode::DecodedGainMap::try_new(gm_pixels, metadata.clone())
@@ -2121,12 +2122,15 @@ pub(super) fn finalize_whole_image(
     let mut reconstructed_gm = None;
     let pixels = if let Some(target_headroom) = reconstruct_headroom {
         let cfg = job.effective_config();
+        let will_bake_orientation = super::orientation::will_auto_orient(job.orientation)
+            && !super::orientation::intrinsic_orientation(native_info).is_identity();
         let (hdr, cll, gm_buf) = reconstruct_hdr_pixels(
             pixels,
             native_info,
             target_headroom,
             &cfg,
             &job.limits,
+            will_bake_orientation,
             stop,
         )?;
         reconstructed_cll = Some(cll);

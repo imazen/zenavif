@@ -3089,3 +3089,177 @@ fn controlled_and_incremental_gain_map_enforce_memory_budget() {
     };
     assert_eq!(ce.error_category(), mem_limit_cat);
 }
+
+#[cfg(feature = "encode")]
+#[test]
+fn controlled_incremental_seekable_reconstruct_hdr_rotation_bake_budget() {
+    use zenavif::AvifEncoderConfig;
+    use zencodec::ErrorCategory;
+    use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
+    use zencodec::errors::{CodecErrorExt as _, LimitKind, ResourceError};
+    use zencodec::gainmap::{
+        DecodedGainMap, GainMapChannels, GainMapColorSpace, GainMapComponent, GainMapInfo,
+        GainMapMetadata, SignedFraction, UnsignedFraction,
+    };
+    use zenpixels::{AlphaMode, ColorSpace, PixelBuf, SampleLayout};
+
+    // 32x32 RGB8 base (3072 B; RGBAF32 = 16384 B) + 64x64 GRAY8 gain map
+    // (4096 B raster) + irot=90 deg CCW (non-identity orientation).
+    // Preserve peaks at 3072 + 4096 + 16384 = 23552 B.
+    // Correct peaks during bake_orientation at gm_raster + 2 * hdr_f32 = 4096 + 32768 = 36864 B.
+    let img_samples: Vec<u8> = (0..32 * 32 * 3).map(|i| ((i * 13) % 256) as u8).collect();
+    let img_buf =
+        PixelBuf::from_bytes(img_samples, 32, 32, zenpixels::formats::RGB8_SRGB.clone()).unwrap();
+
+    let gm_desc = PixelFormat::new(
+        SampleLayout::GRAY8,
+        ColorSpace::untagged(1, AlphaMode::None),
+    )
+    .unwrap();
+    let gm_samples: Vec<u8> = (0..64 * 64).map(|i| ((i * 7) % 256) as u8).collect();
+    let gm_pixels = PixelBuf::from_bytes(gm_samples, 64, 64, gm_desc).unwrap();
+    let channel = GainMapComponent::new(
+        SignedFraction::ZERO,
+        SignedFraction::try_new(2, 1).unwrap(),
+        UnsignedFraction::try_new(1, 1).unwrap(),
+        SignedFraction::ZERO,
+        SignedFraction::ZERO,
+    )
+    .unwrap();
+    let params = GainMapMetadata::new(
+        GainMapChannels::Shared(channel),
+        UnsignedFraction::ZERO,
+        UnsignedFraction::try_new(2, 1).unwrap(),
+        GainMapColorSpace::Base,
+    )
+    .unwrap();
+    let gain_map = DecodedGainMap::try_new(gm_pixels, GainMapInfo::new(params, 64, 64, 1)).unwrap();
+
+    let mut enc_cfg = AvifEncoderConfig::new().with_quality(80.0);
+    *enc_cfg.inner_mut() = enc_cfg.inner().clone().rotation(1);
+    let avif_bytes = enc_cfg
+        .job()
+        .with_gain_map_pixels(gain_map)
+        .unwrap()
+        .encoder()
+        .unwrap()
+        .encode(img_buf.as_view())
+        .unwrap()
+        .into_vec();
+
+    let mem_limit_cat = Some(ErrorCategory::Resource(ResourceError::Limits(
+        LimitKind::Memory,
+    )));
+    let just_under = ResourceLimits::none().with_max_memory(36_863);
+    let exact_bake = ResourceLimits::none().with_max_memory(36_864);
+
+    // Incremental: 36_863 B fails with LimitKind::Memory, 36_864 B succeeds.
+    let mut inc_fail = AvifDecoderConfig::new()
+        .job()
+        .with_limits(just_under)
+        .with_orientation(OrientationHint::Correct)
+        .with_gain_map_render(GainMapRender::ReconstructHdr {
+            target_headroom: None,
+        })
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut sink_i = CollectSink::new();
+    let err = drive_from_slice(&mut *inc_fail, &avif_bytes, &mut sink_i, None, 4096)
+        .expect_err("incremental ReconstructHdr + Correct must enforce gm_raster + 2 * hdr_f32");
+    let zencodec_io::DriveError::Step(StepError::Codec(ce)) = err else {
+        panic!("expected StepError::Codec, got {err:?}");
+    };
+    assert_eq!(ce.error_category(), mem_limit_cat);
+
+    let mut inc_ok = AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_bake)
+        .with_orientation(OrientationHint::Correct)
+        .with_gain_map_render(GainMapRender::ReconstructHdr {
+            target_headroom: None,
+        })
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut sink_i_ok = CollectSink::new();
+    drive_from_slice(&mut *inc_ok, &avif_bytes, &mut sink_i_ok, None, 4096).unwrap();
+
+    // Controlled: 36_863 B fails with LimitKind::Memory and releases StorageBudget, 36_864 B succeeds.
+    let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
+    let ctrl_fail = AvifDecoderConfig::new()
+        .job()
+        .with_limits(just_under)
+        .with_orientation(OrientationHint::Correct)
+        .with_gain_map_render(GainMapRender::ReconstructHdr {
+            target_headroom: None,
+        })
+        .dyn_controlled_decoder(&[], budget.clone())
+        .unwrap();
+    let mut pdec_fail = PolicyDecoder::new(ctrl_fail, PolicySet::new());
+    let mut src_fail = SliceReadAt::new(&avif_bytes);
+    let mut sink_c = CollectSink::new();
+    let err = drive_from_read_at(
+        &mut pdec_fail,
+        &mut src_fail,
+        &mut sink_c,
+        None,
+        DriveOptions::default(),
+    )
+    .expect_err("controlled ReconstructHdr + Correct must enforce gm_raster + 2 * hdr_f32");
+    let zencodec_io::DriveError::Step(StepError::Codec(ce)) = err else {
+        panic!("expected StepError::Codec, got {err:?}");
+    };
+    assert_eq!(ce.error_category(), mem_limit_cat);
+    drop(pdec_fail);
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(budget.reserved_objects(), 0);
+
+    let ctrl_ok = AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_bake)
+        .with_orientation(OrientationHint::Correct)
+        .with_gain_map_render(GainMapRender::ReconstructHdr {
+            target_headroom: None,
+        })
+        .dyn_controlled_decoder(&[], budget.clone())
+        .unwrap();
+    let mut pdec_ok = PolicyDecoder::new(ctrl_ok, PolicySet::new());
+    let mut src_ok = SliceReadAt::new(&avif_bytes);
+    let mut sink_c_ok = CollectSink::new();
+    drive_from_read_at(
+        &mut pdec_ok,
+        &mut src_ok,
+        &mut sink_c_ok,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap();
+    drop(pdec_ok);
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(budget.reserved_objects(), 0);
+
+    // Seekable push_decoder_from_source: 36_863 B fails with LimitKind::Memory, 36_864 B succeeds.
+    let mut shim_fail = ReadAtShim(SliceReadAt::new(&avif_bytes));
+    let mut sink_s_fail = CollectSink::new();
+    let err = AvifDecoderConfig::new()
+        .job()
+        .with_limits(just_under)
+        .with_orientation(OrientationHint::Correct)
+        .with_gain_map_render(GainMapRender::ReconstructHdr {
+            target_headroom: None,
+        })
+        .push_decoder_from_source(&mut shim_fail, &mut sink_s_fail, &[])
+        .expect_err("seekable ReconstructHdr + Correct must enforce gm_raster + 2 * hdr_f32");
+    assert_eq!(err.error_category(), mem_limit_cat);
+
+    let mut shim_ok = ReadAtShim(SliceReadAt::new(&avif_bytes));
+    let mut sink_s_ok = CollectSink::new();
+    AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_bake)
+        .with_orientation(OrientationHint::Correct)
+        .with_gain_map_render(GainMapRender::ReconstructHdr {
+            target_headroom: None,
+        })
+        .push_decoder_from_source(&mut shim_ok, &mut sink_s_ok, &[])
+        .unwrap();
+}
