@@ -9,13 +9,13 @@
 
 ## summary
 #
-#   inherent methods                           20
-#   trait roster entries (type × trait)        19
+#   inherent methods                           24
+#   trait roster entries (type × trait)        21
 #
 # per-module pub lines:
-#   (root)                           20
+#   (root)                           24
 
-## items (20 lines)
+## items (24 lines)
 
 pub fn AV1Config::assert_fields_are_eq(&self)
 pub fn AV1LayeredImageIndexing::assert_fields_are_eq(&self)
@@ -23,22 +23,26 @@ pub fn AmbientViewingEnvironment::assert_fields_are_eq(&self)
 pub fn AnimationFrameTiming::assert_fields_are_eq(&self)
 pub fn AnimationHdrMetadata::assert_fields_are_eq(&self)
 pub fn AnimationSpatialMetadata::assert_fields_are_eq(&self)
+pub fn BoxHeader::assert_fields_are_eq(&self)
 pub fn ChromaSubsampling::assert_fields_are_eq(&self)
 pub fn CleanAperture::assert_fields_are_eq(&self)
 pub fn ColorInformation::assert_fields_are_eq(&self)
 pub fn ContentColourVolume::assert_fields_are_eq(&self)
 pub fn ContentLightLevel::assert_fields_are_eq(&self)
+pub fn ExtentSource::assert_fields_are_eq(&self)
+pub fn FourCC::assert_fields_are_eq(&self)
 pub fn GainMapChannel::assert_fields_are_eq(&self)
 pub fn GainMapMetadata::assert_fields_are_eq(&self)
 pub fn ImageMirror::assert_fields_are_eq(&self)
 pub fn ImageRotation::assert_fields_are_eq(&self)
 pub fn ImageSpatialExtents::assert_fields_are_eq(&self)
+pub fn ItemLocation::assert_fields_are_eq(&self)
 pub fn LayerSelector::assert_fields_are_eq(&self)
 pub fn MasteringDisplayColourVolume::assert_fields_are_eq(&self)
 pub fn OperatingPointSelector::assert_fields_are_eq(&self)
 pub fn PixelAspectRatio::assert_fields_are_eq(&self)
 
-## trait impls (19 types)
+## trait impls (21 types)
 
 AV1LayeredImageIndexing: TrivialClone
 AmbientViewingEnvironment: TrivialClone
@@ -46,10 +50,12 @@ AnimationFrameTiming: TrivialClone
 AnimationHdrMetadata: TrivialClone
 AnimationInfo: TrivialClone
 AnimationSpatialMetadata: TrivialClone
+BoxHeader: TrivialClone
 ChromaSubsampling: TrivialClone
 CleanAperture: TrivialClone
 ContentColourVolume: TrivialClone
 ContentLightLevel: TrivialClone
+FourCC: TrivialClone
 GainMapChannel: TrivialClone
 ImageMirror: TrivialClone
 ImageRotation: TrivialClone

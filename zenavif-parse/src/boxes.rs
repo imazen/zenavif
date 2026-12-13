@@ -52,9 +52,23 @@ macro_rules! box_database {
     }
 }
 
-#[derive(Default, PartialEq, Clone)]
+#[derive(Default, PartialEq, Eq, Hash, Clone, Copy)]
 pub struct FourCC {
     pub value: [u8; 4],
+}
+
+impl FourCC {
+    /// Construct a `FourCC` from four ASCII/byte tag bytes.
+    #[inline]
+    pub const fn new(value: [u8; 4]) -> Self {
+        Self { value }
+    }
+
+    /// Return the four tag bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 4] {
+        &self.value
+    }
 }
 
 impl From<u32> for FourCC {
@@ -94,6 +108,12 @@ impl fmt::Display for FourCC {
 impl PartialEq<&[u8; 4]> for FourCC {
     fn eq(&self, other: &&[u8; 4]) -> bool {
         self.value.eq(*other)
+    }
+}
+
+impl PartialEq<[u8; 4]> for FourCC {
+    fn eq(&self, other: &[u8; 4]) -> bool {
+        self.value == *other
     }
 }
 

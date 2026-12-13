@@ -53,6 +53,21 @@ pub(crate) fn parse_obu(mut data: &[u8]) -> Result<SequenceHeaderObu> {
     Ok(seq)
 }
 
+/// Parse only the leading AV1 Sequence Header OBU from a prefix buffer,
+/// stopping as soon as the Sequence Header OBU is decoded without requiring
+/// subsequent Frame OBUs to be present or complete.
+pub(crate) fn parse_sequence_header_prefix(mut data: &[u8]) -> Result<SequenceHeaderObu> {
+    while !data.is_empty() {
+        let h = obu_header(&mut data)?;
+        let remaining_data = data.get(..h.obu_size).ok_or_else(|| at!(Error::UnexpectedEOF))?;
+        data = &data[h.obu_size..];
+        if h.is_sequence_header() {
+            return SequenceHeaderObu::read(remaining_data);
+        }
+    }
+    Err(at!(Error::UnexpectedEOF))
+}
+
 /// Parse OBUs to extract both the sequence header and (optionally) frame quantization info.
 ///
 /// Scans OBUs looking for a sequence header first, then attempts to parse the

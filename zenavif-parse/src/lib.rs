@@ -31,7 +31,13 @@ use std::ops::{Range, RangeFrom};
 mod obu;
 
 mod boxes;
-use crate::boxes::{BoxType, FourCC};
+use crate::boxes::BoxType;
+pub use crate::boxes::FourCC;
+
+mod sparse;
+pub use sparse::{
+    BoxHeader, ExtentSource, ItemLocation, SparseAvifMeta, parse_box_header, parse_exif_payload,
+};
 
 /// This crate can be used from C.
 #[cfg(feature = "c_api")]
@@ -411,7 +417,7 @@ mod error_category_tests {
 ///
 /// See ISO 14496-12:2015 § 4.2
 #[derive(Debug, Clone, Copy)]
-struct BoxHeader {
+struct RawBoxHeader {
     /// Box type.
     name: BoxType,
     /// Size of the box in bytes.
@@ -423,7 +429,7 @@ struct BoxHeader {
     uuid: Option<[u8; 16]>,
 }
 
-impl BoxHeader {
+impl RawBoxHeader {
     /// 4-byte size + 4-byte type
     const MIN_SIZE: u64 = 8;
     /// 4-byte size + 4-byte type + 16-byte size
@@ -1587,6 +1593,31 @@ impl AV1Metadata {
             lossless: frame_quant.map(|fq| fq.coded_lossless && no_chroma_subsampling),
         })
     }
+
+    /// Parse AV1 Sequence Header metadata from a leading bitstream prefix (e.g.
+    /// the first 64 bytes of an AV1 item), stopping as soon as the Sequence
+    /// Header OBU is decoded without reading subsequent Frame OBUs.
+    ///
+    /// Leaves `base_q_idx` and `lossless` as `None` because frame headers are
+    /// not inspected.
+    pub fn parse_sequence_header_prefix(obu_prefix: &[u8]) -> Result<Self> {
+        let h = obu::parse_sequence_header_prefix(obu_prefix)?;
+        Ok(Self {
+            still_picture: h.still_picture,
+            max_frame_width: h.max_frame_width,
+            max_frame_height: h.max_frame_height,
+            bit_depth: h.color.bit_depth,
+            seq_profile: h.seq_profile,
+            chroma_subsampling: h.color.chroma_subsampling,
+            monochrome: h.color.monochrome,
+            color_primaries: h.color.color_primaries,
+            transfer_characteristics: h.color.transfer_characteristics,
+            matrix_coefficients: h.color.matrix_coefficients,
+            full_range: h.color.color_range != 0,
+            base_q_idx: None,
+            lossless: None,
+        })
+    }
 }
 
 /// Exact frame timing in the animation's media timescale. No conversion to
@@ -1947,158 +1978,20 @@ impl<'data> AvifParser<'data> {
             });
         };
 
-        // Get primary item extents
-        let primary = Self::get_item_extents(&meta, meta.primary_item_id)?;
+        let extracted = sparse::extract_meta_items(&meta, &tracker)?;
+        let primary = extracted.primary;
+        let alpha = extracted.alpha;
+        let premultiplied_alpha = extracted.premultiplied_alpha;
+        let depth_item = extracted.depth_item;
+        let depth_width = extracted.depth_width;
+        let depth_height = extracted.depth_height;
+        let depth_av1_config = extracted.depth_av1_config;
+        let depth_color_info = extracted.depth_color_info;
+        let exif_item = extracted.exif_item;
+        let xmp_item = extracted.xmp_item;
+        let alpha_aux_present = extracted.alpha_aux_present;
 
-        // Find alpha item and get its extents
-        let alpha_item_id = meta
-            .item_references
-            .iter()
-            .filter(|iref| {
-                iref.to_item_id == meta.primary_item_id
-                    && iref.from_item_id != meta.primary_item_id
-                    && iref.item_type == b"auxl"
-            })
-            .map(|iref| iref.from_item_id)
-            .find(|&item_id| {
-                meta.properties.iter().any(|prop| {
-                    prop.item_id == item_id
-                        && match &prop.property {
-                            ItemProperty::AuxiliaryType(urn) => {
-                                urn.type_subtype().0 == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
-                            }
-                            _ => false,
-                        }
-                })
-            });
-
-        let alpha = alpha_item_id
-            .map(|id| Self::get_item_extents(&meta, id))
-            .transpose()?;
-
-        // Check for premultiplied alpha
-        let premultiplied_alpha = alpha_item_id.is_some_and(|alpha_id| {
-            meta.item_references.iter().any(|iref| {
-                iref.from_item_id == meta.primary_item_id
-                    && iref.to_item_id == alpha_id
-                    && iref.item_type == b"prem"
-            })
-        });
-
-        // Find depth auxiliary item (auxl reference with depth auxC type)
-        let depth_item_id = meta
-            .item_references
-            .iter()
-            .filter(|iref| {
-                iref.to_item_id == meta.primary_item_id
-                    && iref.from_item_id != meta.primary_item_id
-                    && iref.item_type == b"auxl"
-            })
-            .map(|iref| iref.from_item_id)
-            .find(|&item_id| {
-                // Skip the alpha item if we already found one
-                if alpha_item_id == Some(item_id) {
-                    return false;
-                }
-                meta.properties.iter().any(|prop| {
-                    prop.item_id == item_id
-                        && match &prop.property {
-                            ItemProperty::AuxiliaryType(urn) => {
-                                is_depth_auxiliary_urn(urn.type_subtype().0)
-                            }
-                            _ => false,
-                        }
-                })
-            });
-
-        let (depth_item, depth_width, depth_height, depth_av1_config, depth_color_info) =
-            if let Some(depth_id) = depth_item_id {
-                let extents = Self::get_item_extents(&meta, depth_id)?;
-                // Get dimensions from ispe property
-                let dims = meta.properties.iter().find_map(|p| {
-                    if p.item_id == depth_id {
-                        match &p.property {
-                            ItemProperty::ImageSpatialExtents(e) => Some((e.width, e.height)),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                });
-                let (w, h) = dims.unwrap_or((0, 0));
-                // Get av1C property
-                let av1c = meta.properties.iter().find_map(|p| {
-                    if p.item_id == depth_id {
-                        match &p.property {
-                            ItemProperty::AV1Config(c) => Some(c.clone()),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                });
-                // Get colr property
-                let colr = meta.properties.iter().find_map(|p| {
-                    if p.item_id == depth_id {
-                        match &p.property {
-                            ItemProperty::ColorInformation(c) => Some(c.clone()),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                });
-                (Some(extents), w, h, av1c, colr)
-            } else {
-                (None, 0, 0, None, None)
-            };
-
-        // Find EXIF/XMP items linked via cdsc references to the primary item
-        let mut exif_item = None;
-        let mut xmp_item = None;
-        for iref in meta.item_references.iter() {
-            if iref.to_item_id != meta.primary_item_id || iref.item_type != b"cdsc" {
-                continue;
-            }
-            let desc_item_id = iref.from_item_id;
-            let Some(info) = meta.item_infos.iter().find(|i| i.item_id == desc_item_id) else {
-                continue;
-            };
-            if info.item_type == b"Exif" && exif_item.is_none() {
-                exif_item = Some(Self::get_item_extents(&meta, desc_item_id)?);
-            } else if info.is_xmp && xmp_item.is_none() {
-                xmp_item = Some(Self::get_item_extents(&meta, desc_item_id)?);
-            }
-        }
-
-        // Check if primary item is a grid (tiled image)
-        let is_grid = meta
-            .item_infos
-            .iter()
-            .find(|x| x.item_id == meta.primary_item_id)
-            .is_some_and(|info| info.item_type == b"grid");
-
-        // Extract grid configuration and tile extents if this is a grid
-        let (grid_config, tiles) = if is_grid {
-            let mut tiles_with_index: TryVec<(u32, u16)> = TryVec::new();
-            for iref in meta.item_references.iter() {
-                if iref.from_item_id == meta.primary_item_id && iref.item_type == b"dimg" {
-                    tiles_with_index.push((iref.to_item_id, iref.reference_index)).map_err(|e| at!(Error::from(e)))?;
-                }
-            }
-
-            tracker.validate_grid_tiles(tiles_with_index.len() as u32)?;
-            tiles_with_index.sort_by_key(|&(_, idx)| idx);
-
-            let mut tile_extents = TryVec::new();
-            for (tile_id, _) in tiles_with_index.iter() {
-                tile_extents.push(Self::get_item_extents(&meta, *tile_id)?).map_err(|e| at!(Error::from(e)))?;
-            }
-
-            let mut tile_ids = TryVec::new();
-            for (tile_id, _) in tiles_with_index.iter() {
-                tile_ids.push(*tile_id).map_err(|e| at!(Error::from(e)))?;
-            }
+        let (grid_config, tiles) = if extracted.is_grid {
 
             // The grid item's own data is the ImageGrid descriptor — the
             // authoritative rows/columns/output size (imazen/zenavif#55).
@@ -2118,135 +2011,60 @@ impl<'data> AvifParser<'data> {
                 .map(|d| parse_grid_descriptor(&d))
                 .transpose()?;
 
-            let grid_config = Self::calculate_grid_config(&meta, &tile_ids, descriptor)?;
+            let grid_config = Self::calculate_grid_config(&meta, &extracted.tile_ids, descriptor)?;
 
             // Enforce total_megapixels_limit on grid output dimensions on the
             // default zero-copy path (the eager path also calls this at
             // calculate_grid_config sites). H1 of the 2026-05-06 audit.
             tracker.validate_total_megapixels(grid_config.output_width, grid_config.output_height)?;
 
-            // AVIF 1.2: transformative properties SHALL NOT be on grid tile items
-            for (tile_id, _) in tiles_with_index.iter() {
-                for prop in meta.properties.iter() {
-                    if prop.item_id == *tile_id {
-                        match &prop.property {
-                            ItemProperty::Rotation(_)
-                            | ItemProperty::Mirror(_)
-                            | ItemProperty::CleanAperture(_) => {
-                                warn!("grid tile {} has a transformative property (irot/imir/clap), violating AVIF spec", tile_id);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            (Some(grid_config), tile_extents)
+            (Some(grid_config), extracted.tiles)
         } else {
-            // Non-grid primary: enforce total_megapixels_limit on the primary
-            // item's ispe dimensions if present. H1 of 2026-05-06 audit.
-            let primary_dims = meta.properties.iter().find_map(|p| {
-                if p.item_id == meta.primary_item_id {
-                    match &p.property {
-                        ItemProperty::ImageSpatialExtents(e) => Some((e.width, e.height)),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            });
-            if let Some((w, h)) = primary_dims {
-                tracker.validate_total_megapixels(w, h)?;
-            }
             (None, TryVec::new())
         };
 
-        // Detect gain map (tmap derived image item)
-        let (gain_map_metadata, gain_map, gain_map_color_info) = {
-            let tmap_item = meta.item_infos.iter()
-                .find(|info| info.item_type == b"tmap");
-
-            if let Some(tmap_info) = tmap_item {
-                let tmap_id = tmap_info.item_id;
-
-                // Find dimg references FROM tmap TO its inputs
-                let mut inputs: TryVec<(u32, u16)> = TryVec::new();
-                for iref in meta.item_references.iter() {
-                    if iref.from_item_id == tmap_id && iref.item_type == b"dimg" {
-                        inputs.push((iref.to_item_id, iref.reference_index)).map_err(|e| at!(Error::from(e)))?;
+        // Resolve gain map `tmap` payload if present.
+        let (gain_map_metadata, gain_map, gain_map_color_info) =
+            if let (Some(tmap_extents), Some(gmap_extents)) =
+                (extracted.tmap_item, extracted.gain_map)
+            {
+                let tmap_data = match tmap_extents.construction_method {
+                    ConstructionMethod::File => Self::resolve_extents_from_raw(
+                        raw.as_ref(),
+                        &parsed.mdat_bounds,
+                        &tmap_extents,
+                    )?,
+                    ConstructionMethod::Idat => {
+                        Self::resolve_idat_extents(meta.idat.as_deref(), &tmap_extents.extents)?
+                            .into_owned()
                     }
-                }
-                inputs.sort_by_key(|&(_, idx)| idx);
-
-                if inputs.len() >= 2 {
-                    let base_item_id = inputs[0].0;
-                    let gmap_item_id = inputs[1].0;
-
-                    if base_item_id == meta.primary_item_id {
-                        // Read tmap item's data payload (ToneMapImage)
-                        let tmap_extents = Self::get_item_extents(&meta, tmap_id)?;
-                        let tmap_data = Self::resolve_extents_from_raw(
-                            raw.as_ref(), &parsed.mdat_bounds, &tmap_extents,
-                        )?;
-                        let metadata = parse_tone_map_image(&tmap_data)?;
-
-                        // Get gain map image extents
-                        let gmap_extents = Self::get_item_extents(&meta, gmap_item_id)?;
-
-                        // Get alternate color info from tmap item's properties
-                        let alt_color = meta.properties.iter().find_map(|p| {
-                            if p.item_id == tmap_id {
-                                match &p.property {
-                                    ItemProperty::ColorInformation(c) => Some(c.clone()),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            }
-                        });
-
-                        (Some(metadata), Some(gmap_extents), alt_color)
-                    } else {
-                        (None, None, None)
+                    ConstructionMethod::Item => {
+                        return Err(at!(Error::Unsupported(
+                            "tmap item must use file or idat construction method"
+                        )));
                     }
-                } else {
-                    (None, None, None)
-                }
+                };
+                let metadata = parse_tone_map_image(&tmap_data)?;
+                (Some(metadata), Some(gmap_extents), extracted.gain_map_color_info)
             } else {
                 (None, None, None)
-            }
-        };
-
-        // Extract properties for the primary item
-        macro_rules! find_prop {
-            ($variant:ident) => {
-                meta.properties.iter().find_map(|p| {
-                    if p.item_id == meta.primary_item_id {
-                        match &p.property {
-                            ItemProperty::$variant(c) => Some(c.clone()),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                })
             };
-        }
 
-        let spatial_extents = find_prop!(ImageSpatialExtents);
-        let av1_config = find_prop!(AV1Config);
-        let (color_info, nclx_color_info) = item_color_properties(&meta, meta.primary_item_id);
-        let rotation = find_prop!(Rotation);
-        let mirror = find_prop!(Mirror);
-        let clean_aperture = find_prop!(CleanAperture);
-        let pixel_aspect_ratio = find_prop!(PixelAspectRatio);
-        let content_light_level = find_prop!(ContentLightLevel);
-        let mastering_display = find_prop!(MasteringDisplayColourVolume);
-        let content_colour_volume = find_prop!(ContentColourVolume);
-        let ambient_viewing = find_prop!(AmbientViewingEnvironment);
-        let operating_point = find_prop!(OperatingPointSelector);
-        let layer_selector = find_prop!(LayerSelector);
-        let layered_image_indexing = find_prop!(AV1LayeredImageIndexing);
+        let spatial_extents = extracted.spatial_extents;
+        let av1_config = extracted.av1_config;
+        let color_info = extracted.color_info;
+        let nclx_color_info = extracted.nclx_color_info;
+        let rotation = extracted.rotation;
+        let mirror = extracted.mirror;
+        let clean_aperture = extracted.clean_aperture;
+        let pixel_aspect_ratio = extracted.pixel_aspect_ratio;
+        let content_light_level = extracted.content_light_level;
+        let mastering_display = extracted.mastering_display;
+        let content_colour_volume = extracted.content_colour_volume;
+        let ambient_viewing = extracted.ambient_viewing;
+        let operating_point = extracted.operating_point;
+        let layer_selector = extracted.layer_selector;
+        let layered_image_indexing = extracted.layered_image_indexing;
 
         // Clone idat
         let idat = if let Some(ref idat_data) = meta.idat {
@@ -2256,15 +2074,6 @@ impl<'data> AvifParser<'data> {
         } else {
             None
         };
-
-        // Any item carrying the alpha auxiliary-type property — a wider net
-        // than `alpha` above, which only sees an auxl reference TO the primary
-        // item. Grid AVIFs put alpha on per-tile items or on an alpha grid
-        // item, which the primary-only filter misses entirely.
-        let alpha_aux_present = meta.properties.iter().any(|prop| {
-            matches!(&prop.property, ItemProperty::AuxiliaryType(urn)
-                if urn.type_subtype().0 == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha")
-        });
 
         Ok(Self {
             raw,
@@ -3332,7 +3141,7 @@ impl<T: Read + Offset> BoxRead for T {}
 
 // The reader's object lifetime is independent of each nested box borrow.
 struct BMFFBox<'a, 'r> {
-    head: BoxHeader,
+    head: RawBoxHeader,
     content: Take<&'a mut (dyn BoxRead + 'r)>,
 }
 
@@ -3346,7 +3155,7 @@ impl BMFFBox<'_, '_> {
         // grow as needed if the box really is larger, and return early
         // if the underlying reader has less data than claimed.
         const MAX_PREALLOC: u64 = 256 * 1024 * 1024;
-        let mut vec = if limit >= u64::MAX - BoxHeader::MIN_LARGE_SIZE {
+        let mut vec = if limit >= u64::MAX - RawBoxHeader::MIN_LARGE_SIZE {
             // Unknown size (size=0 box), read without pre-allocation
             std::vec::Vec::new()
         } else {
@@ -3365,7 +3174,7 @@ fn box_read_to_end() {
     let mut bytes = b"1234567890".as_slice();
     let tmp = &mut OffsetReader::new(&mut bytes);
     let mut src = BMFFBox {
-        head: BoxHeader { name: BoxType::FileTypeBox, size: 5, offset: 0, uuid: None },
+        head: RawBoxHeader { name: BoxType::FileTypeBox, size: 5, offset: 0, uuid: None },
         content: <_ as Read>::take(tmp as &mut dyn BoxRead, 5),
     };
     let buf = src.read_into_try_vec().unwrap();
@@ -3380,7 +3189,7 @@ fn box_read_to_end_large_claim() {
     let mut bytes = b"1234567890".as_slice();
     let tmp = &mut OffsetReader::new(&mut bytes);
     let mut src = BMFFBox {
-        head: BoxHeader { name: BoxType::FileTypeBox, size: 5, offset: 0, uuid: None },
+        head: RawBoxHeader { name: BoxType::FileTypeBox, size: 5, offset: 0, uuid: None },
         content: <_ as Read>::take(tmp as &mut dyn BoxRead, u64::MAX / 2),
     };
     let buf = src.read_into_try_vec().unwrap();
@@ -3454,7 +3263,7 @@ impl BMFFBox<'_, '_> {
         self.content.limit()
     }
 
-    const fn get_header(&self) -> &BoxHeader {
+    const fn get_header(&self) -> &RawBoxHeader {
         &self.head
     }
 
@@ -3481,7 +3290,7 @@ impl Drop for BMFFBox<'_, '_> {
 /// skip unknown or uninteresting boxes.
 ///
 /// See ISO 14496-12:2015 § 4.2
-fn read_box_header<T: ReadBytesExt>(src: &mut T) -> Result<BoxHeader> {
+fn read_box_header<T: ReadBytesExt>(src: &mut T) -> Result<RawBoxHeader> {
     let size32 = be_u32(src)?;
     let name = BoxType::from(be_u32(src)?);
     let size = match size32 {
@@ -3492,21 +3301,21 @@ fn read_box_header<T: ReadBytesExt>(src: &mut T) -> Result<BoxHeader> {
         },
         1 => {
             let size64 = be_u64(src)?;
-            if size64 < BoxHeader::MIN_LARGE_SIZE {
+            if size64 < RawBoxHeader::MIN_LARGE_SIZE {
                 return Err(at!(Error::InvalidData("malformed wide size")));
             }
             size64
         },
         _ => {
-            if u64::from(size32) < BoxHeader::MIN_SIZE {
+            if u64::from(size32) < RawBoxHeader::MIN_SIZE {
                 return Err(at!(Error::InvalidData("malformed size")));
             }
             u64::from(size32)
         },
     };
     let mut offset = match size32 {
-        1 => BoxHeader::MIN_LARGE_SIZE,
-        _ => BoxHeader::MIN_SIZE,
+        1 => RawBoxHeader::MIN_LARGE_SIZE,
+        _ => RawBoxHeader::MIN_SIZE,
     };
     let uuid = if name == BoxType::UuidBox {
         if size >= offset + 16 {
@@ -3529,7 +3338,7 @@ fn read_box_header<T: ReadBytesExt>(src: &mut T) -> Result<BoxHeader> {
     if offset > size {
         return Err(at!(Error::InvalidData("box header offset exceeds size")));
     }
-    Ok(BoxHeader { name, size, offset, uuid })
+    Ok(RawBoxHeader { name, size, offset, uuid })
 }
 
 /// Parse the extra header fields for a full box.
@@ -6485,7 +6294,7 @@ fn read_ftyp(src: &mut BMFFBox<'_, '_>) -> Result<FileTypeBox> {
 }
 
 #[cfg_attr(debug_assertions, track_caller)]
-fn check_parser_state<T>(header: &BoxHeader, left: &Take<T>) -> Result<()> {
+fn check_parser_state<T>(header: &RawBoxHeader, left: &Take<T>) -> Result<()> {
     let limit = left.limit();
     // Allow fully consumed boxes, or size=0 boxes (where original size was u64::MAX)
     if limit == 0 || header.size == u64::MAX {

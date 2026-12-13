@@ -6,26 +6,26 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif-parse.txt 258 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 39 lines (39 hidden + 0 excluded-feature)
+# files: zenavif-parse.txt 337 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 45 lines (45 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 1
-#   pub types (struct/enum/trait/alias)        32
-#   pub consts/statics                          3
-#   free functions                              1
-#   inherent methods                           59
-#   struct fields                             113
-#   enum variants                              10
+#   pub types (struct/enum/trait/alias)        37
+#   pub consts/statics                          8
+#   free functions                              3
+#   inherent methods                          109
+#   struct fields                             122
+#   enum variants                              13
 #   re-exports                                  3
-#   trait roster entries (type × trait)       137
-#   auto-trait-complete types                  30
+#   trait roster entries (type × trait)       164
+#   auto-trait-complete types                  35
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                          222
+#   (root)                          296
 
-## items (222 lines)
+## items (296 lines)
 
 pub mod zenavif_parse
 pub use Stop
@@ -47,6 +47,13 @@ pub Error::ResourceLimitExceeded(&'static str)
 pub Error::Stopped(enough::reason::StopReason)
 pub Error::UnexpectedEOF
 pub Error::Unsupported(&'static str)
+#[non_exhaustive] pub enum ExtentSource
+pub ExtentSource::FileRange
+pub ExtentSource::FileRange::len: u64
+pub ExtentSource::FileRange::offset: u64
+pub ExtentSource::FileRangeToEnd
+pub ExtentSource::FileRangeToEnd::offset: u64
+pub ExtentSource::Inline(alloc::vec::Vec<u8>)
 pub struct AV1Config
 pub AV1Config::bit_depth: u8
 pub AV1Config::chroma_sample_position: u8
@@ -73,6 +80,7 @@ pub AV1Metadata::seq_profile: u8
 pub AV1Metadata::still_picture: bool
 pub AV1Metadata::transfer_characteristics: u8
 pub fn AV1Metadata::parse_av1_bitstream(&[u8]) -> Result<Self>
+pub fn AV1Metadata::parse_sequence_header_prefix(&[u8]) -> Result<Self>
 pub struct AmbientViewingEnvironment
 pub AmbientViewingEnvironment::ambient_illuminance: u32
 pub AmbientViewingEnvironment::ambient_light_x: u16
@@ -159,6 +167,15 @@ pub fn AvifParser<'data>::rotation(&self) -> core::option::Option<&ImageRotation
 pub fn AvifParser<'data>::spatial_extents(&self) -> core::option::Option<&ImageSpatialExtents>
 pub fn AvifParser<'data>::tile_data(&self, usize) -> Result<alloc::borrow::Cow<'_, [u8]>>
 pub fn AvifParser<'data>::xmp(&self) -> core::option::Option<Result<alloc::borrow::Cow<'_, [u8]>>>
+pub struct BoxHeader
+pub BoxHeader::fourcc: FourCC
+pub BoxHeader::header_size: u8
+pub BoxHeader::is_eof_sized: bool
+pub BoxHeader::offset: u64
+pub BoxHeader::size: u64
+pub const fn BoxHeader::end_offset(&self) -> core::option::Option<u64>
+pub const fn BoxHeader::payload_len(&self, core::option::Option<u64>) -> core::option::Option<u64>
+pub const fn BoxHeader::payload_offset(&self) -> u64
 pub struct ChromaSubsampling
 pub ChromaSubsampling::horizontal: bool
 pub ChromaSubsampling::vertical: bool
@@ -195,6 +212,10 @@ pub fn DecodeConfig::with_max_animation_frames(self, u32) -> Self
 pub fn DecodeConfig::with_max_grid_tiles(self, u32) -> Self
 pub fn DecodeConfig::with_peak_memory_limit(self, u64) -> Self
 pub fn DecodeConfig::with_total_megapixels_limit(self, u32) -> Self
+pub struct FourCC
+pub FourCC::value: [u8; 4]
+pub const fn FourCC::as_bytes(&self) -> &[u8; 4]
+pub const fn FourCC::new([u8; 4]) -> Self
 pub struct FrameIterator<'a>
 pub struct FrameRef<'a>
 pub FrameRef::alpha_data: core::option::Option<alloc::borrow::Cow<'a, [u8]>>
@@ -234,6 +255,11 @@ pub ImageRotation::angle: u16
 pub struct ImageSpatialExtents
 pub ImageSpatialExtents::height: u32
 pub ImageSpatialExtents::width: u32
+pub struct ItemLocation
+pub fn ItemLocation::extents(&self) -> &[ExtentSource]
+pub fn ItemLocation::inline_bytes(&self) -> core::option::Option<&[u8]>
+pub fn ItemLocation::is_empty(&self) -> bool
+pub fn ItemLocation::total_known_len(&self) -> core::option::Option<u64>
 pub struct LayerSelector
 pub LayerSelector::layer_id: u16
 pub struct MasteringDisplayColourVolume
@@ -248,9 +274,57 @@ pub ParseOptions::lenient: bool
 pub struct PixelAspectRatio
 pub PixelAspectRatio::h_spacing: u32
 pub PixelAspectRatio::v_spacing: u32
+pub struct SparseAvifMeta
+pub fn SparseAvifMeta::alpha_extents(&self) -> core::option::Option<&ItemLocation>
+pub fn SparseAvifMeta::alpha_tile_extents(&self, usize) -> core::option::Option<&ItemLocation>
+pub fn SparseAvifMeta::ambient_viewing(&self) -> core::option::Option<&AmbientViewingEnvironment>
+pub fn SparseAvifMeta::av1_config(&self) -> core::option::Option<&AV1Config>
+pub fn SparseAvifMeta::clean_aperture(&self) -> core::option::Option<&CleanAperture>
+pub fn SparseAvifMeta::color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn SparseAvifMeta::compatible_brands(&self) -> &[[u8; 4]]
+pub fn SparseAvifMeta::content_colour_volume(&self) -> core::option::Option<&ContentColourVolume>
+pub fn SparseAvifMeta::content_light_level(&self) -> core::option::Option<&ContentLightLevel>
+pub fn SparseAvifMeta::depth_av1_config(&self) -> core::option::Option<&AV1Config>
+pub fn SparseAvifMeta::depth_color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn SparseAvifMeta::depth_dimensions(&self) -> (u32, u32)
+pub fn SparseAvifMeta::depth_extents(&self) -> core::option::Option<&ItemLocation>
+pub fn SparseAvifMeta::exif_extents(&self) -> core::option::Option<&ItemLocation>
+pub fn SparseAvifMeta::gain_map_color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn SparseAvifMeta::gain_map_extents(&self) -> core::option::Option<&ItemLocation>
+pub fn SparseAvifMeta::gain_map_metadata(&self) -> core::option::Option<&GainMapMetadata>
+pub fn SparseAvifMeta::gain_map_tmap_extents(&self) -> core::option::Option<&ItemLocation>
+pub fn SparseAvifMeta::grid_config(&self) -> core::option::Option<&GridConfig>
+pub fn SparseAvifMeta::grid_descriptor_extents(&self) -> core::option::Option<&ItemLocation>
+pub fn SparseAvifMeta::grid_tile_count(&self) -> usize
+pub fn SparseAvifMeta::has_alpha(&self) -> bool
+pub fn SparseAvifMeta::has_alpha_aux_items(&self) -> bool
+pub fn SparseAvifMeta::has_depth_map(&self) -> bool
+pub fn SparseAvifMeta::has_gain_map(&self) -> bool
+pub fn SparseAvifMeta::is_grid(&self) -> bool
+pub fn SparseAvifMeta::layer_selector(&self) -> core::option::Option<&LayerSelector>
+pub fn SparseAvifMeta::layered_image_indexing(&self) -> core::option::Option<&AV1LayeredImageIndexing>
+pub fn SparseAvifMeta::major_brand(&self) -> &[u8; 4]
+pub fn SparseAvifMeta::mastering_display(&self) -> core::option::Option<&MasteringDisplayColourVolume>
+pub fn SparseAvifMeta::meta_file_offset(&self) -> u64
+pub fn SparseAvifMeta::mirror(&self) -> core::option::Option<&ImageMirror>
+pub fn SparseAvifMeta::nclx_color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn SparseAvifMeta::operating_point(&self) -> core::option::Option<&OperatingPointSelector>
+pub fn SparseAvifMeta::parse(&[u8], &[u8], u64, &DecodeConfig, &dyn enough::Stop) -> Result<Self>
+pub fn SparseAvifMeta::parse_gain_map_metadata(&mut self, &[u8]) -> Result<GainMapMetadata>
+pub fn SparseAvifMeta::pixel_aspect_ratio(&self) -> core::option::Option<&PixelAspectRatio>
+pub fn SparseAvifMeta::premultiplied_alpha(&self) -> bool
+pub fn SparseAvifMeta::primary_extents(&self) -> &ItemLocation
+pub fn SparseAvifMeta::resolve_grid(&mut self, &[u8]) -> Result<GridConfig>
+pub fn SparseAvifMeta::rotation(&self) -> core::option::Option<&ImageRotation>
+pub fn SparseAvifMeta::spatial_extents(&self) -> core::option::Option<&ImageSpatialExtents>
+pub fn SparseAvifMeta::tile_av1_config(&self) -> core::option::Option<&AV1Config>
+pub fn SparseAvifMeta::tile_extents(&self, usize) -> core::option::Option<&ItemLocation>
+pub fn SparseAvifMeta::xmp_extents(&self) -> core::option::Option<&ItemLocation>
+pub fn parse_box_header(&[u8], u64, core::option::Option<u64>) -> Result<BoxHeader>
+pub fn parse_exif_payload(&[u8]) -> Result<&[u8]>
 pub type Result<T, E> = core::result::Result<T, E>
 
-## trait impls (34 types)
+## trait impls (39 types)
 
 (bool, bool): From<ChromaSubsampling>
 AV1Config: Clone, Debug, Eq, PartialEq
@@ -263,6 +337,7 @@ AnimationInfo: Clone, Copy, Debug
 AnimationSpatialMetadata: Clone, Copy, Debug, Default, Eq, PartialEq
 AvifDepthMap: Clone, Debug
 AvifGainMap: Clone, Debug
+BoxHeader: Clone, Copy, Debug, Eq, PartialEq
 ChromaSubsampling: Clone, Copy, Debug, Eq, From<(bool, bool)>, PartialEq
 CleanAperture: Clone, Copy, Debug, Eq, PartialEq
 ColorInformation: Clone, Debug, Eq, PartialEq
@@ -270,6 +345,8 @@ ContentColourVolume: Clone, Copy, Debug, Eq, PartialEq
 ContentLightLevel: Clone, Copy, Debug, Eq, PartialEq
 DecodeConfig: Clone, Debug, Default
 Error: Debug, Display, Error, From<alloc::collections::TryReserveError>, From<alloc::string::FromUtf8Error>, From<bitreader::BitReaderError>, From<core::io::error::Error>, From<core::num::error::TryFromIntError>, From<enough::reason::StopReason>, zencodec::error::CategorizedError
+ExtentSource: Clone, Debug, Eq, PartialEq
+FourCC: Clone, Copy, Debug, Default, Display, Eq, From<[u8; 4]>, From<u32>, Hash, PartialEq, PartialEq<&[u8; 4]>, PartialEq<[u8; 4]>
 FrameIterator<'_>: ExactSizeIterator
 FrameIterator<'a>: Iterator
 GainMapChannel: Clone, Copy, Debug, Eq, From<&zenpixels::color::GainMapComponent>, PartialEq
@@ -278,16 +355,18 @@ GridConfig: Clone, Debug, PartialEq
 ImageMirror: Clone, Copy, Debug, Eq, PartialEq
 ImageRotation: Clone, Copy, Debug, Eq, PartialEq
 ImageSpatialExtents: Clone, Copy, Debug, Eq, PartialEq
+ItemLocation: Clone, Debug, Eq, PartialEq
 LayerSelector: Clone, Copy, Debug, Eq, PartialEq
 MasteringDisplayColourVolume: Clone, Copy, Debug, Eq, PartialEq
 OperatingPointSelector: Clone, Copy, Debug, Eq, PartialEq
 ParseOptions: Clone, Copy, Debug, Default
 PixelAspectRatio: Clone, Copy, Debug, Eq, PartialEq
+SparseAvifMeta: Clone, Debug
 core::io::error::Error: From<Error>
 zenpixels::color::GainMapComponent: TryFrom<&GainMapChannel>
 zenpixels::color::GainMapMetadata: TryFrom<&GainMapMetadata>
 
 ## auto traits
 
-30 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+35 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 Error: !RefUnwindSafe !UnwindSafe
