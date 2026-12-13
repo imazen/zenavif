@@ -700,7 +700,7 @@ impl AvifEncoderConfig {
             }
         }
 
-        self = self.apply_fidelity(params, custom.replay.as_ref(), &mut adjustments)?;
+        self = self.apply_fidelity(params, &custom, &mut adjustments)?;
         self.apply_effort(params, custom.speed, &mut adjustments)?;
         self.apply_decode(params, &mut adjustments)?;
         self.apply_alpha(params, custom.replay.as_ref(), &mut adjustments)?;
@@ -716,11 +716,11 @@ impl AvifEncoderConfig {
     fn apply_fidelity(
         mut self,
         params: &EncodeParams,
-        replay: Option<&ReplayQuality>,
+        custom: &AvifCustomParams,
         adjustments: &mut Vec<ResolutionAdjustment>,
     ) -> Result<Self, EncodeParamsError> {
         let policy = params.conflict_policy();
-        if let Some(frozen) = replay {
+        if let Some(frozen) = &custom.replay {
             let reported = if frozen.lossless {
                 Fidelity::Lossless
             } else {
@@ -757,10 +757,20 @@ impl AvifEncoderConfig {
         {
             return Ok(self);
         }
+        if fidelity == Fidelity::Lossless
+            && (custom.color_model == Some(EncodeColorModel::YCbCr)
+                || custom.alpha_mode == Some(EncodeAlphaMode::UnassociatedClean))
+            && custom_wins(
+                policy,
+                adjustments,
+                ResolutionAxis::Fidelity,
+                "color_model/alpha_mode",
+                "exact AVIF fidelity requires identity color and preserved alpha samples",
+            )?
+        {
+            return Ok(self);
+        }
         match fidelity {
-            Fidelity::Lossless if available_fidelity(&self.inner) => {
-                Ok(self.with_lossless_mode(true))
-            }
             Fidelity::Lossy(LossyTarget::CodecSpecificQuality(quality))
                 if (0.0..=100.0).contains(&quality) =>
             {
@@ -775,8 +785,8 @@ impl AvifEncoderConfig {
                     return Err(FidelityTargetError::NonFinite.into());
                 }
                 let configured = self.with_fidelity(fidelity);
-                if configured.resolved_target_fidelity().is_none() {
-                    return Err(FidelityTargetError::Unreported.into());
+                if configured.resolved_target_fidelity() == Some(fidelity) {
+                    return Ok(configured);
                 }
                 adjustments.push(ResolutionAdjustment::Snapped {
                     axis: ResolutionAxis::Fidelity,
@@ -1206,12 +1216,9 @@ impl AvifEncoderConfig {
         if let Some(request) = requested.and_then(EncodeParams::fidelity) {
             point = point.with_requested_fidelity(request);
         }
-        let resolved = if self.inner.lossless && available_fidelity(&self.inner) {
-            Fidelity::Lossless
-        } else {
-            Fidelity::codec_quality(self.inner.quality)
-        };
-        point = point.with_effective_fidelity(resolved);
+        if let Some(resolved) = self.resolved_target_fidelity() {
+            point = point.with_effective_fidelity(resolved);
+        }
         if let Some(level) = option.native_level() {
             point = point.with_effective_decode_level(level);
         }

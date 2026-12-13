@@ -178,6 +178,45 @@ mod encode {
         assert_eq!(a.data(), b.data());
     }
 
+    #[cfg(feature = "encode-imazen")]
+    #[test]
+    fn encode_params_lossless_preserves_rgb_even_under_zero_alpha() {
+        let config = config();
+        let spec = PixelFormat::RGBA8_SRGB;
+        let samples: Vec<_> = (0..32 * 24)
+            .flat_map(|i| {
+                [
+                    (i * 13) as u8,
+                    (i * 7) as u8,
+                    i as u8,
+                    if i % 2 == 0 { 0 } else { 127 },
+                ]
+            })
+            .collect();
+        let pixels = PixelBuf::from_bytes(samples, 32, 24, spec).unwrap();
+        let request = EncodeParams::new().with_fidelity(Fidelity::Lossless);
+        let bytes = request
+            .apply(config.clone())
+            .unwrap()
+            .encode(pixels.as_view())
+            .unwrap();
+        let decoded = AvifDecoderConfig::new()
+            .job()
+            .decoder(Cow::Borrowed(bytes.data()), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        let pixels = pixels.as_view();
+        for y in 0..pixels.height() {
+            assert_eq!(decoded.pixels().row(y), pixels.row(y));
+        }
+
+        let conflict = request.with_custom(
+            zenavif::AvifCustomParams::new().with_color_model(zenavif::EncodeColorModel::YCbCr),
+        );
+        assert!(conflict.apply(config).is_err());
+    }
+
     #[test]
     fn encode_params_report_buffered_output_honestly() {
         use zencodec::encode::{ResolutionAdjustment, ResolutionAxis};
