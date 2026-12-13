@@ -191,6 +191,7 @@ impl Mp4Muxer {
         // Construct off to the side: a preparation error exposes no partial
         // tracks or header. Keep the successfully prepared object itself.
         let mut prepared = Self::fragmented();
+        prepared.max_fragment_bytes = self.max_fragment_bytes;
         prepared.exact_timing = true;
         let timing = prepared.begin(tracks, hint)?;
         *self = prepared;
@@ -198,10 +199,10 @@ impl Mp4Muxer {
     }
 
     /// Movie header extents use `Rounding::Ceil`, covering the full media.
-    fn movie_ticks(&self, t: &MuxTrack, ticks: i64) -> Res<u64> {
+    fn movie_ticks_for(movie_timescale: u32, t: &MuxTrack, ticks: i64) -> Res<u64> {
         let unsigned =
             u128::try_from(ticks).map_err(|_| SessionError::Codec(Mp4Error::Overflow))?;
-        let movie_clock = TimeBase::hz(self.movie_timescale)
+        let movie_clock = TimeBase::hz(movie_timescale)
             .map_err(|_| SessionError::Codec(Mp4Error::ZeroTimescale))?;
         match Timestamp::new(ticks, t.info.time_base()).rescale(movie_clock, Rounding::Ceil) {
             Ok(value) => {
@@ -214,7 +215,7 @@ impl Mp4Muxer {
         // Version-1 duration fields have a wider unsigned range than Timestamp.
         // Preserve that range with the same ceiling rule, never saturation.
         let value = u64::try_from(
-            (unsigned * u128::from(self.movie_timescale)).div_ceil(u128::from(t.timescale)),
+            (unsigned * u128::from(movie_timescale)).div_ceil(u128::from(t.timescale)),
         )
         .map_err(|_| SessionError::Codec(Mp4Error::Overflow))?;
         // ISO BMFF reserves the all-ones duration for an unknown extent.
@@ -239,20 +240,20 @@ impl Mp4Muxer {
         Ok(())
     }
 
-    fn ftyp(&self) -> Vec<u8> {
+    fn ftyp_for(layout: Layout, tracks: &[MuxTrack]) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(b"isom");
         b.extend_from_slice(&0x200u32.to_be_bytes());
         b.extend_from_slice(b"isom");
         b.extend_from_slice(b"iso2");
-        if self.layout == Layout::Fragmented {
+        if layout == Layout::Fragmented {
             b.extend_from_slice(b"iso5");
             b.extend_from_slice(b"iso6");
         }
-        if self.tracks.iter().any(|t| *t.info.codec() == CodecId::Av1) {
+        if tracks.iter().any(|t| *t.info.codec() == CodecId::Av1) {
             b.extend_from_slice(b"av01");
         }
-        if self.tracks.iter().any(|t| *t.info.codec() == CodecId::Vp9) {
+        if tracks.iter().any(|t| *t.info.codec() == CodecId::Vp9) {
             b.extend_from_slice(b"vp09");
         }
         b.extend_from_slice(b"mp41");
@@ -262,10 +263,10 @@ impl Mp4Muxer {
     /// Track presentation duration in `movie_timescale` per ISO/IEC 14496-12 §8.3.2:
     /// sum of finite edit segment durations when an edit list is present, otherwise
     /// the rescaled media decode extent.
-    fn track_movie_duration(&self, t: &MuxTrack) -> Res<u64> {
+    fn track_movie_duration_for(movie_timescale: u32, t: &MuxTrack) -> Res<u64> {
         let edits = &t.info.timing().edits;
         if !edits.is_empty() {
-            let movie_clock = TimeBase::hz(self.movie_timescale)
+            let movie_clock = TimeBase::hz(movie_timescale)
                 .map_err(|_| SessionError::Codec(Mp4Error::ZeroTimescale))?;
             let mut sum = 0u64;
             for &seg in edits.iter() {
@@ -281,32 +282,38 @@ impl Mp4Muxer {
                     .checked_add(ticks)
                     .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
             }
+            // ISO BMFF reserves all-ones for an unknown duration extent.
+            if sum == u64::MAX {
+                return err(Mp4Error::Overflow);
+            }
             Ok(sum)
         } else {
-            self.movie_ticks(t, t.end_dts)
+            Self::movie_ticks_for(movie_timescale, t, t.end_dts)
         }
     }
 
     /// `moov`; with `tables` false (fragmented) the sample tables are empty
     /// and `mvex` declares the fragments.
     fn moov(&self, tables: bool) -> Res<Vec<u8>> {
+        Self::moov_for(self.movie_timescale, &self.tracks, tables)
+    }
+
+    fn moov_for(movie_timescale: u32, tracks: &[MuxTrack], tables: bool) -> Res<Vec<u8>> {
         let duration = if tables {
-            self.tracks
-                .iter()
-                .try_fold(0u64, |duration, t| -> Res<u64> {
-                    Ok(duration.max(self.track_movie_duration(t)?))
-                })?
+            tracks.iter().try_fold(0u64, |duration, t| -> Res<u64> {
+                Ok(duration.max(Self::track_movie_duration_for(movie_timescale, t)?))
+            })?
         } else {
             // An initialization segment declares no duration for its fragments.
             0
         };
-        let mut body = mvhd(self.movie_timescale, duration, self.tracks.len() as u32 + 1);
-        for (i, t) in self.tracks.iter().enumerate() {
-            body.extend_from_slice(&self.trak(i, t, tables)?);
+        let mut body = mvhd(movie_timescale, duration, tracks.len() as u32 + 1);
+        for (i, t) in tracks.iter().enumerate() {
+            body.extend_from_slice(&Self::trak_for(movie_timescale, i, t, tables)?);
         }
         if !tables {
             let mut mvex = Vec::new();
-            for i in 0..self.tracks.len() {
+            for i in 0..tracks.len() {
                 let mut trex = (i as u32 + 1).to_be_bytes().to_vec();
                 trex.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
                 mvex.extend_from_slice(&full(b"trex", 0, 0, &trex));
@@ -316,7 +323,7 @@ impl Mp4Muxer {
         Ok(bx(b"moov", &body))
     }
 
-    fn trak(&self, i: usize, t: &MuxTrack, tables: bool) -> Res<Vec<u8>> {
+    fn trak_for(movie_timescale: u32, i: usize, t: &MuxTrack, tables: bool) -> Res<Vec<u8>> {
         let id = i as u32 + 1;
         let media_duration = if tables {
             u64::try_from(t.end_dts).unwrap_or(0)
@@ -324,7 +331,7 @@ impl Mp4Muxer {
             0
         };
         let movie_duration = if tables {
-            self.track_movie_duration(t)?
+            Self::track_movie_duration_for(movie_timescale, t)?
         } else {
             0
         };
@@ -353,7 +360,7 @@ impl Mp4Muxer {
         let mut trak = full(b"tkhd", 1, 3, &tkhd);
         let edits = &t.info.timing().edits;
         if !edits.is_empty() {
-            let movie_clock = TimeBase::hz(self.movie_timescale)
+            let movie_clock = TimeBase::hz(movie_timescale)
                 .map_err(|_| SessionError::Codec(Mp4Error::ZeroTimescale))?;
             let count =
                 u32::try_from(edits.len()).map_err(|_| SessionError::Codec(Mp4Error::Overflow))?;
@@ -465,11 +472,12 @@ fn fragment_serialized_upper_bound(
     active_tracks: usize,
     sample_count: usize,
     payload_bytes: usize,
-) -> usize {
-    32usize
-        .saturating_add(active_tracks.saturating_mul(64))
-        .saturating_add(sample_count.saturating_mul(16))
-        .saturating_add(payload_bytes)
+) -> u128 {
+    32u128 + (active_tracks as u128) * 64 + (sample_count as u128) * 16 + (payload_bytes as u128)
+}
+
+fn checked_trun_data_offset(data_pos: usize) -> Res<i32> {
+    i32::try_from(data_pos).map_err(|_| SessionError::Codec(Mp4Error::Overflow))
 }
 
 #[derive(Clone, Copy)]
@@ -589,6 +597,10 @@ impl Mp4Muxer {
     /// Write one fragment of every sample whose duration is known (all of
     /// them when `last`).
     fn flush_fragment(&mut self, last: bool) -> Res<()> {
+        self.flush_fragment_with_defer(last, false)
+    }
+
+    fn flush_fragment_with_defer(&mut self, last: bool, defer_missing_header: bool) -> Res<()> {
         let mut trafs = Vec::new();
         let mut payloads: Vec<Vec<u8>> = Vec::new();
         let mut taken: Vec<(usize, usize)> = Vec::new();
@@ -617,15 +629,23 @@ impl Mp4Muxer {
         }
         self.write_header()?;
         if !self.header_written {
+            if !last && defer_missing_header {
+                return Ok(());
+            }
             return err(Mp4Error::Missing("av1C"));
         }
-        self.sequence += 1;
+        let next_sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
         // Build twice: the data offsets depend on the moof's own size.
         let mut moof_len = 0usize;
         for pass in 0..2 {
             trafs.clear();
             payloads.clear();
-            let mut data_pos = moof_len + 8;
+            let mut data_pos = moof_len
+                .checked_add(8)
+                .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
             for &(i, n) in &taken {
                 let t = &self.tracks[i];
                 let samples = &t.samples[..n];
@@ -635,28 +655,41 @@ impl Mp4Muxer {
                 if any_cts {
                     flags |= 0x800;
                 }
-                let mut trun = (n as u32).to_be_bytes().to_vec();
-                trun.extend_from_slice(&(data_pos as i32).to_be_bytes());
+                let count =
+                    u32::try_from(n).map_err(|_| SessionError::Codec(Mp4Error::Overflow))?;
+                let data_offset = checked_trun_data_offset(data_pos)?;
+                let mut trun = count.to_be_bytes().to_vec();
+                trun.extend_from_slice(&data_offset.to_be_bytes());
                 for s in samples {
-                    trun.extend_from_slice(&(s.duration.unwrap_or(0) as u32).to_be_bytes());
+                    let dur = u32::try_from(s.duration.unwrap_or(0))
+                        .map_err(|_| SessionError::Codec(Mp4Error::Overflow))?;
+                    trun.extend_from_slice(&dur.to_be_bytes());
                     trun.extend_from_slice(&s.size.to_be_bytes());
                     let sflags: u32 = if s.sync { 0x0200_0000 } else { 0x0101_0000 };
                     trun.extend_from_slice(&sflags.to_be_bytes());
                     if any_cts {
-                        trun.extend_from_slice(&(s.cts as i32).to_be_bytes());
+                        let cts = i32::try_from(s.cts)
+                            .map_err(|_| SessionError::Codec(Mp4Error::Overflow))?;
+                        trun.extend_from_slice(&cts.to_be_bytes());
                     }
                 }
                 let base = t.written_dts.unwrap_or(samples[0].dts);
                 let base = u64::try_from(samples[0].dts.max(base)).unwrap_or(0);
+                let track_id = u32::try_from(i)
+                    .ok()
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
                 let traf = [
-                    full(b"tfhd", 0, 0x02_0000, &(i as u32 + 1).to_be_bytes()),
+                    full(b"tfhd", 0, 0x02_0000, &track_id.to_be_bytes()),
                     full(b"tfdt", 1, 0, &base.to_be_bytes()),
                     full(b"trun", u8::from(negative), flags, &trun),
                 ]
                 .concat();
                 trafs.push(bx(b"traf", &traf));
                 for d in &t.data[..n] {
-                    data_pos += d.len();
+                    data_pos = data_pos
+                        .checked_add(d.len())
+                        .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
                     if pass == 1 {
                         payloads.push(d.clone());
                     }
@@ -665,7 +698,7 @@ impl Mp4Muxer {
             let moof = bx(
                 b"moof",
                 &[
-                    full(b"mfhd", 0, 0, &self.sequence.to_be_bytes()),
+                    full(b"mfhd", 0, 0, &next_sequence.to_be_bytes()),
                     trafs.concat(),
                 ]
                 .concat(),
@@ -673,28 +706,40 @@ impl Mp4Muxer {
             if pass == 0 {
                 moof_len = moof.len();
             } else {
-                let data: usize = payloads.iter().map(Vec::len).sum();
-                self.out.push(&moof);
-                if u32::try_from(data + 8).is_ok() {
-                    self.out.push(&((data + 8) as u32).to_be_bytes());
-                    self.out.push(b"mdat");
-                } else {
-                    return err(Mp4Error::Overflow);
+                let data = payloads
+                    .iter()
+                    .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+                    .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
+                let mdat_size = data
+                    .checked_add(8)
+                    .and_then(|len| u32::try_from(len).ok())
+                    .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
+                let mut ends = Vec::with_capacity(taken.len());
+                for &(i, n) in &taken {
+                    let s = &self.tracks[i].samples[n - 1];
+                    let end = s
+                        .dts
+                        .checked_add(
+                            i64::try_from(s.duration.unwrap_or(0))
+                                .map_err(|_| SessionError::Codec(Mp4Error::Overflow))?,
+                        )
+                        .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
+                    ends.push(end);
                 }
+                self.sequence = next_sequence;
+                self.out.push(&moof);
+                self.out.push(&mdat_size.to_be_bytes());
+                self.out.push(b"mdat");
                 for p in &payloads {
                     self.out.push(p);
                 }
+                for (&(i, n), end) in taken.iter().zip(ends) {
+                    let t = &mut self.tracks[i];
+                    t.written_dts = Some(end);
+                    t.samples.drain(..n);
+                    t.data.drain(..n);
+                }
             }
-        }
-        for &(i, n) in &taken {
-            let t = &mut self.tracks[i];
-            let end = t.samples[n - 1]
-                .dts
-                .checked_add(t.samples[n - 1].duration.unwrap_or(0) as i64)
-                .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
-            t.written_dts = Some(end);
-            t.samples.drain(..n);
-            t.data.drain(..n);
         }
         self.fragment_bytes = self
             .tracks
@@ -1043,11 +1088,12 @@ impl Muxer for Mp4Muxer {
         if self.begun {
             return Err(SessionError::Protocol(ProtocolViolation::BeginTwice));
         }
-        self.layout = self.want.unwrap_or(if hint.forward_only {
+        let layout = self.want.unwrap_or(if hint.forward_only {
             Layout::Fragmented
         } else {
             Layout::Progressive
         });
+        let mut prepared_tracks = Vec::with_capacity(tracks.len());
         let mut edit_movie_ts: Option<u32> = None;
         for t in tracks {
             let tb = t.time_base();
@@ -1056,7 +1102,7 @@ impl Muxer for Mp4Muxer {
             }
             let edits = &t.timing().edits;
             if !edits.is_empty() {
-                for &seg in edits.iter() {
+                for (edit_index, &seg) in edits.iter().enumerate() {
                     let dur = match seg {
                         EditSegment::Empty { duration } => duration,
                         EditSegment::Media {
@@ -1077,7 +1123,25 @@ impl Muxer for Mp4Muxer {
                         _ => return Err(SessionError::Unsupported(UnsupportedMedia::Container)),
                     };
                     if dur.numerator() == 0 {
-                        return Err(SessionError::Unsupported(UnsupportedMedia::Container));
+                        // In a fragmented file, a final rate-one media edit with
+                        // duration zero means "to the end of the media" (the W3C
+                        // initialization form), not a finite zero-length edit. The
+                        // complete timing contract has no open-ended segment, so
+                        // refuse that ambiguity. Other zero durations are finite:
+                        // empty zero-duration entries are meaningless, while media
+                        // zero-duration entries can be written exactly.
+                        let unsupported = match seg {
+                            EditSegment::Empty { .. } => true,
+                            EditSegment::Media { rate, .. } => {
+                                layout == Layout::Fragmented
+                                    && rate.is_unit()
+                                    && edit_index + 1 == edits.len()
+                            }
+                            _ => true,
+                        };
+                        if unsupported {
+                            return Err(SessionError::Unsupported(UnsupportedMedia::Container));
+                        }
                     }
                     let next_ts = match edit_movie_ts {
                         None => dur.denominator(),
@@ -1113,7 +1177,7 @@ impl Muxer for Mp4Muxer {
                 Err(Mp4Error::Missing("av1C")) | Err(Mp4Error::Missing("vpcC")) => (*b"vide", None),
                 Err(e) => return err(e),
             };
-            self.tracks.push(MuxTrack {
+            prepared_tracks.push(MuxTrack {
                 info: t.clone(),
                 timescale: tb.denominator(),
                 handler,
@@ -1126,6 +1190,7 @@ impl Muxer for Mp4Muxer {
                 last_step: None,
             });
         }
+        let mut movie_timescale = self.movie_timescale;
         if let Some(req_ts) = edit_movie_ts {
             // Prefer a multiple of MOVIE_TIMESCALE when it fits in u32 without overflowing
             // edit tick counts, otherwise keep the exact required LCM across edit clocks.
@@ -1134,7 +1199,7 @@ impl Muxer for Mp4Muxer {
                 let Ok(movie_clock) = TimeBase::hz(ts) else {
                     return false;
                 };
-                for t in &self.tracks {
+                for t in &prepared_tracks {
                     let mut sum = 0u64;
                     for &seg in t.info.timing().edits.iter() {
                         let dur = match seg {
@@ -1150,21 +1215,34 @@ impl Muxer for Mp4Muxer {
                         };
                         sum = next;
                     }
+                    // ISO BMFF reserves u64::MAX for an unknown duration extent.
+                    if sum == u64::MAX {
+                        return false;
+                    }
                 }
                 true
             };
-            let chosen = if check_clock(preferred) {
+            movie_timescale = if check_clock(preferred) {
                 preferred
             } else if check_clock(req_ts) {
                 req_ts
             } else {
                 return Err(SessionError::Unsupported(UnsupportedMedia::Container));
             };
-            self.movie_timescale = chosen;
         }
+        let ftyp = Self::ftyp_for(layout, &prepared_tracks);
+        let init_moov =
+            if layout == Layout::Fragmented && prepared_tracks.iter().all(|t| t.entry.is_some()) {
+                Some(Self::moov_for(movie_timescale, &prepared_tracks, false)?)
+            } else {
+                None
+            };
+        self.layout = layout;
+        self.tracks = prepared_tracks;
+        self.movie_timescale = movie_timescale;
         self.begun = true;
-        self.out.push(&self.ftyp());
-        Ok(match self.layout {
+        self.out.push(&ftyp);
+        Ok(match layout {
             Layout::Progressive => {
                 self.mdat_at = self.out.total();
                 // A 64-bit size, patched at finish.
@@ -1173,10 +1251,34 @@ impl Muxer for Mp4Muxer {
                 MuxTiming::streaming_with_patches()
             }
             Layout::Fragmented => {
-                self.write_header()?;
+                if let Some(moov) = init_moov {
+                    self.out.push(&moov);
+                    self.header_written = true;
+                }
                 MuxTiming::streaming()
             }
         })
+    }
+
+    fn begin_exact_timing(&mut self, tracks: &[TrackInfo], hint: MuxHint) -> Res<MuxTiming> {
+        Mp4Muxer::begin_exact_timing(self, tracks, hint)
+    }
+
+    fn begin_exact_presentation(&mut self, tracks: &[TrackInfo], hint: MuxHint) -> Res<MuxTiming> {
+        if self.begun {
+            return Err(SessionError::Protocol(ProtocolViolation::BeginTwice));
+        }
+        for track in tracks {
+            // A scalar edit offset is only compatibility evidence, not a complete
+            // program. The exact-presentation contract must not silently project it
+            // into a one-entry edit list; callers must supply the retained segments.
+            if track.timing().edits.is_empty() && track.timing().legacy_edit_delay_ticks.is_some() {
+                return Err(SessionError::Unsupported(
+                    UnsupportedMedia::PresentationTimeline,
+                ));
+            }
+        }
+        Mp4Muxer::begin_exact_timing(self, tracks, hint)
     }
 
     fn write_packet(&mut self, mut packet: Packet, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
@@ -1226,17 +1328,33 @@ impl Muxer for Mp4Muxer {
                 open_samples.saturating_add(1),
                 self.fragment_bytes.saturating_add(payload.len()),
             );
-            if (video && sync)
-                || self.fragment_bytes >= self.max_fragment_bytes
-                || (self.fragment_bytes > 0 && next_frag_est > self.max_fragment_bytes)
-            {
-                // Close the previous sample's duration first so flush_fragment(false) can
+            let over_fragment_cap = self.fragment_bytes >= self.max_fragment_bytes
+                || (self.fragment_bytes > 0 && next_frag_est > self.max_fragment_bytes as u128);
+            if (video && sync) || over_fragment_cap {
+                // Close the previous sample's duration first so flush can
                 // immediately emit it before this packet starts a fresh fragment.
+                // Defer missing `av1C` only when below the fragment cap (e.g.
+                // first video sync packet arriving after short leading audio).
                 let t = &mut self.tracks[index];
                 Self::close_previous(t, dts)?;
-                self.flush_fragment(false)?;
+                self.flush_fragment_with_defer(false, !over_fragment_cap)?;
+                if over_fragment_cap && !self.header_written {
+                    self.write_header()?;
+                    if !self.header_written {
+                        return err(Mp4Error::Missing("av1C"));
+                    }
+                }
             }
         }
+        let next_fragment_bytes = if self.layout == Layout::Fragmented {
+            Some(
+                self.fragment_bytes
+                    .checked_add(payload.len())
+                    .ok_or(SessionError::Codec(Mp4Error::Overflow))?,
+            )
+        } else {
+            None
+        };
         let t = &mut self.tracks[index];
         Self::close_previous(t, dts)?;
         let offset = match self.layout {
@@ -1256,11 +1374,26 @@ impl Muxer for Mp4Muxer {
         match self.layout {
             Layout::Progressive => self.out.push(payload.as_bytes()),
             Layout::Fragmented => {
-                self.fragment_bytes += payload.len();
+                self.fragment_bytes = next_fragment_bytes.expect("checked fragmented");
                 t.data.push(payload.into_vec());
             }
         }
         Ok(())
+    }
+
+    fn release_ready_fragment(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
+        if let Some(p) = pulse {
+            p.check()?;
+        }
+        if !self.begun {
+            return Err(SessionError::Protocol(ProtocolViolation::NoBegin));
+        }
+        if self.layout != Layout::Fragmented {
+            return Err(SessionError::Unsupported(
+                UnsupportedMedia::ReadyFragmentRelease,
+            ));
+        }
+        self.flush_fragment_with_defer(false, true)
     }
 
     fn pending_output(&self) -> &[u8] {
@@ -1357,20 +1490,21 @@ fn lcm_u32(a: u32, b: u32) -> Option<u32> {
 }
 
 fn edit_rate_to_fixed_16_16(rate: EditRate) -> Option<u32> {
-    if rate.numerator < 0 {
-        return None;
-    }
     let scaled = i128::from(rate.numerator) * 65_536;
     let den = i128::from(rate.denominator.get());
     if scaled % den != 0 {
         return None;
     }
     let fixed = scaled / den;
-    let raw = u32::try_from(fixed).ok()?;
-    if (raw >> 16) > u32::from(i16::MAX as u16) {
-        return None;
-    }
-    Some(raw)
+    // ISO BMFF stores the playback rate as signed 16.16 fixed point.
+    i32::try_from(fixed).ok().map(|v| v as u32)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BeginPreflight {
+    Legacy,
+    ExactTiming,
+    ExactPresentation,
 }
 
 /// [`Mp4Muxer`] wrapped with explicit output-credit backpressure implementing
@@ -1398,22 +1532,75 @@ impl BoundedMp4Muxer {
         &self,
         tracks: &[TrackInfo],
         hint: MuxHint,
-        exact: bool,
+        mode: BeginPreflight,
     ) -> Result<(), SessionError<ErasedError>> {
+        if self.inner.begun {
+            return Err(SessionError::Protocol(ProtocolViolation::BeginTwice));
+        }
         let mut dry = match self.inner.want {
             Some(Layout::Fragmented) => Mp4Muxer::fragmented(),
             _ => Mp4Muxer::new(),
-        };
-        if exact {
-            dry.begin_exact_timing(tracks, hint)
-                .map_err(erase_mp4_err)?;
-        } else {
-            dry.begin(tracks, hint).map_err(erase_mp4_err)?;
         }
+        .with_max_fragment_bytes(self.inner.max_fragment_bytes);
+        match mode {
+            BeginPreflight::Legacy => dry.begin(tracks, hint).map_err(erase_mp4_err)?,
+            BeginPreflight::ExactTiming => dry
+                .begin_exact_timing(tracks, hint)
+                .map_err(erase_mp4_err)?,
+            BeginPreflight::ExactPresentation => dry
+                .begin_exact_presentation(tracks, hint)
+                .map_err(erase_mp4_err)?,
+        };
         if dry.pending_output().len() > self.max_pending {
             return Err(SessionError::Unsupported(UnsupportedMedia::Container));
         }
         Ok(())
+    }
+
+    /// Upper bound for the output `release_ready_fragment` can publish now:
+    /// per-track sample prefixes whose durations are already known, plus the
+    /// initialization segment when this would be the flush that first writes
+    /// it. Returns zero for the method's no-op case rather than charging fixed
+    /// fragment or initialization headers.
+    fn ready_fragment_upper_bound(&self) -> Result<u128, SessionError<ErasedError>> {
+        if !self.inner.header_written
+            && !self.inner.tracks.iter().all(|track| track.entry.is_some())
+        {
+            return Ok(0);
+        }
+        let mut active_tracks = 0usize;
+        let mut sample_count = 0usize;
+        let mut payload_bytes = 0u128;
+        for track in &self.inner.tracks {
+            let ready = track
+                .samples
+                .iter()
+                .take_while(|sample| sample.duration.is_some())
+                .count();
+            if ready != 0 {
+                active_tracks += 1;
+                sample_count += ready;
+                payload_bytes += track.data[..ready]
+                    .iter()
+                    .map(|p| p.len() as u128)
+                    .sum::<u128>();
+            }
+        }
+        if active_tracks == 0 {
+            return Ok(0);
+        }
+        let init_len = if !self.inner.header_written
+            && self.inner.tracks.iter().all(|track| track.entry.is_some())
+        {
+            self.inner.moov(false).map_err(erase_mp4_err)?.len() as u128
+        } else {
+            0
+        };
+        Ok(init_len
+            + 32u128
+            + (active_tracks as u128) * 64
+            + (sample_count as u128) * 16
+            + payload_bytes)
     }
 }
 
@@ -1422,12 +1609,23 @@ fn erase_mp4_err(e: SessionError<Mp4Error>) -> SessionError<ErasedError> {
 }
 
 impl DynMuxer for BoundedMp4Muxer {
+    fn begin_exact_presentation(
+        &mut self,
+        tracks: &[TrackInfo],
+        hint: MuxHint,
+    ) -> Result<MuxTiming, SessionError<ErasedError>> {
+        self.preflight_begin(tracks, hint, BeginPreflight::ExactPresentation)?;
+        self.inner
+            .begin_exact_presentation(tracks, hint)
+            .map_err(erase_mp4_err)
+    }
+
     fn begin_exact_timing(
         &mut self,
         tracks: &[TrackInfo],
         hint: MuxHint,
     ) -> Result<MuxTiming, SessionError<ErasedError>> {
-        self.preflight_begin(tracks, hint, true)?;
+        self.preflight_begin(tracks, hint, BeginPreflight::ExactTiming)?;
         self.inner
             .begin_exact_timing(tracks, hint)
             .map_err(erase_mp4_err)
@@ -1438,7 +1636,7 @@ impl DynMuxer for BoundedMp4Muxer {
         tracks: &[TrackInfo],
         hint: MuxHint,
     ) -> Result<MuxTiming, SessionError<ErasedError>> {
-        self.preflight_begin(tracks, hint, false)?;
+        self.preflight_begin(tracks, hint, BeginPreflight::Legacy)?;
         self.inner.begin(tracks, hint).map_err(erase_mp4_err)
     }
 
@@ -1452,6 +1650,36 @@ impl DynMuxer for BoundedMp4Muxer {
             PacketWrite::Accepted => Ok(()),
             _ => Err(SessionError::Unsupported(UnsupportedMedia::Container)),
         }
+    }
+
+    fn release_ready_fragment(
+        &mut self,
+        pulse: Option<&dyn zencodec::Pulse>,
+    ) -> Result<(), SessionError<ErasedError>> {
+        if let Some(p) = pulse {
+            p.check()?;
+        }
+        if !self.inner.begun {
+            return Err(SessionError::Protocol(ProtocolViolation::NoBegin));
+        }
+        if self.inner.layout != Layout::Fragmented {
+            return Err(SessionError::Unsupported(
+                UnsupportedMedia::ReadyFragmentRelease,
+            ));
+        }
+        let additional = self.ready_fragment_upper_bound()?;
+        if additional != 0
+            && (self.inner.pending_output().len() as u128) + additional > self.max_pending as u128
+        {
+            // Do not mutate or partially publish past the admitted credit. The
+            // write-side admission invariant normally prevents this state; this
+            // is the honest guard for estimates, direct begin calls and future
+            // fragment-format changes.
+            return Err(SessionError::Unsupported(UnsupportedMedia::Container));
+        }
+        self.inner
+            .release_ready_fragment(pulse)
+            .map_err(erase_mp4_err)
     }
 
     fn pending_output(&self) -> &[u8] {
@@ -1503,7 +1731,7 @@ impl BoundedMuxer for BoundedMp4Muxer {
         let pkt_len = pkt_ref.bytes().len();
         match self.inner.layout {
             Layout::Progressive => {
-                if pending.saturating_add(pkt_len) > self.max_pending {
+                if (pending as u128) + (pkt_len as u128) > self.max_pending as u128 {
                     if pending > 0 {
                         return Ok(PacketWrite::DrainOutput);
                     }
@@ -1514,7 +1742,7 @@ impl BoundedMuxer for BoundedMp4Muxer {
                 // Reject packets that cannot fit in a single fragment even before inspecting
                 // deferred codec-configuration headers (zero allocation on oversized inputs).
                 let single_pkt_frag = fragment_serialized_upper_bound(1, 1, pkt_len);
-                if single_pkt_frag > self.max_pending {
+                if single_pkt_frag > self.max_pending as u128 {
                     return Err(SessionError::Unsupported(UnsupportedMedia::Container));
                 }
                 let frag_samples: usize = self.inner.tracks.iter().map(|t| t.samples.len()).sum();
@@ -1540,7 +1768,7 @@ impl BoundedMuxer for BoundedMp4Muxer {
                     0
                 };
                 let init_overhead = if self.inner.header_written {
-                    0
+                    0u128
                 } else {
                     self.inner
                         .tracks
@@ -1558,11 +1786,11 @@ impl BoundedMuxer for BoundedMp4Muxer {
                                 },
                                 Vec::len,
                             );
-                            priv_or_entry
-                                .saturating_add(t.info.timing().edits.len().saturating_mul(24))
-                                .saturating_add(1024)
+                            (priv_or_entry as u128)
+                                + (t.info.timing().edits.len() as u128) * 24
+                                + 1024
                         })
-                        .fold(256usize, usize::saturating_add)
+                        .fold(256u128, |acc, v| acc + v)
                 };
                 let frag_flush = if frag_samples > 0 {
                     fragment_serialized_upper_bound(
@@ -1575,18 +1803,14 @@ impl BoundedMuxer for BoundedMp4Muxer {
                 };
                 let next_frag_single = fragment_serialized_upper_bound(
                     next_active_tracks,
-                    frag_samples.saturating_add(1),
-                    self.inner.fragment_bytes.saturating_add(pkt_len),
-                );
-                if single_pkt_frag.saturating_add(init_overhead) > self.max_pending {
+                    frag_samples + 1,
+                    self.inner.fragment_bytes,
+                ) + (pkt_len as u128);
+                if single_pkt_frag + init_overhead > self.max_pending as u128 {
                     return Err(SessionError::Unsupported(UnsupportedMedia::Container));
                 }
                 // Check if flushing the current fragment + init would exceed max_pending.
-                if pending
-                    .saturating_add(init_overhead)
-                    .saturating_add(frag_flush)
-                    > self.max_pending
-                {
+                if (pending as u128) + init_overhead + frag_flush > self.max_pending as u128 {
                     if pending > 0 {
                         return Ok(PacketWrite::DrainOutput);
                     }
@@ -1601,29 +1825,23 @@ impl BoundedMuxer for BoundedMp4Muxer {
                 let will_split = frag_samples > 0
                     && ((track_is_video && sync)
                         || self.inner.fragment_bytes >= self.inner.max_fragment_bytes
-                        || next_frag_single > self.inner.max_fragment_bytes);
+                        || next_frag_single > self.inner.max_fragment_bytes as u128);
                 let next_frag_total = if will_split {
                     // Two fragments: 2*(moof+mfhd+mdat = 32), up to cur_active_tracks trafs in
                     // fragment A + next_active_tracks trafs in fragment B, all samples + payloads.
-                    64usize
-                        .saturating_add(
-                            cur_active_tracks
-                                .saturating_add(next_active_tracks)
-                                .saturating_mul(64),
-                        )
-                        .saturating_add(frag_samples.saturating_add(1).saturating_mul(16))
-                        .saturating_add(self.inner.fragment_bytes)
-                        .saturating_add(pkt_len)
+                    64u128
+                        + ((cur_active_tracks + next_active_tracks) as u128) * 64
+                        + ((frag_samples + 1) as u128) * 16
+                        + (self.inner.fragment_bytes as u128)
+                        + (pkt_len as u128)
                 } else {
                     next_frag_single
                 };
                 // Maintain the unconditional finish invariant: after returning `Accepted`,
                 // `pending + init_overhead + open_fragments <= max_pending` so an immediate
                 // `finish()` without an extra drain never exceeds `max_pending`.
-                let worst_after_accept = pending
-                    .saturating_add(init_overhead)
-                    .saturating_add(next_frag_total);
-                if worst_after_accept > self.max_pending {
+                let worst_after_accept = (pending as u128) + init_overhead + next_frag_total;
+                if worst_after_accept > self.max_pending as u128 {
                     if pending > 0 {
                         return Ok(PacketWrite::DrainOutput);
                     }
@@ -1832,6 +2050,261 @@ mod tests {
         assert!(matches!(
             moov_at_end(200, end, true),
             Err(SessionError::Codec(Mp4Error::Overflow))
+        ));
+    }
+
+    #[test]
+    fn edit_program_duration_refuses_u64_max_sentinel() {
+        use zencodec::time::FrameDuration;
+        use zencodec_media::timeline::TrackTiming;
+
+        let ms = TimeBase::MILLIS;
+        let edits = vec![
+            EditSegment::Empty {
+                duration: FrameDuration::new(u64::MAX - 1, 1000).unwrap(),
+            },
+            EditSegment::Media {
+                start: Timestamp::new(0, ms),
+                duration: FrameDuration::new(1, 1000).unwrap(),
+                rate: EditRate::UNIT,
+            },
+        ];
+        let track = TrackInfo::video(0, CodecId::Av1, ms, VideoTrackInfo::new(64, 48))
+            .with_codec_private(Arc::from([0x81, 0, 0x0c, 0]))
+            .with_timing(TrackTiming::empty().with_edits(edits))
+            .build()
+            .unwrap();
+
+        let mut muxer = Mp4Muxer::new();
+        assert!(matches!(
+            muxer.begin(core::slice::from_ref(&track), MuxHint::default()),
+            Err(SessionError::Unsupported(UnsupportedMedia::Container))
+        ));
+        assert!(!muxer.begun);
+        assert!(muxer.tracks.is_empty());
+        assert!(muxer.pending_output().is_empty());
+
+        let mux_track = MuxTrack {
+            info: track,
+            timescale: 1000,
+            handler: *b"vide",
+            entry: Some(vec![0]),
+            samples: Vec::new(),
+            data: Vec::new(),
+            last_dts: None,
+            written_dts: None,
+            end_dts: 0,
+            last_step: None,
+        };
+        assert!(matches!(
+            Mp4Muxer::track_movie_duration_for(1000, &mux_track),
+            Err(SessionError::Codec(Mp4Error::Overflow))
+        ));
+    }
+
+    #[test]
+    fn flush_fragment_refuses_trun_data_offset_and_cts_overflow() {
+        assert_eq!(
+            checked_trun_data_offset(i32::MAX as usize).unwrap(),
+            i32::MAX
+        );
+        assert!(matches!(
+            checked_trun_data_offset((i32::MAX as usize) + 1),
+            Err(SessionError::Codec(Mp4Error::Overflow))
+        ));
+
+        for bad_cts in [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1] {
+            let track = TrackInfo::video(
+                0,
+                CodecId::Av1,
+                TimeBase::MILLIS,
+                VideoTrackInfo::new(64, 48),
+            )
+            .with_codec_private(Arc::from([0x81, 0, 0x0c, 0]))
+            .build()
+            .unwrap();
+            let mut muxer = Mp4Muxer::fragmented();
+            muxer.begin(&[track], MuxHint::forward_only()).unwrap();
+            let pending_before = muxer.pending_output().len();
+            let seq_before = muxer.sequence;
+            muxer.tracks[0].samples.push(MuxSample {
+                offset: 0,
+                size: 3,
+                dts: 0,
+                cts: bad_cts,
+                duration: Some(40),
+                sync: true,
+            });
+            muxer.tracks[0].data.push(vec![1, 2, 3]);
+            assert!(matches!(
+                muxer.flush_fragment(false),
+                Err(SessionError::Codec(Mp4Error::Overflow))
+            ));
+            assert_eq!(muxer.pending_output().len(), pending_before);
+            assert_eq!(muxer.sequence, seq_before);
+        }
+    }
+
+    #[test]
+    fn begin_exact_timing_preserves_max_fragment_bytes() {
+        let track = TrackInfo::video(
+            0,
+            CodecId::Av1,
+            TimeBase::MILLIS,
+            VideoTrackInfo::new(64, 48),
+        )
+        .with_codec_private(Arc::from([0x81, 0, 0x0c, 0]))
+        .build()
+        .unwrap();
+        let mut muxer = Mp4Muxer::new().with_max_fragment_bytes(128);
+        muxer
+            .begin_exact_timing(&[track], MuxHint::default())
+            .unwrap();
+        assert_eq!(muxer.max_fragment_bytes, 128);
+        assert_eq!(muxer.layout, Layout::Fragmented);
+        assert!(muxer.exact_timing);
+    }
+
+    #[test]
+    fn failed_begin_leaves_muxer_unmodified_and_allows_retry() {
+        let valid = TrackInfo::video(
+            0,
+            CodecId::Av1,
+            TimeBase::MILLIS,
+            VideoTrackInfo::new(64, 48),
+        )
+        .with_codec_private(Arc::from([0x81, 0, 0x0c, 0]))
+        .build()
+        .unwrap();
+        let invalid = TrackInfo::video(
+            1,
+            CodecId::Pcm,
+            TimeBase::MILLIS,
+            VideoTrackInfo::new(64, 48),
+        )
+        .build()
+        .unwrap();
+        let mut muxer = Mp4Muxer::new();
+        assert!(
+            muxer
+                .begin(&[valid.clone(), invalid], MuxHint::forward_only())
+                .is_err()
+        );
+        assert!(!muxer.begun);
+        assert_eq!(muxer.layout, Layout::Progressive);
+        assert!(muxer.tracks.is_empty());
+        assert!(muxer.pending_output().is_empty());
+
+        muxer.begin(&[valid], MuxHint::default()).unwrap();
+        assert!(muxer.begun);
+        assert_eq!(muxer.tracks.len(), 1);
+    }
+
+    #[test]
+    fn audio_first_write_past_max_fragment_bytes_before_av1c_is_refused() {
+        use zencodec_media::track::{AudioTrackInfo, ChannelOrder};
+
+        let audio_clock = TimeBase::new(1, 48_000).unwrap();
+        let video = TrackInfo::video(
+            0,
+            CodecId::Av1,
+            TimeBase::MILLIS,
+            VideoTrackInfo::new(64, 48),
+        )
+        .build()
+        .unwrap();
+        let audio = TrackInfo::audio(
+            1,
+            CodecId::Opus,
+            audio_clock,
+            AudioTrackInfo::new(48_000, ChannelOrder::new(2)),
+        )
+        .with_codec_private(Arc::from(
+            b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".as_slice(),
+        ))
+        .build()
+        .unwrap();
+
+        let mut muxer = Mp4Muxer::fragmented().with_max_fragment_bytes(1024);
+        muxer.begin(&[video, audio], MuxHint::default()).unwrap();
+
+        let small = Packet::from_vec(vec![0xDE; 600])
+            .unwrap()
+            .with_track(1)
+            .with_pts(Timestamp::new(0, audio_clock))
+            .with_duration_ticks(1024);
+        muxer.write_packet(small, None).unwrap();
+        // Explicit release below cap defers cleanly until AV1 arrives.
+        muxer.release_ready_fragment(None).unwrap();
+
+        // Next audio packet pushes past max_fragment_bytes while av1C is still missing.
+        let over = Packet::from_vec(vec![0xAD; 600])
+            .unwrap()
+            .with_track(1)
+            .with_pts(Timestamp::new(1024, audio_clock))
+            .with_duration_ticks(1024);
+        let err = muxer.write_packet(over, None).unwrap_err();
+        assert!(matches!(
+            err,
+            SessionError::Codec(Mp4Error::Missing("av1C"))
+        ));
+    }
+
+    #[test]
+    fn two_audio_tracks_without_durations_past_cap_before_av1c_is_refused() {
+        use zencodec_media::track::{AudioTrackInfo, ChannelOrder};
+
+        let audio_clock = TimeBase::new(1, 48_000).unwrap();
+        let video = TrackInfo::video(
+            0,
+            CodecId::Av1,
+            TimeBase::MILLIS,
+            VideoTrackInfo::new(64, 48),
+        )
+        .build()
+        .unwrap();
+        let opus_head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".as_slice();
+        let audio1 = TrackInfo::audio(
+            1,
+            CodecId::Opus,
+            audio_clock,
+            AudioTrackInfo::new(48_000, ChannelOrder::new(2)),
+        )
+        .with_codec_private(Arc::from(opus_head))
+        .build()
+        .unwrap();
+        let audio2 = TrackInfo::audio(
+            2,
+            CodecId::Opus,
+            audio_clock,
+            AudioTrackInfo::new(48_000, ChannelOrder::new(2)),
+        )
+        .with_codec_private(Arc::from(opus_head))
+        .build()
+        .unwrap();
+
+        let mut muxer = Mp4Muxer::fragmented().with_max_fragment_bytes(1024);
+        muxer
+            .begin(&[video, audio1, audio2], MuxHint::default())
+            .unwrap();
+
+        // First audio packet on track 1 without explicit duration stays open.
+        let p1 = Packet::from_vec(vec![0xDE; 600])
+            .unwrap()
+            .with_track(1)
+            .with_pts(Timestamp::new(0, audio_clock));
+        muxer.write_packet(p1, None).unwrap();
+
+        // Second audio packet on track 2 without explicit duration pushes past
+        // max_fragment_bytes while `taken` is still empty and `av1C` is missing.
+        let p2 = Packet::from_vec(vec![0xAD; 600])
+            .unwrap()
+            .with_track(2)
+            .with_pts(Timestamp::new(0, audio_clock));
+        let err = muxer.write_packet(p2, None).unwrap_err();
+        assert!(matches!(
+            err,
+            SessionError::Codec(Mp4Error::Missing("av1C"))
         ));
     }
 }

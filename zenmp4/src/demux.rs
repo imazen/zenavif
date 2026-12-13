@@ -70,6 +70,10 @@ struct TrackState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Scan,
+    /// A `moof` has been parsed; validate an immediately following `mdat`
+    /// before emitting its samples. This keeps the common fragmented layout
+    /// readable without rewinding to the `mdat` header after the payloads.
+    FragmentData,
     Emit,
     /// A seek in a fragmented file is indexing every `moof`.
     Index,
@@ -196,10 +200,17 @@ impl Mp4Demuxer {
                     };
                     Ok(DemuxProgress::new(len, DemuxEvent::Headers))
                 } else {
+                    let had_pending = !self.pending.is_empty();
                     let samples = self.fragment(body, start)?;
                     self.pending.extend(samples);
-                    self.phase = Phase::Emit;
-                    self.emit_or_request(len, input.total_len)
+                    if !had_pending && !self.pending.is_empty() {
+                        self.phase = Phase::FragmentData;
+                        self.requests.push(InputRequest::at_least(self.pos, 16));
+                        Ok(DemuxProgress::need(len))
+                    } else {
+                        self.phase = Phase::Emit;
+                        self.emit_or_request(len, input.total_len)
+                    }
                 }
             }
             b"mdat" if h.size.is_none() && !self.movie => err(Mp4Error::MovieAfterOpenMdat),
@@ -217,6 +228,84 @@ impl Mp4Demuxer {
                 self.need(InputRequest::at_least(self.pos, 16))
             }
         }
+    }
+
+    /// Validate the `mdat` immediately after a `moof` before emitting that
+    /// fragment's sample ranges. When every pending sample lies in its payload,
+    /// advance the scan position beyond the whole media-data box now. Payload
+    /// reads then move strictly forward instead of ending with a backwards
+    /// request for this header. Fragmented files whose samples live elsewhere
+    /// keep the existing random-access range behavior.
+    fn fragment_data(&mut self, input: Input<'_>) -> Res<DemuxProgress> {
+        if input.offset != self.pos {
+            return self.need(InputRequest::at_least(self.pos, 16));
+        }
+        let b = input.bytes;
+        if b.is_empty() && input.reaches_end() {
+            // This probe is only for an optimization. A fragmented file may carry
+            // this moof's samples in earlier media data; clean EOF after it is
+            // not evidence that those indexed ranges are truncated. Fall back to
+            // random-access emission and let each sample's own bounds decide.
+            self.phase = Phase::Emit;
+            return self.emit_or_request(0, input.total_len);
+        }
+        let h = match boxes::header(b).map_err(SessionError::Codec)? {
+            Some(h) => h,
+            None if input.reaches_end() => return err(Mp4Error::Truncated),
+            None => return self.need(InputRequest::at_least(self.pos, 16)),
+        };
+        let mut forward = false;
+        let mut header_len = 0usize;
+        if &h.kind == b"mdat" {
+            let size = match h.size {
+                Some(s) => Some(s),
+                None => input.total_len.map(|total| total.saturating_sub(self.pos)),
+            };
+            if let Some(size) = size {
+                let end = self
+                    .pos
+                    .checked_add(size)
+                    .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
+                if input.total_len.is_some_and(|total| end > total) {
+                    return err(Mp4Error::Truncated);
+                }
+                let payload_start = self
+                    .pos
+                    .checked_add(h.header_len as u64)
+                    .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
+                if !self.pending.is_empty() {
+                    let mut first_start = u64::MAX;
+                    let mut max_end = 0u64;
+                    let mut non_overlapping = true;
+                    let mut previous_end = None;
+                    for sample in &self.pending {
+                        let sample_end = sample
+                            .offset
+                            .checked_add(u64::from(sample.size))
+                            .ok_or(SessionError::Codec(Mp4Error::Overflow))?;
+                        if previous_end.is_some_and(|previous| sample.offset < previous) {
+                            // Samples are emitted in starting-offset order. An overlap
+                            // means a later range can require bytes a forward-only
+                            // driver already consumed with the earlier sample.
+                            non_overlapping = false;
+                        }
+                        previous_end = Some(
+                            previous_end
+                                .map_or(sample_end, |previous: u64| previous.max(sample_end)),
+                        );
+                        first_start = first_start.min(sample.offset);
+                        max_end = max_end.max(sample_end);
+                    }
+                    if non_overlapping && first_start >= payload_start && max_end <= end {
+                        self.pos = end;
+                        forward = true;
+                        header_len = h.header_len;
+                    }
+                }
+            }
+        }
+        self.phase = Phase::Emit;
+        self.emit_or_request(if forward { header_len } else { 0 }, input.total_len)
     }
 
     /// After consuming `consumed` bytes, ask for the next pending sample.
@@ -246,8 +335,11 @@ impl Mp4Demuxer {
         }
         let Some(&s) = self.pending.front() else {
             if self.fragmented && !self.indexed {
+                // The current input may already be the next top-level box (or
+                // EOF). Scan it now; unconditionally re-requesting `pos` here
+                // makes a satisfied EOF request look like a no-progress spin.
                 self.phase = Phase::Scan;
-                return self.need(InputRequest::at_least(self.pos, 16));
+                return self.scan(input);
             }
             self.phase = Phase::Done;
             return Ok(DemuxProgress::new(0, DemuxEvent::Done));
@@ -325,7 +417,14 @@ impl Mp4Demuxer {
             self.limits
                 .check_tracks(index as u64 + 1)
                 .map_err(SessionError::Limit)?;
-            let parsed = parse_track(trak, index, movie_timescale, &self.limits, &mut samples)?;
+            let parsed = parse_track(
+                trak,
+                index,
+                movie_timescale,
+                self.fragmented,
+                &self.limits,
+                &mut samples,
+            )?;
             let defaults = trex
                 .iter()
                 .find(|(id, _)| *id == parsed.id)
@@ -626,6 +725,7 @@ fn parse_track(
     trak: &[u8],
     index: usize,
     movie_timescale: u32,
+    fragmented: bool,
     limits: &MediaLimits,
     samples: &mut Vec<Sample>,
 ) -> Res<ParsedTrack> {
@@ -690,7 +790,7 @@ fn parse_track(
     if let Some(p) = entry.private {
         builder = builder.with_codec_private(Arc::from(p));
     }
-    let (legacy_delay, edits) = parse_elst(trak, movie_timescale, timescale)?;
+    let (legacy_delay, edits) = parse_elst(trak, movie_timescale, timescale, fragmented, limits)?;
     let mut timing = TrackTiming::empty();
     if let Some(d) = entry.codec_delay {
         timing = timing.with_codec_delay(d);
@@ -722,14 +822,31 @@ fn parse_track(
     })
 }
 
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.max(1)
+}
+
 /// Parse the full `elst` box into both a legacy scalar delay (first media edit
 /// less leading empty gap) and the full ordered list of [`EditSegment`] entries.
 ///
-/// If any media edit uses `segment_duration == 0` (open-ended fragmented `elst`),
-/// `edits` is returned empty so downstream [`PresentationMap`] never mistakes an
-/// open-ended edit for a zero-length trim while `legacy_edit_delay_ticks` preserves
-/// the scalar offset.
-fn parse_elst(trak: &[u8], movie_ts: u32, media_ts: u32) -> Res<(Option<i64>, Vec<EditSegment>)> {
+/// In the ambiguous fragmented form (a final rate-one media edit with
+/// `segment_duration == 0`), when there are no prior media edits and the
+/// rescaled scalar delay fits in `i64`, `edits` is cleared so downstream
+/// [`PresentationMap`] never mistakes a leading `Empty` prefix for a complete
+/// edit program that drops all media, while `legacy_edit_delay_ticks` carries
+/// the incomplete scalar evidence. Multi-media or overflowing open-ended
+/// fragmented `elst` lists return `UnsupportedMedia::PresentationTimeline`.
+/// Other zero durations are retained as finite edit facts.
+fn parse_elst(
+    trak: &[u8],
+    movie_ts: u32,
+    media_ts: u32,
+    fragmented: bool,
+    limits: &MediaLimits,
+) -> Res<(Option<i64>, Vec<EditSegment>)> {
     let c = SessionError::Codec;
     let Some(edts) = find(trak, b"edts").map_err(c)? else {
         return Ok((None, Vec::new()));
@@ -738,17 +855,28 @@ fn parse_elst(trak: &[u8], movie_ts: u32, media_ts: u32) -> Res<(Option<i64>, Ve
         return Ok((None, Vec::new()));
     };
     let mut r = Reader::new(elst);
-    let (v, _) = r.full().map_err(c)?;
+    let (v, flags) = r.full().map_err(c)?;
+    if v > 1 || flags != 0 {
+        return Err(SessionError::Unsupported(
+            UnsupportedMedia::PresentationTimeline,
+        ));
+    }
     let n = r.u32().map_err(c)?;
+    limits
+        .check_table_entries(u64::from(n))
+        .map_err(SessionError::Limit)?;
+    let entry_size = if v == 1 { 20 } else { 12 };
+    if usize::try_from(n).map_err(|_| c(Mp4Error::Overflow))? > r.remaining() / entry_size {
+        return err(Mp4Error::Truncated);
+    }
     let movie_clock = TimeBase::new(1, movie_ts).map_err(|_| c(Mp4Error::ZeroTimescale))?;
     let media_clock = TimeBase::new(1, media_ts).map_err(|_| c(Mp4Error::ZeroTimescale))?;
     let mut empty_prefix: u64 = 0;
-    let mut legacy_delay: Option<i64> = None;
+    let mut scalar_candidate: Option<i64> = None;
+    let mut scalar_compatible = true;
+    let mut seen_media = false;
     let mut edits = Vec::new();
-    let mut open_ended_index: Option<u32> = None;
-    let mut empty_count = 0usize;
-    let mut finite_media_count = 0usize;
-    for idx in 0..n {
+    for entry_index in 0..n {
         let (dur, media_time) = if v == 1 {
             (r.u64().map_err(c)?, r.u64().map_err(c)? as i64)
         } else {
@@ -758,18 +886,16 @@ fn parse_elst(trak: &[u8], movie_ts: u32, media_ts: u32) -> Res<(Option<i64>, Ve
             )
         };
         let raw_rate = r.u32().map_err(c)?;
-        if open_ended_index.is_some() {
-            // An open-ended media edit must be the final entry; trailing entries cannot be represented.
-            return err(Mp4Error::InconsistentTable("elst"));
-        }
         if media_time == -1 {
-            if dur == 0 {
+            if dur == 0 || raw_rate != 0x0001_0000 {
                 return err(Mp4Error::InconsistentTable("elst"));
             }
-            if legacy_delay.is_none() {
+            if !seen_media {
                 empty_prefix = empty_prefix.checked_add(dur).ok_or(c(Mp4Error::Overflow))?;
+            } else {
+                // A gap after media cannot be represented by one scalar delay.
+                scalar_compatible = false;
             }
-            empty_count += 1;
             let fd = FrameDuration::new(dur, movie_ts).map_err(|_| c(Mp4Error::ZeroTimescale))?;
             edits.push(EditSegment::Empty { duration: fd });
             continue;
@@ -777,51 +903,69 @@ fn parse_elst(trak: &[u8], movie_ts: u32, media_ts: u32) -> Res<(Option<i64>, Ve
         if media_time < -1 {
             return err(Mp4Error::InconsistentTable("elst"));
         }
-        if legacy_delay.is_none() {
+        let had_media = seen_media;
+        if !seen_media {
             // Rescale the signed timeline shift. Rounding a positive empty
             // duration and then subtracting it would reverse the half-tick rule.
-            let shift =
-                i64::try_from(-i128::from(empty_prefix)).map_err(|_| c(Mp4Error::Overflow))?;
-            let shift = Timestamp::new(shift, movie_clock)
-                .rescale(media_clock, Rounding::Nearest)
-                .map_err(|_| c(Mp4Error::Overflow))?;
-            legacy_delay = Some(
-                media_time
-                    .checked_add(shift.ticks())
-                    .ok_or(c(Mp4Error::Overflow))?,
-            );
+            // This is only a compatibility projection: if it overflows or is
+            // inexact, retain the complete edit program and omit the scalar.
+            scalar_candidate = i64::try_from(-i128::from(empty_prefix))
+                .ok()
+                .and_then(|shift| {
+                    Timestamp::new(shift, movie_clock)
+                        .rescale(media_clock, Rounding::Nearest)
+                        .ok()
+                })
+                .and_then(|shift| media_time.checked_add(shift.ticks()));
+            seen_media = true;
+        } else {
+            scalar_compatible = false;
         }
-        if dur == 0 {
-            // Fragmented MP4 open-ended media edit: only representable via scalar
-            // `edit_delay_ticks` when unit-rate, with no prior finite media edits
-            // and at most one leading empty edit.
-            if finite_media_count > 0 || empty_count > 1 || raw_rate != 0x0001_0000 {
-                return err(Mp4Error::InconsistentTable("elst"));
+        if dur == 0 && fragmented && entry_index + 1 == n && raw_rate == 0x0001_0000 {
+            // W3C fragmented initialization: a final rate-one media edit with
+            // zero duration covers future media. The current timing contract
+            // has no open-ended segment, so retain only the scalar
+            // compatibility offset when representable after at most leading
+            // empty edits; otherwise refuse cleanly rather than silently
+            // dropping the open-ended media edit.
+            if had_media || !scalar_compatible || scalar_candidate.is_none() {
+                return Err(SessionError::Unsupported(
+                    UnsupportedMedia::PresentationTimeline,
+                ));
             }
-            open_ended_index = Some(idx);
+            // Clear any leading Empty segments so `edits` is not treated as a
+            // complete edit program that drops all media; `legacy_edit_delay_ticks`
+            // alone carries the incomplete scalar evidence.
+            edits.clear();
             continue;
         }
-        let rate_int = (raw_rate >> 16) as i16;
-        let rate_frac = (raw_rate & 0xFFFF) as u16;
-        let rate = if rate_frac == 0 {
-            EditRate::new(i32::from(rate_int), NonZeroU32::MIN)
-        } else {
-            EditRate::new(
-                i32::from(rate_int) * 65_536 + i32::from(rate_frac),
-                NonZeroU32::new(65_536).expect("65536 is nonzero"),
-            )
-        };
+        // The wire format is signed 16.16 fixed point. Normalize the rational
+        // so a demux/mux round trip preserves the semantic rate rather than an
+        // arbitrary denominator.
+        let fixed = raw_rate as i32;
+        let gcd = gcd_u32(fixed.unsigned_abs(), 65_536);
+        let rate = EditRate::new(
+            fixed / gcd as i32,
+            NonZeroU32::new(65_536 / gcd).expect("reduced denominator is nonzero"),
+        );
+        if !rate.is_unit() || dur == 0 {
+            scalar_compatible = false;
+        }
         let fd = FrameDuration::new(dur, movie_ts).map_err(|_| c(Mp4Error::ZeroTimescale))?;
-        finite_media_count += 1;
         edits.push(EditSegment::Media {
             start: Timestamp::new(media_time, media_clock),
             duration: fd,
             rate,
         });
     }
-    if open_ended_index.is_some() {
-        edits.clear();
+    if r.remaining() != 0 {
+        return err(Mp4Error::InconsistentTable("elst trailing bytes"));
     }
+    let legacy_delay = if scalar_compatible {
+        scalar_candidate
+    } else {
+        None
+    };
     Ok((legacy_delay, edits))
 }
 
@@ -1280,6 +1424,7 @@ impl Demuxer for Mp4Demuxer {
         self.requests.clear();
         match self.phase {
             Phase::Scan => self.scan(input),
+            Phase::FragmentData => self.fragment_data(input),
             Phase::Emit => self.emit(input),
             Phase::Index => self.index_step(input),
             Phase::Done => Ok(DemuxProgress::new(0, DemuxEvent::Done)),
