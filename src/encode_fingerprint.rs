@@ -278,6 +278,7 @@ fn hash_metadata(h: &mut Fnv, config: &EncoderConfig) {
     // The matrix comes from the color model on all available backends.
     if let Some(gm) = &config.gain_map {
         h.u8(1);
+        h.bytes_opt(Some(b"gain-map-item-properties-v2"));
         h.u64(u64::from(gm.width));
         h.u64(u64::from(gm.height));
         h.u8(gm.bit_depth);
@@ -295,6 +296,9 @@ fn hash_metadata(h: &mut Fnv, config: &EncoderConfig) {
         }
     } else {
         h.u8(0);
+    }
+    if config.square_pixels {
+        h.bytes_opt(Some(b"square-pixel-aspect-property-v1"));
     }
 }
 

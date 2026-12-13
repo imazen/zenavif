@@ -90,10 +90,9 @@ impl AvifDecoderConfig {
     /// Enable extraction of gain map and depth map data into `DecodeOutput`
     /// extras.
     ///
-    /// When enabled, the gain map is converted to a normalized
-    /// [`GainMapSource`](zencodec::gainmap::GainMapSource) and attached to
-    /// decode output so callers can retrieve it via
-    /// `output.extras::<zencodec::gainmap::GainMapSource>()`.
+    /// When enabled, decode output includes both the encoded
+    /// [`GainMapSource`](zencodec::gainmap::GainMapSource) and the
+    /// [`DecodedGainMap`](zencodec::gainmap::DecodedGainMap).
     /// Depth maps (when available) are attached as
     /// [`AvifDepthMap`](crate::AvifDepthMap). Default: **false**.
     ///
@@ -418,6 +417,7 @@ impl zencodec::decode::DecoderConfig for AvifDecoderConfig {
             pulse: None,
             limits: ResourceLimits::none(),
             start_frame_index: 0,
+            crop_hint: None,
             policy: None,
             extract_gain_map,
             gain_map_render: zencodec::decode::GainMapRender::default(),

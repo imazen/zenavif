@@ -11,6 +11,114 @@ use zencodec::gainmap::{GainMapInfo, GainMapMetadata, GainMapPresence};
 
 use crate::error::Error;
 
+pub(super) fn decode_gain_map_pixels(
+    av1: &[u8],
+    config: &crate::DecoderConfig,
+    stop: &dyn Stop,
+) -> Result<zenpixels::PixelBuf, At<Error>> {
+    use zenpixels::{AlphaMode, ColorSpace, PixelBuf, PixelFormat, SampleLayout};
+
+    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+    let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(av1)
+        .map_err(|e| e.map_error(Error::Parse))?;
+    let format = |layout, channels| {
+        PixelFormat::new_const(layout, ColorSpace::untagged(channels, AlphaMode::None))
+    };
+    let bad_buffer = |_| at!(Error::Malformed("invalid gain-map pixel buffer"));
+    if meta.bit_depth == 8 {
+        let (bytes, w, h, channels) =
+            crate::decode_av1::decode_av1_obu_with_config(av1, config, stop)?;
+        let layout = if channels == 1 {
+            SampleLayout::GRAY8
+        } else {
+            SampleLayout::RGB8
+        };
+        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        return PixelBuf::from_bytes(bytes, w, h, format(layout, channels)).map_err(bad_buffer);
+    }
+
+    // Keep high-depth gain codes through the same AV1 matrix and range
+    // conversion used for the base, then normalize them to full U16.
+    use crate::yuv_convert as yc;
+    let frame = crate::decode_av1_obu_yuv_with(av1, config.decode_backend, config, stop)?;
+    let (w, h) = (frame.width, frame.height);
+    let depth = frame.bit_depth as u8;
+    let range = if meta.full_range {
+        yc::YuvRange::Full
+    } else {
+        yc::YuvRange::Limited
+    };
+    let mut pixels = if frame.monochrome {
+        let mut gray = crate::alloc_util::alloc_zeroed::<rgb::Gray<u16>>(
+            config.alloc_pref,
+            true,
+            frame.y.len(),
+        )?;
+        yc::yuv400_to_rgbx_strip(&frame.y, w, w, 0, h, range, depth, &mut gray);
+        crate::pixel::from_pixels(gray, w as u32, h as u32)
+            .map(|pixels| pixels.retag(format(SampleLayout::GRAY16, 1)))
+    } else {
+        let matrix = crate::cicp_resolve::resolve(
+            meta.matrix_coefficients,
+            meta.color_primaries,
+            Some(crate::cicp_resolve::AVIF_DEFAULT_MC),
+        )?;
+        let mut rgb = crate::alloc_util::alloc_zeroed::<rgb::Rgb<u16>>(
+            config.alloc_pref,
+            true,
+            frame.y.len(),
+        )?;
+        if let Some(matrix) = matrix.to_our() {
+            let sampling = match (frame.subsampling_x, frame.subsampling_y) {
+                (0, 0) => yc::ChromaSubsampling::Cs444,
+                (1, 0) => yc::ChromaSubsampling::Cs422,
+                _ => yc::ChromaSubsampling::Cs420,
+            };
+            yc::yuv16_to_rgbx_strip(
+                sampling,
+                &frame.y,
+                w,
+                &frame.u,
+                frame.width_uv,
+                &frame.v,
+                frame.width_uv,
+                w,
+                h,
+                0,
+                h,
+                range,
+                matrix,
+                depth,
+                &mut rgb,
+            );
+        } else {
+            if (frame.subsampling_x, frame.subsampling_y) != (0, 0) {
+                return Err(at!(Error::Malformed("subsampled identity gain-map image")));
+            }
+            let start = 16u32 << (depth - 8);
+            let span = 219u32 << (depth - 8);
+            let max = (1u32 << depth) - 1;
+            let expand = |code: u16| {
+                if meta.full_range {
+                    code
+                } else {
+                    let limited = u32::from(code).saturating_sub(start).min(span);
+                    ((limited * max + span / 2) / span) as u16
+                }
+            };
+            for (i, pixel) in rgb.iter_mut().enumerate() {
+                *pixel = rgb::Rgb::new(expand(frame.v[i]), expand(frame.y[i]), expand(frame.u[i]));
+            }
+        }
+        crate::pixel::from_pixels(rgb, w as u32, h as u32)
+            .map(|pixels| pixels.retag(format(SampleLayout::RGB16, 3)))
+    }
+    .map_err(bad_buffer)?;
+    crate::convert::scale_pixels_to_u16(&mut pixels, depth);
+    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+    Ok(pixels)
+}
+
 /// Convert native AVIF gain map metadata to zencodec's `GainMapPresence`.
 ///
 /// Parses the AV1 sequence header from the gain map data to extract dimensions,
@@ -80,21 +188,7 @@ pub(super) fn reconstruct_hdr_pixels(
     })?;
     let params = &metadata.params;
     stop.check().map_err(|r| at!(Error::Cancelled(r)))?;
-    let (gpx, gw, gh, gch) =
-        crate::decode_av1::decode_av1_obu_with_config(&gm.gain_map_data, decode_config)?;
-    let gm_layout = match gch {
-        1 => zenpixels::SampleLayout::GRAY8,
-        3 => zenpixels::SampleLayout::RGB8,
-        _ => {
-            return Err(at!(Error::Malformed("invalid gain-map channel count")));
-        }
-    };
-    let gm_spec = zenpixels::PixelFormat::new_const(
-        gm_layout,
-        zenpixels::ColorSpace::untagged(gch, zenpixels::AlphaMode::None),
-    );
-    let gm_buf = zenpixels::PixelBuf::from_bytes(gpx, gw, gh, gm_spec)
-        .map_err(|_| at!(Error::Malformed("invalid gain-map pixel buffer")))?;
+    let gm_buf = decode_gain_map_pixels(&gm.gain_map_data, decode_config, stop)?;
     let alternate_color = resolve_alternate_color(&metadata)?;
     let base_origin = pixels.origin().clone();
     let base_hdr = pixels.hdr();
@@ -285,18 +379,15 @@ fn measure_cll_linear(pixels: &zenpixels::PixelBuf) -> (u16, u16) {
 
 pub(super) fn convert_gain_map_info(gm: &crate::image::AvifGainMap) -> Option<GainMapInfo> {
     // Parse AV1 sequence header to get gain map image dimensions.
-    let (width, height, gm_channels_from_av1) =
-        match zenavif_parse::AV1Metadata::parse_av1_bitstream(&gm.gain_map_data) {
-            Ok(meta) => (
-                meta.max_frame_width.get(),
-                meta.max_frame_height.get(),
-                if meta.monochrome { 1u8 } else { 3u8 },
-            ),
-            Err(_) => return None,
-        };
-
+    let av1 = zenavif_parse::AV1Metadata::parse_av1_bitstream(&gm.gain_map_data).ok()?;
     let params = GainMapMetadata::try_from(&gm.metadata).ok()?;
-    let mut gm_info = GainMapInfo::new(params, width, height, gm_channels_from_av1);
+    let mut gm_info = GainMapInfo::new(
+        params,
+        av1.max_frame_width.get(),
+        av1.max_frame_height.get(),
+        if av1.monochrome { 1 } else { 3 },
+    )
+    .with_bit_depth(av1.bit_depth);
 
     // Convert alternate rendition color info to CICP / ICC.
     match &gm.alt_color_info {

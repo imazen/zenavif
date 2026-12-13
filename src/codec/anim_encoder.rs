@@ -74,10 +74,41 @@ pub struct AvifAnimationFrameEncoder {
     pub(super) timing: Option<zencodec::animation::TimingQuantizer>,
     pub(super) retained_bytes: u64,
     pub(super) descriptor: Option<zenpixels::PixelFormat>,
+    /// Frame count declared by `begin`, enforced on push and finish.
+    pub(super) declared_frames: Option<u32>,
+    /// Whether `begin` has been accepted (a second call is an error).
+    pub(super) begun: bool,
 }
 
 #[cfg(feature = "encode")]
 impl AvifAnimationFrameEncoder {
+    /// Account for tightly packed storage of same-sized frames with one layout.
+    fn check_buffered_frames(
+        &self,
+        width: u32,
+        height: u32,
+        layout: zenpixels::SampleLayout,
+        count: u32,
+    ) -> Result<u64, At<Error>> {
+        let pixels = (u64::from(width) * u64::from(height))
+            .checked_mul(u64::from(count))
+            .ok_or_else(|| {
+                at!(Error::ResourceLimit(
+                    "animation pixel count overflow".into()
+                ))
+            })?;
+        let bytes = pixels
+            .checked_mul(layout.bytes_per_pixel() as u64)
+            .ok_or_else(|| at!(Error::ResourceLimit("animation size overflow".into())))?;
+        self.limits
+            .check_memory(bytes)
+            .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
+        self.limits
+            .check_total_pixels(pixels)
+            .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
+        Ok(bytes)
+    }
+
     /// Append a frame with an exact positive tick duration.
     ///
     /// `timescale` is ticks per second. Mixed clocks are rescaled exactly to
@@ -205,6 +236,18 @@ impl zencodec::encode::AnimationFrameEncoder for AvifAnimationFrameEncoder {
         Error::UnsupportedOperation(op).into()
     }
 
+    fn begin(
+        &mut self,
+        width: u32,
+        height: u32,
+        descriptor: zenpixels::PixelFormat,
+        frame_count: Option<u32>,
+    ) -> Result<zencodec::encode::AnimationOutputTiming, At<CodecError>> {
+        self.begin_inner(width, height, descriptor, frame_count)
+            .map_err(zencodec::CodecError::of)?;
+        Ok(zencodec::encode::AnimationOutputTiming::AT_FINISH)
+    }
+
     fn push_frame(
         &mut self,
         pixels: PixelView<'_>,
@@ -261,8 +304,83 @@ impl zencodec::encode::AnimationFrameEncoder for AvifAnimationFrameEncoder {
     }
 }
 
+/// Whether a frame of this size and format is one the animation encoder
+/// accepts at all (dimensions and the four supported straight-alpha,
+/// full-range layouts).
+#[cfg(feature = "encode")]
+fn frame_format_supported(w: u32, h: u32, desc: &zenpixels::PixelFormat) -> bool {
+    w != 0
+        && h != 0
+        && desc.range().unwrap_or(zenpixels::SignalRange::Full) == zenpixels::SignalRange::Full
+        && !matches!(desc.color().alpha(), zenpixels::AlphaMode::Premultiplied)
+        && matches!(
+            desc.layout(),
+            zenpixels::SampleLayout::RGB8
+                | zenpixels::SampleLayout::RGBA8
+                | zenpixels::SampleLayout::RGB16
+                | zenpixels::SampleLayout::RGBA16
+        )
+}
+
 #[cfg(feature = "encode")]
 impl AvifAnimationFrameEncoder {
+    /// Validate the whole declaration before changing anything, so a refused
+    /// `begin` leaves the encoder as it was.
+    fn begin_inner(
+        &mut self,
+        width: u32,
+        height: u32,
+        descriptor: zenpixels::PixelFormat,
+        frame_count: Option<u32>,
+    ) -> Result<(), At<Error>> {
+        if let Some(s) = &self.pulse {
+            s.check().map_err(|e| at!(Error::from(e)))?;
+        }
+        if self.begun {
+            return Err(at!(Error::InvalidState(
+                "begin was already called for this animation".into()
+            )));
+        }
+        if !self.frames.is_empty() {
+            return Err(at!(Error::InvalidState(
+                "begin must precede the first frame".into()
+            )));
+        }
+        if frame_count == Some(0) {
+            return Err(at!(Error::InvalidParameters(
+                "an AVIF animation needs at least one frame".into()
+            )));
+        }
+        if !frame_format_supported(width, height, &descriptor) {
+            return Err(at!(Error::UnsupportedOperation(
+                zencodec::UnsupportedOperation::PixelFormat
+            )));
+        }
+        if self.canvas_width.is_some_and(|v| v != width)
+            || self.canvas_height.is_some_and(|v| v != height)
+        {
+            return Err(at!(Error::InvalidParameters(
+                "declared canvas differs from the job's canvas size".into()
+            )));
+        }
+        self.limits
+            .check_dimensions(width, height)
+            .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
+        if let Some(n) = frame_count {
+            self.limits
+                .check_frames(n)
+                .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
+            self.check_buffered_frames(width, height, descriptor.layout(), n)?;
+        }
+        self.canvas_width = Some(width);
+        self.canvas_height = Some(height);
+        self.pixel_format = Some(descriptor.layout());
+        self.descriptor = Some(descriptor);
+        self.declared_frames = frame_count;
+        self.begun = true;
+        Ok(())
+    }
+
     fn push_frame_inner(
         &mut self,
         pixels: PixelView<'_>,
@@ -278,18 +396,7 @@ impl AvifAnimationFrameEncoder {
         let (w, h) = (pixels.width(), pixels.height());
         let desc = pixels.format();
         let fmt = desc.layout();
-        if w == 0
-            || h == 0
-            || desc.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full
-            || matches!(desc.color().alpha(), zenpixels::AlphaMode::Premultiplied)
-            || !matches!(
-                fmt,
-                zenpixels::SampleLayout::RGB8
-                    | zenpixels::SampleLayout::RGBA8
-                    | zenpixels::SampleLayout::RGB16
-                    | zenpixels::SampleLayout::RGBA16
-            )
-        {
+        if !frame_format_supported(w, h, desc) {
             return Err(at!(Error::UnsupportedOperation(
                 zencodec::UnsupportedOperation::PixelFormat
             )));
@@ -308,23 +415,18 @@ impl AvifAnimationFrameEncoder {
             .frame_count
             .checked_add(1)
             .ok_or_else(|| at!(Error::ResourceLimit("frame count overflow".into())))?;
-        let bytes = u64::from(w) * u64::from(h) * desc.layout().bytes_per_pixel() as u64;
-        let retained = self
-            .retained_bytes
-            .checked_add(bytes)
-            .ok_or_else(|| at!(Error::ResourceLimit("animation size overflow".into())))?;
+        if self.declared_frames.is_some_and(|n| count > n) {
+            return Err(at!(Error::InvalidState(
+                "more frames than begin declared".into()
+            )));
+        }
         self.limits
             .check_dimensions(w, h)
             .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
         self.limits
             .check_frames(count)
             .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
-        self.limits
-            .check_memory(retained)
-            .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
-        self.limits
-            .check_total_pixels(u64::from(w) * u64::from(h) * u64::from(count))
-            .map_err(|e| at!(Error::ResourceLimit(e.to_string())))?;
+        let retained = self.check_buffered_frames(w, h, fmt, count)?;
         let mut config = self.config.clone();
         if self.frames.is_empty() {
             if let zenpixels::ColorSpace::Icc { profile, .. } = &desc.color()
@@ -428,6 +530,11 @@ impl AvifAnimationFrameEncoder {
 
         if self.frames.is_empty() {
             return Err(at!(Error::InvalidState("no frames to encode".into())));
+        }
+        if self.declared_frames.is_some_and(|n| n != self.frame_count) {
+            return Err(at!(Error::InvalidState(
+                "frame count differs from the count begin declared".into()
+            )));
         }
 
         // Memory-adaptive concurrency: canvas dimensions and pixel format are
@@ -702,5 +809,75 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 3, "should decode exactly 3 frames");
+    }
+
+    /// The `begin` declaration is a contract (zencodec `AnimationFrameEncoder::begin`):
+    /// a zero or mismatched frame count, a second `begin`, a canvas or format
+    /// that differs from the frames, and a canvas the job already fixed
+    /// differently are all refused; a refused `begin` changes nothing.
+    #[cfg(feature = "encode")]
+    #[test]
+    fn begin_declaration_is_enforced() {
+        use zencodec::encode::{AnimationFrameEncoder as _, EncodeJob as _, EncoderConfig as _};
+        let new_enc = || {
+            AvifEncoderConfig::new()
+                .with_generic_quality(80.0)
+                .with_generic_effort(0)
+                .job()
+                .with_loop_count(Some(0))
+                .animation_frame_encoder()
+                .expect("animation_frame_encoder")
+        };
+        let frame = vec![
+            Rgb {
+                r: 9u8,
+                g: 99,
+                b: 199
+            };
+            16 * 16
+        ];
+        let img = imgref::ImgVec::new(frame, 16, 16);
+        let view = || crate::pixel::from_native_imgref(img.as_ref());
+        let desc = view().format().clone();
+        let ms = zencodec::animation::FrameDuration::from_millis(40);
+
+        // Zero frames declared: refused, and the encoder is still usable.
+        let mut enc = new_enc();
+        assert!(enc.begin(16, 16, desc.clone(), Some(0)).is_err());
+        assert!(enc.begin(0, 16, desc.clone(), Some(2)).is_err());
+        enc.begin(16, 16, desc.clone(), Some(2))
+            .expect("valid begin after refusals");
+        // A second begin is an error.
+        assert!(enc.begin(16, 16, desc.clone(), Some(2)).is_err());
+        enc.push_frame(view(), ms, None).unwrap();
+        enc.push_frame(view(), ms, None).unwrap();
+        // A third frame exceeds the declaration.
+        assert!(enc.push_frame(view(), ms, None).is_err());
+        enc.finish(None).expect("declared count reached");
+
+        // Finishing short of the declared count is an error.
+        let mut enc = new_enc();
+        enc.begin(16, 16, desc.clone(), Some(3)).unwrap();
+        enc.push_frame(view(), ms, None).unwrap();
+        assert!(enc.finish(None).is_err());
+
+        // Frames must match the declared canvas.
+        let mut enc = new_enc();
+        enc.begin(32, 16, desc.clone(), None).unwrap();
+        assert!(enc.push_frame(view(), ms, None).is_err());
+
+        // begin after a frame is a sequencing error.
+        let mut enc = new_enc();
+        enc.push_frame(view(), ms, None).unwrap();
+        assert!(enc.begin(16, 16, desc.clone(), None).is_err());
+
+        // A canvas fixed by the job must agree with the declaration.
+        let mut enc = AvifEncoderConfig::new()
+            .job()
+            .with_canvas_size(16, 16)
+            .animation_frame_encoder()
+            .unwrap();
+        assert!(enc.begin(17, 16, desc.clone(), None).is_err());
+        enc.begin(16, 16, desc, None).unwrap();
     }
 }

@@ -51,7 +51,7 @@ fn narrow_code<D: Into<u32>>(v: u32, bit_depth: D) -> u8 {
 /// }
 /// ```
 pub fn decode_av1_obu(data: &[u8]) -> Result<(Vec<u8>, u32, u32, u8)> {
-    decode_av1_obu_with_config(data, &crate::DecoderConfig::default())
+    decode_av1_obu_with_config(data, &crate::DecoderConfig::default(), &enough::Unstoppable)
 }
 
 /// [`decode_av1_obu`] with the decode backend + caps taken from a
@@ -59,11 +59,13 @@ pub fn decode_av1_obu(data: &[u8]) -> Result<(Vec<u8>, u32, u32, u8)> {
 /// `decode_backend` like the primary/alpha item decodes do.
 pub(crate) fn decode_av1_obu_with_config(
     data: &[u8],
-    #[cfg_attr(not(feature = "zenav1-aom"), allow(unused_variables))] config: &crate::DecoderConfig,
+    config: &crate::DecoderConfig,
+    stop: &dyn enough::Stop,
 ) -> Result<(Vec<u8>, u32, u32, u8)> {
+    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
     #[cfg(feature = "zenav1-aom")]
     if config.decode_backend == crate::DecodeBackend::Zenav1Aom {
-        return decode_av1_obu_aom_8bit(data, config);
+        return decode_av1_obu_aom_8bit(data, config, stop);
     }
     if data.is_empty() {
         return Err(at!(Error::UnexpectedEof("empty AV1 OBU data")));
@@ -71,13 +73,17 @@ pub(crate) fn decode_av1_obu_with_config(
 
     let mut settings = Settings::default();
     settings.threads = 1;
+    settings.frame_size_limit = config.frame_size_limit;
 
     let mut decoder = Rav1dDecoder::with_settings(settings).map_err(|e| {
         e.map_error(|re| error_from_rav1d(re, "failed to create AV1 decoder"))
             .at()
     })?;
 
-    let frame = decode_single_frame(&mut decoder, data)?;
+    let frame = crate::cancel::with_relayed_stop(stop, |token| {
+        decoder.set_stop(token);
+        decode_single_frame(&mut decoder, data)
+    })?;
 
     let bit_depth = frame.bit_depth();
     let layout = frame.pixel_layout();
@@ -545,8 +551,8 @@ pub fn decode_av1_obu_yuv(data: &[u8], backend: DecodeBackend) -> Result<Decoded
 /// What each backend receives:
 /// * **Rav1dSafe** — `config.frame_size_limit` via the managed
 ///   `Settings::frame_size_limit` (header-rejected before frame allocation);
-///   `stop` is polled at the phase boundary (the managed single-frame call
-///   has no in-loop hook on this seam).
+///   `stop` is checked at entry and relayed to native frame decoding on
+///   platforms with threads.
 /// * **Zenav1Aom** — the full upstream `DecodeConfig`: `frame_size_limit` as
 ///   `DecodeLimits::max_pixels`, `stop` polled in-loop at SB-row/tile/frame
 ///   cadence, and `config.alloc_pref` as the `AllocMode`
@@ -562,7 +568,7 @@ pub fn decode_av1_obu_yuv_with(
 ) -> Result<DecodedYuv> {
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
     match backend {
-        DecodeBackend::Rav1dSafe => decode_av1_obu_yuv_rav1d_with(data, config),
+        DecodeBackend::Rav1dSafe => decode_av1_obu_yuv_rav1d_with(data, config, stop),
         #[cfg(feature = "zenav1-aom")]
         DecodeBackend::Zenav1Aom => decode_av1_obu_yuv_aomrs_with(data, config, stop),
         #[cfg(feature = "unsafe-asm")]
@@ -573,7 +579,11 @@ pub fn decode_av1_obu_yuv_with(
 /// rav1d-safe backend: managed decode, then copy the decoded planes into tight
 /// (unpadded) `u16` buffers (widening 8-bit samples) so the output matches the
 /// zenav1-aom backend's shape exactly.
-fn decode_av1_obu_yuv_rav1d_with(data: &[u8], config: &crate::DecoderConfig) -> Result<DecodedYuv> {
+fn decode_av1_obu_yuv_rav1d_with(
+    data: &[u8],
+    config: &crate::DecoderConfig,
+    stop: &(impl enough::Stop + ?Sized),
+) -> Result<DecodedYuv> {
     if data.is_empty() {
         return Err(at!(Error::Decode {
             code: -1,
@@ -591,7 +601,10 @@ fn decode_av1_obu_yuv_rav1d_with(data: &[u8], config: &crate::DecoderConfig) -> 
             msg: "failed to create AV1 decoder",
         })
     })?;
-    let frame = decode_single_frame(&mut decoder, data)?;
+    let frame = crate::cancel::with_relayed_stop(stop, |token| {
+        decoder.set_stop(token);
+        decode_single_frame(&mut decoder, data)
+    })?;
 
     let width = frame.width() as usize;
     let height = frame.height() as usize;
@@ -682,9 +695,10 @@ fn decode_av1_obu_yuv_rav1d_with(data: &[u8], config: &crate::DecoderConfig) -> 
 fn decode_av1_obu_aom_8bit(
     data: &[u8],
     config: &crate::DecoderConfig,
+    stop: &dyn enough::Stop,
 ) -> Result<(Vec<u8>, u32, u32, u8)> {
     use crate::yuv_convert as yc;
-    let aom_config = aom_config_from(config);
+    let aom_config = aom_config_from(config).with_stop(stop);
     let fd = aom_decode::frame::decode_frame_obus_with(data, &aom_config).map_err(map_aom_error)?;
     let (w, h) = (fd.width, fd.height);
     let bd = fd.bit_depth as u8;

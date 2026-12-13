@@ -49,6 +49,8 @@ mod encode_job;
 #[cfg(feature = "encode")]
 mod encoder;
 mod gain_map;
+#[cfg(feature = "encode")]
+mod gain_map_encode;
 mod incremental;
 mod info;
 #[cfg(feature = "inventory")]

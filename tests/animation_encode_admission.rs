@@ -120,6 +120,60 @@ fn buffered_memory_and_duration_limits_count_all_accepted_frames() {
     );
 }
 
+#[test]
+fn begin_checks_the_aggregate_budget_before_committing() {
+    let input = pixels(17, 17);
+    let area = 17 * 17;
+    let frame_bytes = area * 3;
+    // Keep room for native working memory when the valid retry finishes.
+    let memory = ResourceLimits::none().with_max_memory(64 * 1024 * 1024);
+    let pixels = memory.with_max_total_pixels(area * 2);
+    let over_memory = u32::try_from(memory.max_memory_bytes.unwrap() / frame_bytes + 1).unwrap();
+    for (limits, declared, expected) in [
+        (pixels, 3, pixels.check_total_pixels(area * 3).unwrap_err()),
+        (
+            memory,
+            over_memory,
+            memory
+                .check_memory(frame_bytes * u64::from(over_memory))
+                .unwrap_err(),
+        ),
+    ] {
+        let mut encoder = config()
+            .job()
+            .with_limits(limits)
+            .animation_frame_encoder()
+            .unwrap();
+        let err = encoder
+            .begin(17, 17, PixelFormat::RGB8_SRGB, Some(declared))
+            .unwrap_err();
+        let native = err
+            .error()
+            .detail()
+            .and_then(|detail| detail.downcast_ref::<zenavif::Error>())
+            .unwrap();
+        assert!(
+            matches!(native, zenavif::Error::ResourceLimit(message) if *message == expected.to_string())
+        );
+        assert!(encoder.pending_output().is_empty());
+        encoder
+            .begin(17, 17, PixelFormat::RGB8_SRGB, Some(2))
+            .unwrap();
+        for _ in 0..2 {
+            encoder
+                .push_frame(input.as_view(), FrameDuration::from_millis(10), None)
+                .unwrap();
+        }
+        let bytes = encoder.finish(None).unwrap();
+        zencodec_testkit::check_animation_durations(
+            zenavif::AvifDecoderConfig::new(),
+            bytes.data(),
+            &[FrameDuration::from_millis(10); 2],
+        )
+        .unwrap();
+    }
+}
+
 struct PollLimit(AtomicUsize);
 impl enough::Stop for PollLimit {
     fn check(&self) -> Result<(), enough::StopReason> {

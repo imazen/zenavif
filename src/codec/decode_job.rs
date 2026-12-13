@@ -38,6 +38,8 @@ pub struct AvifDecodeJob {
     pub(super) pulse: Option<zencodec::SharedPulse>,
     pub(super) limits: ResourceLimits,
     pub(super) start_frame_index: u32,
+    // This hint is advisory. AVIF currently decodes the full canvas.
+    pub(super) crop_hint: Option<zenpixels::PixelRect>,
     pub(super) policy: Option<zencodec::decode::DecodePolicy>,
     /// When true, attach gain map and depth map data to `DecodeOutput` extras.
     /// Default: false. Metadata (supplements, `GainMapPresence`) is always
@@ -91,10 +93,8 @@ impl AvifDecodeJob {
     /// Enable extraction of gain map and depth map data into `DecodeOutput`
     /// extras.
     ///
-    /// When enabled, the gain map is converted to a normalized
-    /// [`GainMapSource`](zencodec::gainmap::GainMapSource) and attached to
-    /// decode output so callers can retrieve it via
-    /// `output.extras::<zencodec::gainmap::GainMapSource>()`.
+    /// When enabled, both the encoded `GainMapSource` and the
+    /// `DecodedGainMap` are attached as decode extras.
     /// Depth maps (when available) are attached as
     /// [`AvifDepthMap`](crate::AvifDepthMap). Default: **false**.
     ///
@@ -202,6 +202,15 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
     /// [`zencodec::gainmap::GainMapRender::Components`] and apply downstream for those.
     fn with_gain_map_render(mut self, render: zencodec::decode::GainMapRender) -> Self {
         self.gain_map_render = render;
+        self
+    }
+
+    fn with_extract_gain_map(self, extract: bool) -> Self {
+        AvifDecodeJob::with_extract_gain_map(self, extract)
+    }
+
+    fn with_crop_hint(mut self, crop: zenpixels::PixelRect) -> Self {
+        self.crop_hint = Some(crop);
         self
     }
 

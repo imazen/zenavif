@@ -48,6 +48,8 @@ pub struct AvifEncoderConfig {
     pub(super) quality_pinned: bool,
     /// Whether lossless is explicitly enabled.
     pub(super) lossless: bool,
+    /// Native settings to restore when a shared lossless request is replaced.
+    fidelity_color: Option<(crate::EncodeColorModel, crate::EncodeAlphaMode)>,
     pub(super) controls: EncodeControls,
     pub(super) speed_pinned: bool,
 }
@@ -63,6 +65,7 @@ impl AvifEncoderConfig {
             trait_quality: None,
             quality_pinned: false,
             lossless: false,
+            fidelity_color: None,
             controls: EncodeControls::default(),
             speed_pinned: false,
         }
@@ -100,6 +103,14 @@ impl AvifEncoderConfig {
     /// Enable or disable lossless encoding (inherent method).
     #[must_use]
     pub fn with_lossless_mode(mut self, lossless: bool) -> Self {
+        if !lossless && let Some((model, alpha)) = self.fidelity_color.take() {
+            if self.inner.color_model == crate::EncodeColorModel::Rgb {
+                self.inner.color_model = model;
+            }
+            if self.inner.alpha_color_mode == crate::EncodeAlphaMode::UnassociatedDirty {
+                self.inner.alpha_color_mode = alpha;
+            }
+        }
         self.lossless = lossless;
         self.inner.lossless = lossless;
         if lossless {
@@ -224,6 +235,31 @@ impl AvifEncoderConfig {
     #[must_use]
     pub fn generic_quality(&self) -> Option<f32> {
         self.trait_quality
+    }
+
+    fn with_native_fidelity_quality(self, quality: f32) -> Self {
+        let mut config = self
+            .with_lossless(false)
+            .with_quality(quality.clamp(0.0, 100.0));
+        config.quality_pinned = false;
+        config
+    }
+
+    fn with_exact_lossless(mut self) -> Self {
+        use crate::{EncodeAlphaMode, EncodeChromaSubsampling, EncodeColorModel, EncodePixelRange};
+        if !super::operating_point::available_fidelity(&self.inner)
+            || self.inner.chroma_subsampling != EncodeChromaSubsampling::Yuv444
+            || self.inner.pixel_range == Some(EncodePixelRange::Limited)
+            || self.inner.alpha_color_mode == EncodeAlphaMode::Premultiplied
+        {
+            return self.with_native_fidelity_quality(100.0);
+        }
+        // Preserve RGB samples and hidden color under transparent pixels.
+        self.fidelity_color
+            .get_or_insert((self.inner.color_model, self.inner.alpha_color_mode));
+        self.inner.color_model = EncodeColorModel::Rgb;
+        self.inner.alpha_color_mode = EncodeAlphaMode::UnassociatedDirty;
+        self.with_lossless_mode(true)
     }
 
     /// Enable or disable lossless encoding.
@@ -368,7 +404,8 @@ pub(super) static AVIF_ENCODE_CAPABILITIES: zencodec::encode::EncodeCapabilities
         .with_gain_map(true)
         .with_animation(true)
         .with_animation_timing(true)
-        .with_native_gray(false)
+        .with_push_rows(true)
+        .with_native_gray(cfg!(feature = "encode-mono"))
         .with_native_16bit(true)
         .with_native_f32(false)
         .with_native_alpha(true)
@@ -542,10 +579,8 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
     /// Honor a [`Fidelity`](zencodec::encode::Fidelity) target as natively as
     /// AVIF allows.
     ///
-    /// - `Lossless` → true qindex-0 lossless **only** under `encode-imazen`
-    ///   (the only build where it is real, matching `capabilities().lossless()`).
-    ///   Otherwise it would be q100 lossy, so it degrades to top quality and is
-    ///   reported as `codec_quality`, never falsely as `Lossless`.
+    /// - `Lossless` selects qindex 0 and identity RGB for configurations that
+    ///   support exact coding. The best-effort setter otherwise selects q100.
     /// - `Lossy(CodecSpecificQuality(q))` → the AVIF quality dial.
     /// - `Lossy(ApproxSsim2(s))` / `Lossy(ApproxButteraugli(d))` → AVIF has no
     ///   native metric loop, so these map coarsely onto the quality dial and are
@@ -553,26 +588,14 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
     fn with_fidelity(self, fidelity: zencodec::encode::Fidelity) -> Self {
         use zencodec::encode::{Fidelity, LossyTarget};
         match fidelity {
-            Fidelity::Lossless => {
-                // `with_lossless(true)` is only truly lossless under
-                // `encode-imazen`; elsewhere it sets `self.lossless = true` over
-                // a q100 lossy encode, which would make the report lie. Keep the
-                // report honest by not claiming lossless on those builds.
-                if super::operating_point::available_fidelity(&self.inner) {
-                    self.with_lossless(true)
-                } else {
-                    self.with_lossless(false).with_generic_quality(100.0)
-                }
-            }
+            Fidelity::Lossless => self.with_exact_lossless(),
             Fidelity::Lossy(LossyTarget::CodecSpecificQuality(q)) => {
-                self.with_lossless(false).with_generic_quality(q)
+                self.with_native_fidelity_quality(q)
             }
-            Fidelity::Lossy(LossyTarget::ApproxSsim2(s)) => {
-                self.with_lossless(false).with_generic_quality(s)
-            }
+            Fidelity::Lossy(LossyTarget::ApproxSsim2(s)) => self.with_native_fidelity_quality(s),
             Fidelity::Lossy(LossyTarget::ApproxButteraugli(d)) => {
                 let q = (96.0 - d * 12.0).clamp(0.0, 100.0);
-                self.with_lossless(false).with_generic_quality(q)
+                self.with_native_fidelity_quality(q)
             }
             // `Fidelity` / `LossyTarget` are `#[non_exhaustive]`.
             _ => self.with_lossless(false),
@@ -581,10 +604,16 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
 
     fn resolved_target_fidelity(&self) -> Option<zencodec::encode::Fidelity> {
         use zencodec::encode::Fidelity;
-        if self.lossless {
+        if self.inner.lossless
+            && self.inner.color_model == crate::EncodeColorModel::Rgb
+            && self.inner.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv444
+            && self.inner.pixel_range != Some(crate::EncodePixelRange::Limited)
+            && self.inner.alpha_color_mode == crate::EncodeAlphaMode::UnassociatedDirty
+            && super::operating_point::available_fidelity(&self.inner)
+        {
             Some(Fidelity::Lossless)
         } else {
-            self.trait_quality.map(Fidelity::codec_quality)
+            Some(Fidelity::codec_quality(self.inner.quality))
         }
     }
 
@@ -681,6 +710,8 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
             policy: None,
             required_metadata: None,
             canvas_size: None,
+            gain_map: None,
+            square_pixels: false,
             loop_count: None,
         }
     }
@@ -705,6 +736,11 @@ mod tests {
             assert_eq!(lossy.is_lossless(), Some(false));
             assert!(!lossy.inner.lossless);
             assert_ne!(lossy.resolved_target_fidelity(), Some(Fidelity::Lossless));
+            assert_eq!(lossy.inner.color_model, crate::EncodeColorModel::default());
+            assert_eq!(
+                lossy.inner.alpha_color_mode,
+                crate::EncodeAlphaMode::default()
+            );
         }
     }
 
