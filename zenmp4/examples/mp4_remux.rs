@@ -7,7 +7,6 @@
 //! `ready` preserves exact supplied timing and publishes after each packet.
 //! A packet limit in that mode writes a prefix without calling `finish`, for
 //! independent inspection of publication before the rest of the input.
-//! ```
 
 use zencodec::NoPulse;
 use zencodec_io::SliceCursor;

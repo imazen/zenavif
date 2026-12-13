@@ -822,15 +822,6 @@ fn parse_track(
     })
 }
 
-/// Parse the full `elst` box into both a legacy scalar delay (first media edit
-/// less leading empty gap) and the full ordered list of [`EditSegment`] entries.
-///
-/// In the ambiguous fragmented form (a final rate-one media edit with
-/// `segment_duration == 0`), `edits` omits that open-ended edit so downstream
-/// [`PresentationMap`] never mistakes it for a zero-length trim while
-/// `legacy_edit_delay_ticks` preserves the scalar offset. This applies after a
-/// leading empty edit as well as when the media edit is the only entry. Other
-/// zero durations are retained as finite edit facts.
 fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
         (a, b) = (b, a % b);
@@ -838,6 +829,17 @@ fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     a.max(1)
 }
 
+/// Parse the full `elst` box into both a legacy scalar delay (first media edit
+/// less leading empty gap) and the full ordered list of [`EditSegment`] entries.
+///
+/// In the ambiguous fragmented form (a final rate-one media edit with
+/// `segment_duration == 0`), when there are no prior media edits and the
+/// rescaled scalar delay fits in `i64`, `edits` is cleared so downstream
+/// [`PresentationMap`] never mistakes a leading `Empty` prefix for a complete
+/// edit program that drops all media, while `legacy_edit_delay_ticks` carries
+/// the incomplete scalar evidence. Multi-media or overflowing open-ended
+/// fragmented `elst` lists return `UnsupportedMedia::PresentationTimeline`.
+/// Other zero durations are retained as finite edit facts.
 fn parse_elst(
     trak: &[u8],
     movie_ts: u32,
@@ -901,6 +903,7 @@ fn parse_elst(
         if media_time < -1 {
             return err(Mp4Error::InconsistentTable("elst"));
         }
+        let had_media = seen_media;
         if !seen_media {
             // Rescale the signed timeline shift. Rounding a positive empty
             // duration and then subtracting it would reverse the half-tick rule.
@@ -922,8 +925,18 @@ fn parse_elst(
             // W3C fragmented initialization: a final rate-one media edit with
             // zero duration covers future media. The current timing contract
             // has no open-ended segment, so retain only the scalar
-            // compatibility offset rather than pretending this is a zero-length
-            // trim. Other zero durations remain finite entries below.
+            // compatibility offset when representable after at most leading
+            // empty edits; otherwise refuse cleanly rather than silently
+            // dropping the open-ended media edit.
+            if had_media || !scalar_compatible || scalar_candidate.is_none() {
+                return Err(SessionError::Unsupported(
+                    UnsupportedMedia::PresentationTimeline,
+                ));
+            }
+            // Clear any leading Empty segments so `edits` is not treated as a
+            // complete edit program that drops all media; `legacy_edit_delay_ticks`
+            // alone carries the incomplete scalar evidence.
+            edits.clear();
             continue;
         }
         // The wire format is signed 16.16 fixed point. Normalize the rational
