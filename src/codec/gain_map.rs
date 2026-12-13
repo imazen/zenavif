@@ -20,15 +20,28 @@ pub(super) struct GainMapDecodeEstimate {
     pub decode_peak_bytes: u64,
 }
 
-fn estimate_footprint(
+struct FootprintSpec {
     width: u32,
     height: u32,
     bit_depth: u8,
     monochrome: bool,
     sub_h: bool,
     sub_v: bool,
+    is_identity: bool,
     backend: crate::DecodeBackend,
-) -> GainMapDecodeEstimate {
+}
+
+fn estimate_footprint(spec: FootprintSpec) -> GainMapDecodeEstimate {
+    let FootprintSpec {
+        width,
+        height,
+        bit_depth,
+        monochrome,
+        sub_h,
+        sub_v,
+        is_identity,
+        backend,
+    } = spec;
     let pixels = u64::from(width) * u64::from(height);
     let channels: u64 = if monochrome { 1 } else { 3 };
     let is_aom = {
@@ -66,7 +79,9 @@ fn estimate_footprint(
     let raster_bytes = pixels
         .saturating_mul(channels)
         .saturating_mul(raster_sample_bytes);
-    let aom_scratch_bytes = if is_aom && bit_depth <= 8 {
+    let needs_aom_strip_scratch =
+        is_aom && bit_depth <= 8 && (monochrome || !is_identity || sub_h || sub_v);
+    let aom_scratch_bytes = if needs_aom_strip_scratch {
         u64::from(width)
             .saturating_mul(u64::from(height.min(16)))
             .saturating_mul(channels)
@@ -91,15 +106,25 @@ fn estimate_av1_footprint(
     meta: &zenavif_parse::AV1Metadata,
     backend: crate::DecodeBackend,
 ) -> GainMapDecodeEstimate {
-    estimate_footprint(
-        meta.max_frame_width.get(),
-        meta.max_frame_height.get(),
-        meta.bit_depth,
-        meta.monochrome,
-        meta.chroma_subsampling.horizontal,
-        meta.chroma_subsampling.vertical,
+    let is_identity = !meta.monochrome
+        && matches!(
+            crate::cicp_resolve::resolve(
+                meta.matrix_coefficients,
+                meta.color_primaries,
+                Some(crate::cicp_resolve::AVIF_DEFAULT_MC),
+            ),
+            Ok(crate::cicp_resolve::ResolvedMatrix::Identity)
+        );
+    estimate_footprint(FootprintSpec {
+        width: meta.max_frame_width.get(),
+        height: meta.max_frame_height.get(),
+        bit_depth: meta.bit_depth,
+        monochrome: meta.monochrome,
+        sub_h: meta.chroma_subsampling.horizontal,
+        sub_v: meta.chroma_subsampling.vertical,
+        is_identity,
         backend,
-    )
+    })
 }
 
 /// Parse the AV1 sequence header of a gain map and return its dimensions and
@@ -712,15 +737,16 @@ fn default_headroom_rounds_once_after_exact_fraction_exponentiation() {
 
 #[test]
 fn estimate_footprint_accounts_for_live_yuv_plus_raster() {
-    let est = estimate_footprint(
-        1024,
-        1024,
-        10,
-        false,
-        false,
-        false,
-        crate::DecodeBackend::Rav1dSafe,
-    );
+    let est = estimate_footprint(FootprintSpec {
+        width: 1024,
+        height: 1024,
+        bit_depth: 10,
+        monochrome: false,
+        sub_h: false,
+        sub_v: false,
+        is_identity: false,
+        backend: crate::DecodeBackend::Rav1dSafe,
+    });
     assert_eq!(est.yuv_bytes, 6 * 1024 * 1024);
     assert_eq!(est.raster_bytes, 6 * 1024 * 1024);
     assert_eq!(est.decode_peak_bytes, 12 * 1024 * 1024);
@@ -728,46 +754,63 @@ fn estimate_footprint_accounts_for_live_yuv_plus_raster() {
 
 #[test]
 fn estimate_footprint_charges_aom_u16_planes_on_8bit_mono() {
-    let rav1d = estimate_footprint(
-        1024,
-        1024,
-        8,
-        true,
-        false,
-        false,
-        crate::DecodeBackend::Rav1dSafe,
-    );
+    let rav1d = estimate_footprint(FootprintSpec {
+        width: 1024,
+        height: 1024,
+        bit_depth: 8,
+        monochrome: true,
+        sub_h: false,
+        sub_v: false,
+        is_identity: false,
+        backend: crate::DecodeBackend::Rav1dSafe,
+    });
     assert_eq!(rav1d.yuv_bytes, 1024 * 1024);
     assert_eq!(rav1d.raster_bytes, 1024 * 1024);
     assert_eq!(rav1d.decode_peak_bytes, 2 * 1024 * 1024);
 
     #[cfg(feature = "zenav1-aom")]
     {
-        let aom = estimate_footprint(
-            1024,
-            1024,
-            8,
-            true,
-            false,
-            false,
-            crate::DecodeBackend::Zenav1Aom,
-        );
+        let aom = estimate_footprint(FootprintSpec {
+            width: 1024,
+            height: 1024,
+            bit_depth: 8,
+            monochrome: true,
+            sub_h: false,
+            sub_v: false,
+            is_identity: false,
+            backend: crate::DecodeBackend::Zenav1Aom,
+        });
         assert_eq!(aom.yuv_bytes, 2 * 1024 * 1024);
         assert_eq!(aom.raster_bytes, 1024 * 1024);
         assert_eq!(aom.decode_peak_bytes, 3 * 1024 * 1024 + 1024 * 16 * 2);
 
-        let aom_strip = estimate_footprint(
-            1024,
-            16,
-            8,
-            true,
-            false,
-            false,
-            crate::DecodeBackend::Zenav1Aom,
-        );
+        let aom_strip = estimate_footprint(FootprintSpec {
+            width: 1024,
+            height: 16,
+            bit_depth: 8,
+            monochrome: true,
+            sub_h: false,
+            sub_v: false,
+            is_identity: false,
+            backend: crate::DecodeBackend::Zenav1Aom,
+        });
         assert_eq!(aom_strip.yuv_bytes, 32 * 1024);
         assert_eq!(aom_strip.raster_bytes, 16 * 1024);
         assert_eq!(aom_strip.decode_peak_bytes, 80 * 1024);
+
+        let aom_identity = estimate_footprint(FootprintSpec {
+            width: 1024,
+            height: 16,
+            bit_depth: 8,
+            monochrome: false,
+            sub_h: false,
+            sub_v: false,
+            is_identity: true,
+            backend: crate::DecodeBackend::Zenav1Aom,
+        });
+        assert_eq!(aom_identity.yuv_bytes, 96 * 1024);
+        assert_eq!(aom_identity.raster_bytes, 48 * 1024);
+        assert_eq!(aom_identity.decode_peak_bytes, 144 * 1024);
     }
 }
 
