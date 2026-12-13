@@ -259,22 +259,22 @@ fn shift_iloc_offsets(meta_payload: &mut [u8], delta: i64) {
 /// leading `free` padding box before `mdat`), patching `iloc` offsets cleanly.
 fn build_mdat_first_avif(orig: &[u8], free_padding_bytes: usize) -> (Vec<u8>, Range<u64>) {
     let boxes = scan_top_boxes(orig);
-    let ftyp = boxes.iter().find(|b| b.fourcc == *b"ftyp").unwrap();
-    let meta = boxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
-    let mdat = boxes.iter().find(|b| b.fourcc == *b"mdat").unwrap();
-    assert!(meta.offset < mdat.offset);
+    let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
+    let mdat = boxes.iter().find(|b| b.fourcc() == *b"mdat").unwrap();
+    assert!(meta.offset() < mdat.offset());
 
     let free_box_size = if free_padding_bytes > 0 {
         8 + free_padding_bytes
     } else {
         0
     };
-    let delta = free_box_size as i64 - meta.size as i64;
-    let mut new_meta = orig[meta.offset as usize..meta.end_offset().unwrap() as usize].to_vec();
-    shift_iloc_offsets(&mut new_meta[meta.header_size as usize..], delta);
+    let delta = free_box_size as i64 - meta.size() as i64;
+    let mut new_meta = orig[meta.offset() as usize..meta.end_offset().unwrap() as usize].to_vec();
+    shift_iloc_offsets(&mut new_meta[meta.header_size() as usize..], delta);
 
     let mut out = Vec::new();
-    out.extend_from_slice(&orig[ftyp.offset as usize..ftyp.end_offset().unwrap() as usize]);
+    out.extend_from_slice(&orig[ftyp.offset() as usize..ftyp.end_offset().unwrap() as usize]);
     let free_payload_range = if free_padding_bytes > 0 {
         let start = out.len() as u64 + 8;
         out.extend_from_slice(&(free_box_size as u32).to_be_bytes());
@@ -284,7 +284,7 @@ fn build_mdat_first_avif(orig: &[u8], free_padding_bytes: usize) -> (Vec<u8>, Ra
     } else {
         0..0
     };
-    out.extend_from_slice(&orig[mdat.offset as usize..mdat.end_offset().unwrap() as usize]);
+    out.extend_from_slice(&orig[mdat.offset() as usize..mdat.end_offset().unwrap() as usize]);
     out.extend_from_slice(&new_meta);
     (out, free_payload_range)
 }
@@ -292,16 +292,16 @@ fn build_mdat_first_avif(orig: &[u8], free_padding_bytes: usize) -> (Vec<u8>, Ra
 /// Inject a large `free` padding box right after `meta` (shifting `iloc` forward).
 fn inject_free_box_after_meta(orig: &[u8], free_padding_bytes: usize) -> (Vec<u8>, Range<u64>) {
     let boxes = scan_top_boxes(orig);
-    let meta = boxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
     let meta_end = meta.end_offset().unwrap() as usize;
     let free_box_size = 8 + free_padding_bytes;
 
     let mut out = Vec::with_capacity(orig.len() + free_box_size);
-    out.extend_from_slice(&orig[..meta.offset as usize]);
+    out.extend_from_slice(&orig[..meta.offset() as usize]);
 
-    let mut new_meta = orig[meta.offset as usize..meta_end].to_vec();
+    let mut new_meta = orig[meta.offset() as usize..meta_end].to_vec();
     shift_iloc_offsets(
-        &mut new_meta[meta.header_size as usize..],
+        &mut new_meta[meta.header_size() as usize..],
         free_box_size as i64,
     );
     out.extend_from_slice(&new_meta);
@@ -319,11 +319,17 @@ fn inject_free_box_after_meta(orig: &[u8], free_padding_bytes: usize) -> (Vec<u8
 /// Build an `idat`-inline AVIF (`construction_method == 1`, no `mdat` box) from a
 /// single-item AVIF fixture.
 fn build_idat_inline_avif(orig: &[u8]) -> Vec<u8> {
+    build_idat_inline_avif_with_padding(orig, 0)
+}
+
+/// Build an `idat`-inline AVIF (`construction_method == 1`, no `mdat` box) with
+/// optional leading padding bytes inside `idat`.
+fn build_idat_inline_avif_with_padding(orig: &[u8], leading_idat_padding: usize) -> Vec<u8> {
     let parsed = zenavif_parse::AvifParser::from_bytes(orig).unwrap();
     let primary = parsed.primary_data().unwrap().into_owned();
     let boxes = scan_top_boxes(orig);
-    let ftyp = boxes.iter().find(|b| b.fourcc == *b"ftyp").unwrap();
-    let meta = boxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
+    let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
     let meta_payload = &orig[meta.payload_offset() as usize..meta.end_offset().unwrap() as usize];
 
     let mut new_meta_payload = Vec::new();
@@ -340,7 +346,7 @@ fn build_idat_inline_avif(orig: &[u8]) -> Vec<u8> {
             iloc.extend_from_slice(&1u16.to_be_bytes()); // construction_method = 1 (idat)
             iloc.extend_from_slice(&0u16.to_be_bytes());
             iloc.extend_from_slice(&1u16.to_be_bytes());
-            iloc.extend_from_slice(&0u32.to_be_bytes());
+            iloc.extend_from_slice(&(leading_idat_padding as u32).to_be_bytes());
             iloc.extend_from_slice(&(primary.len() as u32).to_be_bytes());
             new_meta_payload.extend_from_slice(&((8 + iloc.len()) as u32).to_be_bytes());
             new_meta_payload.extend_from_slice(b"iloc");
@@ -350,12 +356,14 @@ fn build_idat_inline_avif(orig: &[u8]) -> Vec<u8> {
         }
         pos += size;
     }
-    new_meta_payload.extend_from_slice(&((8 + primary.len()) as u32).to_be_bytes());
+    let idat_len = leading_idat_padding + primary.len();
+    new_meta_payload.extend_from_slice(&((8 + idat_len) as u32).to_be_bytes());
     new_meta_payload.extend_from_slice(b"idat");
+    new_meta_payload.resize(new_meta_payload.len() + leading_idat_padding, 0x5A);
     new_meta_payload.extend_from_slice(&primary);
 
     let mut out = Vec::new();
-    out.extend_from_slice(&orig[ftyp.offset as usize..ftyp.end_offset().unwrap() as usize]);
+    out.extend_from_slice(&orig[ftyp.offset() as usize..ftyp.end_offset().unwrap() as usize]);
     out.extend_from_slice(&((8 + new_meta_payload.len()) as u32).to_be_bytes());
     out.extend_from_slice(b"meta");
     out.extend_from_slice(&new_meta_payload);
@@ -771,14 +779,17 @@ fn testkit_capability_honesty_for_incremental_and_seekable() {
 
 #[test]
 fn incremental_header_ready_reads_zero_mdat_pixel_bytes() {
-    for rel in [
-        "tests/vectors/libavif/kodim03_yuv420_8bpc.avif",
-        "zenavif-parse/tests/gainmap/seine_sdr_gainmap_srgb.avif",
-        "zenavif-parse/tests/colors-animated-8bpc.avif",
+    for (rel, expected_streams_without_len) in [
+        ("tests/vectors/libavif/kodim03_yuv420_8bpc.avif", None),
+        (
+            "zenavif-parse/tests/gainmap/seine_sdr_gainmap_srgb.avif",
+            Some(true),
+        ),
+        ("zenavif-parse/tests/colors-animated-8bpc.avif", None),
     ] {
         let data = std::fs::read(rel).unwrap();
         let boxes = scan_top_boxes(&data);
-        let mdat = boxes.iter().find(|b| b.fourcc == *b"mdat").unwrap();
+        let mdat = boxes.iter().find(|b| b.fourcc() == *b"mdat").unwrap();
         let mdat_payload = mdat.payload_offset()..mdat.end_offset().unwrap();
 
         let mut dec = AvifDecoderConfig::new()
@@ -833,8 +844,8 @@ fn incremental_header_ready_reads_zero_mdat_pixel_bytes() {
         );
         assert_eq!(
             dec.streams_before_eof(),
-            Some(false),
-            "{rel}: single-frame AVIF must report streams_before_eof() == Some(false)"
+            expected_streams_without_len,
+            "{rel}: streams_before_eof() mismatch"
         );
         assert_eq!(
             log.bytes_overlapping(mdat_payload.clone()),
@@ -851,12 +862,12 @@ fn grid_incremental_streams_row0_before_requesting_row1_and_reports_streams_befo
     let rel = "zenavif-parse/av1-avif/testFiles/Microsoft/Summer_in_Tomsk_720p_5x4_grid.avif";
     let data = std::fs::read(rel).unwrap();
     let boxes = scan_top_boxes(&data);
-    let ftyp = boxes.iter().find(|b| b.fourcc == *b"ftyp").unwrap();
-    let meta = boxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
+    let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
     let mut sparse = SparseAvifMeta::parse(
         &data[ftyp.payload_offset() as usize..ftyp.end_offset().unwrap() as usize],
         &data[meta.payload_offset() as usize..meta.end_offset().unwrap() as usize],
-        meta.offset,
+        meta.offset(),
         &zenavif_parse::DecodeConfig::default(),
         &enough::Unstoppable,
     )
@@ -866,7 +877,11 @@ fn grid_incremental_streams_row0_before_requesting_row1_and_reports_streams_befo
         ExtentSource::FileRange { offset, len } => {
             &data[*offset as usize..(*offset + *len) as usize]
         }
-        ExtentSource::Inline(b) => b.as_slice(),
+        ExtentSource::IdatRange { offset, len } => {
+            let (idat_start, _) = sparse.idat_range_in_meta().unwrap();
+            let base = meta.payload_offset() as usize + idat_start;
+            &data[base + *offset as usize..base + (*offset + *len) as usize]
+        }
         _ => panic!("unexpected grid desc extent"),
     };
     let grid = sparse.resolve_grid(desc_bytes).unwrap();
@@ -958,16 +973,16 @@ fn seekable_pull_skips_unneeded_boxes_and_items_by_byte_spy() {
         std::fs::read("zenavif-parse/tests/colors-animated-8bpc-alpha-exif-xmp.avif").unwrap();
     let (padded, free_payload) = inject_free_box_after_meta(&orig, 65_536);
     let boxes = scan_top_boxes(&padded);
-    let moov = boxes.iter().find(|b| b.fourcc == *b"moov").unwrap();
+    let moov = boxes.iter().find(|b| b.fourcc() == *b"moov").unwrap();
     let moov_payload = moov.payload_offset()..moov.end_offset().unwrap();
 
     // Also locate Exif & XMP byte ranges inside `padded`.
-    let ftyp = boxes.iter().find(|b| b.fourcc == *b"ftyp").unwrap();
-    let meta = boxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
+    let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
     let sparse = SparseAvifMeta::parse(
         &padded[ftyp.payload_offset() as usize..ftyp.end_offset().unwrap() as usize],
         &padded[meta.payload_offset() as usize..meta.end_offset().unwrap() as usize],
-        meta.offset,
+        meta.offset(),
         &zenavif_parse::DecodeConfig::default(),
         &enough::Unstoppable,
     )
@@ -1019,12 +1034,12 @@ fn seekable_pull_skips_unneeded_boxes_and_items_by_byte_spy() {
     // Case 2: Gain-map AVIF in default BaseOnly mode must NEVER read gain-map AV1 bytes or tmap.
     let gm_file = std::fs::read("zenavif-parse/tests/gainmap/seine_sdr_gainmap_srgb.avif").unwrap();
     let gm_boxes = scan_top_boxes(&gm_file);
-    let gm_ftyp = gm_boxes.iter().find(|b| b.fourcc == *b"ftyp").unwrap();
-    let gm_meta = gm_boxes.iter().find(|b| b.fourcc == *b"meta").unwrap();
+    let gm_ftyp = gm_boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+    let gm_meta = gm_boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
     let gm_sparse = SparseAvifMeta::parse(
         &gm_file[gm_ftyp.payload_offset() as usize..gm_ftyp.end_offset().unwrap() as usize],
         &gm_file[gm_meta.payload_offset() as usize..gm_meta.end_offset().unwrap() as usize],
-        gm_meta.offset,
+        gm_meta.offset(),
         &zenavif_parse::DecodeConfig::default(),
         &enough::Unstoppable,
     )
@@ -1083,7 +1098,7 @@ fn controlled_suspends_before_mdat_and_sink_and_releases_budget_on_decline_cance
     ] {
         let data = std::fs::read(rel).unwrap();
         let boxes = scan_top_boxes(&data);
-        let mdat = boxes.iter().find(|b| b.fourcc == *b"mdat").unwrap();
+        let mdat = boxes.iter().find(|b| b.fourcc() == *b"mdat").unwrap();
         let mdat_payload = mdat.payload_offset()..mdat.end_offset().unwrap();
 
         let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
@@ -1139,7 +1154,7 @@ fn controlled_suspends_before_mdat_and_sink_and_releases_budget_on_decline_cance
     {
         let data = std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").unwrap();
         let boxes = scan_top_boxes(&data);
-        let mdat = boxes.iter().find(|b| b.fourcc == *b"mdat").unwrap();
+        let mdat = boxes.iter().find(|b| b.fourcc() == *b"mdat").unwrap();
         let mdat_payload = mdat.payload_offset()..mdat.end_offset().unwrap();
 
         let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
@@ -1436,4 +1451,1399 @@ fn limits_and_truncation_rejected_across_all_three_new_paths() {
     // Ensure AtomicBool import is exercised for cooperative cancellation check
     let tripped = AtomicBool::new(true);
     assert!(tripped.load(Ordering::Relaxed));
+}
+
+// ============================================================================
+// Peer-Review Regression & Byte-Spy Tests (P0 #2, P0 #3, P1a-e, P2)
+// ============================================================================
+
+/// Encode an unsigned integer in AV1 LEB128 format.
+fn encode_leb128(mut value: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+    out
+}
+
+/// Rewrite a single-item AVIF's `iloc` to split its primary item across
+/// multiple extents separated by gaps inside `mdat`, with optional trailing
+/// padding inside `mdat`.
+fn build_multi_extent_avif(orig: &[u8], split_lens: &[usize], trailing_mdat_pad: usize) -> Vec<u8> {
+    let parsed = zenavif_parse::AvifParser::from_bytes(orig).unwrap();
+    let primary = parsed.primary_data().unwrap().into_owned();
+    let boxes = scan_top_boxes(orig);
+    let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
+    let meta_payload = &orig[meta.payload_offset() as usize..meta.end_offset().unwrap() as usize];
+
+    let mut chunks: Vec<&[u8]> = Vec::new();
+    let mut pos_in_primary = 0usize;
+    for &len in split_lens {
+        let end = (pos_in_primary + len).min(primary.len());
+        if end > pos_in_primary {
+            chunks.push(&primary[pos_in_primary..end]);
+            pos_in_primary = end;
+        }
+    }
+    if pos_in_primary < primary.len() {
+        chunks.push(&primary[pos_in_primary..]);
+    }
+    assert!(chunks.len() >= 2, "expected multiple extents");
+
+    // Build mdat payload with 16-byte dummy gaps between extents.
+    let gap = [0xEEu8; 16];
+    let mut mdat_payload = Vec::new();
+    let mut rel_extents: Vec<(u32, u32)> = Vec::new();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if idx > 0 {
+            mdat_payload.extend_from_slice(&gap);
+        }
+        let rel_off = mdat_payload.len() as u32;
+        mdat_payload.extend_from_slice(chunk);
+        rel_extents.push((rel_off, chunk.len() as u32));
+    }
+    mdat_payload.resize(mdat_payload.len() + trailing_mdat_pad, 0xFF);
+
+    let ftyp_bytes = &orig[ftyp.offset() as usize..ftyp.end_offset().unwrap() as usize];
+
+    // Two-pass build: compute `meta` size first so absolute `iloc` offsets match.
+    let build_meta_with_mdat_base = |mdat_payload_offset: u32| -> Vec<u8> {
+        let mut new_meta_payload = Vec::new();
+        new_meta_payload.extend_from_slice(&meta_payload[..4]);
+        let mut pos = 4usize;
+        while pos + 8 <= meta_payload.len() {
+            let size = u32::from_be_bytes(meta_payload[pos..pos + 4].try_into().unwrap()) as usize;
+            if &meta_payload[pos + 4..pos + 8] == b"iloc" {
+                let mut iloc = Vec::new();
+                iloc.extend_from_slice(&[0, 0, 0, 0]); // version 0
+                iloc.extend_from_slice(&[0x44, 0x00]); // offset_size=4, length_size=4, base=0
+                iloc.extend_from_slice(&1u16.to_be_bytes()); // item_count = 1
+                iloc.extend_from_slice(&1u16.to_be_bytes()); // item_id = 1
+                iloc.extend_from_slice(&0u16.to_be_bytes()); // data_ref = 0
+                iloc.extend_from_slice(&(rel_extents.len() as u16).to_be_bytes());
+                for &(rel_off, len) in &rel_extents {
+                    iloc.extend_from_slice(&(mdat_payload_offset + rel_off).to_be_bytes());
+                    iloc.extend_from_slice(&len.to_be_bytes());
+                }
+                new_meta_payload.extend_from_slice(&((8 + iloc.len()) as u32).to_be_bytes());
+                new_meta_payload.extend_from_slice(b"iloc");
+                new_meta_payload.extend_from_slice(&iloc);
+            } else {
+                new_meta_payload.extend_from_slice(&meta_payload[pos..pos + size]);
+            }
+            pos += size;
+        }
+        let mut box_bytes = Vec::with_capacity(8 + new_meta_payload.len());
+        box_bytes.extend_from_slice(&((8 + new_meta_payload.len()) as u32).to_be_bytes());
+        box_bytes.extend_from_slice(b"meta");
+        box_bytes.extend_from_slice(&new_meta_payload);
+        box_bytes
+    };
+
+    let dummy_meta = build_meta_with_mdat_base(0);
+    let mdat_payload_offset = (ftyp_bytes.len() + dummy_meta.len() + 8) as u32;
+    let final_meta = build_meta_with_mdat_base(mdat_payload_offset);
+    assert_eq!(dummy_meta.len(), final_meta.len());
+
+    let mut out = Vec::new();
+    out.extend_from_slice(ftyp_bytes);
+    out.extend_from_slice(&final_meta);
+    out.extend_from_slice(&((8 + mdat_payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    out.extend_from_slice(&mdat_payload);
+    out
+}
+
+/// Prepend an `OBU_PADDING` OBU of `padding_bytes` before a single-item AVIF's
+/// primary AV1 bitstream, updating `iloc` and `mdat`.
+fn build_padded_obu_avif(orig: &[u8], padding_bytes: usize) -> Vec<u8> {
+    let parsed = zenavif_parse::AvifParser::from_bytes(orig).unwrap();
+    let primary = parsed.primary_data().unwrap().into_owned();
+    let mut padded_primary = Vec::with_capacity(1 + 4 + padding_bytes + primary.len());
+    // OBU_PADDING (type = 15 -> 0x78) | obu_has_size_field (0x02) = 0x7A.
+    padded_primary.push(0x7A);
+    padded_primary.extend_from_slice(&encode_leb128(padding_bytes));
+    padded_primary.resize(padded_primary.len() + padding_bytes, 0x00);
+    padded_primary.extend_from_slice(&primary);
+
+    let boxes = scan_top_boxes(orig);
+    let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
+    let meta_payload = &orig[meta.payload_offset() as usize..meta.end_offset().unwrap() as usize];
+    let ftyp_bytes = &orig[ftyp.offset() as usize..ftyp.end_offset().unwrap() as usize];
+
+    let build_meta = |mdat_payload_offset: u32| -> Vec<u8> {
+        let mut new_meta_payload = Vec::new();
+        new_meta_payload.extend_from_slice(&meta_payload[..4]);
+        let mut pos = 4usize;
+        while pos + 8 <= meta_payload.len() {
+            let size = u32::from_be_bytes(meta_payload[pos..pos + 4].try_into().unwrap()) as usize;
+            if &meta_payload[pos + 4..pos + 8] == b"iloc" {
+                let mut iloc = Vec::new();
+                iloc.extend_from_slice(&[0, 0, 0, 0]);
+                iloc.extend_from_slice(&[0x44, 0x00]);
+                iloc.extend_from_slice(&1u16.to_be_bytes());
+                iloc.extend_from_slice(&1u16.to_be_bytes());
+                iloc.extend_from_slice(&0u16.to_be_bytes());
+                iloc.extend_from_slice(&1u16.to_be_bytes());
+                iloc.extend_from_slice(&mdat_payload_offset.to_be_bytes());
+                iloc.extend_from_slice(&(padded_primary.len() as u32).to_be_bytes());
+                new_meta_payload.extend_from_slice(&((8 + iloc.len()) as u32).to_be_bytes());
+                new_meta_payload.extend_from_slice(b"iloc");
+                new_meta_payload.extend_from_slice(&iloc);
+            } else {
+                new_meta_payload.extend_from_slice(&meta_payload[pos..pos + size]);
+            }
+            pos += size;
+        }
+        let mut box_bytes = Vec::with_capacity(8 + new_meta_payload.len());
+        box_bytes.extend_from_slice(&((8 + new_meta_payload.len()) as u32).to_be_bytes());
+        box_bytes.extend_from_slice(b"meta");
+        box_bytes.extend_from_slice(&new_meta_payload);
+        box_bytes
+    };
+
+    let dummy = build_meta(0);
+    let mdat_payload_offset = (ftyp_bytes.len() + dummy.len() + 8) as u32;
+    let final_meta = build_meta(mdat_payload_offset);
+    assert_eq!(dummy.len(), final_meta.len());
+
+    let mut out = Vec::new();
+    out.extend_from_slice(ftyp_bytes);
+    out.extend_from_slice(&final_meta);
+    out.extend_from_slice(&((8 + padded_primary.len()) as u32).to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    out.extend_from_slice(&padded_primary);
+    out
+}
+
+/// Patch a single-item AVIF's `iloc` so its single extent claims `claimed_len`
+/// bytes starting at `mdat` payload (even if `claimed_len` is far larger than EOF).
+fn build_oversized_iloc_avif(orig: &[u8], claimed_len: u32) -> Vec<u8> {
+    let boxes = scan_top_boxes(orig);
+    let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
+    let mdat = boxes.iter().find(|b| b.fourcc() == *b"mdat").unwrap();
+    let meta_payload = &orig[meta.payload_offset() as usize..meta.end_offset().unwrap() as usize];
+    let ftyp_bytes = &orig[ftyp.offset() as usize..ftyp.end_offset().unwrap() as usize];
+    let mdat_bytes = &orig[mdat.offset() as usize..mdat.end_offset().unwrap() as usize];
+
+    let build_meta = |mdat_payload_offset: u32| -> Vec<u8> {
+        let mut new_meta_payload = Vec::new();
+        new_meta_payload.extend_from_slice(&meta_payload[..4]);
+        let mut pos = 4usize;
+        while pos + 8 <= meta_payload.len() {
+            let size = u32::from_be_bytes(meta_payload[pos..pos + 4].try_into().unwrap()) as usize;
+            if &meta_payload[pos + 4..pos + 8] == b"iloc" {
+                let mut iloc = Vec::new();
+                iloc.extend_from_slice(&[0, 0, 0, 0]);
+                iloc.extend_from_slice(&[0x44, 0x00]);
+                iloc.extend_from_slice(&1u16.to_be_bytes());
+                iloc.extend_from_slice(&1u16.to_be_bytes());
+                iloc.extend_from_slice(&0u16.to_be_bytes());
+                iloc.extend_from_slice(&1u16.to_be_bytes());
+                iloc.extend_from_slice(&mdat_payload_offset.to_be_bytes());
+                iloc.extend_from_slice(&claimed_len.to_be_bytes());
+                new_meta_payload.extend_from_slice(&((8 + iloc.len()) as u32).to_be_bytes());
+                new_meta_payload.extend_from_slice(b"iloc");
+                new_meta_payload.extend_from_slice(&iloc);
+            } else {
+                new_meta_payload.extend_from_slice(&meta_payload[pos..pos + size]);
+            }
+            pos += size;
+        }
+        let mut box_bytes = Vec::with_capacity(8 + new_meta_payload.len());
+        box_bytes.extend_from_slice(&((8 + new_meta_payload.len()) as u32).to_be_bytes());
+        box_bytes.extend_from_slice(b"meta");
+        box_bytes.extend_from_slice(&new_meta_payload);
+        box_bytes
+    };
+
+    let dummy = build_meta(0);
+    let mdat_payload_offset = (ftyp_bytes.len() + dummy.len() + 8) as u32;
+    let final_meta = build_meta(mdat_payload_offset);
+    let mut out = Vec::new();
+    out.extend_from_slice(ftyp_bytes);
+    out.extend_from_slice(&final_meta);
+    out.extend_from_slice(mdat_bytes);
+    out
+}
+
+/// Build a multi-`mdat` AVIF `[ftyp][meta][mdat1(primary)][mdat2(exif)][mdat3(alpha)][mdat4(xmp)][free]`
+/// from `colors-animated-8bpc-alpha-exif-xmp.avif` where BOTH primary and Exif
+/// use `extent_len == 0` (`FileRangeToEnd` bounded by their enclosing `mdat` box).
+fn build_multi_mdat_file_range_to_end_avif(orig: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let boxes = scan_top_boxes(orig);
+    let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
+    let meta_payload = &orig[meta.payload_offset() as usize..meta.end_offset().unwrap() as usize];
+    let ftyp_bytes = &orig[ftyp.offset() as usize..ftyp.end_offset().unwrap() as usize];
+
+    let sparse = SparseAvifMeta::parse(
+        &orig[ftyp.payload_offset() as usize..ftyp.end_offset().unwrap() as usize],
+        meta_payload,
+        meta.offset(),
+        &zenavif_parse::DecodeConfig::default(),
+        &enough::Unstoppable,
+    )
+    .unwrap();
+    let read_loc = |loc: &zenavif_parse::ItemLocation| -> Vec<u8> {
+        let mut out = Vec::new();
+        for ext in loc.extents() {
+            match *ext {
+                ExtentSource::FileRange { offset, len } => {
+                    out.extend_from_slice(&orig[offset as usize..(offset + len) as usize]);
+                }
+                _ => panic!("unexpected extent in fixture: {ext:?}"),
+            }
+        }
+        out
+    };
+    let primary_bytes = read_loc(sparse.primary_extents());
+    let alpha_bytes = read_loc(sparse.alpha_extents().unwrap());
+    let exif_raw = read_loc(sparse.exif_extents().unwrap());
+    let xmp_raw = read_loc(sparse.xmp_extents().unwrap());
+
+    // Inspect original `iloc` item IDs by matching each item's first extent offset.
+    let mut item_ids: Vec<(u32, Vec<u8>, bool)> = Vec::new();
+    let orig_primary_off = match sparse.primary_extents().extents()[0] {
+        ExtentSource::FileRange { offset, .. } => offset,
+        _ => unreachable!(),
+    };
+    let orig_alpha_off = match sparse.alpha_extents().unwrap().extents()[0] {
+        ExtentSource::FileRange { offset, .. } => offset,
+        _ => unreachable!(),
+    };
+    let orig_exif_off = match sparse.exif_extents().unwrap().extents()[0] {
+        ExtentSource::FileRange { offset, .. } => offset,
+        _ => unreachable!(),
+    };
+    let orig_xmp_off = match sparse.xmp_extents().unwrap().extents()[0] {
+        ExtentSource::FileRange { offset, .. } => offset,
+        _ => unreachable!(),
+    };
+
+    // Parse item IDs from the original `iloc` box.
+    let mut pos = 4usize;
+    while pos + 8 <= meta_payload.len() {
+        let size = u32::from_be_bytes(meta_payload[pos..pos + 4].try_into().unwrap()) as usize;
+        if &meta_payload[pos + 4..pos + 8] == b"iloc" {
+            let b = &meta_payload[pos + 8..pos + size];
+            let version = b[0];
+            let offset_size = (b[4] >> 4) as usize;
+            let length_size = (b[4] & 0x0f) as usize;
+            let base_offset_size = (b[5] >> 4) as usize;
+            let index_size = if version == 1 || version == 2 {
+                (b[5] & 0x0f) as usize
+            } else {
+                0
+            };
+            let (item_count, mut p) = if version < 2 {
+                (u16::from_be_bytes([b[6], b[7]]) as usize, 8usize)
+            } else {
+                (
+                    u32::from_be_bytes([b[6], b[7], b[8], b[9]]) as usize,
+                    10usize,
+                )
+            };
+            for _ in 0..item_count {
+                let item_id = if version < 2 {
+                    let v = u16::from_be_bytes([b[p], b[p + 1]]) as u32;
+                    p += 2;
+                    v
+                } else {
+                    let v = u32::from_be_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+                    p += 4;
+                    v
+                };
+                if version == 1 || version == 2 {
+                    p += 2;
+                }
+                p += 2; // data_ref
+                let base = if base_offset_size > 0 {
+                    let v = read_be_uint(&b[p..p + base_offset_size]);
+                    p += base_offset_size;
+                    v
+                } else {
+                    0
+                };
+                let ext_count = u16::from_be_bytes([b[p], b[p + 1]]) as usize;
+                p += 2;
+                let mut first_off = base;
+                for i in 0..ext_count {
+                    p += index_size;
+                    let off = if offset_size > 0 {
+                        let v = read_be_uint(&b[p..p + offset_size]);
+                        p += offset_size;
+                        v
+                    } else {
+                        0
+                    };
+                    if i == 0 {
+                        first_off = base + off;
+                    }
+                    p += length_size;
+                }
+                if first_off == orig_primary_off {
+                    item_ids.push((item_id, primary_bytes.clone(), true)); // FileRangeToEnd!
+                } else if first_off == orig_exif_off {
+                    item_ids.push((item_id, exif_raw.clone(), true)); // FileRangeToEnd!
+                } else if first_off == orig_alpha_off {
+                    item_ids.push((item_id, alpha_bytes.clone(), false));
+                } else if first_off == orig_xmp_off {
+                    item_ids.push((item_id, xmp_raw.clone(), false));
+                }
+            }
+            break;
+        }
+        pos += size;
+    }
+    assert_eq!(item_ids.len(), 4, "expected primary, alpha, exif, xmp");
+
+    let build_meta = |mdat_offsets: &[u32]| -> Vec<u8> {
+        let mut new_meta_payload = Vec::new();
+        new_meta_payload.extend_from_slice(&meta_payload[..4]);
+        let mut pos = 4usize;
+        while pos + 8 <= meta_payload.len() {
+            let size = u32::from_be_bytes(meta_payload[pos..pos + 4].try_into().unwrap()) as usize;
+            if &meta_payload[pos + 4..pos + 8] == b"iloc" {
+                let mut iloc = Vec::new();
+                iloc.extend_from_slice(&[0, 0, 0, 0]);
+                iloc.extend_from_slice(&[0x44, 0x00]); // offset_size=4, length_size=4
+                iloc.extend_from_slice(&(item_ids.len() as u16).to_be_bytes());
+                for ((item_id, payload, use_zero_len), &mdat_off) in
+                    item_ids.iter().zip(mdat_offsets.iter())
+                {
+                    iloc.extend_from_slice(&(*item_id as u16).to_be_bytes());
+                    iloc.extend_from_slice(&0u16.to_be_bytes());
+                    iloc.extend_from_slice(&1u16.to_be_bytes());
+                    iloc.extend_from_slice(&mdat_off.to_be_bytes());
+                    let stored_len = if *use_zero_len {
+                        0u32
+                    } else {
+                        payload.len() as u32
+                    };
+                    iloc.extend_from_slice(&stored_len.to_be_bytes());
+                }
+                new_meta_payload.extend_from_slice(&((8 + iloc.len()) as u32).to_be_bytes());
+                new_meta_payload.extend_from_slice(b"iloc");
+                new_meta_payload.extend_from_slice(&iloc);
+            } else {
+                new_meta_payload.extend_from_slice(&meta_payload[pos..pos + size]);
+            }
+            pos += size;
+        }
+        let mut box_bytes = Vec::with_capacity(8 + new_meta_payload.len());
+        box_bytes.extend_from_slice(&((8 + new_meta_payload.len()) as u32).to_be_bytes());
+        box_bytes.extend_from_slice(b"meta");
+        box_bytes.extend_from_slice(&new_meta_payload);
+        box_bytes
+    };
+
+    let dummy = build_meta(&[0; 4]);
+    let mut cur = (ftyp_bytes.len() + dummy.len()) as u32;
+    let mut mdat_payload_offsets = Vec::new();
+    for (_, payload, _) in &item_ids {
+        mdat_payload_offsets.push(cur + 8);
+        cur += 8 + payload.len() as u32;
+    }
+    let final_meta = build_meta(&mdat_payload_offsets);
+    assert_eq!(dummy.len(), final_meta.len());
+
+    let mut out = Vec::new();
+    out.extend_from_slice(ftyp_bytes);
+    out.extend_from_slice(&final_meta);
+    for (_, payload, _) in &item_ids {
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.extend_from_slice(payload);
+    }
+    // Trailing `free` box to prove `FileRangeToEnd` stops at enclosing `mdat` end!
+    out.extend_from_slice(&(8u32 + 128).to_be_bytes());
+    out.extend_from_slice(b"free");
+    out.resize(out.len() + 128, 0xFE);
+
+    // Strip the 4-byte Exif TIFF header offset to get expected decoded EXIF bytes.
+    let expected_exif = zenavif_parse::AvifParser::from_bytes(orig)
+        .unwrap()
+        .exif()
+        .unwrap()
+        .unwrap()
+        .into_owned();
+    (out, expected_exif)
+}
+
+#[test]
+fn bounded_sps_peek_multi_extent_and_long_padding_never_reads_full_mdat() {
+    let orig = std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").unwrap();
+    let (ref_w, ref_h, ref_fmt, ref_bytes) =
+        decode_oneshot(&|| AvifDecoderConfig::new().job(), &orig, &[]);
+
+    // Case A: Multi-extent untagged AVIF (3 extents: 4B + 12B + remainder, + 16 KiB trailing mdat pad).
+    // ControlledStepper must parse SPS across multiple extents within <= 64B,
+    // NEVER touch the trailing 16 KiB pad before adoption, and decode bit-identically.
+    {
+        let multi = build_multi_extent_avif(&orig, &[4, 12], 16_384);
+        let boxes = scan_top_boxes(&multi);
+        let mdat = boxes.iter().find(|b| b.fourcc() == *b"mdat").unwrap();
+        let mdat_end = mdat.end_offset().unwrap();
+        let trailing_pad = (mdat_end - 16_384)..mdat_end;
+
+        let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
+        let dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let (mut spy, log) = SpyReadAt::new(multi.clone());
+        let mut sink = CountingSink::new();
+        let mut stepper = ControlledStepper::new(dec, &mut sink);
+        let mut cursor = ReadAtCursor::new(DriveOptions::default());
+
+        let mut saw_provisional = false;
+        let mut saw_final = false;
+        loop {
+            match cursor.next(&mut spy, &mut stepper, None).unwrap() {
+                Yield::Output(ControlledEvent::Suspended(b)) => {
+                    assert_eq!(stepper.sink().total_calls(), 0);
+                    match b.facts().state {
+                        InterpretationState::Provisional => {
+                            saw_provisional = true;
+                            stepper
+                                .resume(b.id(), BoundaryAction::ContinueReading, None)
+                                .unwrap();
+                        }
+                        InterpretationState::Final => {
+                            saw_final = true;
+                            assert_eq!(
+                                b.facts().unavailable,
+                                None,
+                                "multi-extent SPS within 64B must resolve cleanly"
+                            );
+                            assert_eq!(
+                                log.bytes_overlapping(trailing_pad.clone()),
+                                0,
+                                "must not read trailing mdat bytes before adoption"
+                            );
+                            let mdat_read = log.bytes_overlapping(mdat.payload_offset()..mdat_end);
+                            assert!(
+                                mdat_read <= 64,
+                                "multi-extent SPS peek read {mdat_read} bytes (> 64)"
+                            );
+                            stepper
+                                .resume(b.id(), BoundaryAction::AdoptInterpretation, None)
+                                .unwrap();
+                        }
+                        other => panic!("unexpected state {other:?}"),
+                    }
+                }
+                Yield::Output(ControlledEvent::Decode(_)) => continue,
+                Yield::Finished(ControlledEvent::Decode(Event::Done(info))) => {
+                    assert_eq!((info.width, info.height), (ref_w, ref_h));
+                    break;
+                }
+                other => panic!("unexpected yield {other:?}"),
+            }
+        }
+        assert!(saw_provisional && saw_final);
+        assert_eq!(stepper.sink().inner.pixel_format(), Some(ref_fmt.clone()));
+        assert_eq!(stepper.sink().inner.bytes(), ref_bytes.as_slice());
+        drop(stepper);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+    }
+
+    // Case B: Untagged AVIF with 12 KiB leading OBU_PADDING before the AV1
+    // sequence header (> 4 KiB bounded peek cap).
+    // ControlledStepper MUST cap pre-adoption reads at <= 4096 bytes of mdat,
+    // NEVER read bytes [4096..end] of mdat, perform 0 sink calls, emit
+    // `InterpretationUnavailable::IncompleteColorMetadata`, and release 100%
+    // of StorageBudget on decline.
+    {
+        let padded = build_padded_obu_avif(&orig, 12_288);
+        let boxes = scan_top_boxes(&padded);
+        let mdat = boxes.iter().find(|b| b.fourcc() == *b"mdat").unwrap();
+        let mdat_payload = mdat.payload_offset()..mdat.end_offset().unwrap();
+        let forbidden_tail = (mdat_payload.start + 4096)..mdat_payload.end;
+        assert!(forbidden_tail.start < forbidden_tail.end);
+
+        let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
+        let dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let (mut spy, log) = SpyReadAt::new(padded.clone());
+        let mut sink = CountingSink::new();
+        let mut stepper = ControlledStepper::new(dec, &mut sink);
+        let mut cursor = ReadAtCursor::new(DriveOptions::default());
+
+        let mut saw_provisional = false;
+        let final_boundary = loop {
+            match cursor.next(&mut spy, &mut stepper, None).unwrap() {
+                Yield::Output(ControlledEvent::Suspended(b)) => {
+                    assert_eq!(stepper.sink().total_calls(), 0);
+                    match b.facts().state {
+                        InterpretationState::Provisional => {
+                            saw_provisional = true;
+                            assert_eq!(log.bytes_overlapping(mdat_payload.clone()), 0);
+                            stepper
+                                .resume(b.id(), BoundaryAction::ContinueReading, None)
+                                .unwrap();
+                        }
+                        InterpretationState::Unavailable => break b,
+                        other => panic!("unexpected state {other:?}"),
+                    }
+                }
+                Yield::Output(ControlledEvent::Decode(_)) => continue,
+                other => panic!("unexpected yield {other:?}"),
+            }
+        };
+
+        assert!(saw_provisional);
+        assert_eq!(
+            final_boundary.facts().unavailable,
+            Some(InterpretationUnavailable::IncompleteColorMetadata),
+            "unparseable >4 KiB prefix must report IncompleteColorMetadata"
+        );
+        assert_eq!(
+            stepper.sink().total_calls(),
+            0,
+            "sink must remain untouched through IncompleteColorMetadata refusal"
+        );
+        assert_eq!(
+            log.bytes_overlapping(forbidden_tail.clone()),
+            0,
+            "pre-adoption peek read {} bytes past 4096-byte cap!",
+            log.bytes_overlapping(forbidden_tail)
+        );
+        let total_mdat_read = log.bytes_overlapping(mdat_payload.clone());
+        assert!(
+            total_mdat_read <= 4096,
+            "pre-adoption peek read {total_mdat_read} bytes of mdat (> 4096)"
+        );
+
+        // Decline -> 100% budget release.
+        drop(stepper);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+
+        // IncrementalDecode must ALSO cap HeaderReady peek at <= 4096 bytes of mdat!
+        let mut inc = AvifDecoderConfig::new()
+            .job()
+            .dyn_incremental_decoder(&[])
+            .unwrap();
+        let (mut spy2, log2) = SpyReadAt::new(padded.clone());
+        let mut sink2 = CollectSink::new();
+        let mut scratch = Vec::new();
+        let mut input = Input::empty();
+        loop {
+            let p = inc.step(input, &mut sink2, None).unwrap();
+            match p.event {
+                Event::Metadata(u) if u.is_header_ready() => break,
+                Event::Need => match inc.requested()[0] {
+                    zencodec::decode::InputRequest::Range(r) => {
+                        scratch.resize(r.length as usize, 0);
+                        spy2.read_exact_at(r.offset, &mut scratch).unwrap();
+                        input = Input::new(r.offset, &scratch);
+                    }
+                    zencodec::decode::InputRequest::Len => {
+                        input = Input::empty().with_total_len(padded.len() as u64);
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                },
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        assert_eq!(
+            log2.bytes_overlapping((mdat_payload.start + 4096)..mdat_payload.end),
+            0,
+            "IncrementalDecode HeaderReady read past 4096-byte cap"
+        );
+    }
+}
+
+#[test]
+fn idat_inline_items_admitted_through_storage_budget() {
+    let kodim = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
+    let (_, _, ref_fmt, ref_bytes) =
+        decode_oneshot(&|| AvifDecoderConfig::new().job(), &kodim, &[]);
+    // Build an `idat`-inline AVIF with 8 KiB leading padding inside `idat`.
+    let idat_avif = build_idat_inline_avif_with_padding(&kodim, 8192);
+
+    // 1. Tight byte budget (above coroutine fixed scratch overhead, smaller than
+    //    `meta` containing 8 KiB padded `idat`) fails BEFORE allocating `meta`, 0/0 leaked.
+    {
+        let tight_budget = StorageBudget::new(16 * 1024, 64);
+        let dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], tight_budget.clone())
+            .unwrap();
+        let mut policy_dec = PolicyDecoder::new(dec, PolicySet::new());
+        let mut src = SliceReadAt::new(&idat_avif);
+        let mut sink = CountingSink::new();
+        let err = drive_from_read_at(
+            &mut policy_dec,
+            &mut src,
+            &mut sink,
+            None,
+            DriveOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("Storage(Bytes"),
+            "expected Storage(Bytes) budget error on oversized idat meta, got: {err:?}"
+        );
+        assert_eq!(sink.total_calls(), 0);
+        drop(policy_dec);
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+        assert_eq!(tight_budget.reserved_objects(), 0);
+    }
+
+    // 2. Reach `Final` suspension: ZERO container/idat bytes remain retained in
+    //    `StorageBudget` above the coroutine's fixed baseline. Then consume budget
+    //    bytes before `AdoptInterpretation` so admitting the `idat` primary item
+    //    fails BEFORE allocation!
+    {
+        let budget = StorageBudget::new(128 * 1024, 64);
+        let dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let baseline_bytes = budget.reserved_bytes();
+        let baseline_objects = budget.reserved_objects();
+        let mut src = SliceReadAt::new(&idat_avif);
+        let mut sink = CountingSink::new();
+        let mut stepper = ControlledStepper::new(dec, &mut sink);
+        let mut cursor = ReadAtCursor::new(DriveOptions::default());
+
+        let boundary = loop {
+            match cursor.next(&mut src, &mut stepper, None).unwrap() {
+                Yield::Output(ControlledEvent::Suspended(b)) => break b,
+                Yield::Output(ControlledEvent::Decode(Event::Metadata(_))) => continue,
+                other => panic!("unexpected event {other:?}"),
+            }
+        };
+        assert_eq!(boundary.facts().state, InterpretationState::Final);
+        assert_eq!(
+            budget.reserved_bytes(),
+            baseline_bytes,
+            "idat/meta bytes must be released before Final suspension"
+        );
+        assert_eq!(budget.reserved_objects(), baseline_objects);
+
+        // Leave only 512 bytes in `budget` (far smaller than kodim03's primary idat item).
+        let remaining = 128 * 1024 - budget.reserved_bytes();
+        let _pin = budget.bytes(remaining - 512).unwrap();
+        stepper
+            .resume(boundary.id(), BoundaryAction::AdoptInterpretation, None)
+            .unwrap();
+        let err = loop {
+            match cursor.next(&mut src, &mut stepper, None) {
+                Ok(Yield::Output(_)) => continue,
+                Ok(Yield::Finished(_)) => panic!("expected BudgetError on idat item admission"),
+                Err(e) => break e,
+            }
+        };
+        assert!(
+            format!("{err:?}").contains("Storage(Bytes"),
+            "expected Storage(Bytes) budget error admitting idat item, got: {err:?}"
+        );
+        assert_eq!(stepper.sink().total_calls(), 0);
+        drop(stepper);
+        drop(_pin);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+    }
+
+    // 3. Exhaust object slots before `AdoptInterpretation` -> idat admission fails.
+    {
+        let budget = StorageBudget::new(128 * 1024, 16);
+        let dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut src = SliceReadAt::new(&idat_avif);
+        let mut sink = CountingSink::new();
+        let mut stepper = ControlledStepper::new(dec, &mut sink);
+        let mut cursor = ReadAtCursor::new(DriveOptions::default());
+
+        let boundary = loop {
+            match cursor.next(&mut src, &mut stepper, None).unwrap() {
+                Yield::Output(ControlledEvent::Suspended(b)) => break b,
+                Yield::Output(ControlledEvent::Decode(Event::Metadata(_))) => continue,
+                other => panic!("unexpected event {other:?}"),
+            }
+        };
+        let mut pins = Vec::new();
+        while let Ok(b) = budget.bytes(1) {
+            pins.push(b);
+        }
+        assert!(!pins.is_empty());
+        stepper
+            .resume(boundary.id(), BoundaryAction::AdoptInterpretation, None)
+            .unwrap();
+        let res = loop {
+            match cursor.next(&mut src, &mut stepper, None) {
+                Ok(Yield::Output(_)) => continue,
+                Ok(Yield::Finished(_)) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        let err = res.expect_err("expected Storage(Objects) on exhausted object slots");
+        assert!(
+            format!("{err:?}").contains("Storage(Objects"),
+            "expected Storage(Objects) admitting idat item, got: {err:?}"
+        );
+        assert_eq!(stepper.sink().total_calls(), 0);
+        drop(stepper);
+        drop(pins);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+    }
+
+    // 4. Sufficient budget -> bit-exact parity and 0/0 budget release.
+    {
+        let budget = StorageBudget::new(256 * 1024, 64);
+        let dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut policy_dec = PolicyDecoder::new(dec, PolicySet::new());
+        let mut src = SliceReadAt::new(&idat_avif);
+        let mut sink = CollectSink::new();
+        let _ = drive_from_read_at(
+            &mut policy_dec,
+            &mut src,
+            &mut sink,
+            None,
+            DriveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(sink.pixel_format(), Some(ref_fmt));
+        assert_eq!(sink.bytes(), ref_bytes.as_slice());
+        drop(policy_dec);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+    }
+}
+
+#[cfg(feature = "zenav1-aom")]
+#[test]
+fn unsupported_zenav1_aom_backend_refused_before_io_and_sink() {
+    let kodim = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
+    let make_cfg = || {
+        let mut cfg = AvifDecoderConfig::new();
+        *cfg.inner_mut() = cfg
+            .inner()
+            .clone()
+            .decode_backend(zenavif::DecodeBackend::Zenav1Aom);
+        cfg
+    };
+
+    // Incremental refuses upfront.
+    let err_inc = match make_cfg().job().dyn_incremental_decoder(&[]) {
+        Ok(_) => panic!("Zenav1Aom must be refused by incremental decoder"),
+        Err(e) => e,
+    };
+    assert!(
+        err_inc
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("unsupported")
+            || err_inc.to_string().contains("DecodeBackend"),
+        "unexpected incremental error: {err_inc}"
+    );
+
+    // Controlled refuses upfront with 0/0 budget.
+    let budget = StorageBudget::new(1024 * 1024, 64);
+    let err_ctrl = match make_cfg().job().dyn_controlled_decoder(&[], budget.clone()) {
+        Ok(_) => panic!("Zenav1Aom must be refused by controlled decoder"),
+        Err(e) => e,
+    };
+    assert!(
+        err_ctrl
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("unsupported")
+            || err_ctrl.to_string().contains("DecodeBackend"),
+        "unexpected controlled error: {err_ctrl}"
+    );
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(budget.reserved_objects(), 0);
+
+    // Seekable refuses before any I/O or sink calls.
+    let (spy, log) = SpyReadAt::new(kodim);
+    let mut shim = ReadAtShim(spy);
+    let mut sink = CountingSink::new();
+    let err_seek = make_cfg()
+        .job()
+        .push_decoder_from_source(&mut shim, &mut sink, &[])
+        .unwrap_err();
+    assert!(
+        err_seek
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("unsupported")
+            || err_seek.to_string().contains("DecodeBackend"),
+        "unexpected seekable error: {err_seek}"
+    );
+    assert_eq!(
+        log.total_bytes(),
+        0,
+        "must perform zero I/O before refusing backend"
+    );
+    assert_eq!(sink.total_calls(), 0, "must perform zero sink calls");
+}
+
+#[cfg(feature = "unsafe-asm")]
+#[test]
+fn unsupported_rav1d_ffi_backend_refused_before_io_and_sink() {
+    let kodim = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
+    let make_cfg = || {
+        let mut cfg = AvifDecoderConfig::new();
+        *cfg.inner_mut() = cfg
+            .inner()
+            .clone()
+            .decode_backend(zenavif::DecodeBackend::Rav1dFfi);
+        cfg
+    };
+
+    assert!(make_cfg().job().dyn_incremental_decoder(&[]).is_err());
+    let budget = StorageBudget::new(1024 * 1024, 64);
+    assert!(
+        make_cfg()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .is_err()
+    );
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(budget.reserved_objects(), 0);
+
+    let (spy, log) = SpyReadAt::new(kodim);
+    let mut shim = ReadAtShim(spy);
+    let mut sink = CountingSink::new();
+    assert!(
+        make_cfg()
+            .job()
+            .push_decoder_from_source(&mut shim, &mut sink, &[])
+            .is_err()
+    );
+    assert_eq!(log.total_bytes(), 0);
+    assert_eq!(sink.total_calls(), 0);
+}
+
+/// Custom `ReadAt` that hides `len_hint()` (`None`) while reporting the true
+/// length via `len()`, plus recording all read byte ranges.
+struct NoHintSpyReadAt {
+    data: Vec<u8>,
+    log: ReadLog,
+}
+
+impl ReadAt for NoHintSpyReadAt {
+    type Error = SourceError;
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(SourceError::UnexpectedEof {
+                offset,
+                len: buf.len() as u64,
+                total: Some(self.data.len() as u64),
+            })?;
+        if end > self.data.len() as u64 {
+            return Err(SourceError::UnexpectedEof {
+                offset,
+                len: buf.len() as u64,
+                total: Some(self.data.len() as u64),
+            });
+        }
+        self.log.record(offset, buf.len());
+        buf.copy_from_slice(&self.data[offset as usize..end as usize]);
+        Ok(())
+    }
+
+    fn len(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.data.len() as u64)
+    }
+
+    fn len_hint(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[test]
+fn known_eof_bounds_checked_before_allocation_and_max_input_bytes_without_len_hint() {
+    // 1. Oversized `iloc` claiming 512 MiB past a ~300-byte file with tight
+    //    64 KiB `max_memory` / `StorageBudget` must fail with UnexpectedEof
+    //    (NOT OOM / ResourceLimit / BudgetError) across all 3 paths!
+    let tiny = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+    let bad = build_oversized_iloc_avif(&tiny, 512 * 1024 * 1024);
+    let tight_limits = ResourceLimits::none().with_max_memory(64 * 1024);
+
+    // Seekable
+    {
+        let mut src = ReadAtShim(SliceReadAt::new(&bad));
+        let mut sink = CountingSink::new();
+        let err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_limits)
+            .push_decoder_from_source(&mut src, &mut sink, &[])
+            .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("UnexpectedEof") || msg.contains("EOF"),
+            "seekable should fail with EOF before allocation, got: {msg}"
+        );
+        assert_eq!(sink.total_calls(), 0);
+    }
+
+    // Incremental (`drive_from_read_at` supplies `total_len` on `Input`)
+    {
+        let mut dec = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_limits)
+            .dyn_incremental_decoder(&[])
+            .unwrap();
+        let mut src = SliceReadAt::new(&bad);
+        let mut sink = CountingSink::new();
+        let err = drive_from_read_at(
+            &mut *dec,
+            &mut src,
+            &mut sink,
+            None,
+            DriveOptions::default(),
+        )
+        .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("UnexpectedEof") || msg.contains("EOF"),
+            "incremental should fail with EOF before allocation, got: {msg}"
+        );
+        assert_eq!(sink.total_calls(), 0);
+    }
+
+    // Controlled (`PolicyDecoder` + tight 64 KiB `StorageBudget`)
+    {
+        let budget = StorageBudget::new(64 * 1024, 64);
+        let dec = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_limits)
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut policy_dec = PolicyDecoder::new(dec, PolicySet::new());
+        let mut src = SliceReadAt::new(&bad);
+        let mut sink = CountingSink::new();
+        let err = drive_from_read_at(
+            &mut policy_dec,
+            &mut src,
+            &mut sink,
+            None,
+            DriveOptions::default(),
+        )
+        .unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("UnexpectedEof") || msg.contains("EOF"),
+            "controlled should fail with EOF before StorageBudget allocation, got: {msg}"
+        );
+        assert_eq!(sink.total_calls(), 0);
+        drop(policy_dec);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+    }
+
+    // 2. `push_decoder_from_source` with `len_hint() == None` and a trailing `free`
+    //    box pushing `total_len > max_input_bytes` (while the decodable prefix
+    //    fits inside `max_input_bytes`) must enforce `max_input_bytes` upfront!
+    {
+        let kodim = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
+        let mut padded = kodim.clone();
+        padded.extend_from_slice(&(8u32 + 4096).to_be_bytes());
+        padded.extend_from_slice(b"free");
+        padded.resize(padded.len() + 4096, 0xAA);
+
+        let limit = kodim.len() as u64 + 128;
+        assert!((padded.len() as u64) > limit);
+
+        let log = ReadLog::default();
+        let src = NoHintSpyReadAt {
+            data: padded,
+            log: log.clone(),
+        };
+        let mut shim = ReadAtShim(src);
+        let mut sink = CountingSink::new();
+        let err = AvifDecoderConfig::new()
+            .job()
+            .with_limits(ResourceLimits::none().with_max_input_bytes(limit))
+            .push_decoder_from_source(&mut shim, &mut sink, &[])
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("ResourceLimit") || format!("{err}").contains("limit"),
+            "expected ResourceLimit when len() exceeds max_input_bytes, got: {err:?}"
+        );
+        assert_eq!(
+            log.total_bytes(),
+            0,
+            "should reject via source.len() before reading any bytes"
+        );
+        assert_eq!(sink.total_calls(), 0);
+    }
+}
+
+#[test]
+fn streams_before_eof_truthful_across_layouts() {
+    let probe_streams_at_header = |data: &[u8], supply_total_len: bool| -> Option<bool> {
+        let mut dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_incremental_decoder(&[])
+            .unwrap();
+        let mut sink = CollectSink::new();
+        let mut scratch = Vec::new();
+        let mut input = if supply_total_len {
+            Input::empty().with_total_len(data.len() as u64)
+        } else {
+            Input::empty()
+        };
+        loop {
+            let p = dec.step(input, &mut sink, None).unwrap();
+            match p.event {
+                Event::Metadata(u) if u.is_header_ready() => return dec.streams_before_eof(),
+                Event::Need => match dec.requested()[0] {
+                    zencodec::decode::InputRequest::Range(r) => {
+                        let start = r.offset as usize;
+                        let end = start + r.length as usize;
+                        scratch.clear();
+                        scratch.extend_from_slice(&data[start..end]);
+                        let mut inp = Input::new(r.offset, &scratch);
+                        if supply_total_len {
+                            inp = inp.with_total_len(data.len() as u64);
+                        }
+                        input = inp;
+                    }
+                    zencodec::decode::InputRequest::Len => {
+                        input = Input::empty().with_total_len(data.len() as u64);
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                },
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+    };
+
+    // 1. Single-frame still (`kodim03`) without trailing boxes:
+    //    - unknown total_len -> None
+    //    - known total_len (required_end == total_len) -> Some(false)
+    let kodim = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
+    assert_eq!(probe_streams_at_header(&kodim, false), None);
+    assert_eq!(probe_streams_at_header(&kodim, true), Some(false));
+
+    // 2. Single-frame still + trailing `free` box + known total_len -> Some(true)
+    let mut kodim_trailing = kodim.clone();
+    kodim_trailing.extend_from_slice(&(8u32 + 256).to_be_bytes());
+    kodim_trailing.extend_from_slice(b"free");
+    kodim_trailing.resize(kodim_trailing.len() + 256, 0xCC);
+    assert_eq!(probe_streams_at_header(&kodim_trailing, true), Some(true));
+
+    // 3. Gain-map AVIF in BaseOnly mode: primary ends strictly before trailing
+    //    gain-map item -> Some(true) even without total_len!
+    let seine = std::fs::read("zenavif-parse/tests/gainmap/seine_sdr_gainmap_srgb.avif").unwrap();
+    assert_eq!(probe_streams_at_header(&seine, false), Some(true));
+    assert_eq!(probe_streams_at_header(&seine, true), Some(true));
+
+    // 4. Multi-row meta-first grid -> Some(true)
+    let grid = std::fs::read(
+        "zenavif-parse/av1-avif/testFiles/Microsoft/Summer_in_Tomsk_720p_5x4_grid.avif",
+    )
+    .unwrap();
+    assert_eq!(probe_streams_at_header(&grid, false), Some(true));
+
+    // 5. `mdat`-first AVIF with `size == 0` EOF-sized `meta` -> needed EOF for header -> Some(false)
+    let (mut mdat_first, _) = build_mdat_first_avif(&kodim, 0);
+    let mf_boxes = scan_top_boxes(&mdat_first);
+    let mf_meta = mf_boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
+    let meta_off = mf_meta.offset() as usize;
+    mdat_first[meta_off..meta_off + 4].copy_from_slice(&0u32.to_be_bytes());
+    assert_eq!(probe_streams_at_header(&mdat_first, false), Some(false));
+    assert_eq!(probe_streams_at_header(&mdat_first, true), Some(false));
+}
+
+#[test]
+fn multi_mdat_half_open_bounds_and_optional_file_range_to_end() {
+    let orig =
+        std::fs::read("zenavif-parse/tests/colors-animated-8bpc-alpha-exif-xmp.avif").unwrap();
+    let (_, _, ref_fmt, ref_bytes) = decode_oneshot(&|| AvifDecoderConfig::new().job(), &orig, &[]);
+    let (multi_mdat, expected_exif) = build_multi_mdat_file_range_to_end_avif(&orig);
+    assert!(!expected_exif.is_empty());
+
+    // 1. IncrementalDecode: primary + Exif both use FileRangeToEnd across separate mdats!
+    {
+        let mut dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_incremental_decoder(&[])
+            .unwrap();
+        let mut src = SliceReadAt::new(&multi_mdat);
+        let mut sink = CollectSink::new();
+        let _ = drive_from_read_at(
+            &mut *dec,
+            &mut src,
+            &mut sink,
+            None,
+            DriveOptions::default(),
+        )
+        .expect("incremental multi-mdat FileRangeToEnd");
+        assert_eq!(sink.pixel_format(), Some(ref_fmt.clone()));
+        assert_eq!(sink.bytes(), ref_bytes.as_slice());
+        let details = dec.take_details().expect("details");
+        assert_eq!(
+            details.info.embedded_metadata.exif.as_deref(),
+            Some(expected_exif.as_slice()),
+            "Exif FileRangeToEnd must stop at enclosing mdat2 end"
+        );
+    }
+
+    // 2. ControlledIncrementalDecode: same bit-exact pixels + exact Exif + 0/0 budget!
+    {
+        let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
+        let dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut policy_dec = PolicyDecoder::new(dec, PolicySet::new());
+        let mut src = SliceReadAt::new(&multi_mdat);
+        let mut sink = CollectSink::new();
+        let _ = drive_from_read_at(
+            &mut policy_dec,
+            &mut src,
+            &mut sink,
+            None,
+            DriveOptions::default(),
+        )
+        .expect("controlled multi-mdat FileRangeToEnd");
+        assert_eq!(sink.pixel_format(), Some(ref_fmt.clone()));
+        assert_eq!(sink.bytes(), ref_bytes.as_slice());
+        let details = policy_dec.take_details().expect("controlled details");
+        assert_eq!(
+            details.info.embedded_metadata.exif.as_deref(),
+            Some(expected_exif.as_slice()),
+            "controlled Exif FileRangeToEnd must stop at enclosing mdat2 end"
+        );
+        drop(policy_dec);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+    }
+
+    // 3. Seekable pull: bit-exact primary + alpha pixels across multi-mdat FileRangeToEnd!
+    {
+        let mut src = ReadAtShim(SliceReadAt::new(&multi_mdat));
+        let mut sink = CollectSink::new();
+        let _ = AvifDecoderConfig::new()
+            .job()
+            .push_decoder_from_source(&mut src, &mut sink, &[])
+            .expect("seekable multi-mdat FileRangeToEnd");
+        assert_eq!(sink.pixel_format(), Some(ref_fmt));
+        assert_eq!(sink.bytes(), ref_bytes.as_slice());
+    }
+}
+
+#[test]
+fn decode_details_source_encoding_and_hdr_cll_parity() {
+    // 1. Standard AVIF (`kodim03`): `source_encoding` (`AvifProbe`) parity across
+    //    one-shot `Decode`, `IncrementalDecode`, and `ControlledIncrementalDecode`.
+    {
+        let kodim = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
+        let oneshot = AvifDecoderConfig::new()
+            .job()
+            .decoder(Cow::Borrowed(&kodim), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        let ref_se = oneshot
+            .source_encoding_details()
+            .expect("one-shot source_encoding_details");
+        let ref_probe = (ref_se as &dyn std::any::Any)
+            .downcast_ref::<zenavif::detect::AvifProbe>()
+            .expect("one-shot AvifProbe");
+
+        // Incremental
+        let mut inc = AvifDecoderConfig::new()
+            .job()
+            .dyn_incremental_decoder(&[])
+            .unwrap();
+        let mut sink = CollectSink::new();
+        let _ = drive_from_slice(&mut *inc, &kodim, &mut sink, None, 1024).unwrap();
+        let inc_details = inc.take_details().expect("incremental details");
+        let inc_se = inc_details
+            .source_encoding
+            .as_deref()
+            .expect("incremental DecodeDetails.source_encoding");
+        let inc_probe = (inc_se as &dyn std::any::Any)
+            .downcast_ref::<zenavif::detect::AvifProbe>()
+            .expect("incremental DecodeDetails.source_encoding AvifProbe");
+        assert_eq!(inc_probe.width, ref_probe.width);
+        assert_eq!(inc_probe.height, ref_probe.height);
+        assert_eq!(inc_probe.bit_depth, ref_probe.bit_depth);
+        assert_eq!(inc_probe.profile, ref_probe.profile);
+        assert_eq!(inc_probe.lossless, ref_probe.lossless);
+        assert_eq!(
+            inc_probe.quality.as_ref().map(|q| q.quantizer),
+            ref_probe.quality.as_ref().map(|q| q.quantizer)
+        );
+        assert_eq!(
+            inc_details
+                .info
+                .source_encoding_details()
+                .and_then(|d| d.source_generic_quality()),
+            ref_se.source_generic_quality()
+        );
+
+        // Controlled
+        let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
+        let ctrl = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut policy_dec = PolicyDecoder::new(ctrl, PolicySet::new());
+        let mut src = SliceReadAt::new(&kodim);
+        let mut sink2 = CollectSink::new();
+        let _ = drive_from_read_at(
+            &mut policy_dec,
+            &mut src,
+            &mut sink2,
+            None,
+            DriveOptions::default(),
+        )
+        .unwrap();
+        let ctrl_details = policy_dec.take_details().expect("controlled details");
+        let ctrl_se = ctrl_details
+            .source_encoding
+            .as_deref()
+            .expect("controlled DecodeDetails.source_encoding");
+        let ctrl_probe = (ctrl_se as &dyn std::any::Any)
+            .downcast_ref::<zenavif::detect::AvifProbe>()
+            .expect("controlled DecodeDetails.source_encoding AvifProbe");
+        assert_eq!(ctrl_probe.width, ref_probe.width);
+        assert_eq!(ctrl_probe.height, ref_probe.height);
+        assert_eq!(ctrl_probe.bit_depth, ref_probe.bit_depth);
+        assert_eq!(ctrl_probe.profile, ref_probe.profile);
+        assert_eq!(ctrl_probe.lossless, ref_probe.lossless);
+        assert_eq!(
+            ctrl_probe.quality.as_ref().map(|q| q.quantizer),
+            ref_probe.quality.as_ref().map(|q| q.quantizer)
+        );
+        assert_eq!(
+            ctrl_details
+                .info
+                .source_encoding_details()
+                .and_then(|d| d.source_generic_quality()),
+            ref_se.source_generic_quality()
+        );
+        drop(policy_dec);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+    }
+
+    // 2. Gain-map HDR reconstruction (`seine_sdr_gainmap_srgb.avif`):
+    //    measured `MaxCLL` / `MaxFALL` (`ContentLightLevel` + `HdrMetadata`) AND
+    //    `source_encoding` (`AvifProbe`) must match one-shot `Decode` across BOTH
+    //    `IncrementalDecode` and `ControlledIncrementalDecode`!
+    {
+        let seine =
+            std::fs::read("zenavif-parse/tests/gainmap/seine_sdr_gainmap_srgb.avif").unwrap();
+        let render = GainMapRender::ReconstructHdr {
+            target_headroom: Some(2.0),
+        };
+        let oneshot = AvifDecoderConfig::new()
+            .job()
+            .with_gain_map_render(render)
+            .decoder(Cow::Borrowed(&seine), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        let ref_cll = oneshot
+            .info()
+            .source_color
+            .content_light_level
+            .expect("one-shot ReconstructHdr must measure ContentLightLevel");
+        assert!(ref_cll.max_content_light_level > 0);
+
+        // Incremental
+        let mut inc = AvifDecoderConfig::new()
+            .job()
+            .with_gain_map_render(render)
+            .dyn_incremental_decoder(&[])
+            .unwrap();
+        let mut sink = CollectSink::new();
+        let _ = drive_from_slice(&mut *inc, &seine, &mut sink, None, 1024).unwrap();
+        let inc_details = inc.take_details().expect("incremental HDR details");
+        assert_eq!(
+            inc_details.info.source_color.content_light_level,
+            Some(ref_cll)
+        );
+        assert_eq!(
+            inc_details
+                .extensions
+                .get::<zenpixels::hdr::ContentLightLevel>()
+                .copied(),
+            Some(ref_cll)
+        );
+        assert_eq!(
+            inc_details
+                .extensions
+                .get::<zenpixels::HdrMetadata>()
+                .and_then(|h| h.content_light_level),
+            Some(ref_cll)
+        );
+        assert!(inc_details.source_encoding.is_some());
+
+        // Controlled
+        let budget = StorageBudget::new(64 * 1024 * 1024, 4096);
+        let ctrl = AvifDecoderConfig::new()
+            .job()
+            .with_gain_map_render(render)
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut policy_dec = PolicyDecoder::new(ctrl, PolicySet::new());
+        let mut src = SliceReadAt::new(&seine);
+        let mut sink2 = CollectSink::new();
+        let _ = drive_from_read_at(
+            &mut policy_dec,
+            &mut src,
+            &mut sink2,
+            None,
+            DriveOptions::default(),
+        )
+        .unwrap();
+        let ctrl_details = policy_dec.take_details().expect("controlled HDR details");
+        assert_eq!(
+            ctrl_details
+                .extensions
+                .get::<zenpixels::hdr::ContentLightLevel>()
+                .copied(),
+            Some(ref_cll),
+            "controlled HDR completion must preserve measured ContentLightLevel"
+        );
+        assert_eq!(
+            ctrl_details
+                .extensions
+                .get::<zenpixels::HdrMetadata>()
+                .and_then(|h| h.content_light_level),
+            Some(ref_cll),
+            "controlled HDR completion must preserve HdrMetadata"
+        );
+        assert!(
+            ctrl_details.source_encoding.is_some(),
+            "controlled HDR completion must populate source_encoding"
+        );
+        drop(policy_dec);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+    }
 }

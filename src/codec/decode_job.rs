@@ -307,7 +307,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
         preferred: &[PixelFormat],
     ) -> Result<Box<zencodec::decode::DynIncrementalDecoder>, zencodec::decode::BoxedError> {
         Ok(zencodec::decode::erase_incremental(
-            super::incremental::AvifIncremental::new(self, preferred),
+            super::incremental::AvifIncremental::try_new(self, preferred)?,
         ))
     }
 

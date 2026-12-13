@@ -57,11 +57,64 @@ use crate::pixel::{PixelBufExt as _, from_pixels, native_spec};
 use crate::strip_convert::StripConverter;
 use crate::yuv_convert::{self, ChromaSubsampling, YuvMatrix, YuvRange};
 
+/// Initial byte peek for AV1 Sequence Header discovery (covers the common case
+/// where `OBU_SEQUENCE_HEADER` immediately follows an optional temporal delimiter).
+pub(super) const INITIAL_SEQ_HEADER_PEEK_BYTES: usize = 64;
+
+/// Maximum total bytes peeked across initial extent(s) for AV1 Sequence Header
+/// discovery before `HeaderReady` / `InterpretationFacts::Final`.
+///
+/// Never reads a full coded `mdat` payload during pre-adoption discovery.
+pub(super) const MAX_SEQ_HEADER_PEEK_BYTES: usize = 4096;
+
 /// Payload bounds of a top-level `mdat` box, recorded without reading its bytes.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MdatRange {
     pub(super) payload_offset: u64,
     pub(super) payload_len: u64,
+}
+
+/// Absolute file bounds of the `meta` box's `idat` payload, recorded without
+/// retaining a copy of `meta` or `idat` bytes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IdatFileRange {
+    pub(super) payload_offset: u64,
+    pub(super) payload_len: u64,
+}
+
+/// One validated file slice to copy into `dst[dst_start..dst_start + len]`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PlannedExtent {
+    pub(super) file_offset: u64,
+    pub(super) dst_start: usize,
+    pub(super) len: usize,
+}
+
+/// Validated byte-read plan produced BEFORE allocating any target buffer.
+pub(super) struct PlannedItemRead {
+    pub(super) total_bytes: usize,
+    pub(super) slices: Vec<PlannedExtent>,
+}
+
+/// Verify that the job's selected [`crate::DecodeBackend`] is supported by the
+/// sparse / sans-I/O / controlled / seekable decode paths.
+///
+/// Refuses unsupported optional backends loudly BEFORE any I/O, interpretation
+/// adoption, or sink effects rather than silently switching to `Rav1dSafe`.
+pub(super) fn validate_sparse_backend(cfg: &crate::DecoderConfig) -> Result<()> {
+    match cfg.decode_backend {
+        crate::DecodeBackend::Rav1dSafe => Ok(()),
+        #[cfg(feature = "zenav1-aom")]
+        crate::DecodeBackend::Zenav1Aom => Err(at!(Error::Unsupported(
+            "DecodeBackend::Zenav1Aom is not supported on sparse incremental, controlled, \
+             or seekable decode paths; select DecodeBackend::Rav1dSafe or use buffered Decode"
+        ))),
+        #[cfg(feature = "unsafe-asm")]
+        crate::DecodeBackend::Rav1dFfi => Err(at!(Error::Unsupported(
+            "DecodeBackend::Rav1dFfi is only supported on raw OBU decode, not container \
+             incremental, controlled, or seekable paths"
+        ))),
+    }
 }
 
 /// Build a `zenavif_parse::DecodeConfig` honoring all parser resource limits
@@ -94,28 +147,49 @@ pub(super) fn check_memory_limit(limits: &ResourceLimits, bytes: u64) -> Result<
         .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))
 }
 
-/// Resolve a file-backed extent into an absolute `(offset, len)` pair.
-///
-/// Returns `Ok(None)` for [`ExtentSource::Inline`] extents (no file read needed).
+/// Resolve any [`ExtentSource`] into an absolute `(offset, len)` file byte range,
+/// validating overflow, half-open `mdat` containment (matching `AvifParser`),
+/// `idat` containment, and known EOF bounds BEFORE any buffer allocation.
 pub(super) fn resolve_extent_range(
     ext: &ExtentSource,
     mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
     total_len: Option<u64>,
-) -> Result<Option<(u64, u64)>> {
+) -> Result<(u64, u64)> {
     match ext {
         ExtentSource::FileRange { offset, len } => {
-            offset.checked_add(*len).ok_or_else(|| {
+            let end = offset.checked_add(*len).ok_or_else(|| {
                 at!(Error::Parse(zenavif_parse::Error::InvalidData(
                     "extent overflow"
                 )))
             })?;
-            Ok(Some((*offset, *len)))
+            if let Some(total) = total_len
+                && end > total
+            {
+                return Err(at!(Error::UnexpectedEof("extent extends past EOF")));
+            }
+            Ok((*offset, *len))
         }
         ExtentSource::FileRangeToEnd { offset } => {
+            // Half-open `mdat` containment (`start <= offset < end`), matching
+            // `AvifParser::extent_byte_range` so an offset at an `mdat`'s exact
+            // end does not return an empty range instead of falling through.
             for mdat in mdat_ranges {
-                let end = mdat.payload_offset.saturating_add(mdat.payload_len);
-                if *offset >= mdat.payload_offset && *offset <= end {
-                    return Ok(Some((*offset, end - *offset)));
+                let end = mdat
+                    .payload_offset
+                    .checked_add(mdat.payload_len)
+                    .ok_or_else(|| {
+                        at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                            "mdat end overflow"
+                        )))
+                    })?;
+                if *offset >= mdat.payload_offset && *offset < end {
+                    if let Some(total) = total_len
+                        && end > total
+                    {
+                        return Err(at!(Error::UnexpectedEof("mdat extent extends past EOF")));
+                    }
+                    return Ok((*offset, end - *offset));
                 }
             }
             let total = total_len
@@ -125,13 +199,124 @@ pub(super) fn resolve_extent_range(
                     "extent offset past EOF"
                 ))));
             }
-            Ok(Some((*offset, total - *offset)))
+            Ok((*offset, total - *offset))
         }
-        ExtentSource::Inline(_) => Ok(None),
+        ExtentSource::IdatRange { offset, len } => {
+            let idat = idat_range.ok_or_else(|| {
+                at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "idat extent without recorded idat box"
+                )))
+            })?;
+            let rel_end = offset.checked_add(*len).ok_or_else(|| {
+                at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "idat extent overflow"
+                )))
+            })?;
+            if rel_end > idat.payload_len {
+                return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "idat extent out of bounds"
+                ))));
+            }
+            let file_off = idat.payload_offset.checked_add(*offset).ok_or_else(|| {
+                at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "idat file offset overflow"
+                )))
+            })?;
+            let file_end = file_off.checked_add(*len).ok_or_else(|| {
+                at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "idat file end overflow"
+                )))
+            })?;
+            if let Some(total) = total_len
+                && file_end > total
+            {
+                return Err(at!(Error::UnexpectedEof("idat extent extends past EOF")));
+            }
+            Ok((file_off, *len))
+        }
         _ => Err(at!(Error::Unsupported(
             "unrecognized extent source variant"
         ))),
     }
+}
+
+/// Validate and plan all file slices for `loc` BEFORE allocating any buffer.
+pub(super) fn plan_item_read(
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    total_len: Option<u64>,
+    limits: &ResourceLimits,
+) -> Result<PlannedItemRead> {
+    let mut total_bytes = 0usize;
+    let mut slices = Vec::with_capacity(loc.extents().len());
+    for ext in loc.extents() {
+        let (off, len) = resolve_extent_range(ext, mdat_ranges, idat_range, total_len)?;
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| at!(Error::Malformed("extent overflow")))?;
+        check_input_limit(limits, end)?;
+        let len_usize = usize::try_from(len).map_err(|_| at!(Error::OutOfMemory))?;
+        let next_total = total_bytes
+            .checked_add(len_usize)
+            .ok_or_else(|| at!(Error::OutOfMemory))?;
+        check_memory_limit(limits, next_total as u64)?;
+        if len_usize > 0 {
+            slices.push(PlannedExtent {
+                file_offset: off,
+                dst_start: total_bytes,
+                len: len_usize,
+            });
+        }
+        total_bytes = next_total;
+    }
+    Ok(PlannedItemRead {
+        total_bytes,
+        slices,
+    })
+}
+
+/// Plan a strictly bounded prefix read of at most `max_bytes` across the
+/// leading extent(s) of `loc` (single-extent, multi-extent, `FileRange`,
+/// `FileRangeToEnd`, or `IdatRange`), NEVER reading a full coded payload.
+pub(super) fn plan_bounded_prefix_read(
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    total_len: Option<u64>,
+    limits: &ResourceLimits,
+    max_bytes: usize,
+) -> Result<PlannedItemRead> {
+    let mut total_bytes = 0usize;
+    let mut slices = Vec::new();
+    for ext in loc.extents() {
+        if total_bytes >= max_bytes {
+            break;
+        }
+        let (off, len) = resolve_extent_range(ext, mdat_ranges, idat_range, total_len)?;
+        let remaining = (max_bytes - total_bytes) as u64;
+        let take = len.min(remaining);
+        if take == 0 {
+            continue;
+        }
+        let end = off
+            .checked_add(take)
+            .ok_or_else(|| at!(Error::Malformed("extent overflow")))?;
+        check_input_limit(limits, end)?;
+        let take_usize = take as usize;
+        let next_total = total_bytes + take_usize;
+        check_memory_limit(limits, next_total as u64)?;
+        slices.push(PlannedExtent {
+            file_offset: off,
+            dst_start: total_bytes,
+            len: take_usize,
+        });
+        total_bytes = next_total;
+    }
+    Ok(PlannedItemRead {
+        total_bytes,
+        slices,
+    })
 }
 
 /// Whether `location` contains any [`ExtentSource::FileRangeToEnd`] extent.
@@ -139,6 +324,173 @@ pub(super) fn location_needs_eof_bounds(loc: &ItemLocation) -> bool {
     loc.extents()
         .iter()
         .any(|e| matches!(e, ExtentSource::FileRangeToEnd { .. }))
+}
+
+/// Whether any item that may be read during this decode uses
+/// [`ExtentSource::FileRangeToEnd`], requiring remaining top-level `mdat` box
+/// headers to be scanned so `FileRangeToEnd` resolves to its enclosing `mdat`
+/// rather than swallowing subsequent boxes.
+pub(super) fn any_item_needs_mdat_bounds(meta: &SparseAvifMeta, include_optional: bool) -> bool {
+    let core = location_needs_eof_bounds(meta.primary_extents())
+        || meta.alpha_extents().is_some_and(location_needs_eof_bounds)
+        || meta
+            .gain_map_tmap_extents()
+            .is_some_and(location_needs_eof_bounds)
+        || meta
+            .gain_map_extents()
+            .is_some_and(location_needs_eof_bounds)
+        || (0..meta.grid_tile_count())
+            .any(|i| meta.tile_extents(i).is_some_and(location_needs_eof_bounds));
+    if core {
+        return true;
+    }
+    if include_optional {
+        return meta.exif_extents().is_some_and(location_needs_eof_bounds)
+            || meta.xmp_extents().is_some_and(location_needs_eof_bounds)
+            || meta.depth_extents().is_some_and(location_needs_eof_bounds);
+    }
+    false
+}
+
+/// Compute the maximum end byte offset across a location's explicit extents,
+/// returning `None` if any extent is `FileRangeToEnd` without a resolved bound.
+fn max_end_offset_of(
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    total_len: Option<u64>,
+) -> Option<u64> {
+    let mut max_end = 0u64;
+    for ext in loc.extents() {
+        let (off, len) = resolve_extent_range(ext, mdat_ranges, idat_range, total_len).ok()?;
+        let end = off.checked_add(len)?;
+        max_end = max_end.max(end);
+    }
+    Some(max_end)
+}
+
+/// Derive a truthful `IncrementalDecode::streams_before_eof()` answer from the
+/// actual required byte ranges and whether EOF was already needed during header
+/// discovery.
+///
+/// - `Some(false)` when header discovery already required EOF (e.g. an EOF-sized
+///   box before `meta` or a `FileRangeToEnd` scan), OR when `total_len` is known
+///   and emitting the first final row requires reading through `total_len`.
+/// - `Some(true)` when emitting the first final row requires strictly fewer bytes
+///   than a later known byte in the file (e.g. multi-row `meta`-first grid whose
+///   row 0 ends before rows 1..N, OR a still whose required coded items end
+///   strictly before known trailing items/boxes or `total_len`).
+/// - `None` when EOF was not needed, `total_len` is unknown, and no known item
+///   lies past the required coded range (cannot tell whether trailing boxes exist).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_streams_before_eof(
+    meta: &SparseAvifMeta,
+    plan: &DecodePlan,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    total_len: Option<u64>,
+    needed_eof_for_header: bool,
+    meta_end_offset: u64,
+) -> Option<bool> {
+    if needed_eof_for_header {
+        return Some(false);
+    }
+
+    // 1. Multi-row Preserve grid: streams row 0 before requesting rows 1..N.
+    if meta.is_grid()
+        && !plan.will_bake
+        && plan.reconstruct_headroom.is_none()
+        && let Some(grid) = meta.grid_config()
+        && grid.rows > 1
+    {
+        let cols = grid.columns as usize;
+        let mut row0_max_end = meta_end_offset;
+        let mut row0_known = true;
+        for col in 0..cols {
+            let Some(loc) = meta.tile_extents(col) else {
+                row0_known = false;
+                break;
+            };
+            match max_end_offset_of(loc, mdat_ranges, idat_range, total_len) {
+                Some(end) => row0_max_end = row0_max_end.max(end),
+                None => {
+                    row0_known = false;
+                    break;
+                }
+            }
+        }
+        if row0_known {
+            let mut later_max_end = 0u64;
+            for i in cols..meta.grid_tile_count() {
+                if let Some(loc) = meta.tile_extents(i)
+                    && let Some(end) = max_end_offset_of(loc, mdat_ranges, idat_range, total_len)
+                {
+                    later_max_end = later_max_end.max(end);
+                }
+            }
+            if later_max_end > row0_max_end {
+                return Some(true);
+            }
+            if let Some(total) = total_len {
+                return Some(row0_max_end < total);
+            }
+        }
+    }
+
+    // 2. General case: compute max byte end required before emitting the first final row.
+    let mut required_end = meta_end_offset;
+    if meta.is_grid() {
+        for i in 0..meta.grid_tile_count() {
+            let loc = meta.tile_extents(i)?;
+            let end = max_end_offset_of(loc, mdat_ranges, idat_range, total_len)?;
+            required_end = required_end.max(end);
+        }
+    } else {
+        let end = max_end_offset_of(meta.primary_extents(), mdat_ranges, idat_range, total_len)?;
+        required_end = required_end.max(end);
+        if let Some(alpha) = meta.alpha_extents() {
+            let a_end = max_end_offset_of(alpha, mdat_ranges, idat_range, total_len)?;
+            required_end = required_end.max(a_end);
+        }
+    }
+    if plan.reconstruct_headroom.is_some()
+        && let Some(gm) = meta.gain_map_extents()
+    {
+        let gm_end = max_end_offset_of(gm, mdat_ranges, idat_range, total_len)?;
+        required_end = required_end.max(gm_end);
+    }
+
+    if let Some(total) = total_len {
+        return Some(required_end < total);
+    }
+
+    // Without `total_len`, check if any known non-required item in `meta` (or
+    // recorded `mdat`) proves bytes exist strictly past `required_end`.
+    let mut known_further_end = 0u64;
+    for opt in [
+        meta.exif_extents(),
+        meta.xmp_extents(),
+        meta.depth_extents(),
+        meta.gain_map_tmap_extents(),
+        meta.gain_map_extents(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(end) = max_end_offset_of(opt, mdat_ranges, idat_range, total_len) {
+            known_further_end = known_further_end.max(end);
+        }
+    }
+    for mdat in mdat_ranges {
+        if let Some(end) = mdat.payload_offset.checked_add(mdat.payload_len) {
+            known_further_end = known_further_end.max(end);
+        }
+    }
+    if known_further_end > required_end {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// Reject grid AVIFs carrying alpha auxiliary items — matches
@@ -1511,15 +1863,137 @@ pub(super) fn finalize_strip(
     }
 }
 
-/// Build [`DecodeDetails`] (including optional gain-map and depth-map extensions)
+/// Build [`crate::detect::AvifProbe`] from `SparseAvifMeta` and an already-read
+/// AV1 OBU item (primary item or tile 0), matching `crate::detect::probe` with
+/// zero additional I/O.
+pub(super) fn build_avif_probe(
+    meta: &SparseAvifMeta,
+    primary_obu: &[u8],
+    has_animation: bool,
+) -> Option<crate::detect::AvifProbe> {
+    use crate::detect::{
+        AvifProbe, ChromaSampling as DetectChroma, Confidence, QualityEstimate, Recommendation,
+    };
+
+    let av1 = AV1Metadata::parse_av1_bitstream(primary_obu).ok()?;
+    let has_alpha = meta.has_alpha();
+    let has_icc_profile = matches!(
+        meta.color_info(),
+        Some(zenavif_parse::ColorInformation::IccProfile(_))
+    );
+    let (color_primaries, transfer_characteristics, matrix_coefficients, full_range) =
+        match meta.nclx_color_info() {
+            Some(zenavif_parse::ColorInformation::Nclx {
+                color_primaries: cp,
+                transfer_characteristics: tc,
+                matrix_coefficients: mc,
+                full_range: fr,
+            }) => (Some(*cp as u8), Some(*tc as u8), Some(*mc as u8), Some(*fr)),
+            _ => (None, None, None, None),
+        };
+
+    let width = av1.max_frame_width.get();
+    let height = av1.max_frame_height.get();
+    let bit_depth = av1.bit_depth;
+    let profile = av1.seq_profile;
+    let monochrome = av1.monochrome;
+    let cs = av1.chroma_subsampling;
+    let chroma_sampling = if monochrome {
+        DetectChroma::Monochrome
+    } else if cs.horizontal && cs.vertical {
+        DetectChroma::Yuv420
+    } else if cs.horizontal {
+        DetectChroma::Yuv422
+    } else {
+        DetectChroma::Yuv444
+    };
+
+    let lossless = av1.lossless;
+    let quality = av1.base_q_idx.map(|qp| {
+        let estimated_quality = if qp == 0 {
+            100.0
+        } else {
+            let q = qp as f32;
+            let base = 100.0 - (q * 100.0 / 255.0);
+            (base * (1.0 + 0.3 * (1.0 - base / 100.0))).clamp(1.0, 100.0)
+        };
+        QualityEstimate {
+            quantizer: qp,
+            estimated_quality,
+            confidence: Confidence::FromFrameHeader,
+        }
+    });
+
+    let mut recommendations = Vec::new();
+    if lossless != Some(true)
+        && let Some(ref q) = quality
+    {
+        if q.estimated_quality > 85.0 {
+            recommendations.push(Recommendation::ReduceQuality);
+        }
+        if q.estimated_quality < 30.0 {
+            recommendations.push(Recommendation::AvoidReencoding);
+        }
+    }
+    if chroma_sampling == DetectChroma::Yuv444 && !monochrome && lossless != Some(true) {
+        recommendations.push(Recommendation::UseChromaSubsampling);
+    }
+    if bit_depth > 8 {
+        let is_hdr = transfer_characteristics
+            .map(|tc| tc == 16 || tc == 18)
+            .unwrap_or(false);
+        if !is_hdr {
+            recommendations.push(Recommendation::ReduceBitDepth);
+        }
+    }
+
+    Some(AvifProbe {
+        width,
+        height,
+        bit_depth,
+        profile,
+        monochrome,
+        chroma_sampling,
+        has_alpha,
+        has_animation,
+        lossless,
+        quality,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
+        has_icc_profile,
+        recommendations,
+    })
+}
+
+/// Build [`DecodeDetails`] (including optional source-encoding probe, measured
+/// reconstructed HDR light levels, gain-map, and depth-map extensions)
 /// matching `AvifDecoder::decode_inner`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_decode_details(
     job: &AvifDecodeJob,
-    final_info: ImageInfo,
+    mut final_info: ImageInfo,
+    avif_probe: Option<crate::detect::AvifProbe>,
+    reconstructed_cll: Option<(u16, u16)>,
     gain_map: Option<AvifGainMap>,
     depth_map: Option<AvifDepthMap>,
 ) -> Result<DecodeDetails> {
+    if let Some(ref probe) = avif_probe {
+        final_info = final_info.with_source_encoding_details(probe.clone());
+    }
+    let mastering = final_info.source_color.mastering_display;
     let mut details = DecodeDetails::new(final_info);
+    if let Some(probe) = avif_probe {
+        details.source_encoding = Some(Box::new(probe));
+    }
+    if let Some((max_cll, max_fall)) = reconstructed_cll {
+        let cll = zenpixels::hdr::ContentLightLevel::new(max_cll, max_fall);
+        details.extensions.insert(cll);
+        details
+            .extensions
+            .insert(zenpixels::HdrMetadata::new(Some(cll), mastering));
+    }
     let surface_components = matches!(
         job.gain_map_render,
         GainMapRender::Components | GainMapRender::ReconstructHdr { .. }
@@ -1642,92 +2116,31 @@ fn read_box_header_from_source(
     }
 }
 
-fn read_item_from_source(
+fn read_planned_from_source(
     source: &mut dyn DynReadAt,
-    loc: &ItemLocation,
-    mdat_ranges: &[MdatRange],
-    total_len: &mut Option<u64>,
-    limits: &ResourceLimits,
+    plan: &PlannedItemRead,
     alloc_pref: AllocPref,
 ) -> Result<Vec<u8>> {
-    if let Some(inline) = loc.inline_bytes() {
-        check_memory_limit(limits, inline.len() as u64)?;
-        return Ok(inline.to_vec());
-    }
-    // Resolve total_len lazily only when an EOF-sized extent actually needs it.
-    if location_needs_eof_bounds(loc) && total_len.is_none() {
-        let len = source.len().map_err(map_source_err)?;
-        check_input_limit(limits, len)?;
-        *total_len = Some(len);
-    }
-
-    let mut total_bytes = 0usize;
-    let mut ranges: Vec<Option<(u64, usize)>> = Vec::with_capacity(loc.extents().len());
-    for ext in loc.extents() {
-        match ext {
-            ExtentSource::Inline(bytes) => {
-                total_bytes = total_bytes
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| at!(Error::OutOfMemory))?;
-                ranges.push(None);
-            }
-            _ => {
-                let Some((off, len)) = resolve_extent_range(ext, mdat_ranges, *total_len)? else {
-                    ranges.push(None);
-                    continue;
-                };
-                let end = off
-                    .checked_add(len)
-                    .ok_or_else(|| at!(Error::Malformed("extent overflow")))?;
-                check_input_limit(limits, end)?;
-                let len_usize = usize::try_from(len).map_err(|_| at!(Error::OutOfMemory))?;
-                total_bytes = total_bytes
-                    .checked_add(len_usize)
-                    .ok_or_else(|| at!(Error::OutOfMemory))?;
-                ranges.push(Some((off, len_usize)));
-            }
-        }
-    }
-    check_memory_limit(limits, total_bytes as u64)?;
-    let mut buf = alloc_zeroed::<u8>(alloc_pref, true, total_bytes)?;
-
-    // Copy inline extents and batch file extents via `read_many_at`.
-    let mut cursor = 0usize;
-    let mut file_slices: Vec<(u64, usize, usize)> = Vec::new();
-    for (ext, resolved) in loc.extents().iter().zip(ranges) {
-        match (ext, resolved) {
-            (ExtentSource::Inline(bytes), None) => {
-                buf[cursor..cursor + bytes.len()].copy_from_slice(bytes);
-                cursor += bytes.len();
-            }
-            (_, Some((off, len))) => {
-                file_slices.push((off, cursor, len));
-                cursor += len;
-            }
-            _ => {}
-        }
-    }
-    if file_slices.len() == 1 {
-        let (off, start, len) = file_slices[0];
-        if len > 0 {
+    let mut buf = alloc_zeroed::<u8>(alloc_pref, true, plan.total_bytes)?;
+    if plan.slices.len() == 1 {
+        let s = plan.slices[0];
+        if s.len > 0 {
             source
-                .read_exact_at(off, &mut buf[start..start + len])
+                .read_exact_at(s.file_offset, &mut buf[s.dst_start..s.dst_start + s.len])
                 .map_err(map_source_err)?;
         }
-    } else if !file_slices.is_empty() {
-        // Split `buf` into non-overlapping mutable slices so `read_many_at` can
-        // issue concurrent range reads in a single round trip.
-        let mut reqs: Vec<(u64, &mut [u8])> = Vec::with_capacity(file_slices.len());
+    } else if !plan.slices.is_empty() {
+        let mut reqs: Vec<(u64, &mut [u8])> = Vec::with_capacity(plan.slices.len());
         let mut rest = buf.as_mut_slice();
         let mut consumed = 0usize;
-        for (off, start, len) in file_slices {
-            let skip = start - consumed;
+        for s in &plan.slices {
+            let skip = s.dst_start - consumed;
             let (_, after_skip) = rest.split_at_mut(skip);
-            let (slice, tail) = after_skip.split_at_mut(len);
+            let (slice, tail) = after_skip.split_at_mut(s.len);
             rest = tail;
-            consumed = start + len;
+            consumed = s.dst_start + s.len;
             if !slice.is_empty() {
-                reqs.push((off, slice));
+                reqs.push((s.file_offset, slice));
             }
         }
         if !reqs.is_empty() {
@@ -1737,31 +2150,69 @@ fn read_item_from_source(
     Ok(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn read_item_from_source(
+    source: &mut dyn DynReadAt,
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    alloc_pref: AllocPref,
+) -> Result<Vec<u8>> {
+    // Resolve total_len lazily only when an EOF-sized extent actually needs it.
+    if location_needs_eof_bounds(loc) && total_len.is_none() {
+        let len = source.len().map_err(map_source_err)?;
+        check_input_limit(limits, len)?;
+        *total_len = Some(len);
+    }
+    let plan = plan_item_read(loc, mdat_ranges, idat_range, *total_len, limits)?;
+    read_planned_from_source(source, &plan, alloc_pref)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_seq_header_peek_from_source(
     source: &mut dyn DynReadAt,
     loc: &ItemLocation,
     mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     alloc_pref: AllocPref,
-) -> Result<AV1Metadata> {
-    // Fast path: read only the leading 64 bytes of the first extent if single-extent.
-    if loc.extents().len() == 1
-        && let Some((off, len)) = resolve_extent_range(&loc.extents()[0], mdat_ranges, *total_len)?
-        && len > 64
-    {
-        let peek_len = 64usize;
-        check_input_limit(limits, off.saturating_add(peek_len as u64))?;
-        let mut buf = [0u8; 64];
-        source
-            .read_exact_at(off, &mut buf)
-            .map_err(map_source_err)?;
-        if let Ok(meta) = AV1Metadata::parse_sequence_header_prefix(&buf) {
-            return Ok(meta);
-        }
+) -> Result<Option<AV1Metadata>> {
+    if location_needs_eof_bounds(loc) && total_len.is_none() {
+        let len = source.len().map_err(map_source_err)?;
+        check_input_limit(limits, len)?;
+        *total_len = Some(len);
     }
-    let full = read_item_from_source(source, loc, mdat_ranges, total_len, limits, alloc_pref)?;
-    AV1Metadata::parse_av1_bitstream(&full).map_err(|e| e.map_error(Error::Parse))
+    let initial = plan_bounded_prefix_read(
+        loc,
+        mdat_ranges,
+        idat_range,
+        *total_len,
+        limits,
+        INITIAL_SEQ_HEADER_PEEK_BYTES,
+    )?;
+    let prefix = read_planned_from_source(source, &initial, alloc_pref)?;
+    if let Ok(meta) = AV1Metadata::parse_sequence_header_prefix(&prefix) {
+        return Ok(Some(meta));
+    }
+    if initial.total_bytes < INITIAL_SEQ_HEADER_PEEK_BYTES {
+        return Ok(None);
+    }
+    let full_plan = plan_bounded_prefix_read(
+        loc,
+        mdat_ranges,
+        idat_range,
+        *total_len,
+        limits,
+        MAX_SEQ_HEADER_PEEK_BYTES,
+    )?;
+    if full_plan.total_bytes <= initial.total_bytes {
+        return Ok(None);
+    }
+    let extended = read_planned_from_source(source, &full_plan, alloc_pref)?;
+    Ok(AV1Metadata::parse_sequence_header_prefix(&extended).ok())
 }
 
 fn write_view_to_sink(
@@ -1816,18 +2267,25 @@ fn push_decoder_from_source_inner(
     };
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
+    let cfg = job.effective_config();
+    validate_sparse_backend(&cfg)?;
+    let parse_cfg = parse_config_from(&cfg);
+
     let mut total_len = source.len_hint();
+    // When the caller sets an explicit `max_input_bytes` cap and the source
+    // does not supply a length hint, query `len()` up front so a decodable
+    // prefix cannot bypass the full-input size limit.
+    if job.limits.max_input_bytes.is_some() && total_len.is_none() {
+        total_len = Some(source.len().map_err(map_source_err)?);
+    }
     if let Some(len) = total_len {
         check_input_limit(&job.limits, len)?;
     }
 
-    let cfg = job.effective_config();
-    let parse_cfg = parse_config_from(&cfg);
-
     // 1. Walk top-level box headers only (8/16B each), skipping `mdat` & unknown boxes.
     let mut offset = 0u64;
     let mut ftyp_payload: Option<Vec<u8>> = None;
-    let mut meta_payload: Option<(Vec<u8>, u64)> = None;
+    let mut meta_payload: Option<(Vec<u8>, u64, u64)> = None;
     let mut mdat_ranges: Vec<MdatRange> = Vec::new();
     let mut box_index = 0usize;
 
@@ -1843,7 +2301,7 @@ fn push_decoder_from_source_inner(
             Err(e) if matches!(e.error(), Error::UnexpectedEof(_)) && box_index > 0 => break,
             Err(e) => return Err(e),
         };
-        if box_index == 0 && header.fourcc != *b"ftyp" {
+        if box_index == 0 && header.fourcc() != *b"ftyp" {
             return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
                 "'ftyp' box must occur first"
             ))));
@@ -1867,8 +2325,13 @@ fn push_decoder_from_source_inner(
             .checked_add(payload_len)
             .ok_or_else(|| at!(Error::Malformed("box end overflow")))?;
         check_input_limit(&job.limits, box_end)?;
+        if let Some(total) = total_len
+            && box_end > total
+        {
+            return Err(at!(Error::UnexpectedEof("box extends past EOF")));
+        }
 
-        if header.fourcc == *b"ftyp" {
+        if header.fourcc() == *b"ftyp" {
             let len_usize = usize::try_from(payload_len).map_err(|_| at!(Error::OutOfMemory))?;
             check_memory_limit(&job.limits, payload_len)?;
             let mut buf = alloc_zeroed::<u8>(cfg.alloc_pref, true, len_usize)?;
@@ -1878,7 +2341,7 @@ fn push_decoder_from_source_inner(
                     .map_err(map_source_err)?;
             }
             ftyp_payload = Some(buf);
-        } else if header.fourcc == *b"meta" {
+        } else if header.fourcc() == *b"meta" {
             if meta_payload.is_some() {
                 return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
                     "duplicate top-level meta box"
@@ -1892,8 +2355,8 @@ fn push_decoder_from_source_inner(
                     .read_exact_at(header.payload_offset(), &mut buf)
                     .map_err(map_source_err)?;
             }
-            meta_payload = Some((buf, header.offset));
-        } else if header.fourcc == *b"mdat" {
+            meta_payload = Some((buf, header.offset(), header.payload_offset()));
+        } else if header.fourcc() == *b"mdat" {
             mdat_ranges.push(MdatRange {
                 payload_offset: header.payload_offset(),
                 payload_len,
@@ -1905,7 +2368,7 @@ fn push_decoder_from_source_inner(
         if ftyp_payload.is_some() && meta_payload.is_some() {
             break;
         }
-        if header.is_eof_sized {
+        if header.is_eof_sized() {
             break;
         }
     }
@@ -1915,7 +2378,7 @@ fn push_decoder_from_source_inner(
             "'ftyp' box must occur first"
         )))
     })?;
-    let (meta_bytes, meta_offset) = meta_payload.ok_or_else(|| {
+    let (meta_bytes, meta_offset, meta_payload_offset) = meta_payload.ok_or_else(|| {
         at!(Error::Parse(zenavif_parse::Error::InvalidData(
             "missing meta"
         )))
@@ -1923,22 +2386,16 @@ fn push_decoder_from_source_inner(
 
     let mut meta = SparseAvifMeta::parse(&ftyp, &meta_bytes, meta_offset, &parse_cfg, stop)
         .map_err(|e| e.map_error(Error::Parse))?;
+    let idat_range = meta.idat_range_in_meta().map(|(s, e)| IdatFileRange {
+        payload_offset: meta_payload_offset.saturating_add(s as u64),
+        payload_len: (e - s) as u64,
+    });
     drop(ftyp);
     drop(meta_bytes);
 
-    // If any primary/alpha/tile/tmap/gain-map item uses `FileRangeToEnd`, scan
-    // remaining top-level box headers to learn `mdat` bounds (still skipping payloads!).
-    let needs_mdat_bounds = location_needs_eof_bounds(meta.primary_extents())
-        || meta.alpha_extents().is_some_and(location_needs_eof_bounds)
-        || meta
-            .gain_map_tmap_extents()
-            .is_some_and(location_needs_eof_bounds)
-        || meta
-            .gain_map_extents()
-            .is_some_and(location_needs_eof_bounds)
-        || (0..meta.grid_tile_count())
-            .any(|i| meta.tile_extents(i).is_some_and(location_needs_eof_bounds));
-    if needs_mdat_bounds {
+    // If any participating item uses `FileRangeToEnd`, scan remaining top-level
+    // box headers to learn `mdat` bounds (still skipping payloads!).
+    if any_item_needs_mdat_bounds(&meta, false) {
         loop {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
             if let Some(total) = total_len
@@ -1966,14 +2423,14 @@ fn push_decoder_from_source_inner(
                 .payload_offset()
                 .checked_add(payload_len)
                 .ok_or_else(|| at!(Error::Malformed("box end overflow")))?;
-            if header.fourcc == *b"mdat" {
+            if header.fourcc() == *b"mdat" {
                 mdat_ranges.push(MdatRange {
                     payload_offset: header.payload_offset(),
                     payload_len,
                 });
             }
             offset = box_end;
-            if header.is_eof_sized {
+            if header.is_eof_sized() {
                 break;
             }
         }
@@ -1991,6 +2448,7 @@ fn push_decoder_from_source_inner(
                 source,
                 &desc_loc,
                 &mdat_ranges,
+                idat_range,
                 &mut total_len,
                 &job.limits,
                 cfg.alloc_pref,
@@ -2011,6 +2469,7 @@ fn push_decoder_from_source_inner(
             source,
             &tmap_loc,
             &mdat_ranges,
+            idat_range,
             &mut total_len,
             &job.limits,
             cfg.alloc_pref,
@@ -2019,7 +2478,7 @@ fn push_decoder_from_source_inner(
             .map_err(|e| e.map_error(Error::Parse))?;
     }
 
-    // 4. Peek AV1 sequence header ONLY if `meta` lacked `ispe`, `av1C`, or `colr`.
+    // 4. Peek bounded AV1 sequence header ONLY if `meta` lacked `ispe`, `av1C`, or `colr`.
     let av1_meta = if needs_av1_seq_header_peek(&meta) {
         let loc = if meta.is_grid() {
             meta.tile_extents(0)
@@ -2028,14 +2487,15 @@ fn push_decoder_from_source_inner(
         } else {
             meta.primary_extents().clone()
         };
-        Some(read_seq_header_peek_from_source(
+        read_seq_header_peek_from_source(
             source,
             &loc,
             &mdat_ranges,
+            idat_range,
             &mut total_len,
             &job.limits,
             cfg.alloc_pref,
-        )?)
+        )?
     } else {
         None
     };
@@ -2055,6 +2515,7 @@ fn push_decoder_from_source_inner(
                 source,
                 &gm_loc,
                 &mdat_ranges,
+                idat_range,
                 &mut total_len,
                 &job.limits,
                 cfg.alloc_pref,
@@ -2089,6 +2550,7 @@ fn push_decoder_from_source_inner(
                     source,
                     &loc,
                     &mdat_ranges,
+                    idat_range,
                     &mut total_len,
                     &job.limits,
                     cfg.alloc_pref,
@@ -2113,6 +2575,7 @@ fn push_decoder_from_source_inner(
                 source,
                 meta.primary_extents(),
                 &mdat_ranges,
+                idat_range,
                 &mut total_len,
                 &job.limits,
                 cfg.alloc_pref,
@@ -2124,6 +2587,7 @@ fn push_decoder_from_source_inner(
                     source,
                     &alpha_loc,
                     &mdat_ranges,
+                    idat_range,
                     &mut total_len,
                     &job.limits,
                     cfg.alloc_pref,
@@ -2193,6 +2657,7 @@ fn push_decoder_from_source_inner(
                     source,
                     &loc,
                     &mdat_ranges,
+                    idat_range,
                     &mut total_len,
                     &job.limits,
                     cfg.alloc_pref,
@@ -2242,6 +2707,7 @@ fn push_decoder_from_source_inner(
         source,
         meta.primary_extents(),
         &mdat_ranges,
+        idat_range,
         &mut total_len,
         &job.limits,
         cfg.alloc_pref,
@@ -2252,6 +2718,7 @@ fn push_decoder_from_source_inner(
             source,
             &alpha_loc,
             &mdat_ranges,
+            idat_range,
             &mut total_len,
             &job.limits,
             cfg.alloc_pref,

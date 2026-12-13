@@ -10,16 +10,14 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use enough::Stop;
 use whereat::{At, at};
-use zenavif_parse::{
-    AV1Metadata, BoxHeader, ExtentSource, ItemLocation, SparseAvifMeta, parse_box_header,
-};
+use zenavif_parse::{AV1Metadata, BoxHeader, ItemLocation, SparseAvifMeta, parse_box_header};
 use zencodec::decode::{
-    BatchMeta, DecodeDetails, DecodeRowSink, GainMapRender, IncrementalDecode, Input, InputRequest,
-    MetadataUpdate, OutputInfo, Progress, StepError,
+    BatchMeta, BoxedError, DecodeDetails, DecodeRowSink, GainMapRender, IncrementalDecode, Input,
+    InputRequest, MetadataUpdate, OutputInfo, Progress, StepError,
 };
 use zencodec::source::{AccessPattern, SourceError};
 use zencodec::storage::BudgetError;
@@ -32,10 +30,13 @@ use zenpixels::{PixelBuf, PixelFormat};
 use super::color::{native_source_color, spec_for_source};
 use super::decode_job::AvifDecodeJob;
 use super::seekable::{
-    MdatRange, SparseAv1Decoder, build_decode_details, build_decode_plan, build_probe_native_info,
-    check_input_limit, check_memory_limit, decode_exif_lenient, finalize_strip,
+    INITIAL_SEQ_HEADER_PEEK_BYTES, IdatFileRange, MAX_SEQ_HEADER_PEEK_BYTES, MdatRange,
+    PlannedExtent, SparseAv1Decoder, any_item_needs_mdat_bounds, build_avif_probe,
+    build_decode_details, build_decode_plan, build_probe_native_info, check_input_limit,
+    check_memory_limit, compute_streams_before_eof, decode_exif_lenient, finalize_strip,
     finalize_whole_image, location_needs_eof_bounds, needs_av1_seq_header_peek, parse_config_from,
-    reject_grid_alpha, resolve_extent_range, stitch_tile_row,
+    plan_bounded_prefix_read, plan_item_read, reject_grid_alpha, resolve_extent_range,
+    stitch_tile_row, validate_sparse_backend,
 };
 use crate::alloc_util::{AllocPref, alloc_zeroed};
 use crate::convert::descriptor_with_cicp;
@@ -43,20 +44,30 @@ use crate::error::Error;
 use crate::image::{AvifDepthMap, AvifGainMap};
 
 /// Per-read cap for uncontrolled incremental decoding (64 KiB).
-///
-/// Every potentially large box or item read chunks at this bound so
-/// `CoroutineContext::read_exact_at` never trips `ReadExceedsInputCap`.
 const INCREMENTAL_INPUT_CAP: usize = 64 * 1024;
 
 /// Maximum number of disjoint tile spans bundled into one `read_many_at` call.
 /// Stays comfortably below `zencodec-coroutine`'s 64-span input index limit.
 const MAX_BATCH_SPANS: usize = 32;
 
-/// Cached leading bytes from an AV1 sequence-header peek so the full item read
-/// never re-requests those bytes or seeks backward on a sequential driver.
-pub(super) struct PeekPrefix {
-    pub(super) offset: u64,
-    pub(super) bytes: Vec<u8>,
+/// Sentinel for `known_total_len` atomic meaning total length has not been announced yet.
+pub(super) const UNKNOWN_TOTAL_LEN: u64 = u64::MAX;
+
+/// Sync any newly observed `input.total_len` from the driver into `total_len`
+/// so known EOF bounds are enforced before allocating buffers.
+pub(super) fn sync_known_total_len(known: &AtomicU64, total_len: &mut Option<u64>) {
+    if total_len.is_none() {
+        let v = known.load(Ordering::Acquire);
+        if v != UNKNOWN_TOTAL_LEN {
+            *total_len = Some(v);
+        }
+    }
+}
+
+/// Cached leading byte spans from a bounded AV1 sequence-header peek so the
+/// full item read never re-requests those bytes.
+pub(super) struct PeekPrefixCache {
+    pub(super) spans: Vec<(u64, Vec<u8>)>,
 }
 
 /// Internal coroutine error bridged into `At<CodecError>` at the
@@ -158,10 +169,11 @@ pub(super) async fn read_box_header_coro(
 }
 
 /// Scan any remaining top-level box headers after `offset` to record `mdat`
-/// payload bounds when an item uses `ExtentSource::FileRangeToEnd`.
+/// payload bounds when any participating item uses `ExtentSource::FileRangeToEnd`.
 pub(super) async fn scan_remaining_mdat_headers(
     ctx: &mut CoroutineContext,
     mut offset: u64,
+    known_total: &AtomicU64,
     total_len: &mut Option<u64>,
     mdat_ranges: &mut Vec<MdatRange>,
     limits: &ResourceLimits,
@@ -169,6 +181,7 @@ pub(super) async fn scan_remaining_mdat_headers(
 ) -> Result<(), CoroutineCodecError> {
     loop {
         check_job_pulse(job_pulse)?;
+        sync_known_total_len(known_total, total_len);
         if let Some(total) = *total_len
             && offset >= total
         {
@@ -181,6 +194,7 @@ pub(super) async fn scan_remaining_mdat_headers(
             ))) => break,
             Err(e) => return Err(e),
         };
+        sync_known_total_len(known_total, total_len);
         let payload_len = match header.payload_len(*total_len) {
             Some(l) => l,
             None => {
@@ -196,105 +210,52 @@ pub(super) async fn scan_remaining_mdat_headers(
             .payload_offset()
             .checked_add(payload_len)
             .ok_or_else(|| at!(Error::Malformed("box end overflow")))?;
-        if header.fourcc == *b"mdat" {
+        if header.fourcc() == *b"mdat" {
             mdat_ranges.push(MdatRange {
                 payload_offset: header.payload_offset(),
                 payload_len,
             });
         }
         offset = box_end;
-        if header.is_eof_sized {
+        if header.is_eof_sized() {
             break;
         }
     }
     Ok(())
 }
 
-/// Read an item's extents through `CoroutineContext`, optionally reusing a
-/// cached `PeekPrefix` so leading bytes are never requested twice.
-#[allow(clippy::too_many_arguments)]
-async fn read_item_coro(
+/// Execute a [`PlannedItemRead`] slice list into `buf`, optionally copying any
+/// matching cached prefix spans and issuing batched `read_many_at` or chunked
+/// `read_exact_at` for the remainder.
+pub(super) async fn read_slices_into_buf(
     ctx: &mut CoroutineContext,
-    loc: &ItemLocation,
-    mdat_ranges: &[MdatRange],
-    total_len: &mut Option<u64>,
-    limits: &ResourceLimits,
-    alloc_pref: AllocPref,
+    slices: &[PlannedExtent],
+    buf: &mut [u8],
     chunk_cap: usize,
     job_pulse: Option<&zencodec::SharedPulse>,
-    peek_prefix: Option<&mut Option<PeekPrefix>>,
-) -> Result<Vec<u8>, CoroutineCodecError> {
-    if let Some(inline) = loc.inline_bytes() {
-        check_memory_limit(limits, inline.len() as u64)?;
-        return Ok(inline.to_vec());
-    }
-    if location_needs_eof_bounds(loc) && total_len.is_none() {
-        let len = ctx.len().await?;
-        check_input_limit(limits, len)?;
-        *total_len = Some(len);
-    }
-
-    let mut total_bytes = 0usize;
-    let mut ranges: Vec<Option<(u64, usize)>> = Vec::with_capacity(loc.extents().len());
-    for ext in loc.extents() {
-        match ext {
-            ExtentSource::Inline(bytes) => {
-                total_bytes = total_bytes
-                    .checked_add(bytes.len())
-                    .ok_or_else(|| at!(Error::OutOfMemory))?;
-                ranges.push(None);
-            }
-            _ => {
-                let Some((off, len)) = resolve_extent_range(ext, mdat_ranges, *total_len)? else {
-                    ranges.push(None);
-                    continue;
-                };
-                let end = off
-                    .checked_add(len)
-                    .ok_or_else(|| at!(Error::Malformed("extent overflow")))?;
-                check_input_limit(limits, end)?;
-                let len_usize = usize::try_from(len).map_err(|_| at!(Error::OutOfMemory))?;
-                total_bytes = total_bytes
-                    .checked_add(len_usize)
-                    .ok_or_else(|| at!(Error::OutOfMemory))?;
-                ranges.push(Some((off, len_usize)));
+    mut peek_cache: Option<&mut Option<PeekPrefixCache>>,
+) -> Result<(), CoroutineCodecError> {
+    let mut file_slices: Vec<(u64, usize, usize)> = Vec::with_capacity(slices.len());
+    for s in slices {
+        let mut rem_off = s.file_offset;
+        let mut rem_start = s.dst_start;
+        let mut rem_len = s.len;
+        if let Some(slot) = peek_cache.as_deref_mut()
+            && let Some(cache) = slot.as_mut()
+            && let Some(idx) = cache.spans.iter().position(|(off, _)| *off == rem_off)
+        {
+            let (_, cached) = cache.spans.remove(idx);
+            let copy_n = cached.len().min(rem_len);
+            buf[rem_start..rem_start + copy_n].copy_from_slice(&cached[..copy_n]);
+            rem_off += copy_n as u64;
+            rem_start += copy_n;
+            rem_len -= copy_n;
+            if cache.spans.is_empty() {
+                *slot = None;
             }
         }
-    }
-    check_memory_limit(limits, total_bytes as u64)?;
-    let mut buf = alloc_zeroed::<u8>(alloc_pref, true, total_bytes)?;
-
-    let mut cursor = 0usize;
-    let mut file_slices: Vec<(u64, usize, usize)> = Vec::new();
-    let mut peek_slot = peek_prefix;
-    for (ext, resolved) in loc.extents().iter().zip(ranges) {
-        match (ext, resolved) {
-            (ExtentSource::Inline(bytes), None) => {
-                buf[cursor..cursor + bytes.len()].copy_from_slice(bytes);
-                cursor += bytes.len();
-            }
-            (_, Some((off, len))) => {
-                let mut rem_off = off;
-                let mut rem_start = cursor;
-                let mut rem_len = len;
-                if let Some(slot) = peek_slot.as_deref_mut()
-                    && let Some(prefix) = slot.as_ref()
-                    && prefix.offset == rem_off
-                    && !prefix.bytes.is_empty()
-                {
-                    let copy_n = prefix.bytes.len().min(rem_len);
-                    buf[rem_start..rem_start + copy_n].copy_from_slice(&prefix.bytes[..copy_n]);
-                    rem_off += copy_n as u64;
-                    rem_start += copy_n;
-                    rem_len -= copy_n;
-                    *slot = None;
-                }
-                if rem_len > 0 {
-                    file_slices.push((rem_off, rem_start, rem_len));
-                }
-                cursor += len;
-            }
-            _ => {}
+        if rem_len > 0 {
+            file_slices.push((rem_off, rem_start, rem_len));
         }
     }
 
@@ -305,7 +266,7 @@ async fn read_item_coro(
     {
         check_job_pulse(job_pulse)?;
         let mut reqs: Vec<(u64, &mut [u8])> = Vec::with_capacity(file_slices.len());
-        let mut rest = buf.as_mut_slice();
+        let mut rest = buf;
         let mut consumed = 0usize;
         for (off, start, len) in file_slices {
             let skip = start - consumed;
@@ -322,7 +283,42 @@ async fn read_item_coro(
                 .await?;
         }
     }
+    Ok(())
+}
 
+/// Read an item's extents through `CoroutineContext`, validating known EOF and
+/// memory limits BEFORE allocating, and reusing any cached `PeekPrefixCache`.
+#[allow(clippy::too_many_arguments)]
+async fn read_item_coro(
+    ctx: &mut CoroutineContext,
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    known_total: &AtomicU64,
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    alloc_pref: AllocPref,
+    chunk_cap: usize,
+    job_pulse: Option<&zencodec::SharedPulse>,
+    peek_cache: Option<&mut Option<PeekPrefixCache>>,
+) -> Result<Vec<u8>, CoroutineCodecError> {
+    sync_known_total_len(known_total, total_len);
+    if location_needs_eof_bounds(loc) && total_len.is_none() {
+        let len = ctx.len().await?;
+        check_input_limit(limits, len)?;
+        *total_len = Some(len);
+    }
+    let plan = plan_item_read(loc, mdat_ranges, idat_range, *total_len, limits)?;
+    let mut buf = alloc_zeroed::<u8>(alloc_pref, true, plan.total_bytes)?;
+    read_slices_into_buf(
+        ctx,
+        &plan.slices,
+        &mut buf,
+        chunk_cap,
+        job_pulse,
+        peek_cache,
+    )
+    .await?;
     Ok(buf)
 }
 
@@ -335,16 +331,18 @@ async fn read_tile_row_coro(
     row: usize,
     cols: usize,
     mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    known_total: &AtomicU64,
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     alloc_pref: AllocPref,
     chunk_cap: usize,
     job_pulse: Option<&zencodec::SharedPulse>,
-    peek_prefix: &mut Option<PeekPrefix>,
+    peek_cache: &mut Option<PeekPrefixCache>,
 ) -> Result<Vec<Vec<u8>>, CoroutineCodecError> {
-    // Check if the entire row can be fetched in a single batched `read_many_at`.
+    sync_known_total_len(known_total, total_len);
     let mut single_extent_ranges: Vec<(u64, usize)> = Vec::with_capacity(cols);
-    let mut can_batch = cols > 1 && cols <= MAX_BATCH_SPANS && peek_prefix.is_none();
+    let mut can_batch = cols > 1 && cols <= MAX_BATCH_SPANS && peek_cache.is_none();
     let mut batch_bytes = 0usize;
 
     if can_batch {
@@ -363,32 +361,26 @@ async fn read_tile_row_coro(
                 check_input_limit(limits, len)?;
                 *total_len = Some(len);
             }
-            match resolve_extent_range(&loc.extents()[0], mdat_ranges, *total_len)? {
-                Some((off, len)) => {
-                    let end = off
-                        .checked_add(len)
-                        .ok_or_else(|| at!(Error::Malformed("extent overflow")))?;
-                    check_input_limit(limits, end)?;
-                    let Some(len_usize) = usize::try_from(len).ok() else {
-                        can_batch = false;
-                        break;
-                    };
-                    let Some(next) = batch_bytes.checked_add(len_usize) else {
-                        can_batch = false;
-                        break;
-                    };
-                    if next > chunk_cap {
-                        can_batch = false;
-                        break;
-                    }
-                    batch_bytes = next;
-                    single_extent_ranges.push((off, len_usize));
-                }
-                None => {
-                    can_batch = false;
-                    break;
-                }
+            let (off, len) =
+                resolve_extent_range(&loc.extents()[0], mdat_ranges, idat_range, *total_len)?;
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| at!(Error::Malformed("extent overflow")))?;
+            check_input_limit(limits, end)?;
+            let Some(len_usize) = usize::try_from(len).ok() else {
+                can_batch = false;
+                break;
+            };
+            let Some(next) = batch_bytes.checked_add(len_usize) else {
+                can_batch = false;
+                break;
+            };
+            if next > chunk_cap {
+                can_batch = false;
+                break;
             }
+            batch_bytes = next;
+            single_extent_ranges.push((off, len_usize));
         }
     }
 
@@ -413,8 +405,6 @@ async fn read_tile_row_coro(
         return Ok(buffers);
     }
 
-    // General path: read each tile individually (supports multi-extent, inline,
-    // cached peek prefix, and tiles larger than `chunk_cap`).
     let mut buffers = Vec::with_capacity(cols);
     for col in 0..cols {
         check_job_pulse(job_pulse)?;
@@ -427,13 +417,15 @@ async fn read_tile_row_coro(
             ctx,
             &loc,
             mdat_ranges,
+            idat_range,
+            known_total,
             total_len,
             limits,
             alloc_pref,
             chunk_cap,
             job_pulse,
             if row == 0 && col == 0 {
-                Some(peek_prefix)
+                Some(peek_cache)
             } else {
                 None
             },
@@ -444,84 +436,94 @@ async fn read_tile_row_coro(
     Ok(buffers)
 }
 
-/// Peek up to 64 bytes of the primary item (or tile 0) to extract AV1 Sequence
-/// Header metadata when `meta` omitted `ispe`, `av1C`, or `colr`.
+/// Strictly bounded AV1 Sequence Header peek (≤ `MAX_SEQ_HEADER_PEEK_BYTES`,
+/// across single or multiple extents). NEVER falls back to reading the full
+/// coded item before `HeaderReady`.
 #[allow(clippy::too_many_arguments)]
-async fn peek_av1_seq_header_coro(
+async fn peek_av1_seq_header_bounded_coro(
     ctx: &mut CoroutineContext,
     loc: &ItemLocation,
     mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    known_total: &AtomicU64,
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     alloc_pref: AllocPref,
     chunk_cap: usize,
     job_pulse: Option<&zencodec::SharedPulse>,
-) -> Result<(AV1Metadata, Option<PeekPrefix>), CoroutineCodecError> {
+) -> Result<(Option<AV1Metadata>, Option<PeekPrefixCache>), CoroutineCodecError> {
+    sync_known_total_len(known_total, total_len);
     if location_needs_eof_bounds(loc) && total_len.is_none() {
         let len = ctx.len().await?;
         check_input_limit(limits, len)?;
         *total_len = Some(len);
     }
-    if loc.extents().len() == 1
-        && let Some((off, len)) = resolve_extent_range(&loc.extents()[0], mdat_ranges, *total_len)?
-        && len > 0
-    {
-        let peek_len = (len as usize).min(64).min(chunk_cap);
-        check_input_limit(limits, off.saturating_add(peek_len as u64))?;
-        let mut buf = vec![0u8; peek_len];
-        ctx.read_exact_at(off, &mut buf).await?;
-        if let Ok(av1_meta) = AV1Metadata::parse_sequence_header_prefix(&buf) {
-            return Ok((
-                av1_meta,
-                Some(PeekPrefix {
-                    offset: off,
-                    bytes: buf,
-                }),
-            ));
-        }
-        // Sequence header exceeded 64B: read remainder of the item without re-reading the prefix.
-        let mut prefix = Some(PeekPrefix {
-            offset: off,
-            bytes: buf,
-        });
-        let full = read_item_coro(
-            ctx,
-            loc,
-            mdat_ranges,
-            total_len,
-            limits,
-            alloc_pref,
-            chunk_cap,
-            job_pulse,
-            Some(&mut prefix),
-        )
-        .await?;
-        let av1_meta = AV1Metadata::parse_av1_bitstream(&full)
-            .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))?;
-        return Ok((
-            av1_meta,
-            Some(PeekPrefix {
-                offset: off,
-                bytes: full,
-            }),
-        ));
-    }
-
-    let full = read_item_coro(
-        ctx,
+    let initial = plan_bounded_prefix_read(
         loc,
         mdat_ranges,
-        total_len,
+        idat_range,
+        *total_len,
         limits,
-        alloc_pref,
+        INITIAL_SEQ_HEADER_PEEK_BYTES,
+    )?;
+    if initial.total_bytes == 0 {
+        return Ok((None, None));
+    }
+    let mut buf = alloc_zeroed::<u8>(alloc_pref, true, initial.total_bytes)?;
+    read_slices_into_buf(ctx, &initial.slices, &mut buf, chunk_cap, job_pulse, None).await?;
+    let mut cache = Some(PeekPrefixCache {
+        spans: initial
+            .slices
+            .iter()
+            .map(|s| {
+                (
+                    s.file_offset,
+                    buf[s.dst_start..s.dst_start + s.len].to_vec(),
+                )
+            })
+            .collect(),
+    });
+    if let Ok(parsed) = AV1Metadata::parse_sequence_header_prefix(&buf) {
+        return Ok((Some(parsed), cache));
+    }
+    if initial.total_bytes < INITIAL_SEQ_HEADER_PEEK_BYTES {
+        return Ok((None, cache));
+    }
+
+    // Stage 2: expand up to `MAX_SEQ_HEADER_PEEK_BYTES` (reusing stage-1 bytes).
+    let extended = plan_bounded_prefix_read(
+        loc,
+        mdat_ranges,
+        idat_range,
+        *total_len,
+        limits,
+        MAX_SEQ_HEADER_PEEK_BYTES,
+    )?;
+    if extended.total_bytes <= initial.total_bytes {
+        return Ok((None, cache));
+    }
+    let mut ext_buf = alloc_zeroed::<u8>(alloc_pref, true, extended.total_bytes)?;
+    read_slices_into_buf(
+        ctx,
+        &extended.slices,
+        &mut ext_buf,
         chunk_cap,
         job_pulse,
-        None,
+        Some(&mut cache),
     )
     .await?;
-    let av1_meta = AV1Metadata::parse_av1_bitstream(&full)
-        .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))?;
-    Ok((av1_meta, None))
+    let parsed = AV1Metadata::parse_sequence_header_prefix(&ext_buf).ok();
+    let spans: Vec<(u64, Vec<u8>)> = extended
+        .slices
+        .iter()
+        .map(|s| {
+            (
+                s.file_offset,
+                ext_buf[s.dst_start..s.dst_start + s.len].to_vec(),
+            )
+        })
+        .collect();
+    Ok((parsed, Some(PeekPrefixCache { spans })))
 }
 
 /// Optional metadata & supplemental payloads loaded after pixel decode for
@@ -532,6 +534,8 @@ async fn load_details_supplements_coro(
     job: &AvifDecodeJob,
     meta: &mut SparseAvifMeta,
     mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    known_total: &AtomicU64,
     total_len: &mut Option<u64>,
     alloc_pref: AllocPref,
     chunk_cap: usize,
@@ -554,6 +558,8 @@ async fn load_details_supplements_coro(
             ctx,
             &loc,
             mdat_ranges,
+            idat_range,
+            known_total,
             total_len,
             &job.limits,
             alloc_pref,
@@ -573,6 +579,8 @@ async fn load_details_supplements_coro(
                 ctx,
                 &loc,
                 mdat_ranges,
+                idat_range,
+                known_total,
                 total_len,
                 &job.limits,
                 alloc_pref,
@@ -601,6 +609,8 @@ async fn load_details_supplements_coro(
                 ctx,
                 &tmap_loc,
                 mdat_ranges,
+                idat_range,
+                known_total,
                 total_len,
                 &job.limits,
                 alloc_pref,
@@ -620,6 +630,8 @@ async fn load_details_supplements_coro(
                 ctx,
                 &gm_loc,
                 mdat_ranges,
+                idat_range,
+                known_total,
                 total_len,
                 &job.limits,
                 alloc_pref,
@@ -647,6 +659,8 @@ async fn load_details_supplements_coro(
             ctx,
             &depth_loc,
             mdat_ranges,
+            idat_range,
+            known_total,
             total_len,
             &job.limits,
             alloc_pref,
@@ -668,6 +682,7 @@ async fn run_incremental(
     job: AvifDecodeJob,
     preferred: Vec<PixelFormat>,
     streams_flag: Arc<AtomicU8>,
+    known_total: Arc<AtomicU64>,
 ) -> Result<OutputInfo, CoroutineCodecError> {
     let job_pulse = job.pulse.clone();
     check_job_pulse(job_pulse.as_ref())?;
@@ -677,19 +692,22 @@ async fn run_incremental(
     };
 
     let cfg = job.effective_config();
+    validate_sparse_backend(&cfg)?;
     let parse_cfg = parse_config_from(&cfg);
 
     // 1. Minimal top-level box header walk (skipping `mdat`, `moov`, unknown payloads).
     let mut offset = 0u64;
     let mut total_len: Option<u64> = None;
     let mut ftyp_payload: Option<Vec<u8>> = None;
-    let mut meta_payload: Option<(Vec<u8>, u64)> = None;
+    let mut meta_payload: Option<(Vec<u8>, u64, u64, u64)> = None;
     let mut mdat_ranges: Vec<MdatRange> = Vec::new();
-    let mut mdat_before_meta = false;
+    let mut needed_eof_for_header = false;
+    let mut saw_moov = false;
     let mut box_index = 0usize;
 
     loop {
         check_job_pulse(job_pulse.as_ref())?;
+        sync_known_total_len(&known_total, &mut total_len);
         if let Some(total) = total_len
             && offset >= total
         {
@@ -703,7 +721,8 @@ async fn run_incremental(
                 ))) if box_index > 0 => break,
                 Err(e) => return Err(e),
             };
-        if box_index == 0 && header.fourcc != *b"ftyp" {
+        sync_known_total_len(&known_total, &mut total_len);
+        if box_index == 0 && header.fourcc() != *b"ftyp" {
             return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
                 "'ftyp' box must occur first"
             )))
@@ -714,6 +733,7 @@ async fn run_incremental(
         let payload_len = match header.payload_len(total_len) {
             Some(l) => l,
             None => {
+                needed_eof_for_header = true;
                 let len = ctx.len().await?;
                 check_input_limit(&job.limits, len)?;
                 total_len = Some(len);
@@ -722,13 +742,21 @@ async fn run_incremental(
                     .ok_or_else(|| at!(Error::UnexpectedEof("EOF-sized box extends past EOF")))?
             }
         };
+        if header.is_eof_sized() {
+            needed_eof_for_header = true;
+        }
         let box_end = header
             .payload_offset()
             .checked_add(payload_len)
             .ok_or_else(|| at!(Error::Malformed("box end overflow")))?;
         check_input_limit(&job.limits, box_end)?;
+        if let Some(total) = total_len
+            && box_end > total
+        {
+            return Err(at!(Error::UnexpectedEof("box extends past EOF")).into());
+        }
 
-        if header.fourcc == *b"ftyp" {
+        if header.fourcc() == *b"ftyp" {
             let len_usize = usize::try_from(payload_len).map_err(|_| at!(Error::OutOfMemory))?;
             check_memory_limit(&job.limits, payload_len)?;
             let mut buf = alloc_zeroed::<u8>(cfg.alloc_pref, true, len_usize)?;
@@ -741,7 +769,7 @@ async fn run_incremental(
             )
             .await?;
             ftyp_payload = Some(buf);
-        } else if header.fourcc == *b"meta" {
+        } else if header.fourcc() == *b"meta" {
             if meta_payload.is_some() {
                 return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
                     "duplicate top-level meta box"
@@ -759,22 +787,21 @@ async fn run_incremental(
                 job_pulse.as_ref(),
             )
             .await?;
-            meta_payload = Some((buf, header.offset));
-        } else if header.fourcc == *b"mdat" {
-            if meta_payload.is_none() {
-                mdat_before_meta = true;
-            }
+            meta_payload = Some((buf, header.offset(), header.payload_offset(), box_end));
+        } else if header.fourcc() == *b"mdat" {
             mdat_ranges.push(MdatRange {
                 payload_offset: header.payload_offset(),
                 payload_len,
             });
+        } else if header.fourcc() == *b"moov" {
+            saw_moov = true;
         }
 
         offset = box_end;
         if ftyp_payload.is_some() && meta_payload.is_some() {
             break;
         }
-        if header.is_eof_sized {
+        if header.is_eof_sized() {
             break;
         }
     }
@@ -784,31 +811,28 @@ async fn run_incremental(
             "'ftyp' box must occur first"
         )))
     })?;
-    let (meta_bytes, meta_offset) = meta_payload.ok_or_else(|| {
-        at!(Error::Parse(zenavif_parse::Error::InvalidData(
-            "missing meta"
-        )))
-    })?;
+    let (meta_bytes, meta_offset, meta_payload_offset, meta_end_offset) =
+        meta_payload.ok_or_else(|| {
+            at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                "missing meta"
+            )))
+        })?;
 
     let mut meta = SparseAvifMeta::parse(&ftyp, &meta_bytes, meta_offset, &parse_cfg, stop)
         .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))?;
+    let idat_range = meta.idat_range_in_meta().map(|(s, e)| IdatFileRange {
+        payload_offset: meta_payload_offset.saturating_add(s as u64),
+        payload_len: (e - s) as u64,
+    });
     drop(ftyp);
     drop(meta_bytes);
 
-    let needs_mdat_bounds = location_needs_eof_bounds(meta.primary_extents())
-        || meta.alpha_extents().is_some_and(location_needs_eof_bounds)
-        || meta
-            .gain_map_tmap_extents()
-            .is_some_and(location_needs_eof_bounds)
-        || meta
-            .gain_map_extents()
-            .is_some_and(location_needs_eof_bounds)
-        || (0..meta.grid_tile_count())
-            .any(|i| meta.tile_extents(i).is_some_and(location_needs_eof_bounds));
-    if needs_mdat_bounds {
+    if any_item_needs_mdat_bounds(&meta, true) {
+        needed_eof_for_header = true;
         scan_remaining_mdat_headers(
             &mut ctx,
             offset,
+            &known_total,
             &mut total_len,
             &mut mdat_ranges,
             &job.limits,
@@ -829,6 +853,8 @@ async fn run_incremental(
                 &mut ctx,
                 &desc_loc,
                 &mdat_ranges,
+                idat_range,
+                &known_total,
                 &mut total_len,
                 &job.limits,
                 cfg.alloc_pref,
@@ -853,6 +879,8 @@ async fn run_incremental(
             &mut ctx,
             &tmap_loc,
             &mdat_ranges,
+            idat_range,
+            &known_total,
             &mut total_len,
             &job.limits,
             cfg.alloc_pref,
@@ -865,8 +893,9 @@ async fn run_incremental(
             .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))?;
     }
 
-    // 4. Peek ≤64B AV1 sequence header ONLY if `meta` lacks `ispe`, `av1C`, or `colr`.
-    let mut peek_prefix: Option<PeekPrefix> = None;
+    // 4. Bounded AV1 sequence header peek (≤ 4 KiB) ONLY if `meta` lacks `ispe`, `av1C`, or `colr`.
+    //    NEVER falls back to reading the full coded `mdat` payload before `HeaderReady`.
+    let mut peek_cache: Option<PeekPrefixCache> = None;
     let av1_meta = if needs_av1_seq_header_peek(&meta) {
         let loc = if meta.is_grid() {
             meta.tile_extents(0)
@@ -875,10 +904,12 @@ async fn run_incremental(
         } else {
             meta.primary_extents().clone()
         };
-        let (parsed, prefix) = peek_av1_seq_header_coro(
+        let (parsed, cache) = peek_av1_seq_header_bounded_coro(
             &mut ctx,
             &loc,
             &mdat_ranges,
+            idat_range,
+            &known_total,
             &mut total_len,
             &job.limits,
             cfg.alloc_pref,
@@ -886,8 +917,8 @@ async fn run_incremental(
             job_pulse.as_ref(),
         )
         .await?;
-        peek_prefix = prefix;
-        Some(parsed)
+        peek_cache = cache;
+        parsed
     } else {
         None
     };
@@ -895,14 +926,24 @@ async fn run_incremental(
     let probe_native = build_probe_native_info(&meta, av1_meta.as_ref(), None, None, None, None)?;
     let plan = build_decode_plan(&job, &meta, &probe_native, &preferred)?;
 
-    // Record truthful `streams_before_eof()`: true ONLY when `meta` precedes
-    // `mdat` and the decode streams multiple tile rows before reaching EOF.
-    let streams = !mdat_before_meta
-        && meta.is_grid()
-        && meta.grid_config().is_some_and(|g| g.rows > 1)
-        && !plan.will_bake
-        && plan.reconstruct_headroom.is_none();
-    streams_flag.store(if streams { 2 } else { 1 }, Ordering::Release);
+    sync_known_total_len(&known_total, &mut total_len);
+    let streams = compute_streams_before_eof(
+        &meta,
+        &plan,
+        &mdat_ranges,
+        idat_range,
+        total_len,
+        needed_eof_for_header,
+        meta_end_offset,
+    );
+    streams_flag.store(
+        match streams {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Release,
+    );
 
     // Announce header readiness BEFORE fetching any `mdat` pixel payloads!
     ctx.set_info(plan.codec_info.clone());
@@ -922,6 +963,8 @@ async fn run_incremental(
                 &mut ctx,
                 &gm_loc,
                 &mdat_ranges,
+                idat_range,
+                &known_total,
                 &mut total_len,
                 &job.limits,
                 cfg.alloc_pref,
@@ -943,6 +986,7 @@ async fn run_incremental(
             None
         };
 
+        let mut avif_probe = None;
         let (pixels, native_info) = if meta.is_grid() {
             let grid = meta
                 .grid_config()
@@ -958,12 +1002,14 @@ async fn run_incremental(
                     row,
                     cols,
                     &mdat_ranges,
+                    idat_range,
+                    &known_total,
                     &mut total_len,
                     &job.limits,
                     cfg.alloc_pref,
                     INCREMENTAL_INPUT_CAP,
                     job_pulse.as_ref(),
-                    &mut peek_prefix,
+                    &mut peek_cache,
                 )
                 .await?;
                 for bytes in row_bytes {
@@ -989,14 +1035,17 @@ async fn run_incremental(
                 &mut ctx,
                 meta.primary_extents(),
                 &mdat_ranges,
+                idat_range,
+                &known_total,
                 &mut total_len,
                 &job.limits,
                 cfg.alloc_pref,
                 INCREMENTAL_INPUT_CAP,
                 job_pulse.as_ref(),
-                Some(&mut peek_prefix),
+                Some(&mut peek_cache),
             )
             .await?;
+            avif_probe = build_avif_probe(&meta, &primary_bytes, saw_moov);
             let primary_frame =
                 av1.decode_frame(&primary_bytes, "Failed to decode primary frame", stop)?;
             let alpha_frame = if let Some(alpha_loc) = meta.alpha_extents().cloned() {
@@ -1004,6 +1053,8 @@ async fn run_incremental(
                     &mut ctx,
                     &alpha_loc,
                     &mdat_ranges,
+                    idat_range,
+                    &known_total,
                     &mut total_len,
                     &job.limits,
                     cfg.alloc_pref,
@@ -1057,6 +1108,8 @@ async fn run_incremental(
             &job,
             &mut meta,
             &mdat_ranges,
+            idat_range,
+            &known_total,
             &mut total_len,
             cfg.alloc_pref,
             INCREMENTAL_INPUT_CAP,
@@ -1076,7 +1129,7 @@ async fn run_incremental(
                 zenpixels::hdr::ContentLightLevel::new(max_cll, max_fall),
             );
         }
-        let details = build_decode_details(&job, final_info, final_gm, depth_map)?;
+        let details = build_decode_details(&job, final_info, avif_probe, cll, final_gm, depth_map)?;
         ctx.set_details(details);
         return Ok(OutputInfo::full_decode(w, h, out_fmt)
             .with_orientation_applied(plan.orientation_applied));
@@ -1106,12 +1159,14 @@ async fn run_incremental(
                 row,
                 cols,
                 &mdat_ranges,
+                idat_range,
+                &known_total,
                 &mut total_len,
                 &job.limits,
                 cfg.alloc_pref,
                 INCREMENTAL_INPUT_CAP,
                 job_pulse.as_ref(),
-                &mut peek_prefix,
+                &mut peek_cache,
             )
             .await?;
 
@@ -1161,6 +1216,8 @@ async fn run_incremental(
             &job,
             &mut meta,
             &mdat_ranges,
+            idat_range,
+            &known_total,
             &mut total_len,
             cfg.alloc_pref,
             INCREMENTAL_INPUT_CAP,
@@ -1175,7 +1232,7 @@ async fn run_incremental(
         if let Some(xmp_bytes) = xmp {
             final_info = final_info.with_xmp(xmp_bytes);
         }
-        let details = build_decode_details(&job, final_info, final_gm, depth_map)?;
+        let details = build_decode_details(&job, final_info, None, None, final_gm, depth_map)?;
         ctx.set_details(details);
         return Ok(OutputInfo::full_decode(out_w, out_h, final_fmt));
     }
@@ -1185,14 +1242,17 @@ async fn run_incremental(
         &mut ctx,
         meta.primary_extents(),
         &mdat_ranges,
+        idat_range,
+        &known_total,
         &mut total_len,
         &job.limits,
         cfg.alloc_pref,
         INCREMENTAL_INPUT_CAP,
         job_pulse.as_ref(),
-        Some(&mut peek_prefix),
+        Some(&mut peek_cache),
     )
     .await?;
+    let avif_probe = build_avif_probe(&meta, &primary_bytes, saw_moov);
     let primary_frame = av1.decode_frame(&primary_bytes, "Failed to decode primary frame", stop)?;
     drop(primary_bytes);
 
@@ -1201,6 +1261,8 @@ async fn run_incremental(
             &mut ctx,
             &alpha_loc,
             &mdat_ranges,
+            idat_range,
+            &known_total,
             &mut total_len,
             &job.limits,
             cfg.alloc_pref,
@@ -1255,6 +1317,8 @@ async fn run_incremental(
         &job,
         &mut meta,
         &mdat_ranges,
+        idat_range,
+        &known_total,
         &mut total_len,
         cfg.alloc_pref,
         INCREMENTAL_INPUT_CAP,
@@ -1269,7 +1333,7 @@ async fn run_incremental(
     if let Some(xmp_bytes) = xmp {
         final_info = final_info.with_xmp(xmp_bytes);
     }
-    let details = build_decode_details(&job, final_info, final_gm, depth_map)?;
+    let details = build_decode_details(&job, final_info, avif_probe, None, final_gm, depth_map)?;
     ctx.set_details(details);
     Ok(OutputInfo::full_decode(w, h, out_fmt))
 }
@@ -1308,30 +1372,39 @@ pub(super) struct AvifIncremental {
     job_pulse: Option<zencodec::SharedPulse>,
     max_input_bytes: Option<u64>,
     streams_flag: Arc<AtomicU8>,
+    known_total: Arc<AtomicU64>,
     done: bool,
     failed: bool,
 }
 
 impl AvifIncremental {
-    pub(super) fn new(job: AvifDecodeJob, preferred: &[PixelFormat]) -> Self {
+    pub(super) fn try_new(
+        job: AvifDecodeJob,
+        preferred: &[PixelFormat],
+    ) -> Result<Self, BoxedError> {
+        validate_sparse_backend(&job.effective_config())
+            .map_err(|e| Box::new(CodecError::of(e)) as BoxedError)?;
         let job_pulse = job.pulse.clone();
         let max_input_bytes = job.limits.max_input_bytes;
         let preferred_owned = preferred.to_vec();
         let streams_flag = Arc::new(AtomicU8::new(0));
+        let known_total = Arc::new(AtomicU64::new(UNKNOWN_TOTAL_LEN));
         let flag_for_coro = Arc::clone(&streams_flag);
+        let total_for_coro = Arc::clone(&known_total);
         let inner = CoroutineDecoder::boxed_with_options(
             INCREMENTAL_INPUT_CAP,
             AccessPattern::RandomAccess,
-            move |ctx| run_incremental(ctx, job, preferred_owned, flag_for_coro),
+            move |ctx| run_incremental(ctx, job, preferred_owned, flag_for_coro, total_for_coro),
         );
-        Self {
+        Ok(Self {
             inner,
             job_pulse,
             max_input_bytes,
             streams_flag,
+            known_total,
             done: false,
             failed: false,
-        }
+        })
     }
 }
 
@@ -1363,6 +1436,11 @@ impl IncrementalDecode for AvifIncremental {
             return Err(StepError::Codec(CodecError::of(at!(Error::Cancelled(
                 reason
             )))));
+        }
+        if let Some(total) = input.total_len
+            && total < UNKNOWN_TOTAL_LEN
+        {
+            self.known_total.store(total, Ordering::Release);
         }
         if let Some(limit) = self.max_input_bytes {
             let observed = input.total_len.unwrap_or(0).max(input.end());
