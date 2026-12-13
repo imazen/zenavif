@@ -1,50 +1,1336 @@
-//! Input-budget enforcement around the shared whole-file state machine.
+//! True sans-I/O incremental AVIF decoder built on `zencodec-coroutine`.
+//!
+//! Walks top-level ISOBMFF box headers (8/16 bytes each), reads only `ftyp` and
+//! `meta` (skipping `mdat`, `moov`, and unknown payloads during box discovery),
+//! announces `MetadataUpdate::HeaderReady` before fetching `mdat` pixel
+//! payloads, and then requests only the exact item / grid tile byte ranges
+//! required for the decode.
 
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use enough::Stop;
 use whereat::{At, at};
-use zencodec::decode::{
-    DecodeRowSink, IncrementalDecode, Input, InputRequest, Progress, StepError,
+use zenavif_parse::{
+    AV1Metadata, BoxHeader, ExtentSource, ItemLocation, SparseAvifMeta, parse_box_header,
 };
+use zencodec::decode::{
+    BatchMeta, DecodeDetails, DecodeRowSink, GainMapRender, IncrementalDecode, Input, InputRequest,
+    MetadataUpdate, OutputInfo, Progress, StepError,
+};
+use zencodec::source::{AccessPattern, SourceError};
+use zencodec::storage::BudgetError;
 use zencodec::{CodecError, ImageInfo, ResourceLimits};
-use zenpixels::PixelFormat;
+use zencodec_coroutine::{
+    BoxedCoroutineDecoder, CoroutineContext, CoroutineDecoder, CoroutineError,
+};
+use zenpixels::{PixelBuf, PixelFormat};
 
+use super::color::{native_source_color, spec_for_source};
 use super::decode_job::AvifDecodeJob;
-use crate::Error;
+use super::seekable::{
+    MdatRange, SparseAv1Decoder, build_decode_details, build_decode_plan, build_probe_native_info,
+    check_input_limit, check_memory_limit, decode_exif_lenient, finalize_strip,
+    finalize_whole_image, location_needs_eof_bounds, needs_av1_seq_header_peek, parse_config_from,
+    reject_grid_alpha, resolve_extent_range, stitch_tile_row,
+};
+use crate::alloc_util::{AllocPref, alloc_zeroed};
+use crate::convert::descriptor_with_cicp;
+use crate::error::Error;
+use crate::image::{AvifDepthMap, AvifGainMap};
+
+/// Per-read cap for uncontrolled incremental decoding (64 KiB).
+///
+/// Every potentially large box or item read chunks at this bound so
+/// `CoroutineContext::read_exact_at` never trips `ReadExceedsInputCap`.
+const INCREMENTAL_INPUT_CAP: usize = 64 * 1024;
+
+/// Maximum number of disjoint tile spans bundled into one `read_many_at` call.
+/// Stays comfortably below `zencodec-coroutine`'s 64-span input index limit.
+const MAX_BATCH_SPANS: usize = 32;
+
+/// Cached leading bytes from an AV1 sequence-header peek so the full item read
+/// never re-requests those bytes or seeks backward on a sequential driver.
+pub(super) struct PeekPrefix {
+    pub(super) offset: u64,
+    pub(super) bytes: Vec<u8>,
+}
+
+/// Internal coroutine error bridged into `At<CodecError>` at the
+/// `IncrementalDecode` boundary.
+#[derive(Debug)]
+pub(super) enum CoroutineCodecError {
+    Native(At<Error>),
+    Coroutine(CoroutineError),
+}
+
+impl fmt::Display for CoroutineCodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Native(e) => e.fmt(f),
+            Self::Coroutine(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CoroutineCodecError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Native(e) => e,
+            Self::Coroutine(e) => e,
+        })
+    }
+}
+
+impl From<CoroutineError> for CoroutineCodecError {
+    fn from(err: CoroutineError) -> Self {
+        Self::Coroutine(err)
+    }
+}
+
+impl From<BudgetError> for CoroutineCodecError {
+    fn from(err: BudgetError) -> Self {
+        Self::Coroutine(err.into())
+    }
+}
+
+impl From<At<Error>> for CoroutineCodecError {
+    fn from(err: At<Error>) -> Self {
+        Self::Native(err)
+    }
+}
+
+pub(super) fn check_job_pulse(pulse: Option<&zencodec::SharedPulse>) -> Result<(), At<Error>> {
+    if let Some(p) = pulse {
+        p.check().map_err(|r| at!(Error::Cancelled(r)))?;
+    }
+    Ok(())
+}
+
+/// Read an arbitrary range `[offset .. offset + out.len()]` in chunks of at
+/// most `chunk_cap` bytes so `CoroutineContext` never exceeds its input cap.
+pub(super) async fn read_range_chunked(
+    ctx: &mut CoroutineContext,
+    offset: u64,
+    out: &mut [u8],
+    chunk_cap: usize,
+    job_pulse: Option<&zencodec::SharedPulse>,
+) -> Result<(), CoroutineCodecError> {
+    let mut pos = 0usize;
+    while pos < out.len() {
+        check_job_pulse(job_pulse)?;
+        let n = chunk_cap.min(out.len() - pos);
+        let at_off = offset
+            .checked_add(pos as u64)
+            .ok_or_else(|| at!(Error::Malformed("input range offset overflow")))?;
+        ctx.read_exact_at(at_off, &mut out[pos..pos + n]).await?;
+        pos += n;
+    }
+    Ok(())
+}
+
+/// Read a single top-level ISOBMFF box header (8 bytes, plus 8 more only when
+/// `size == 1`) without over-reading past EOF.
+pub(super) async fn read_box_header_coro(
+    ctx: &mut CoroutineContext,
+    offset: u64,
+    total_len: Option<u64>,
+    job_pulse: Option<&zencodec::SharedPulse>,
+) -> Result<BoxHeader, CoroutineCodecError> {
+    check_job_pulse(job_pulse)?;
+    let mut hdr = [0u8; 16];
+    ctx.read_exact_at(offset, &mut hdr[..8]).await?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    if size32 == 1 {
+        let ext_off = offset
+            .checked_add(8)
+            .ok_or_else(|| at!(Error::Malformed("box header offset overflow")))?;
+        ctx.read_exact_at(ext_off, &mut hdr[8..16]).await?;
+        parse_box_header(&hdr, offset, total_len)
+            .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))
+    } else {
+        parse_box_header(&hdr[..8], offset, total_len)
+            .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))
+    }
+}
+
+/// Scan any remaining top-level box headers after `offset` to record `mdat`
+/// payload bounds when an item uses `ExtentSource::FileRangeToEnd`.
+pub(super) async fn scan_remaining_mdat_headers(
+    ctx: &mut CoroutineContext,
+    mut offset: u64,
+    total_len: &mut Option<u64>,
+    mdat_ranges: &mut Vec<MdatRange>,
+    limits: &ResourceLimits,
+    job_pulse: Option<&zencodec::SharedPulse>,
+) -> Result<(), CoroutineCodecError> {
+    loop {
+        check_job_pulse(job_pulse)?;
+        if let Some(total) = *total_len
+            && offset >= total
+        {
+            break;
+        }
+        let header = match read_box_header_coro(ctx, offset, *total_len, job_pulse).await {
+            Ok(h) => h,
+            Err(CoroutineCodecError::Coroutine(CoroutineError::Source(
+                SourceError::UnexpectedEof { .. },
+            ))) => break,
+            Err(e) => return Err(e),
+        };
+        let payload_len = match header.payload_len(*total_len) {
+            Some(l) => l,
+            None => {
+                let len = ctx.len().await?;
+                check_input_limit(limits, len)?;
+                *total_len = Some(len);
+                header
+                    .payload_len(*total_len)
+                    .ok_or_else(|| at!(Error::UnexpectedEof("EOF-sized box extends past EOF")))?
+            }
+        };
+        let box_end = header
+            .payload_offset()
+            .checked_add(payload_len)
+            .ok_or_else(|| at!(Error::Malformed("box end overflow")))?;
+        if header.fourcc == *b"mdat" {
+            mdat_ranges.push(MdatRange {
+                payload_offset: header.payload_offset(),
+                payload_len,
+            });
+        }
+        offset = box_end;
+        if header.is_eof_sized {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Read an item's extents through `CoroutineContext`, optionally reusing a
+/// cached `PeekPrefix` so leading bytes are never requested twice.
+#[allow(clippy::too_many_arguments)]
+async fn read_item_coro(
+    ctx: &mut CoroutineContext,
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    alloc_pref: AllocPref,
+    chunk_cap: usize,
+    job_pulse: Option<&zencodec::SharedPulse>,
+    peek_prefix: Option<&mut Option<PeekPrefix>>,
+) -> Result<Vec<u8>, CoroutineCodecError> {
+    if let Some(inline) = loc.inline_bytes() {
+        check_memory_limit(limits, inline.len() as u64)?;
+        return Ok(inline.to_vec());
+    }
+    if location_needs_eof_bounds(loc) && total_len.is_none() {
+        let len = ctx.len().await?;
+        check_input_limit(limits, len)?;
+        *total_len = Some(len);
+    }
+
+    let mut total_bytes = 0usize;
+    let mut ranges: Vec<Option<(u64, usize)>> = Vec::with_capacity(loc.extents().len());
+    for ext in loc.extents() {
+        match ext {
+            ExtentSource::Inline(bytes) => {
+                total_bytes = total_bytes
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| at!(Error::OutOfMemory))?;
+                ranges.push(None);
+            }
+            _ => {
+                let Some((off, len)) = resolve_extent_range(ext, mdat_ranges, *total_len)? else {
+                    ranges.push(None);
+                    continue;
+                };
+                let end = off
+                    .checked_add(len)
+                    .ok_or_else(|| at!(Error::Malformed("extent overflow")))?;
+                check_input_limit(limits, end)?;
+                let len_usize = usize::try_from(len).map_err(|_| at!(Error::OutOfMemory))?;
+                total_bytes = total_bytes
+                    .checked_add(len_usize)
+                    .ok_or_else(|| at!(Error::OutOfMemory))?;
+                ranges.push(Some((off, len_usize)));
+            }
+        }
+    }
+    check_memory_limit(limits, total_bytes as u64)?;
+    let mut buf = alloc_zeroed::<u8>(alloc_pref, true, total_bytes)?;
+
+    let mut cursor = 0usize;
+    let mut file_slices: Vec<(u64, usize, usize)> = Vec::new();
+    let mut peek_slot = peek_prefix;
+    for (ext, resolved) in loc.extents().iter().zip(ranges) {
+        match (ext, resolved) {
+            (ExtentSource::Inline(bytes), None) => {
+                buf[cursor..cursor + bytes.len()].copy_from_slice(bytes);
+                cursor += bytes.len();
+            }
+            (_, Some((off, len))) => {
+                let mut rem_off = off;
+                let mut rem_start = cursor;
+                let mut rem_len = len;
+                if let Some(slot) = peek_slot.as_deref_mut()
+                    && let Some(prefix) = slot.as_ref()
+                    && prefix.offset == rem_off
+                    && !prefix.bytes.is_empty()
+                {
+                    let copy_n = prefix.bytes.len().min(rem_len);
+                    buf[rem_start..rem_start + copy_n].copy_from_slice(&prefix.bytes[..copy_n]);
+                    rem_off += copy_n as u64;
+                    rem_start += copy_n;
+                    rem_len -= copy_n;
+                    *slot = None;
+                }
+                if rem_len > 0 {
+                    file_slices.push((rem_off, rem_start, rem_len));
+                }
+                cursor += len;
+            }
+            _ => {}
+        }
+    }
+
+    let total_file_bytes: usize = file_slices.iter().map(|&(_, _, l)| l).sum();
+    if file_slices.len() > 1
+        && file_slices.len() <= MAX_BATCH_SPANS
+        && total_file_bytes <= chunk_cap
+    {
+        check_job_pulse(job_pulse)?;
+        let mut reqs: Vec<(u64, &mut [u8])> = Vec::with_capacity(file_slices.len());
+        let mut rest = buf.as_mut_slice();
+        let mut consumed = 0usize;
+        for (off, start, len) in file_slices {
+            let skip = start - consumed;
+            let (_, after_skip) = rest.split_at_mut(skip);
+            let (slice, tail) = after_skip.split_at_mut(len);
+            rest = tail;
+            consumed = start + len;
+            reqs.push((off, slice));
+        }
+        ctx.read_many_at(&mut reqs).await?;
+    } else {
+        for (off, start, len) in file_slices {
+            read_range_chunked(ctx, off, &mut buf[start..start + len], chunk_cap, job_pulse)
+                .await?;
+        }
+    }
+
+    Ok(buf)
+}
+
+/// Read all tiles for one horizontal grid row, batching them via `read_many_at`
+/// when their combined payload fits inside `chunk_cap` and `MAX_BATCH_SPANS`.
+#[allow(clippy::too_many_arguments)]
+async fn read_tile_row_coro(
+    ctx: &mut CoroutineContext,
+    meta: &SparseAvifMeta,
+    row: usize,
+    cols: usize,
+    mdat_ranges: &[MdatRange],
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    alloc_pref: AllocPref,
+    chunk_cap: usize,
+    job_pulse: Option<&zencodec::SharedPulse>,
+    peek_prefix: &mut Option<PeekPrefix>,
+) -> Result<Vec<Vec<u8>>, CoroutineCodecError> {
+    // Check if the entire row can be fetched in a single batched `read_many_at`.
+    let mut single_extent_ranges: Vec<(u64, usize)> = Vec::with_capacity(cols);
+    let mut can_batch = cols > 1 && cols <= MAX_BATCH_SPANS && peek_prefix.is_none();
+    let mut batch_bytes = 0usize;
+
+    if can_batch {
+        for col in 0..cols {
+            let tile_idx = row * cols + col;
+            let Some(loc) = meta.tile_extents(tile_idx) else {
+                can_batch = false;
+                break;
+            };
+            if loc.extents().len() != 1 {
+                can_batch = false;
+                break;
+            }
+            if location_needs_eof_bounds(loc) && total_len.is_none() {
+                let len = ctx.len().await?;
+                check_input_limit(limits, len)?;
+                *total_len = Some(len);
+            }
+            match resolve_extent_range(&loc.extents()[0], mdat_ranges, *total_len)? {
+                Some((off, len)) => {
+                    let end = off
+                        .checked_add(len)
+                        .ok_or_else(|| at!(Error::Malformed("extent overflow")))?;
+                    check_input_limit(limits, end)?;
+                    let Some(len_usize) = usize::try_from(len).ok() else {
+                        can_batch = false;
+                        break;
+                    };
+                    let Some(next) = batch_bytes.checked_add(len_usize) else {
+                        can_batch = false;
+                        break;
+                    };
+                    if next > chunk_cap {
+                        can_batch = false;
+                        break;
+                    }
+                    batch_bytes = next;
+                    single_extent_ranges.push((off, len_usize));
+                }
+                None => {
+                    can_batch = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if can_batch {
+        check_memory_limit(limits, batch_bytes as u64)?;
+        check_job_pulse(job_pulse)?;
+        let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(cols);
+        for &(_, len) in &single_extent_ranges {
+            buffers.push(alloc_zeroed::<u8>(alloc_pref, true, len)?);
+        }
+        {
+            let mut reqs: Vec<(u64, &mut [u8])> = single_extent_ranges
+                .iter()
+                .zip(buffers.iter_mut())
+                .filter(|&(&(_, len), _)| len > 0)
+                .map(|(&(off, _), buf)| (off, buf.as_mut_slice()))
+                .collect();
+            if !reqs.is_empty() {
+                ctx.read_many_at(&mut reqs).await?;
+            }
+        }
+        return Ok(buffers);
+    }
+
+    // General path: read each tile individually (supports multi-extent, inline,
+    // cached peek prefix, and tiles larger than `chunk_cap`).
+    let mut buffers = Vec::with_capacity(cols);
+    for col in 0..cols {
+        check_job_pulse(job_pulse)?;
+        let tile_idx = row * cols + col;
+        let loc = meta
+            .tile_extents(tile_idx)
+            .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
+            .clone();
+        let bytes = read_item_coro(
+            ctx,
+            &loc,
+            mdat_ranges,
+            total_len,
+            limits,
+            alloc_pref,
+            chunk_cap,
+            job_pulse,
+            if row == 0 && col == 0 {
+                Some(peek_prefix)
+            } else {
+                None
+            },
+        )
+        .await?;
+        buffers.push(bytes);
+    }
+    Ok(buffers)
+}
+
+/// Peek up to 64 bytes of the primary item (or tile 0) to extract AV1 Sequence
+/// Header metadata when `meta` omitted `ispe`, `av1C`, or `colr`.
+#[allow(clippy::too_many_arguments)]
+async fn peek_av1_seq_header_coro(
+    ctx: &mut CoroutineContext,
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    alloc_pref: AllocPref,
+    chunk_cap: usize,
+    job_pulse: Option<&zencodec::SharedPulse>,
+) -> Result<(AV1Metadata, Option<PeekPrefix>), CoroutineCodecError> {
+    if location_needs_eof_bounds(loc) && total_len.is_none() {
+        let len = ctx.len().await?;
+        check_input_limit(limits, len)?;
+        *total_len = Some(len);
+    }
+    if loc.extents().len() == 1
+        && let Some((off, len)) = resolve_extent_range(&loc.extents()[0], mdat_ranges, *total_len)?
+        && len > 0
+    {
+        let peek_len = (len as usize).min(64).min(chunk_cap);
+        check_input_limit(limits, off.saturating_add(peek_len as u64))?;
+        let mut buf = vec![0u8; peek_len];
+        ctx.read_exact_at(off, &mut buf).await?;
+        if let Ok(av1_meta) = AV1Metadata::parse_sequence_header_prefix(&buf) {
+            return Ok((
+                av1_meta,
+                Some(PeekPrefix {
+                    offset: off,
+                    bytes: buf,
+                }),
+            ));
+        }
+        // Sequence header exceeded 64B: read remainder of the item without re-reading the prefix.
+        let mut prefix = Some(PeekPrefix {
+            offset: off,
+            bytes: buf,
+        });
+        let full = read_item_coro(
+            ctx,
+            loc,
+            mdat_ranges,
+            total_len,
+            limits,
+            alloc_pref,
+            chunk_cap,
+            job_pulse,
+            Some(&mut prefix),
+        )
+        .await?;
+        let av1_meta = AV1Metadata::parse_av1_bitstream(&full)
+            .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))?;
+        return Ok((
+            av1_meta,
+            Some(PeekPrefix {
+                offset: off,
+                bytes: full,
+            }),
+        ));
+    }
+
+    let full = read_item_coro(
+        ctx,
+        loc,
+        mdat_ranges,
+        total_len,
+        limits,
+        alloc_pref,
+        chunk_cap,
+        job_pulse,
+        None,
+    )
+    .await?;
+    let av1_meta = AV1Metadata::parse_av1_bitstream(&full)
+        .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))?;
+    Ok((av1_meta, None))
+}
+
+/// Optional metadata & supplemental payloads loaded after pixel decode for
+/// `DecodeDetails` (only when allowed by `DecodePolicy` or explicitly requested).
+#[allow(clippy::too_many_arguments)]
+async fn load_details_supplements_coro(
+    ctx: &mut CoroutineContext,
+    job: &AvifDecodeJob,
+    meta: &mut SparseAvifMeta,
+    mdat_ranges: &[MdatRange],
+    total_len: &mut Option<u64>,
+    alloc_pref: AllocPref,
+    chunk_cap: usize,
+    job_pulse: Option<&zencodec::SharedPulse>,
+    existing_gain_map: Option<AvifGainMap>,
+) -> Result<
+    (
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<AvifGainMap>,
+        Option<AvifDepthMap>,
+    ),
+    CoroutineCodecError,
+> {
+    let allow_exif = job.policy.as_ref().is_none_or(|p| p.resolve_exif(true));
+    let allow_xmp = job.policy.as_ref().is_none_or(|p| p.resolve_xmp(true));
+
+    let exif = if allow_exif && let Some(loc) = meta.exif_extents().cloned() {
+        let raw = read_item_coro(
+            ctx,
+            &loc,
+            mdat_ranges,
+            total_len,
+            &job.limits,
+            alloc_pref,
+            chunk_cap,
+            job_pulse,
+            None,
+        )
+        .await?;
+        decode_exif_lenient(&raw)
+    } else {
+        None
+    };
+
+    let xmp = if allow_xmp && let Some(loc) = meta.xmp_extents().cloned() {
+        Some(
+            read_item_coro(
+                ctx,
+                &loc,
+                mdat_ranges,
+                total_len,
+                &job.limits,
+                alloc_pref,
+                chunk_cap,
+                job_pulse,
+                None,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let need_gain_map = job.extract_gain_map
+        || matches!(
+            job.gain_map_render,
+            GainMapRender::Components | GainMapRender::ReconstructHdr { .. }
+        );
+    let gain_map = if let Some(gm) = existing_gain_map {
+        Some(gm)
+    } else if need_gain_map && meta.has_gain_map() {
+        if meta.gain_map_metadata().is_none()
+            && let Some(tmap_loc) = meta.gain_map_tmap_extents().cloned()
+        {
+            let tmap_bytes = read_item_coro(
+                ctx,
+                &tmap_loc,
+                mdat_ranges,
+                total_len,
+                &job.limits,
+                alloc_pref,
+                chunk_cap,
+                job_pulse,
+                None,
+            )
+            .await?;
+            meta.parse_gain_map_metadata(&tmap_bytes)
+                .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))?;
+        }
+        if let (Some(gm_meta), Some(gm_loc)) = (
+            meta.gain_map_metadata().cloned(),
+            meta.gain_map_extents().cloned(),
+        ) {
+            let gm_bytes = read_item_coro(
+                ctx,
+                &gm_loc,
+                mdat_ranges,
+                total_len,
+                &job.limits,
+                alloc_pref,
+                chunk_cap,
+                job_pulse,
+                None,
+            )
+            .await?;
+            Some(AvifGainMap {
+                metadata: gm_meta,
+                gain_map_data: gm_bytes,
+                alt_color_info: meta.gain_map_color_info().cloned(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let depth_map = if job.extract_gain_map
+        && let Some(depth_loc) = meta.depth_extents().cloned()
+    {
+        let data = read_item_coro(
+            ctx,
+            &depth_loc,
+            mdat_ranges,
+            total_len,
+            &job.limits,
+            alloc_pref,
+            chunk_cap,
+            job_pulse,
+            None,
+        )
+        .await?;
+        Some(AvifDepthMap { data })
+    } else {
+        None
+    };
+
+    Ok((exif, xmp, gain_map, depth_map))
+}
+
+async fn run_incremental(
+    mut ctx: CoroutineContext,
+    job: AvifDecodeJob,
+    preferred: Vec<PixelFormat>,
+    streams_flag: Arc<AtomicU8>,
+) -> Result<OutputInfo, CoroutineCodecError> {
+    let job_pulse = job.pulse.clone();
+    check_job_pulse(job_pulse.as_ref())?;
+    let stop: &dyn Stop = match &job_pulse {
+        Some(p) => p,
+        None => &enough::Unstoppable,
+    };
+
+    let cfg = job.effective_config();
+    let parse_cfg = parse_config_from(&cfg);
+
+    // 1. Minimal top-level box header walk (skipping `mdat`, `moov`, unknown payloads).
+    let mut offset = 0u64;
+    let mut total_len: Option<u64> = None;
+    let mut ftyp_payload: Option<Vec<u8>> = None;
+    let mut meta_payload: Option<(Vec<u8>, u64)> = None;
+    let mut mdat_ranges: Vec<MdatRange> = Vec::new();
+    let mut mdat_before_meta = false;
+    let mut box_index = 0usize;
+
+    loop {
+        check_job_pulse(job_pulse.as_ref())?;
+        if let Some(total) = total_len
+            && offset >= total
+        {
+            break;
+        }
+        let header =
+            match read_box_header_coro(&mut ctx, offset, total_len, job_pulse.as_ref()).await {
+                Ok(h) => h,
+                Err(CoroutineCodecError::Coroutine(CoroutineError::Source(
+                    SourceError::UnexpectedEof { .. },
+                ))) if box_index > 0 => break,
+                Err(e) => return Err(e),
+            };
+        if box_index == 0 && header.fourcc != *b"ftyp" {
+            return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                "'ftyp' box must occur first"
+            )))
+            .into());
+        }
+        box_index += 1;
+
+        let payload_len = match header.payload_len(total_len) {
+            Some(l) => l,
+            None => {
+                let len = ctx.len().await?;
+                check_input_limit(&job.limits, len)?;
+                total_len = Some(len);
+                header
+                    .payload_len(total_len)
+                    .ok_or_else(|| at!(Error::UnexpectedEof("EOF-sized box extends past EOF")))?
+            }
+        };
+        let box_end = header
+            .payload_offset()
+            .checked_add(payload_len)
+            .ok_or_else(|| at!(Error::Malformed("box end overflow")))?;
+        check_input_limit(&job.limits, box_end)?;
+
+        if header.fourcc == *b"ftyp" {
+            let len_usize = usize::try_from(payload_len).map_err(|_| at!(Error::OutOfMemory))?;
+            check_memory_limit(&job.limits, payload_len)?;
+            let mut buf = alloc_zeroed::<u8>(cfg.alloc_pref, true, len_usize)?;
+            read_range_chunked(
+                &mut ctx,
+                header.payload_offset(),
+                &mut buf,
+                INCREMENTAL_INPUT_CAP,
+                job_pulse.as_ref(),
+            )
+            .await?;
+            ftyp_payload = Some(buf);
+        } else if header.fourcc == *b"meta" {
+            if meta_payload.is_some() {
+                return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "duplicate top-level meta box"
+                )))
+                .into());
+            }
+            let len_usize = usize::try_from(payload_len).map_err(|_| at!(Error::OutOfMemory))?;
+            check_memory_limit(&job.limits, payload_len)?;
+            let mut buf = alloc_zeroed::<u8>(cfg.alloc_pref, true, len_usize)?;
+            read_range_chunked(
+                &mut ctx,
+                header.payload_offset(),
+                &mut buf,
+                INCREMENTAL_INPUT_CAP,
+                job_pulse.as_ref(),
+            )
+            .await?;
+            meta_payload = Some((buf, header.offset));
+        } else if header.fourcc == *b"mdat" {
+            if meta_payload.is_none() {
+                mdat_before_meta = true;
+            }
+            mdat_ranges.push(MdatRange {
+                payload_offset: header.payload_offset(),
+                payload_len,
+            });
+        }
+
+        offset = box_end;
+        if ftyp_payload.is_some() && meta_payload.is_some() {
+            break;
+        }
+        if header.is_eof_sized {
+            break;
+        }
+    }
+
+    let ftyp = ftyp_payload.ok_or_else(|| {
+        at!(Error::Parse(zenavif_parse::Error::InvalidData(
+            "'ftyp' box must occur first"
+        )))
+    })?;
+    let (meta_bytes, meta_offset) = meta_payload.ok_or_else(|| {
+        at!(Error::Parse(zenavif_parse::Error::InvalidData(
+            "missing meta"
+        )))
+    })?;
+
+    let mut meta = SparseAvifMeta::parse(&ftyp, &meta_bytes, meta_offset, &parse_cfg, stop)
+        .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))?;
+    drop(ftyp);
+    drop(meta_bytes);
+
+    let needs_mdat_bounds = location_needs_eof_bounds(meta.primary_extents())
+        || meta.alpha_extents().is_some_and(location_needs_eof_bounds)
+        || meta
+            .gain_map_tmap_extents()
+            .is_some_and(location_needs_eof_bounds)
+        || meta
+            .gain_map_extents()
+            .is_some_and(location_needs_eof_bounds)
+        || (0..meta.grid_tile_count())
+            .any(|i| meta.tile_extents(i).is_some_and(location_needs_eof_bounds));
+    if needs_mdat_bounds {
+        scan_remaining_mdat_headers(
+            &mut ctx,
+            offset,
+            &mut total_len,
+            &mut mdat_ranges,
+            &job.limits,
+            job_pulse.as_ref(),
+        )
+        .await?;
+    }
+
+    // 2. Resolve grid descriptor (usually 8 bytes) if grid image.
+    if meta.is_grid() {
+        reject_grid_alpha(&meta)?;
+        if meta.grid_config().is_none() {
+            let desc_loc = meta
+                .grid_descriptor_extents()
+                .ok_or_else(|| at!(Error::Malformed("missing grid descriptor extents")))?
+                .clone();
+            let grid_bytes = read_item_coro(
+                &mut ctx,
+                &desc_loc,
+                &mdat_ranges,
+                &mut total_len,
+                &job.limits,
+                cfg.alloc_pref,
+                INCREMENTAL_INPUT_CAP,
+                job_pulse.as_ref(),
+                None,
+            )
+            .await?;
+            meta.resolve_grid(&grid_bytes)
+                .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))?;
+        }
+    }
+
+    // 3. Parse tiny `tmap` metadata if ReconstructHdr with gain map.
+    let reconstructing =
+        matches!(job.gain_map_render, GainMapRender::ReconstructHdr { .. }) && meta.has_gain_map();
+    if reconstructing
+        && meta.gain_map_metadata().is_none()
+        && let Some(tmap_loc) = meta.gain_map_tmap_extents().cloned()
+    {
+        let tmap_bytes = read_item_coro(
+            &mut ctx,
+            &tmap_loc,
+            &mdat_ranges,
+            &mut total_len,
+            &job.limits,
+            cfg.alloc_pref,
+            INCREMENTAL_INPUT_CAP,
+            job_pulse.as_ref(),
+            None,
+        )
+        .await?;
+        meta.parse_gain_map_metadata(&tmap_bytes)
+            .map_err(|e| CoroutineCodecError::Native(e.map_error(Error::Parse)))?;
+    }
+
+    // 4. Peek ≤64B AV1 sequence header ONLY if `meta` lacks `ispe`, `av1C`, or `colr`.
+    let mut peek_prefix: Option<PeekPrefix> = None;
+    let av1_meta = if needs_av1_seq_header_peek(&meta) {
+        let loc = if meta.is_grid() {
+            meta.tile_extents(0)
+                .ok_or_else(|| at!(Error::Malformed("grid has no tiles")))?
+                .clone()
+        } else {
+            meta.primary_extents().clone()
+        };
+        let (parsed, prefix) = peek_av1_seq_header_coro(
+            &mut ctx,
+            &loc,
+            &mdat_ranges,
+            &mut total_len,
+            &job.limits,
+            cfg.alloc_pref,
+            INCREMENTAL_INPUT_CAP,
+            job_pulse.as_ref(),
+        )
+        .await?;
+        peek_prefix = prefix;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let probe_native = build_probe_native_info(&meta, av1_meta.as_ref(), None, None, None, None)?;
+    let plan = build_decode_plan(&job, &meta, &probe_native, &preferred)?;
+
+    // Record truthful `streams_before_eof()`: true ONLY when `meta` precedes
+    // `mdat` and the decode streams multiple tile rows before reaching EOF.
+    let streams = !mdat_before_meta
+        && meta.is_grid()
+        && meta.grid_config().is_some_and(|g| g.rows > 1)
+        && !plan.will_bake
+        && plan.reconstruct_headroom.is_none();
+    streams_flag.store(if streams { 2 } else { 1 }, Ordering::Release);
+
+    // Announce header readiness BEFORE fetching any `mdat` pixel payloads!
+    ctx.set_info(plan.codec_info.clone());
+    ctx.set_output_pixel_format(plan.output_format.clone());
+    ctx.announce(MetadataUpdate::HeaderReady).await?;
+
+    let mut av1 = SparseAv1Decoder::new(&cfg)?;
+
+    // 5. Whole-image path for `ReconstructHdr` or orientation bake.
+    if plan.will_bake || plan.reconstruct_headroom.is_some() {
+        let gain_map = if plan.reconstruct_headroom.is_some() {
+            let gm_loc = meta
+                .gain_map_extents()
+                .ok_or_else(|| at!(Error::Malformed("missing gain map extents")))?
+                .clone();
+            let gm_bytes = read_item_coro(
+                &mut ctx,
+                &gm_loc,
+                &mdat_ranges,
+                &mut total_len,
+                &job.limits,
+                cfg.alloc_pref,
+                INCREMENTAL_INPUT_CAP,
+                job_pulse.as_ref(),
+                None,
+            )
+            .await?;
+            let gm_meta = meta
+                .gain_map_metadata()
+                .ok_or_else(|| at!(Error::Malformed("missing gain map metadata")))?
+                .clone();
+            Some(AvifGainMap {
+                metadata: gm_meta,
+                gain_map_data: gm_bytes,
+                alt_color_info: meta.gain_map_color_info().cloned(),
+            })
+        } else {
+            None
+        };
+
+        let (pixels, native_info) = if meta.is_grid() {
+            let grid = meta
+                .grid_config()
+                .ok_or_else(|| at!(Error::Malformed("missing grid config")))?
+                .clone();
+            let cols = grid.columns as usize;
+            let rows = grid.rows as usize;
+            let mut tile_images = Vec::with_capacity(meta.grid_tile_count());
+            for row in 0..rows {
+                let row_bytes = read_tile_row_coro(
+                    &mut ctx,
+                    &meta,
+                    row,
+                    cols,
+                    &mdat_ranges,
+                    &mut total_len,
+                    &job.limits,
+                    cfg.alloc_pref,
+                    INCREMENTAL_INPUT_CAP,
+                    job_pulse.as_ref(),
+                    &mut peek_prefix,
+                )
+                .await?;
+                for bytes in row_bytes {
+                    check_job_pulse(job_pulse.as_ref())?;
+                    let frame = av1.decode_frame(&bytes, "Failed to decode grid tile", stop)?;
+                    let (tile_px, _) =
+                        av1.convert_frame(&meta, frame, None, false, None, None, None, None, stop)?;
+                    tile_images.push(tile_px);
+                }
+            }
+            let stitched = crate::decoder_managed::grid::stitch_tile_images(
+                tile_images,
+                cols,
+                grid.output_width as usize,
+                grid.output_height as usize,
+                cfg.alloc_pref,
+            )?;
+            let mut info = probe_native;
+            info.gain_map = gain_map.clone();
+            (stitched, info)
+        } else {
+            let primary_bytes = read_item_coro(
+                &mut ctx,
+                meta.primary_extents(),
+                &mdat_ranges,
+                &mut total_len,
+                &job.limits,
+                cfg.alloc_pref,
+                INCREMENTAL_INPUT_CAP,
+                job_pulse.as_ref(),
+                Some(&mut peek_prefix),
+            )
+            .await?;
+            let primary_frame =
+                av1.decode_frame(&primary_bytes, "Failed to decode primary frame", stop)?;
+            let alpha_frame = if let Some(alpha_loc) = meta.alpha_extents().cloned() {
+                let alpha_bytes = read_item_coro(
+                    &mut ctx,
+                    &alpha_loc,
+                    &mdat_ranges,
+                    &mut total_len,
+                    &job.limits,
+                    cfg.alloc_pref,
+                    INCREMENTAL_INPUT_CAP,
+                    job_pulse.as_ref(),
+                    None,
+                )
+                .await?;
+                Some(av1.decode_frame(&alpha_bytes, "Failed to decode alpha frame", stop)?)
+            } else {
+                None
+            };
+            av1.convert_frame(
+                &meta,
+                primary_frame,
+                alpha_frame,
+                plan.native_gray,
+                None,
+                None,
+                gain_map.clone(),
+                None,
+                stop,
+            )?
+        };
+
+        let (final_buf, cll) = finalize_whole_image(
+            &job,
+            pixels,
+            &native_info,
+            &preferred,
+            plan.reconstruct_headroom,
+            stop,
+        )?;
+        let out_fmt = final_buf.format().clone();
+        let (w, h) = (final_buf.width(), final_buf.height());
+        if out_fmt != plan.output_format {
+            ctx.set_output_pixel_format(out_fmt.clone());
+        }
+        let view = final_buf.as_view();
+        for y in (0..h).step_by(64) {
+            check_job_pulse(job_pulse.as_ref())?;
+            let count = 64u32.min(h - y);
+            let sub = view
+                .sub_rows(y, count)
+                .map_err(|_| at!(Error::Malformed("sub-row slice failed")))?;
+            ctx.write_rows(BatchMeta::final_rows(y), &sub).await?;
+        }
+
+        let (exif, xmp, final_gm, depth_map) = load_details_supplements_coro(
+            &mut ctx,
+            &job,
+            &mut meta,
+            &mdat_ranges,
+            &mut total_len,
+            cfg.alloc_pref,
+            INCREMENTAL_INPUT_CAP,
+            job_pulse.as_ref(),
+            gain_map,
+        )
+        .await?;
+        let mut final_info = plan.codec_info;
+        if let Some(exif_bytes) = exif {
+            final_info = final_info.with_exif(exif_bytes);
+        }
+        if let Some(xmp_bytes) = xmp {
+            final_info = final_info.with_xmp(xmp_bytes);
+        }
+        if let Some((max_cll, max_fall)) = cll {
+            final_info = final_info.with_content_light_level(
+                zenpixels::hdr::ContentLightLevel::new(max_cll, max_fall),
+            );
+        }
+        let details = build_decode_details(&job, final_info, final_gm, depth_map)?;
+        ctx.set_details(details);
+        return Ok(OutputInfo::full_decode(w, h, out_fmt)
+            .with_orientation_applied(plan.orientation_applied));
+    }
+
+    // 6. Streaming Preserve path: Grid tile-row by tile-row.
+    if meta.is_grid() {
+        let grid = meta
+            .grid_config()
+            .ok_or_else(|| at!(Error::Malformed("missing grid config")))?
+            .clone();
+        let grid_rows = grid.rows as usize;
+        let cols = grid.columns as usize;
+        let out_w = grid.output_width;
+        let out_h = grid.output_height;
+        let source_color = native_source_color(&probe_native);
+        let mut expected_tile: Option<(u32, u32)> = None;
+        let mut y_offset = 0u32;
+        let mut final_fmt = plan.output_format.clone();
+        let mut first_row = true;
+
+        for row in 0..grid_rows {
+            check_job_pulse(job_pulse.as_ref())?;
+            let tile_buffers = read_tile_row_coro(
+                &mut ctx,
+                &meta,
+                row,
+                cols,
+                &mdat_ranges,
+                &mut total_len,
+                &job.limits,
+                cfg.alloc_pref,
+                INCREMENTAL_INPUT_CAP,
+                job_pulse.as_ref(),
+                &mut peek_prefix,
+            )
+            .await?;
+
+            let mut row_tiles: Vec<PixelBuf> = Vec::with_capacity(cols);
+            for tile_bytes in tile_buffers {
+                check_job_pulse(job_pulse.as_ref())?;
+                let frame = av1.decode_frame(&tile_bytes, "Failed to decode grid tile", stop)?;
+                let (tile_px, _) =
+                    av1.convert_frame(&meta, frame, None, false, None, None, None, None, stop)?;
+                match expected_tile {
+                    None => expected_tile = Some((tile_px.width(), tile_px.height())),
+                    Some(dims) if (tile_px.width(), tile_px.height()) != dims => {
+                        return Err(at!(Error::Malformed(
+                            "grid tiles decoded to non-uniform dimensions"
+                        ))
+                        .into());
+                    }
+                    Some(_) => {}
+                }
+                row_tiles.push(tile_px);
+            }
+
+            let tile_h = row_tiles[0].height();
+            let strip_h = tile_h.min(out_h.saturating_sub(y_offset));
+            if strip_h == 0 {
+                break;
+            }
+            let cicp_desc = descriptor_with_cicp(row_tiles[0].format(), &probe_native);
+            let native_desc = spec_for_source(cicp_desc, &source_color);
+            let strip = stitch_tile_row(&row_tiles, out_w, strip_h, &native_desc)?;
+            let strip = finalize_strip(strip, plan.strip_target.as_ref(), &source_color)?;
+            if first_row {
+                final_fmt = strip.format().clone();
+                if final_fmt != plan.output_format {
+                    ctx.set_output_pixel_format(final_fmt.clone());
+                }
+                first_row = false;
+            }
+            let view = strip.as_view();
+            ctx.write_rows(BatchMeta::final_rows(y_offset), &view)
+                .await?;
+            y_offset += strip_h;
+        }
+
+        let (exif, xmp, final_gm, depth_map) = load_details_supplements_coro(
+            &mut ctx,
+            &job,
+            &mut meta,
+            &mdat_ranges,
+            &mut total_len,
+            cfg.alloc_pref,
+            INCREMENTAL_INPUT_CAP,
+            job_pulse.as_ref(),
+            None,
+        )
+        .await?;
+        let mut final_info = plan.codec_info;
+        if let Some(exif_bytes) = exif {
+            final_info = final_info.with_exif(exif_bytes);
+        }
+        if let Some(xmp_bytes) = xmp {
+            final_info = final_info.with_xmp(xmp_bytes);
+        }
+        let details = build_decode_details(&job, final_info, final_gm, depth_map)?;
+        ctx.set_details(details);
+        return Ok(OutputInfo::full_decode(out_w, out_h, final_fmt));
+    }
+
+    // 7. Streaming Preserve path: Single-frame via `StripConverter`.
+    let primary_bytes = read_item_coro(
+        &mut ctx,
+        meta.primary_extents(),
+        &mdat_ranges,
+        &mut total_len,
+        &job.limits,
+        cfg.alloc_pref,
+        INCREMENTAL_INPUT_CAP,
+        job_pulse.as_ref(),
+        Some(&mut peek_prefix),
+    )
+    .await?;
+    let primary_frame = av1.decode_frame(&primary_bytes, "Failed to decode primary frame", stop)?;
+    drop(primary_bytes);
+
+    let alpha_frame = if let Some(alpha_loc) = meta.alpha_extents().cloned() {
+        let alpha_bytes = read_item_coro(
+            &mut ctx,
+            &alpha_loc,
+            &mdat_ranges,
+            &mut total_len,
+            &job.limits,
+            cfg.alloc_pref,
+            INCREMENTAL_INPUT_CAP,
+            job_pulse.as_ref(),
+            None,
+        )
+        .await?;
+        Some(av1.decode_frame(&alpha_bytes, "Failed to decode alpha frame", stop)?)
+    } else {
+        None
+    };
+
+    let (mut converter, frame_info) = av1.frame_to_strip_converter(
+        &meta,
+        primary_frame,
+        alpha_frame,
+        plan.native_gray,
+        None,
+        None,
+        None,
+        None,
+        stop,
+    )?;
+    let source_color = native_source_color(&frame_info);
+    let native_desc = spec_for_source(converter.descriptor(), &source_color);
+    let strip_target = super::negotiate::negotiate_strip_descriptor(&native_desc, &preferred);
+    let out_fmt = strip_target.clone().unwrap_or_else(|| native_desc.clone());
+    if out_fmt != plan.output_format {
+        ctx.set_output_pixel_format(out_fmt.clone());
+    }
+    let w = converter.display_width() as u32;
+    let h = converter.display_height() as u32;
+    let strip_h = converter.optimal_strip_height() as u32;
+
+    let mut y_offset = 0u32;
+    while y_offset < h {
+        check_job_pulse(job_pulse.as_ref())?;
+        let batch_h = strip_h.min(h - y_offset);
+        let mut strip_buf =
+            PixelBuf::new(w, batch_h, native_desc.clone()).map_err(|_| at!(Error::OutOfMemory))?;
+        converter.convert_strip(y_offset as usize, batch_h as usize, &mut strip_buf)?;
+        let out_strip = finalize_strip(strip_buf, strip_target.as_ref(), &source_color)?;
+        let view = out_strip.as_view();
+        ctx.write_rows(BatchMeta::final_rows(y_offset), &view)
+            .await?;
+        y_offset += batch_h;
+    }
+
+    let (exif, xmp, final_gm, depth_map) = load_details_supplements_coro(
+        &mut ctx,
+        &job,
+        &mut meta,
+        &mdat_ranges,
+        &mut total_len,
+        cfg.alloc_pref,
+        INCREMENTAL_INPUT_CAP,
+        job_pulse.as_ref(),
+        None,
+    )
+    .await?;
+    let mut final_info = plan.codec_info;
+    if let Some(exif_bytes) = exif {
+        final_info = final_info.with_exif(exif_bytes);
+    }
+    if let Some(xmp_bytes) = xmp {
+        final_info = final_info.with_xmp(xmp_bytes);
+    }
+    let details = build_decode_details(&job, final_info, final_gm, depth_map)?;
+    ctx.set_details(details);
+    Ok(OutputInfo::full_decode(w, h, out_fmt))
+}
+
+fn map_step_error(err: StepError<CoroutineCodecError>) -> StepError<At<CodecError>> {
+    match err {
+        StepError::Cancelled(r) => StepError::Cancelled(r),
+        StepError::Control(c) => StepError::Control(c),
+        StepError::Sink(s) => StepError::Sink(s),
+        StepError::Finished => StepError::Finished,
+        StepError::Codec(CoroutineCodecError::Native(e)) => StepError::Codec(CodecError::of(e)),
+        StepError::Codec(CoroutineCodecError::Coroutine(ce)) => match ce {
+            CoroutineError::Cancelled(r) => StepError::Cancelled(r),
+            CoroutineError::Control(c) => StepError::Control(c),
+            CoroutineError::Sink(s) => StepError::Sink(s),
+            CoroutineError::Finished => StepError::Finished,
+            CoroutineError::Source(SourceError::UnexpectedEof { .. }) => StepError::Codec(
+                CodecError::of(at!(Error::UnexpectedEof("incremental input hit EOF"))),
+            ),
+            CoroutineError::RowAllocation => {
+                StepError::Codec(CodecError::of(at!(Error::OutOfMemory)))
+            }
+            CoroutineError::Storage(b) => {
+                StepError::Codec(CodecError::of(at!(Error::ResourceLimit(b.to_string()))))
+            }
+            other => StepError::Codec(CodecError::of(at!(Error::Io(other.to_string())))),
+        },
+        _ => StepError::Codec(CodecError::of(at!(Error::Io(
+            "unrecognized incremental step error".into()
+        )))),
+    }
+}
 
 pub(super) struct AvifIncremental {
-    inner: zencodec::helpers::WholeFileIncremental<AvifDecodeJob>,
+    inner: BoxedCoroutineDecoder<CoroutineCodecError>,
+    job_pulse: Option<zencodec::SharedPulse>,
     max_input_bytes: Option<u64>,
-    requests: Vec<InputRequest>,
+    streams_flag: Arc<AtomicU8>,
+    done: bool,
+    failed: bool,
 }
 
 impl AvifIncremental {
-    pub(super) fn new(
-        job: AvifDecodeJob,
-        preferred: &[PixelFormat],
-        max_input_bytes: Option<u64>,
-    ) -> Self {
-        let mut this = Self {
-            inner: zencodec::helpers::WholeFileIncremental::new(job, preferred),
+    pub(super) fn new(job: AvifDecodeJob, preferred: &[PixelFormat]) -> Self {
+        let job_pulse = job.pulse.clone();
+        let max_input_bytes = job.limits.max_input_bytes;
+        let preferred_owned = preferred.to_vec();
+        let streams_flag = Arc::new(AtomicU8::new(0));
+        let flag_for_coro = Arc::clone(&streams_flag);
+        let inner = CoroutineDecoder::boxed_with_options(
+            INCREMENTAL_INPUT_CAP,
+            AccessPattern::RandomAccess,
+            move |ctx| run_incremental(ctx, job, preferred_owned, flag_for_coro),
+        );
+        Self {
+            inner,
+            job_pulse,
             max_input_bytes,
-            requests: Vec::with_capacity(1),
-        };
-        this.update_requests();
-        this
-    }
-
-    fn update_requests(&mut self) {
-        self.requests.clear();
-        // One extra byte distinguishes an exactly-at-limit unknown-length
-        // source from an oversized one, without requesting the whole source.
-        let cap = self
-            .max_input_bytes
-            .map(|n| usize::try_from(n.saturating_add(1)).unwrap_or(usize::MAX));
-        for &request in self.inner.requested() {
-            self.requests.push(match (request, cap) {
-                (InputRequest::AtLeast { offset, min_len }, Some(cap)) => {
-                    InputRequest::at_least(offset, min_len.min(cap))
-                }
-                (other, _) => other,
-            });
+            streams_flag,
+            done: false,
+            failed: false,
         }
     }
 }
@@ -58,38 +1344,109 @@ impl IncrementalDecode for AvifIncremental {
         sink: &mut dyn DecodeRowSink,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<Progress, StepError<Self::Error>> {
-        let local_pulse = pulse.unwrap_or(&zencodec::NoPulse);
-        local_pulse.check()?;
-        if let Some(limit) = self.max_input_bytes {
-            let size = input
-                .total_len
-                .unwrap_or(input.bytes.len() as u64)
-                .max(input.bytes.len() as u64);
-            ResourceLimits::none()
-                .with_max_input_bytes(limit)
-                .check_input_size(size)
-                .map_err(|e| {
-                    StepError::Codec(CodecError::of(at!(Error::ResourceLimit(e.to_string()))))
-                })?;
+        if self.done {
+            return self.inner.step(input, sink, pulse).map_err(map_step_error);
         }
-        let progress = self.inner.step(input, sink, pulse)?;
-        self.update_requests();
-        Ok(progress)
+        if self.failed {
+            return Err(StepError::Finished);
+        }
+        if let Some(p) = pulse
+            && let Err(reason) = p.check()
+        {
+            self.failed = true;
+            return Err(StepError::Cancelled(reason));
+        }
+        if let Some(ref jp) = self.job_pulse
+            && let Err(reason) = jp.check()
+        {
+            self.failed = true;
+            return Err(StepError::Codec(CodecError::of(at!(Error::Cancelled(
+                reason
+            )))));
+        }
+        if let Some(limit) = self.max_input_bytes {
+            let observed = input.total_len.unwrap_or(0).max(input.end());
+            if let Err(e) = ResourceLimits::none()
+                .with_max_input_bytes(limit)
+                .check_input_size(observed)
+            {
+                self.failed = true;
+                return Err(StepError::Codec(CodecError::of(at!(Error::ResourceLimit(
+                    e.to_string()
+                )))));
+            }
+        }
+
+        // Ignore unrequested byte offers that do not cover the start of any
+        // outstanding request (preserving `total_len` EOF notifications so
+        // truncated inputs still fail promptly).
+        let reqs = self.inner.requested();
+        let effective_input = if !reqs.is_empty() && !input.bytes.is_empty() {
+            let covers_any = reqs.iter().any(|r| match *r {
+                InputRequest::Range(range) => {
+                    input.offset <= range.offset && range.offset < input.end()
+                }
+                InputRequest::AtLeast { offset, .. } => {
+                    input.offset <= offset && offset < input.end()
+                }
+                InputRequest::Len => input.total_len.is_some(),
+                _ => true,
+            });
+            if !covers_any {
+                match input.total_len {
+                    Some(total) => Input::empty().with_total_len(total),
+                    None => return Ok(Progress::need(0)),
+                }
+            } else {
+                input
+            }
+        } else {
+            input
+        };
+
+        match self.inner.step(effective_input, sink, pulse) {
+            Ok(progress) => {
+                if progress.event.is_done() {
+                    self.done = true;
+                }
+                Ok(progress)
+            }
+            Err(err) => {
+                self.failed = true;
+                Err(map_step_error(err))
+            }
+        }
     }
 
     fn requested(&self) -> &[InputRequest] {
-        &self.requests
+        if self.failed || self.done {
+            &[]
+        } else {
+            self.inner.requested()
+        }
     }
 
     fn info(&self) -> Option<&ImageInfo> {
         self.inner.info()
     }
 
+    fn take_details(&mut self) -> Option<DecodeDetails> {
+        self.inner.take_details()
+    }
+
     fn output_pixel_format(&self) -> Option<PixelFormat> {
         self.inner.output_pixel_format()
     }
 
-    fn access_pattern(&self) -> zencodec::source::AccessPattern {
+    fn access_pattern(&self) -> AccessPattern {
         self.inner.access_pattern()
+    }
+
+    fn streams_before_eof(&self) -> Option<bool> {
+        match self.streams_flag.load(Ordering::Acquire) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
     }
 }

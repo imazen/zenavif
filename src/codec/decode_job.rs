@@ -55,7 +55,7 @@ pub struct AvifDecodeJob {
 }
 
 impl AvifDecodeJob {
-    fn effective_config(&self) -> crate::DecoderConfig {
+    pub(super) fn effective_config(&self) -> crate::DecoderConfig {
         let mut cfg = self.config.inner.clone();
         if let Some(max_pixels) = self.limits.max_pixels {
             cfg = cfg.frame_size_limit(max_pixels.min(u32::MAX as u64) as u32);
@@ -115,7 +115,10 @@ impl AvifDecodeJob {
     }
 
     /// Check decoded image dimensions and estimated memory against limits.
-    fn check_decode_limits(&self, info: &crate::image::ImageInfo) -> Result<(), At<Error>> {
+    pub(super) fn check_decode_limits(
+        &self,
+        info: &crate::image::ImageInfo,
+    ) -> Result<(), At<Error>> {
         self.limits
             .check_dimensions(info.width, info.height)
             .map_err(|_| {
@@ -295,18 +298,40 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
             .map_err(zencodec::CodecError::of)
     }
 
-    /// Incremental (sans-I/O) decode: the header is reported as soon as it
-    /// probes, and the image decodes through `push_decoder` once the whole
-    /// file is offered. The AV1 items need their bytes complete; a source
-    /// binding that fetches only the items a decode needs is a follow-up.
+    /// Incremental (sans-I/O) decode via `zencodec-coroutine`: walks top-level
+    /// ISOBMFF box headers, parses `ftyp` + `meta`, reports header readiness
+    /// before reading `mdat` pixel payloads, and fetches only the exact item
+    /// or grid tile byte ranges needed for the decode.
     fn dyn_incremental_decoder(
         self,
         preferred: &[PixelFormat],
     ) -> Result<Box<zencodec::decode::DynIncrementalDecoder>, zencodec::decode::BoxedError> {
-        let max_input_bytes = self.limits.max_input_bytes;
         Ok(zencodec::decode::erase_incremental(
-            super::incremental::AvifIncremental::new(self, preferred, max_input_bytes),
+            super::incremental::AvifIncremental::new(self, preferred),
         ))
+    }
+
+    /// Controlled incremental decode: suspends at an interpretation boundary
+    /// with `InterpretationState::Final` before reading `mdat` pixel payloads,
+    /// decoding AV1 frames, or touching the row sink.
+    fn dyn_controlled_decoder(
+        self,
+        preferred: &[PixelFormat],
+        storage: zencodec::storage::StorageBudget,
+    ) -> Result<Box<zencodec::decode::DynControlledDecoder>, zencodec::decode::BoxedError> {
+        super::controlled::start(self, preferred, storage)
+    }
+
+    /// Random-access pull decode from a seekable source (`DynReadAt`): reads
+    /// only top-level box headers, `ftyp`, `meta`, and the exact item / tile
+    /// ranges needed for the decode.
+    fn push_decoder_from_source(
+        self,
+        source: &mut dyn zencodec::source::DynReadAt,
+        sink: &mut dyn zencodec::decode::DecodeRowSink,
+        preferred: &[PixelFormat],
+    ) -> Result<zencodec::decode::OutputInfo, zencodec::decode::BoxedError> {
+        super::seekable::push_decoder_from_source(self, source, sink, preferred)
     }
 }
 

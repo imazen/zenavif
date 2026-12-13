@@ -351,6 +351,7 @@ almost-enough = { version = "0.4.5", default-features = false }
 # zencodec trait integration is always built (the `codec` module implementing
 # Encoder/Decoder + the `CategorizedError` taxonomy), so this is a hard dep.
 zencodec = { version = ">=0.2.0, <0.4.0" }
+zencodec-coroutine = "0.1.0"
 zenmeta = { version = "0.1.0", default-features = false, optional = true }
 # zennode = { path = "../zennode/zennode", optional = true, default-features = false, features = ["derive"] }
 zenpixels = { version = ">=0.6.0, <0.7.0", default-features = false, features = ["imgref", "rgb"] }

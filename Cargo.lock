@@ -2687,6 +2687,7 @@ dependencies = [
  "zenavif-serialize",
  "zenbench",
  "zencodec",
+ "zencodec-coroutine",
  "zencodec-io",
  "zencodec-media",
  "zencodec-media-testkit",
@@ -2769,6 +2770,18 @@ dependencies = [
  "how-far",
  "spin",
  "whereat",
+ "zenpixels",
+]
+
+[[package]]
+name = "zencodec-coroutine"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bcbf9ff2659ff4fef4867952c4471ef1c6b0e6580b88d99353df3b627feb01f"
+dependencies = [
+ "enough",
+ "spin",
+ "zencodec",
  "zenpixels",
 ]
 
