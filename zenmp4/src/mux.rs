@@ -597,6 +597,10 @@ impl Mp4Muxer {
     /// Write one fragment of every sample whose duration is known (all of
     /// them when `last`).
     fn flush_fragment(&mut self, last: bool) -> Res<()> {
+        self.flush_fragment_with_defer(last, false)
+    }
+
+    fn flush_fragment_with_defer(&mut self, last: bool, defer_missing_header: bool) -> Res<()> {
         let mut trafs = Vec::new();
         let mut payloads: Vec<Vec<u8>> = Vec::new();
         let mut taken: Vec<(usize, usize)> = Vec::new();
@@ -625,7 +629,7 @@ impl Mp4Muxer {
         }
         self.write_header()?;
         if !self.header_written {
-            if !last {
+            if !last && defer_missing_header {
                 return Ok(());
             }
             return err(Mp4Error::Missing("av1C"));
@@ -1324,15 +1328,16 @@ impl Muxer for Mp4Muxer {
                 open_samples.saturating_add(1),
                 self.fragment_bytes.saturating_add(payload.len()),
             );
-            if (video && sync)
-                || self.fragment_bytes >= self.max_fragment_bytes
-                || (self.fragment_bytes > 0 && next_frag_est > self.max_fragment_bytes as u128)
-            {
-                // Close the previous sample's duration first so flush_fragment(false) can
+            let over_fragment_cap = self.fragment_bytes >= self.max_fragment_bytes
+                || (self.fragment_bytes > 0 && next_frag_est > self.max_fragment_bytes as u128);
+            if (video && sync) || over_fragment_cap {
+                // Close the previous sample's duration first so flush can
                 // immediately emit it before this packet starts a fresh fragment.
+                // Defer missing `av1C` only when below the fragment cap (e.g.
+                // first video sync packet arriving after short leading audio).
                 let t = &mut self.tracks[index];
                 Self::close_previous(t, dts)?;
-                self.flush_fragment(false)?;
+                self.flush_fragment_with_defer(false, !over_fragment_cap)?;
             }
         }
         let next_fragment_bytes = if self.layout == Layout::Fragmented {
@@ -1382,7 +1387,7 @@ impl Muxer for Mp4Muxer {
                 UnsupportedMedia::ReadyFragmentRelease,
             ));
         }
-        self.flush_fragment(false)
+        self.flush_fragment_with_defer(false, true)
     }
 
     fn pending_output(&self) -> &[u8] {
@@ -2187,5 +2192,55 @@ mod tests {
         muxer.begin(&[valid], MuxHint::default()).unwrap();
         assert!(muxer.begun);
         assert_eq!(muxer.tracks.len(), 1);
+    }
+
+    #[test]
+    fn audio_first_write_past_max_fragment_bytes_before_av1c_is_refused() {
+        use zencodec_media::track::{AudioTrackInfo, ChannelOrder};
+
+        let audio_clock = TimeBase::new(1, 48_000).unwrap();
+        let video = TrackInfo::video(
+            0,
+            CodecId::Av1,
+            TimeBase::MILLIS,
+            VideoTrackInfo::new(64, 48),
+        )
+        .build()
+        .unwrap();
+        let audio = TrackInfo::audio(
+            1,
+            CodecId::Opus,
+            audio_clock,
+            AudioTrackInfo::new(48_000, ChannelOrder::new(2)),
+        )
+        .with_codec_private(Arc::from(
+            b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".as_slice(),
+        ))
+        .build()
+        .unwrap();
+
+        let mut muxer = Mp4Muxer::fragmented().with_max_fragment_bytes(1024);
+        muxer.begin(&[video, audio], MuxHint::default()).unwrap();
+
+        let small = Packet::from_vec(vec![0xDE; 600])
+            .unwrap()
+            .with_track(1)
+            .with_pts(Timestamp::new(0, audio_clock))
+            .with_duration_ticks(1024);
+        muxer.write_packet(small, None).unwrap();
+        // Explicit release below cap defers cleanly until AV1 arrives.
+        muxer.release_ready_fragment(None).unwrap();
+
+        // Next audio packet pushes past max_fragment_bytes while av1C is still missing.
+        let over = Packet::from_vec(vec![0xAD; 600])
+            .unwrap()
+            .with_track(1)
+            .with_pts(Timestamp::new(1024, audio_clock))
+            .with_duration_ticks(1024);
+        let err = muxer.write_packet(over, None).unwrap_err();
+        assert!(matches!(
+            err,
+            SessionError::Codec(Mp4Error::Missing("av1C"))
+        ));
     }
 }
