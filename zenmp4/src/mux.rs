@@ -1056,7 +1056,7 @@ impl Muxer for Mp4Muxer {
             }
             let edits = &t.timing().edits;
             if !edits.is_empty() {
-                for &seg in edits.iter() {
+                for (edit_index, &seg) in edits.iter().enumerate() {
                     let dur = match seg {
                         EditSegment::Empty { duration } => duration,
                         EditSegment::Media {
@@ -1077,7 +1077,25 @@ impl Muxer for Mp4Muxer {
                         _ => return Err(SessionError::Unsupported(UnsupportedMedia::Container)),
                     };
                     if dur.numerator() == 0 {
-                        return Err(SessionError::Unsupported(UnsupportedMedia::Container));
+                        // In a fragmented file, a final rate-one media edit with
+                        // duration zero means "to the end of the media" (the W3C
+                        // initialization form), not a finite zero-length edit. The
+                        // complete timing contract has no open-ended segment, so
+                        // refuse that ambiguity. Other zero durations are finite:
+                        // empty zero-duration entries are meaningless, while media
+                        // zero-duration entries can be written exactly.
+                        let unsupported = match seg {
+                            EditSegment::Empty { .. } => true,
+                            EditSegment::Media { rate, .. } => {
+                                self.layout == Layout::Fragmented
+                                    && rate.is_unit()
+                                    && edit_index + 1 == edits.len()
+                            }
+                            _ => true,
+                        };
+                        if unsupported {
+                            return Err(SessionError::Unsupported(UnsupportedMedia::Container));
+                        }
                     }
                     let next_ts = match edit_movie_ts {
                         None => dur.denominator(),
@@ -1179,6 +1197,24 @@ impl Muxer for Mp4Muxer {
         })
     }
 
+    fn begin_exact_timing(&mut self, tracks: &[TrackInfo], hint: MuxHint) -> Res<MuxTiming> {
+        Mp4Muxer::begin_exact_timing(self, tracks, hint)
+    }
+
+    fn begin_exact_presentation(&mut self, tracks: &[TrackInfo], hint: MuxHint) -> Res<MuxTiming> {
+        for track in tracks {
+            // A scalar edit offset is only compatibility evidence, not a complete
+            // program. The exact-presentation contract must not silently project it
+            // into a one-entry edit list; callers must supply the retained segments.
+            if track.timing().edits.is_empty() && track.timing().legacy_edit_delay_ticks.is_some() {
+                return Err(SessionError::Unsupported(
+                    UnsupportedMedia::PresentationTimeline,
+                ));
+            }
+        }
+        Mp4Muxer::begin_exact_timing(self, tracks, hint)
+    }
+
     fn write_packet(&mut self, mut packet: Packet, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
         let pulse = pulse.unwrap_or(&zencodec::NoPulse);
         pulse.check()?;
@@ -1261,6 +1297,21 @@ impl Muxer for Mp4Muxer {
             }
         }
         Ok(())
+    }
+
+    fn release_ready_fragment(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
+        if let Some(p) = pulse {
+            p.check()?;
+        }
+        if !self.begun {
+            return Err(SessionError::Protocol(ProtocolViolation::NoBegin));
+        }
+        if self.layout != Layout::Fragmented {
+            return Err(SessionError::Unsupported(
+                UnsupportedMedia::ReadyFragmentRelease,
+            ));
+        }
+        self.flush_fragment(false)
     }
 
     fn pending_output(&self) -> &[u8] {
@@ -1357,20 +1408,14 @@ fn lcm_u32(a: u32, b: u32) -> Option<u32> {
 }
 
 fn edit_rate_to_fixed_16_16(rate: EditRate) -> Option<u32> {
-    if rate.numerator < 0 {
-        return None;
-    }
     let scaled = i128::from(rate.numerator) * 65_536;
     let den = i128::from(rate.denominator.get());
     if scaled % den != 0 {
         return None;
     }
     let fixed = scaled / den;
-    let raw = u32::try_from(fixed).ok()?;
-    if (raw >> 16) > u32::from(i16::MAX as u16) {
-        return None;
-    }
-    Some(raw)
+    // ISO BMFF stores the playback rate as signed 16.16 fixed point.
+    i32::try_from(fixed).ok().map(|v| v as u32)
 }
 
 /// [`Mp4Muxer`] wrapped with explicit output-credit backpressure implementing
