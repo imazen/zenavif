@@ -271,6 +271,7 @@ impl AvifAnimationFrameDecoder {
             let pixels = if self.bake_to.is_identity() {
                 pixels
             } else {
+                crop_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                 crate::pixel::orient(&pixels, self.bake_to)?
             };
             let idx = frame_index;

@@ -26,7 +26,7 @@
 //!   `receive` makes room.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use enough::Stop;
 use zencodec::plane::{PlanarLayout, PlaneFormat, PlaneView, SampleStride};
@@ -102,12 +102,41 @@ impl std::error::Error for Av1SessionError {
 
 type Res<T> = Result<T, SessionError<Av1SessionError>>;
 
-fn decode_err(e: whereat::At<rav1d_safe::Error>) -> SessionError<Av1SessionError> {
+fn decode_err_standalone(e: whereat::At<rav1d_safe::Error>) -> SessionError<Av1SessionError> {
     // A cancelled decode is the caller's stop, not a stream error.
     match e.error() {
         rav1d_safe::Error::Cancelled => SessionError::Cancelled(enough::StopReason::Cancelled),
         _ => SessionError::Codec(Av1SessionError::DecodeTraced(Arc::new(e.at()))),
     }
+}
+
+fn resolve_cancel_reason_from(
+    session_control: Option<&crate::cancel::SessionControl>,
+    call_cancel_reason: &AtomicU8,
+    call_pulse: Option<&dyn zencodec::Pulse>,
+    owned_stop: Option<&Arc<dyn Stop>>,
+    owned_pulse: Option<&zencodec::SharedPulse>,
+) -> enough::StopReason {
+    if let Some(reason) =
+        session_control.and_then(crate::cancel::SessionControl::take_last_stop_reason)
+    {
+        return reason;
+    }
+    if let Some(reason) =
+        crate::cancel::decode_stop_reason(call_cancel_reason.swap(0, Ordering::AcqRel))
+    {
+        return reason;
+    }
+    if let Some(Err(reason)) = call_pulse.map(Stop::check) {
+        return reason;
+    }
+    if let Some(Err(reason)) = owned_stop.map(|s| s.check()) {
+        return reason;
+    }
+    if let Some(Err(reason)) = owned_pulse.map(Stop::check) {
+        return reason;
+    }
+    enough::StopReason::Cancelled
 }
 
 /// The `configOBUs` of an `av1C` record (ISO/IEC 14496-12 AV1 binding):
@@ -183,6 +212,7 @@ pub struct Av1VideoDecoder {
     owned_stop: Option<Arc<dyn Stop>>,
     owned_pulse: Option<zencodec::SharedPulse>,
     session_control: Option<crate::cancel::SessionControl>,
+    call_cancel_reason: Arc<AtomicU8>,
     config: Option<Arc<CodecConfig>>,
     max_extent: Option<(u32, u32)>,
     expected_av1c: Option<(u8, Subsampling, ChromaSiting)>,
@@ -217,11 +247,18 @@ impl core::fmt::Debug for Av1VideoDecoder {
     }
 }
 
-struct ArcStop(Arc<dyn Stop>);
+struct ReasonRecordingStop(Arc<dyn Stop>, Arc<AtomicU8>);
 
-impl Stop for ArcStop {
+impl Stop for ReasonRecordingStop {
     fn check(&self) -> Result<(), enough::StopReason> {
-        self.0.check()
+        match self.0.check() {
+            Ok(()) => Ok(()),
+            Err(reason) => {
+                self.1
+                    .store(crate::cancel::encode_stop_reason(reason), Ordering::Release);
+                Err(reason)
+            }
+        }
     }
 
     fn may_stop(&self) -> bool {
@@ -229,21 +266,87 @@ impl Stop for ArcStop {
     }
 }
 
+#[derive(Clone)]
+struct RecordingPulse(zencodec::SharedPulse, Arc<AtomicU8>);
+
+impl Stop for RecordingPulse {
+    fn check(&self) -> Result<(), enough::StopReason> {
+        match self.0.check() {
+            Ok(()) => Ok(()),
+            Err(reason) => {
+                self.1
+                    .store(crate::cancel::encode_stop_reason(reason), Ordering::Release);
+                Err(reason)
+            }
+        }
+    }
+
+    fn may_stop(&self) -> bool {
+        self.0.may_stop()
+    }
+}
+
+impl zencodec::how_far::Report for RecordingPulse {
+    fn advance(&self, n: u64) {
+        self.0.advance(n);
+    }
+
+    fn may_report(&self) -> bool {
+        self.0.may_report()
+    }
+}
+
+impl zencodec::Pulse for RecordingPulse {
+    fn record_issue(&self, error: zencodec::how_far::PlanError) {
+        self.0.record_issue(error);
+    }
+
+    fn split(
+        &self,
+        execution: zencodec::how_far::Execution,
+        parts: &[zencodec::how_far::PhaseSpec<'_>],
+    ) -> Result<Vec<zencodec::how_far::Child<'_>>, zencodec::how_far::PlanError> {
+        self.0.split(execution, parts)
+    }
+
+    fn start(&self) -> Result<(), zencodec::how_far::PlanError> {
+        self.0.start()
+    }
+
+    fn set_total(
+        &self,
+        total: zencodec::how_far::Total,
+    ) -> Result<(), zencodec::how_far::PlanError> {
+        self.0.set_total(total)
+    }
+
+    fn share(&self) -> Result<zencodec::SharedPulse, zencodec::how_far::PlanError> {
+        Ok(zencodec::SharedPulse::new(self.clone()))
+    }
+}
+
 fn combine_call_pulse_with_owned_stop(
     owned_stop: Option<&Arc<dyn Stop>>,
     call_shared: zencodec::SharedPulse,
+    reason_slot: &Arc<AtomicU8>,
 ) -> zencodec::SharedPulse {
     use enough::Stop as _;
     use zencodec::how_far::{Pulse as _, WithStop};
 
+    let with_call_reason =
+        zencodec::SharedPulse::new(RecordingPulse(call_shared, Arc::clone(reason_slot)));
+
     if let Some(session_stop) = owned_stop
         && session_stop.may_stop()
     {
-        return WithStop::new(&call_shared, ArcStop(Arc::clone(session_stop)))
-            .share()
-            .unwrap_or_else(|_| call_shared.clone());
+        let shared = WithStop::new(
+            &with_call_reason,
+            ReasonRecordingStop(Arc::clone(session_stop), Arc::clone(reason_slot)),
+        )
+        .share();
+        return shared.unwrap_or(with_call_reason);
     }
-    call_shared
+    with_call_reason
 }
 
 impl Av1VideoDecoder {
@@ -275,6 +378,7 @@ impl Av1VideoDecoder {
             owned_stop: None,
             owned_pulse: None,
             session_control: None,
+            call_cancel_reason: Arc::new(AtomicU8::new(0)),
             config: None,
             max_extent: None,
             expected_av1c: None,
@@ -347,6 +451,32 @@ impl Av1VideoDecoder {
         Ok(())
     }
 
+    fn resolve_cancel_reason(
+        &self,
+        call_pulse: Option<&dyn zencodec::Pulse>,
+    ) -> enough::StopReason {
+        resolve_cancel_reason_from(
+            self.session_control.as_ref(),
+            &self.call_cancel_reason,
+            call_pulse,
+            self.owned_stop.as_ref(),
+            self.owned_pulse.as_ref(),
+        )
+    }
+
+    fn decode_err(
+        &self,
+        e: whereat::At<rav1d_safe::Error>,
+        call_pulse: Option<&dyn zencodec::Pulse>,
+    ) -> SessionError<Av1SessionError> {
+        match e.error() {
+            rav1d_safe::Error::Cancelled => {
+                SessionError::Cancelled(self.resolve_cancel_reason(call_pulse))
+            }
+            _ => decode_err_standalone(e),
+        }
+    }
+
     fn restore_session_control(&mut self) {
         self.dec
             .set_pulse(self.session_control.as_ref().map(|sc| sc.shared().clone()));
@@ -364,11 +494,13 @@ impl Av1VideoDecoder {
         }
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
+                self.dec.call_cancel_reason.store(0, Ordering::Release);
                 if self.installed {
                     self.dec.restore_session_control();
                 }
             }
         }
+        self.call_cancel_reason.store(0, Ordering::Release);
         if let Some(p) = pulse {
             p.check()?;
         }
@@ -382,8 +514,11 @@ impl Av1VideoDecoder {
             return f(self);
         };
         if let Ok(call_shared) = cp.share() {
-            let combined =
-                combine_call_pulse_with_owned_stop(self.owned_stop.as_ref(), call_shared);
+            let combined = combine_call_pulse_with_owned_stop(
+                self.owned_stop.as_ref(),
+                call_shared,
+                &self.call_cancel_reason,
+            );
             self.dec.set_pulse(Some(combined));
             let guard = Guard {
                 dec: self,
@@ -396,7 +531,9 @@ impl Av1VideoDecoder {
         }
         crate::cancel::with_relayed_stop(cp, |tok| {
             let installed = if let Some(t) = tok {
-                self.dec.set_stop(Some(t));
+                let recorded: Arc<dyn Stop> =
+                    Arc::new(ReasonRecordingStop(t, Arc::clone(&self.call_cancel_reason)));
+                self.dec.set_stop(Some(recorded));
                 true
             } else {
                 false
@@ -418,7 +555,7 @@ impl Av1VideoDecoder {
     }
 
     /// Hand the stashed packet to rav1d; `true` when the stash is empty.
-    fn flush_stash(&mut self) -> Res<bool> {
+    fn flush_stash(&mut self, call_pulse: Option<&dyn zencodec::Pulse>) -> Res<bool> {
         if self.stash.is_none() {
             return Ok(true);
         }
@@ -427,7 +564,7 @@ impl Av1VideoDecoder {
             return Ok(true);
         };
         let result = self.dec.send_packet(p);
-        match result.map_err(decode_err)? {
+        match result.map_err(|e| self.decode_err(e, call_pulse))? {
             rav1d_safe::SendStatus::Accepted => {
                 self.stash = None;
                 Ok(true)
@@ -439,8 +576,8 @@ impl Av1VideoDecoder {
         }
     }
 
-    fn tell_end_if_ready(&mut self) -> Res<()> {
-        if self.ended && !self.told_end && self.flush_stash()? {
+    fn tell_end_if_ready(&mut self, call_pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
+        if self.ended && !self.told_end && self.flush_stash(call_pulse)? {
             self.dec.end_input();
             self.told_end = true;
         }
@@ -639,7 +776,7 @@ impl VideoDecoder for Av1VideoDecoder {
             {
                 return Err(SessionError::Unsupported(UnsupportedMedia::Container));
             }
-            if !this.flush_stash()? {
+            if !this.flush_stash(pulse)? {
                 if let Some(p) = pulse {
                     p.check()?;
                 }
@@ -652,6 +789,15 @@ impl VideoDecoder for Av1VideoDecoder {
                 ordinal,
                 input_offset: packet.input_offset(),
             };
+            if packet.is_taken() {
+                return Err(SessionError::Protocol(ProtocolViolation::EmptyPacket));
+            }
+            if let Some(p) = pulse {
+                p.check()?;
+            }
+            this.check_owned_cancel()?;
+            let saved_packet = packet.clone();
+            let saved_prefix = this.prefix.clone();
             let payload = packet
                 .take()
                 .ok_or(SessionError::Protocol(ProtocolViolation::EmptyPacket))?;
@@ -667,13 +813,30 @@ impl VideoDecoder for Av1VideoDecoder {
                 }
                 None => payload.into_vec(),
             };
-            let mut p = rav1d_safe::Packet::new(bytes)
-                .map_err(decode_err)?
-                .with_timestamp(pts)
-                .with_duration(duration)
-                .with_offset(ordinal as i64)
-                .with_context(Arc::new(context));
-            let result = this.dec.send_packet(&mut p).map_err(decode_err)?;
+            let mut p = match rav1d_safe::Packet::new(bytes) {
+                Ok(p) => p
+                    .with_timestamp(pts)
+                    .with_duration(duration)
+                    .with_offset(ordinal as i64)
+                    .with_context(Arc::new(context)),
+                Err(e) => {
+                    if matches!(e.error(), rav1d_safe::Error::Cancelled) {
+                        *packet = saved_packet;
+                        this.prefix = saved_prefix;
+                    }
+                    return Err(this.decode_err(e, pulse));
+                }
+            };
+            let result = match this.dec.send_packet(&mut p) {
+                Ok(r) => r,
+                Err(e) => {
+                    if matches!(e.error(), rav1d_safe::Error::Cancelled) {
+                        *packet = saved_packet;
+                        this.prefix = saved_prefix;
+                    }
+                    return Err(this.decode_err(e, pulse));
+                }
+            };
             this.next_ordinal = ordinal + 1;
             match result {
                 rav1d_safe::SendStatus::Accepted => {}
@@ -690,9 +853,9 @@ impl VideoDecoder for Av1VideoDecoder {
                 return Err(SessionError::Protocol(ProtocolViolation::NotConfigured));
             }
             loop {
-                this.tell_end_if_ready()?;
+                this.tell_end_if_ready(pulse)?;
                 let result = this.dec.receive();
-                match result.map_err(decode_err)? {
+                match result.map_err(|e| this.decode_err(e, pulse))? {
                     rav1d_safe::ReceiveStatus::Frame(f) => {
                         return Ok(Receive::Ready(this.frame(f)?));
                     }
@@ -703,7 +866,7 @@ impl VideoDecoder for Av1VideoDecoder {
                         }
                         this.check_owned_cancel()?;
                         // Room may have opened for a stashed packet.
-                        if this.stash.is_some() && this.flush_stash()? {
+                        if this.stash.is_some() && this.flush_stash(pulse)? {
                             continue;
                         }
                         if this.ended && !this.told_end {
@@ -721,7 +884,7 @@ impl VideoDecoder for Av1VideoDecoder {
     fn end_input(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
         self.with_call_pulse(pulse, |this| {
             this.ended = true;
-            this.tell_end_if_ready()
+            this.tell_end_if_ready(pulse)
         })
     }
 
@@ -1233,6 +1396,7 @@ pub use encode::{Av1EncodeFactory, Av1EncodeSettings, Av1VideoBackend, Av1VideoE
 mod encode {
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     use enough::Stop;
     use num_traits::FromPrimitive;
@@ -1449,6 +1613,7 @@ mod encode {
         owned_stop: Option<Arc<dyn Stop>>,
         owned_pulse: Option<zencodec::SharedPulse>,
         session_control: Option<crate::cancel::SessionControl>,
+        call_cancel_reason: Arc<AtomicU8>,
         /// Timing of frames sent and not yet out, by input frame number.
         queued: BTreeMap<u64, (Timestamp, Option<u64>)>,
         submitted: u64,
@@ -1458,6 +1623,7 @@ mod encode {
         ready: Option<Packet>,
         ended: bool,
         drained: bool,
+        terminated: bool,
     }
 
     enum Pulled {
@@ -1631,6 +1797,7 @@ mod encode {
                 owned_stop: None,
                 owned_pulse: None,
                 session_control: None,
+                call_cancel_reason: Arc::new(AtomicU8::new(0)),
                 queued: BTreeMap::new(),
                 submitted: 0,
                 emitted: 0,
@@ -1638,6 +1805,7 @@ mod encode {
                 ready: None,
                 ended: false,
                 drained: false,
+                terminated: false,
             })
         }
 
@@ -1711,6 +1879,19 @@ mod encode {
             Ok(())
         }
 
+        fn resolve_cancel_reason(
+            &self,
+            call_pulse: Option<&dyn zencodec::Pulse>,
+        ) -> enough::StopReason {
+            super::resolve_cancel_reason_from(
+                self.session_control.as_ref(),
+                &self.call_cancel_reason,
+                call_pulse,
+                self.owned_stop.as_ref(),
+                self.owned_pulse.as_ref(),
+            )
+        }
+
         fn with_call_pulse<T>(
             &mut self,
             pulse: Option<&dyn zencodec::Pulse>,
@@ -1723,11 +1904,13 @@ mod encode {
             }
             impl Drop for Guard<'_> {
                 fn drop(&mut self) {
+                    self.enc.call_cancel_reason.store(0, Ordering::Release);
                     if self.installed {
                         self.enc.restore_session_control();
                     }
                 }
             }
+            self.call_cancel_reason.store(0, Ordering::Release);
             if let Some(p) = pulse {
                 p.check()?;
             }
@@ -1744,6 +1927,7 @@ mod encode {
                 let combined = super::combine_call_pulse_with_owned_stop(
                     self.owned_stop.as_ref(),
                     call_shared,
+                    &self.call_cancel_reason,
                 );
                 self.install_pulse(&combined);
                 let guard = Guard {
@@ -1757,7 +1941,11 @@ mod encode {
             }
             crate::cancel::with_relayed_stop(cp, |tok| {
                 let installed = if let Some(t) = tok {
-                    self.install_stop(t);
+                    let recorded: Arc<dyn Stop> = Arc::new(super::ReasonRecordingStop(
+                        t,
+                        Arc::clone(&self.call_cancel_reason),
+                    ));
+                    self.install_stop(recorded);
                     true
                 } else {
                     false
@@ -1839,7 +2027,10 @@ mod encode {
                         return Ok(Pulled::Packet(p));
                     }
                     Err(EncoderStatus::Cancelled) => {
-                        return Err(SessionError::Cancelled(enough::StopReason::Cancelled));
+                        self.terminated = true;
+                        return Err(SessionError::Cancelled(
+                            self.resolve_cancel_reason(call_pulse),
+                        ));
                     }
                     Err(EncoderStatus::Encoded) => {
                         if let Some(cp) = call_pulse {
@@ -2149,6 +2340,11 @@ mod encode {
 
         fn send(&mut self, frame: &Frame, pulse: Option<&dyn zencodec::Pulse>) -> Res<SendStatus> {
             self.with_call_pulse(pulse, |this| {
+                if this.terminated {
+                    return Err(SessionError::Codec(Av1SessionError::Encode(
+                        "zenrav1e encoder cancelled mid-frame and cannot resume; start a new session".into(),
+                    )));
+                }
                 if this.ended {
                     return Err(SessionError::Protocol(ProtocolViolation::SendAfterEnd));
                 }
@@ -2256,8 +2452,8 @@ mod encode {
                     Err(SendError::Input) => {
                         return Err(SessionError::Codec(Av1SessionError::InputMismatch));
                     }
-                    Err(SendError::Cancelled(reason)) => {
-                        return Err(SessionError::Cancelled(reason));
+                    Err(SendError::Cancelled(_reason)) => {
+                        return Err(SessionError::Cancelled(this.resolve_cancel_reason(pulse)));
                     }
                     Err(SendError::Encoder(m)) => {
                         return Err(SessionError::Codec(Av1SessionError::Encode(m)));
@@ -2273,6 +2469,11 @@ mod encode {
 
         fn receive(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<Receive<Packet>> {
             self.with_call_pulse(pulse, |this| {
+                if this.terminated {
+                    return Err(SessionError::Codec(Av1SessionError::Encode(
+                        "zenrav1e encoder cancelled mid-frame and cannot resume; start a new session".into(),
+                    )));
+                }
                 if let Some(p) = this.ready.take() {
                     return Ok(Receive::Ready(p));
                 }
@@ -2292,6 +2493,11 @@ mod encode {
 
         fn end_input(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
             self.with_call_pulse(pulse, |this| {
+                if this.terminated {
+                    return Err(SessionError::Codec(Av1SessionError::Encode(
+                        "zenrav1e encoder cancelled mid-frame and cannot resume; start a new session".into(),
+                    )));
+                }
                 if !this.ended {
                     match &mut this.backend {
                         Backend::U8(c) => c.flush(),

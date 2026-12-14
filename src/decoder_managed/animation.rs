@@ -853,7 +853,8 @@ impl AnimationDecoder {
             return Ok(None);
         }
 
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        let conv_stop = crate::cancel::Stops(pulse, Some(stop));
+        conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         let timing = self.frame_timing(self.frame_index)?;
 
@@ -877,7 +878,7 @@ impl AnimationDecoder {
                         DecodedAv1Frame::Zenav1Aom(fd),
                         fd_alpha.map(DecodedAv1Frame::Zenav1Aom),
                         MetadataSource::Animation,
-                        stop,
+                        &conv_stop,
                     )?;
                     self.frame_index += 1;
                     return Ok(Some(DecodedFrame {
@@ -921,7 +922,7 @@ impl AnimationDecoder {
                     primary_frame,
                     alpha_frame,
                     MetadataSource::Animation,
-                    stop,
+                    &conv_stop,
                 )?;
 
                 let duration_ms = frame_ref.duration_ms;
@@ -1057,7 +1058,7 @@ impl AnimationDecoder {
                     props,
                     sup,
                     opts,
-                    stop,
+                    &conv_stop,
                 )?;
                 self.frame_index += 1;
 

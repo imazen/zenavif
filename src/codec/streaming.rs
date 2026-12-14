@@ -230,7 +230,7 @@ impl AvifStreamingDecoder {
                         &mut expected_tile,
                         &strip_desc,
                         Some(&self.pulse),
-                        &self.pulse,
+                        &enough::Unstoppable,
                     );
                 self.expected_tile = expected_tile;
                 res?;

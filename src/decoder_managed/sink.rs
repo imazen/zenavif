@@ -346,7 +346,8 @@ impl ManagedAvifDecoder {
         pulse: Option<&zencodec::SharedPulse>,
         stop: &(impl Stop + ?Sized),
     ) -> Result<(crate::strip_convert::StripConverter, ImageInfo)> {
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        let conv_stop = crate::cancel::Stops(pulse, Some(stop));
+        conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         if self.parser.is_overlay() || !self.parser.pre_transforms().is_empty() {
             let (pixels, info) = self.decode_full_with_pulse(pulse, stop)?;
@@ -373,7 +374,7 @@ impl ManagedAvifDecoder {
                 stop,
             )?;
 
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
             let alpha_pulse = if self.backend.is_single_frame() {
                 None
@@ -398,7 +399,7 @@ impl ManagedAvifDecoder {
         }
         let (primary_frame, alpha_frame) = decoded?;
 
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         let props = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
         // Optional XMP is discarded if its extent is unreadable/out-of-bounds,
@@ -410,7 +411,7 @@ impl ManagedAvifDecoder {
             props,
             sup,
             self.convert_opts(),
-            stop,
+            &conv_stop,
         )
     }
 
@@ -485,9 +486,10 @@ impl ManagedAvifDecoder {
         // dropped before `on_row_end` when `NegotiatingSink` needs conversion headroom).
         let mut strip_pixels: Option<PixelBuf> = None;
 
+        let conv_stop = crate::cancel::Stops(pulse, Some(stop));
         let mut y_offset = 0usize;
         while y_offset < height as usize {
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
             let h = strip_h.min(height as usize - y_offset);
             if strip_pixels.as_ref().is_none_or(|b| b.height() != h as u32) {
@@ -591,6 +593,7 @@ impl ManagedAvifDecoder {
         let mut began = false;
         let mut expected_tile: Option<(u32, u32, PixelFormat)> = None;
 
+        let conv_stop = crate::cancel::Stops(pulse, Some(stop));
         let is_single_frame = self.backend.is_single_frame();
         let tile_count = grid_rows.saturating_mul(cols);
         let mut tile_batch = super::frame_backend::AomBatchPulse::new(
@@ -603,7 +606,7 @@ impl ManagedAvifDecoder {
         );
         let res: Result<()> = (|| {
             for grid_row in 0..grid_rows {
-                stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
                 // Decode, convert, and blit one tile at a time directly into the sink
                 // buffer so peak memory stays `strip + 1 tile` instead of retaining all tiles.
@@ -667,7 +670,7 @@ impl ManagedAvifDecoder {
                     },
                 )?;
 
-                let pixels0 = self.convert_tile_frame(frame0, stop)?;
+                let pixels0 = self.convert_tile_frame(frame0, &conv_stop)?;
                 check_grid_tile_uniformity(&mut expected_tile, &pixels0)?;
                 if row_h == 0 {
                     break;
@@ -675,7 +678,7 @@ impl ManagedAvifDecoder {
                 if !overlaps {
                     drop(pixels0);
                     for col in 1..cols {
-                        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                        conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                         let tile_idx = grid_row * cols + col;
                         let tile_data = self
                             .parser
@@ -719,7 +722,7 @@ impl ManagedAvifDecoder {
                                 strip_bpp: None,
                             },
                         )?;
-                        let pixels = self.convert_tile_frame(frame, stop)?;
+                        let pixels = self.convert_tile_frame(frame, &conv_stop)?;
                         check_grid_tile_uniformity(&mut expected_tile, &pixels)?;
                     }
                     continue;
@@ -760,7 +763,7 @@ impl ManagedAvifDecoder {
                 drop(pixels0);
 
                 for col in 1..cols {
-                    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                    conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                     let tile_idx = grid_row * cols + col;
                     let tile_data = self
                         .parser
@@ -804,7 +807,7 @@ impl ManagedAvifDecoder {
                             strip_bpp: Some(bpp as u64),
                         },
                     )?;
-                    let pixels = self.convert_tile_frame(frame, stop)?;
+                    let pixels = self.convert_tile_frame(frame, &conv_stop)?;
                     check_grid_tile_uniformity(&mut expected_tile, &pixels)?;
                     blit_tile_into_strip_view(
                         &pixels,

@@ -762,8 +762,47 @@ fn svt_exposes_fast_decode_tiers_and_collapses_aliased_speeds_and_lossless() {
             encode(&grain_cfg, &p6, pixels.clone()),
             encode(
                 &grain_cfg,
-                &p6.with_decode_complexity(DecodeComplexity::Fastest),
-                pixels,
+                &p6.clone().with_decode_complexity(DecodeComplexity::Fastest),
+                pixels.clone(),
+            )
+        );
+
+        // Separate alpha stays on SVT's Mainline defaults (loop restoration enabled at
+        // preset <= 6, >= 64x64), so FilmGrain + Fast must remain distinct on RGBA.
+        let rgba_samples: Vec<u8> = (0..sw * sh)
+            .flat_map(|i| {
+                let (x, y) = (i % sw, i / sw);
+                [
+                    (x * 7 + y * 3) as u8,
+                    (y * 11 + x * 5) as u8,
+                    (i * 13) as u8,
+                    ((x * 17 + y * 9) & 0xff) as u8,
+                ]
+            })
+            .collect();
+        let rgba_image = ImageCharacteristics::new(sw, sh, PixelFormat::RGBA8_SRGB);
+        let rgba_pixels =
+            PixelView::from_bytes(&rgba_samples, sw, sh, &formats::RGBA8_SRGB).unwrap();
+        let grain_rgba_norm_pt = grain_cfg
+            .try_resolve_operating_point_with(&p6, &rgba_image)
+            .unwrap();
+        let grain_rgba_fast_pt = grain_cfg
+            .try_resolve_operating_point_with(
+                &p6.clone().with_decode_complexity(DecodeComplexity::Fast),
+                &rgba_image,
+            )
+            .unwrap();
+        assert_eq!(
+            grain_rgba_fast_pt.effective_decode_complexity(),
+            DecodeComplexity::Fast
+        );
+        assert!(!grain_rgba_norm_pt.collapses_with(&grain_rgba_fast_pt));
+        assert_ne!(
+            encode(&grain_cfg, &p6, rgba_pixels.clone()),
+            encode(
+                &grain_cfg,
+                &p6.with_decode_complexity(DecodeComplexity::Fast),
+                rgba_pixels,
             )
         );
     }

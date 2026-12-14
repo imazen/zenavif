@@ -53,6 +53,7 @@ impl ManagedAvifDecoder {
         )
         .with_native_gray(self.native_gray);
 
+        let conv_stop = crate::cancel::Stops(pulse, Some(stop));
         let is_single_frame = self.backend.is_single_frame();
         let mut tile_batch = super::frame_backend::AomBatchPulse::new(
             is_single_frame
@@ -64,7 +65,7 @@ impl ManagedAvifDecoder {
         );
         let loop_res: Result<()> = (|| {
             for i in 0..tile_count {
-                stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
                 let tile_data = self
                     .parser
@@ -98,7 +99,7 @@ impl ManagedAvifDecoder {
                     tile_mono,
                     self.prefer_8bit,
                 )?;
-                let img = self.convert_tile_frame(frame, stop)?;
+                let img = self.convert_tile_frame(frame, &conv_stop)?;
                 stitcher.push_tile(img, crate::image::ChromaSampling::Cs420)?;
             }
             Ok(())
@@ -108,7 +109,7 @@ impl ManagedAvifDecoder {
         }
         loop_res?;
 
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
         let (stitched, _) = stitcher.finish()?;
         Ok(stitched)
     }
@@ -171,8 +172,9 @@ impl ManagedAvifDecoder {
             .grid_config()
             .map(|g| usize::from(g.rows).saturating_mul(usize::from(g.columns)))
             .unwrap_or(cols);
+        let conv_stop = crate::cancel::Stops(pulse, Some(stop));
         for col in 0..cols {
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
             let tile_idx = grid_row * cols + col;
             let tile_data = self
                 .parser
@@ -211,7 +213,7 @@ impl ManagedAvifDecoder {
             };
             let (tw, th, tbd, tmono) = frame.dims_depth_mono();
             stitcher.precheck_decoded_tile(tw, th, tbd, tmono, self.prefer_8bit)?;
-            let pixels = self.convert_tile_frame(frame, stop)?;
+            let pixels = self.convert_tile_frame(frame, &conv_stop)?;
             stitcher.push_tile_at(col, pixels, expected_tile, |_| strip_desc.clone())?;
         }
         Ok(())

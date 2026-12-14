@@ -210,7 +210,7 @@ impl EncodeControls {
             ))
         };
         let dims = Some((width, height));
-        if !decode_options_for_dims(config, false, dims)
+        if !decode_options_for_dims(config, false, dims, has_alpha)
             .iter()
             .any(|o| o.matches(tier))
         {
@@ -224,7 +224,7 @@ impl EncodeControls {
         {
             return Err(decode_error());
         }
-        let filters = backend_filters(config, dims);
+        let filters = backend_filters(config, dims, has_alpha);
         match config.backend {
             #[cfg(feature = "encode-imazen")]
             Av1Backend::Zenravif => {
@@ -466,7 +466,12 @@ struct BackendFilters {
     restoration: bool,
 }
 
-fn backend_filters(config: &EncoderConfig, dims: Option<(u32, u32)>) -> BackendFilters {
+fn backend_filters(
+    config: &EncoderConfig,
+    dims: Option<(u32, u32)>,
+    has_alpha: bool,
+) -> BackendFilters {
+    let _ = (dims, has_alpha);
     match config.backend {
         #[cfg(feature = "encode-imazen")]
         Av1Backend::Zenravif => {
@@ -511,13 +516,15 @@ fn backend_filters(config: &EncoderConfig, dims: Option<(u32, u32)>) -> BackendF
                     restoration: false,
                 };
             }
+            let alpha_preset =
+                crate::encoder_svt_rs::speed_to_svt_preset(config.speed_effective()) as i8;
             let preset = config
                 .svt_route_preset
                 .map(svtav1::avif::NativePreset::value)
-                .unwrap_or_else(|| {
-                    crate::encoder_svt_rs::speed_to_svt_preset(config.speed_effective()) as i8
-                });
-            // Upstream Ratchet clears both CDEF and loop restoration for FilmGrain (tune 6).
+                .unwrap_or(alpha_preset);
+            // Upstream Ratchet clears both CDEF and loop restoration for FilmGrain (tune 6)
+            // on the color plane, but the separate monochrome alpha plane stays at Mainline
+            // defaults and keeps CDEF/restoration whenever `has_alpha` is true.
             let film_grain_clears_cdef_and_lr = config.svt.tune
                 == svtav1::avif::SvtTune::FilmGrain.to_raw()
                 && crate::encoder_svt_rs::effective_svt_reference(config, 8)
@@ -525,15 +532,18 @@ fn backend_filters(config: &EncoderConfig, dims: Option<(u32, u32)>) -> BackendF
             let small_dims = dims.is_some_and(|(w, h)| w < 64 || h < 64);
             // Aligned luma area >= 0x4CE00 exceeds ResolutionRange::R360p, where
             // FastDecode::Fast changes CDEF search/recon controls in all-intra mode.
+            // Align in u64 first so u32::MAX dimensions never overflow.
             let above_360p = dims.is_none_or(|(w, h)| {
-                u64::from(w.next_multiple_of(8)).saturating_mul(u64::from(h.next_multiple_of(8)))
+                u64::from(w)
+                    .next_multiple_of(8)
+                    .saturating_mul(u64::from(h).next_multiple_of(8))
                     >= 0x4CE00
             });
-            let cdef = !film_grain_clears_cdef_and_lr
+            let color_active = !film_grain_clears_cdef_and_lr;
+            let cdef = (color_active || has_alpha)
                 && config.svt_fast_decode != svtav1::avif::FastDecode::Fastest;
-            let restoration = !film_grain_clears_cdef_and_lr
+            let restoration = ((color_active && preset <= 6) || (has_alpha && alpha_preset <= 6))
                 && !small_dims
-                && preset <= 6
                 && config.svt_fast_decode == svtav1::avif::FastDecode::Normal;
             let cdef_changes_at_fast = cdef && above_360p;
             BackendFilters {
@@ -560,13 +570,14 @@ pub(super) fn decode_options(
     config: &EncoderConfig,
     adaptive: bool,
 ) -> Cow<'static, [DecodeComplexityOption]> {
-    decode_options_for_dims(config, adaptive, None)
+    decode_options_for_dims(config, adaptive, None, true)
 }
 
 fn decode_options_for_dims(
     config: &EncoderConfig,
     adaptive: bool,
     dims: Option<(u32, u32)>,
+    has_alpha: bool,
 ) -> Cow<'static, [DecodeComplexityOption]> {
     use DecodeComplexity::{Fast, Fastest};
     const DEFAULT: DecodeComplexityOption =
@@ -597,7 +608,7 @@ fn decode_options_for_dims(
     const SVT_FASTEST: DecodeComplexityOption =
         DecodeComplexityOption::new(Fastest, "AV1 without CDEF, loop restoration, or deblocking")
             .with_native_level(2);
-    let filters = backend_filters(config, dims);
+    let filters = backend_filters(config, dims, has_alpha);
     if !backend_enabled(config.backend) {
         return Cow::Borrowed(&[]);
     }
@@ -1195,8 +1206,12 @@ impl AvifEncoderConfig {
         if let Some(effort) = self.controls.effort {
             apply_effort_to(&mut config, effort, Some(pixels))?;
         }
-        let options =
-            decode_options_for_dims(&config, false, Some((image.width(), image.height())));
+        let options = decode_options_for_dims(
+            &config,
+            false,
+            Some((image.width(), image.height())),
+            has_alpha,
+        );
         let option = options
             .iter()
             .find(|o| o.matches(tier))
@@ -1540,6 +1555,35 @@ mod tests {
             grain_fastest.effective_decode_complexity(),
             DecodeComplexity::Fastest
         );
+
+        // RGBA still encodes alpha with Mainline defaults (loop restoration enabled at
+        // preset <= 6, >= 64x64), so FilmGrain + Fast must remain distinct on RGBA.
+        let rgba_64 = ImageCharacteristics::new(64, 64, PixelFormat::RGBA8_SRGB);
+        let grain_rgba_fast = grain_base
+            .try_resolve_operating_point_with(
+                &EncodeParams::new()
+                    .with_effort(Effort::codec_specific(6))
+                    .with_decode_complexity(DecodeComplexity::Fast),
+                &rgba_64,
+            )
+            .unwrap();
+        assert_eq!(
+            grain_rgba_fast.effective_decode_complexity(),
+            DecodeComplexity::Fast
+        );
+
+        // Extreme dimensions must align in u64 without overflowing u32::MAX.
+        for huge in [
+            ImageCharacteristics::new(u32::MAX, u32::MAX, PixelFormat::RGB8_SRGB),
+            ImageCharacteristics::new(u32::MAX, 64, PixelFormat::RGB8_SRGB),
+        ] {
+            let _ = grain_base.try_resolve_operating_point_with(
+                &EncodeParams::new()
+                    .with_effort(Effort::codec_specific(9))
+                    .with_decode_complexity(DecodeComplexity::Fast),
+                &huge,
+            );
+        }
 
         let lossless_base = EncodeParams::new()
             .with_custom(

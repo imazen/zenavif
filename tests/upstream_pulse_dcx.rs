@@ -1249,7 +1249,7 @@ fn media_sessions_preserve_owned_stop_alongside_with_pulse() {
         enc_s.end_input(Some(&NoPulse)).unwrap();
         assert!(matches!(
             enc_s.receive(Some(&call_pulse)),
-            Err(SessionError::Cancelled(_))
+            Err(SessionError::Cancelled(StopReason::TimedOut))
         ));
         assert!(
             triggered.load(Ordering::Acquire),
@@ -1365,23 +1365,28 @@ fn stable_pulse_identity_preserves_cumulative_total_across_frames() {
 fn rav1d_animation_relays_non_shareable_frame_pulse_with_job_pulse() {
     use zencodec::decode::AnimationFrameDecoder as _;
 
-    struct NonShareableStopPulse {
+    struct SyncFramePulse {
+        state: Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>,
         checks: AtomicUsize,
-        cancel_after: usize,
     }
-    impl Stop for NonShareableStopPulse {
+    impl Stop for SyncFramePulse {
         fn check(&self) -> Result<(), StopReason> {
-            if self.checks.fetch_add(1, Ordering::Relaxed) + 1 > self.cancel_after {
-                Err(StopReason::Cancelled)
-            } else {
-                Ok(())
+            let n = self.checks.fetch_add(1, Ordering::Relaxed) + 1;
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            if guard.0 {
+                guard.1 = true;
+                cv.notify_all();
+                return Err(StopReason::Cancelled);
             }
+            let _ = n;
+            Ok(())
         }
     }
-    impl Report for NonShareableStopPulse {
+    impl Report for SyncFramePulse {
         fn advance(&self, _: u64) {}
     }
-    impl Pulse for NonShareableStopPulse {
+    impl Pulse for SyncFramePulse {
         fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
             Err(PlanError::NotShareable)
         }
@@ -1393,31 +1398,676 @@ fn rav1d_animation_relays_non_shareable_frame_pulse_with_job_pulse() {
         }
     }
 
+    #[derive(Clone)]
+    struct SyncJobPulse {
+        state: Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>,
+    }
+    impl Stop for SyncJobPulse {
+        fn check(&self) -> Result<(), StopReason> {
+            Ok(())
+        }
+    }
+    impl Report for SyncJobPulse {
+        fn advance(&self, _: u64) {}
+    }
+    impl ChildPulse for SyncJobPulse {
+        fn finish(self: Box<Self>, _: Outcome) -> Result<(), PlanError> {
+            Ok(())
+        }
+    }
+    impl Pulse for SyncJobPulse {
+        fn split(
+            &self,
+            _: Execution,
+            parts: &[PhaseSpec<'_>],
+        ) -> Result<Vec<Child<'_>>, PlanError> {
+            PhaseSpec::validate_split(parts)?;
+            Ok(parts.iter().map(|_| Child::new(self.clone())).collect())
+        }
+        fn set_total(&self, _: Total) -> Result<(), PlanError> {
+            // rav1d enters kernel and sets total here: wait deterministically
+            // for the relay watcher thread to observe `in_kernel` and trip.
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            guard.0 = true;
+            cv.notify_all();
+            let (after, _) = cv
+                .wait_timeout_while(guard, std::time::Duration::from_secs(2), |g| !g.1)
+                .unwrap();
+            assert!(
+                after.1,
+                "relay watcher did not poll frame pulse while decode was active"
+            );
+            Ok(())
+        }
+        fn share(&self) -> Result<SharedPulse, PlanError> {
+            Ok(SharedPulse::new(self.clone()))
+        }
+    }
+
     let (anim_bytes, _) = build_sync_animation_and_still_obu();
-    let job_pulse = TrackingPulse::new();
+    let sync = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+    let job_pulse = SharedPulse::new(SyncJobPulse {
+        state: Arc::clone(&sync),
+    });
     let mut anim = AvifDecoderConfig::new()
+        .job()
+        .with_pulse(job_pulse)
+        .animation_frame_decoder(Cow::Borrowed(&anim_bytes), &[])
+        .unwrap();
+
+    let frame_pulse = SyncFramePulse {
+        state: Arc::clone(&sync),
+        checks: AtomicUsize::new(0),
+    };
+    let err = anim
+        .render_next_frame(Some(&frame_pulse))
+        .map(|_| ())
+        .expect_err("non-shareable frame pulse must cancel while rav1d decode is active");
+    assert_eq!(
+        err.error_category(),
+        Some(ErrorCategory::Stopped(StopReason::Cancelled))
+    );
+    assert!(sync.0.lock().unwrap().1);
+    assert!(
+        frame_pulse.checks.load(Ordering::Relaxed) > 1,
+        "non-shareable per-frame stop must be relayed inside rav1d decode kernel"
+    );
+}
+
+#[cfg(feature = "encode")]
+#[test]
+fn buffered_rav1d_grid_keeps_monotonically_consistent_total() {
+    let (_, grid_bytes) = build_sync_animation_and_still_obu();
+    let job_pulse = TrackingPulse::new();
+    let decoded = AvifDecoderConfig::new()
+        .job()
+        .with_pulse(job_pulse.shared())
+        .decoder(Cow::Borrowed(grid_bytes.as_slice()), &[])
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(decoded.info().width, 128);
+    assert_eq!(decoded.info().height, 128);
+
+    let totals = job_pulse.totals();
+    assert!(!totals.is_empty(), "buffered rav1d grid must report totals");
+    let mut prev: Option<u64> = None;
+    for t in &totals {
+        if let Total::Exact(n) | Total::Estimated(n) = *t {
+            if let Some(p) = prev {
+                assert!(
+                    n >= p,
+                    "rav1d cumulative total must not reset per grid tile ({p} -> {n}): {totals:?}"
+                );
+            }
+            prev = Some(n);
+        }
+    }
+}
+
+#[cfg(all(feature = "encode", feature = "zenav1-aom"))]
+#[test]
+fn aom_buffered_animation_conversion_honors_job_and_frame_cancellation() {
+    use zenavif::{DecodeBackend, DecoderConfig};
+    use zencodec::decode::AnimationFrameDecoder as _;
+
+    let (anim_bytes, _) = build_sync_animation_and_still_obu();
+    let mut cfg = AvifDecoderConfig::new();
+    *cfg.inner_mut() = DecoderConfig::new().decode_backend(DecodeBackend::Zenav1Aom);
+
+    // Cancel after entry check + pre-conversion check so cancellation is caught
+    // specifically during AOM pixel conversion (after frame decode already ran
+    // during construction).
+    let job_pulse = TrackingPulse::new();
+    let mut anim = cfg
         .job()
         .with_pulse(job_pulse.shared())
         .animation_frame_decoder(Cow::Borrowed(&anim_bytes), &[])
         .unwrap();
-
-    // Wait up to 2 boundary checks, then trigger cancellation while rav1d kernel runs.
-    let frame_pulse = NonShareableStopPulse {
-        checks: AtomicUsize::new(0),
-        cancel_after: 1,
-    };
-    // Run with a slight background cancel trigger or immediate check after entry check 1.
+    let frame_pulse = TrackingPulse::cancel_after_checks(2);
     let err = anim
         .render_next_frame(Some(&frame_pulse))
         .map(|_| ())
-        .expect_err("non-shareable frame pulse must cancel even when job pulse is present");
+        .expect_err("shareable frame pulse must cancel during AOM pixel conversion");
     assert_eq!(
         err.error_category(),
         Some(ErrorCategory::Stopped(StopReason::Cancelled))
     );
     assert!(
-        frame_pulse.checks.load(Ordering::Relaxed) > 1,
-        "non-shareable per-frame stop must be relayed inside rav1d decode kernel"
+        frame_pulse.checks() > 2,
+        "pixel conversion must poll frame pulse instead of an inert stop (checks={})",
+        frame_pulse.checks()
+    );
+}
+
+#[cfg(all(feature = "media", feature = "media-encode"))]
+#[test]
+fn media_zenrav1e_kernel_cancel_is_terminal_and_never_skips_frame() {
+    use zenavif::media::{Av1EncodeSettings, Av1SessionError, Av1VideoBackend, Av1VideoEncoder};
+    use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneFormat};
+    use zencodec::time::{TimeBase, Timestamp};
+    use zencodec_media::frame::{
+        ColorClaim, Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlanes, PlaneRole,
+        Presentation,
+    };
+    use zencodec_media::session::{Receive, SendStatus, SessionError, VideoEncoder};
+    use zenpixels::sample::{ChromaSiting, ChromaSubsampling, SampleEncoding};
+    use zenpixels::{Cicp, SampleType};
+
+    let tb = TimeBase::MILLIS;
+    let color = Cicp::new(1, 13, 6, false);
+    let s = Av1EncodeSettings::new(128, 128)
+        .with_backend(Av1VideoBackend::Zenrav1e)
+        .with_bit_depth(8)
+        .with_subsampling(ChromaSubsampling::Yuv420)
+        .with_siting(ChromaSiting::Left)
+        .with_speed(10)
+        .with_quantizer(100)
+        .with_color(color)
+        .with_threads(1);
+    let enc_fmt = SampleEncoding::new(SampleType::U8, 8, 0).unwrap();
+    let fmt = |role: PlaneRole| {
+        let mut pf = PlaneFormat::new(role, enc_fmt.storage())
+            .try_with_packing(enc_fmt.to_bit_packing().unwrap())
+            .unwrap();
+        if matches!(role, PlaneRole::Cb | PlaneRole::Cr) {
+            pf = pf.with_chroma_subsampling(ChromaSubsampling::Yuv420);
+        }
+        pf
+    };
+    let layout = PlanarLayout::new(
+        &[fmt(PlaneRole::Y), fmt(PlaneRole::Cb), fmt(PlaneRole::Cr)],
+        ChromaSubsampling::Yuv420,
+        ChromaSiting::Left,
+    )
+    .unwrap();
+    let interp = Arc::new(
+        FrameInterpretation::new(FrameGeometry::full(128, 128), layout.clone())
+            .with_color(ColorClaim::new(None, Some(color), None)),
+    );
+    let make_frame = |pts_ticks: i64| {
+        let y: Vec<u8> = (0..128 * 128)
+            .map(|i| ((i as i64 * 11 + pts_ticks * 17) & 0xff) as u8)
+            .collect();
+        let planes = vec![
+            PlaneBuf::from_samples(y, 128, 128, layout.planes()[0]).unwrap(),
+            PlaneBuf::from_samples(vec![128u8; 64 * 64], 64, 64, layout.planes()[1]).unwrap(),
+            PlaneBuf::from_samples(vec![128u8; 64 * 64], 64, 64, layout.planes()[2]).unwrap(),
+        ];
+        Frame::new(
+            Arc::new(OwnedPlanes::new(planes)),
+            Arc::clone(&interp),
+            FrameTiming::at(Timestamp::new(pts_ticks, tb)).with_duration_ticks(1),
+            Presentation::default(),
+        )
+    };
+
+    let mut enc = Av1VideoEncoder::new(s, tb).unwrap();
+    assert_eq!(
+        enc.send(&make_frame(0), None).unwrap(),
+        SendStatus::Accepted
+    );
+    assert_eq!(
+        enc.send(&make_frame(1), None).unwrap(),
+        SendStatus::Accepted
+    );
+    enc.end_input(None).unwrap();
+
+    // Cancel inside zenrav1e's encode_frame via advance(1) during receive().
+    let cancel_in_kernel = TrackingPulse::cancel_after_advances(1);
+    assert!(matches!(
+        enc.receive(Some(&cancel_in_kernel)),
+        Err(SessionError::Cancelled(StopReason::Cancelled))
+    ));
+
+    // Retrying with a fresh uncancelled pulse must fail loudly as terminal rather
+    // than silently skipping frame 0 or mismatching frame 1's queued timestamp.
+    let retry_err = enc.receive(Some(&TrackingPulse::new())).unwrap_err();
+    assert!(
+        matches!(retry_err, SessionError::Codec(Av1SessionError::Encode(_))),
+        "expected terminal Encode error after kernel cancel, got {retry_err:?}"
+    );
+    assert!(matches!(
+        enc.send(&make_frame(2), None),
+        Err(SessionError::Codec(Av1SessionError::Encode(_)))
+    ));
+    let _ = Receive::<zencodec_media::packet::Packet>::NeedInput;
+}
+
+#[cfg(all(feature = "media", feature = "media-encode"))]
+#[test]
+fn media_decoder_send_cancellation_preserves_packet_and_av1c_prefix_for_retry() {
+    use zenavif::media::{Av1EncodeSettings, Av1VideoBackend, Av1VideoDecoder, Av1VideoEncoder};
+    use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneFormat};
+    use zencodec::time::{TimeBase, Timestamp};
+    use zencodec_media::frame::{
+        ColorClaim, Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlanes, PlaneRole,
+        Presentation,
+    };
+    use zencodec_media::session::{
+        CodecConfig, Receive, SendStatus, SessionError, VideoDecoder, VideoEncoder,
+    };
+    use zencodec_media::track::CodecId;
+    use zenpixels::sample::{ChromaSiting, ChromaSubsampling, SampleEncoding};
+    use zenpixels::{Cicp, SampleType};
+
+    // Strip any inline sequence-header OBU and place av1C in CodecConfig.private so
+    // decoding packet 0 strictly depends on preserving `this.prefix`.
+    let tb = TimeBase::MILLIS;
+    let color = Cicp::new(1, 13, 6, false);
+    let s = Av1EncodeSettings::new(64, 64)
+        .with_backend(Av1VideoBackend::Zenrav1e)
+        .with_bit_depth(8)
+        .with_subsampling(ChromaSubsampling::Yuv420)
+        .with_siting(ChromaSiting::Left)
+        .with_speed(10)
+        .with_quantizer(100)
+        .with_color(color)
+        .with_threads(1);
+    let enc_fmt = SampleEncoding::new(SampleType::U8, 8, 0).unwrap();
+    let fmt = |role: PlaneRole| {
+        let mut pf = PlaneFormat::new(role, enc_fmt.storage())
+            .try_with_packing(enc_fmt.to_bit_packing().unwrap())
+            .unwrap();
+        if matches!(role, PlaneRole::Cb | PlaneRole::Cr) {
+            pf = pf.with_chroma_subsampling(ChromaSubsampling::Yuv420);
+        }
+        pf
+    };
+    let layout = PlanarLayout::new(
+        &[fmt(PlaneRole::Y), fmt(PlaneRole::Cb), fmt(PlaneRole::Cr)],
+        ChromaSubsampling::Yuv420,
+        ChromaSiting::Left,
+    )
+    .unwrap();
+    let interp = Arc::new(
+        FrameInterpretation::new(FrameGeometry::full(64, 64), layout.clone())
+            .with_color(ColorClaim::new(None, Some(color), None)),
+    );
+    let planes = vec![
+        PlaneBuf::from_samples(vec![100u8; 64 * 64], 64, 64, layout.planes()[0]).unwrap(),
+        PlaneBuf::from_samples(vec![128u8; 32 * 32], 32, 32, layout.planes()[1]).unwrap(),
+        PlaneBuf::from_samples(vec![128u8; 32 * 32], 32, 32, layout.planes()[2]).unwrap(),
+    ];
+    let frame = Frame::new(
+        Arc::new(OwnedPlanes::new(planes)),
+        interp,
+        FrameTiming::at(Timestamp::new(0, tb)).with_duration_ticks(1),
+        Presentation::default(),
+    );
+    let mut enc = Av1VideoEncoder::new(s, tb).unwrap();
+    assert_eq!(enc.send(&frame, None).unwrap(), SendStatus::Accepted);
+    enc.end_input(None).unwrap();
+    let pkt = match enc.receive(None).unwrap() {
+        Receive::Ready(p) => p,
+        other => panic!("unexpected {other:?}"),
+    };
+    let raw_obus = pkt.bytes().to_vec();
+    // Extract sequence header OBU into av1C configOBUs and keep only the frame OBU in packet!
+    let mut seq_obu = Vec::new();
+    let mut non_seq_obus = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw_obus.len() {
+        let hdr = raw_obus[pos];
+        let obu_type = (hdr >> 3) & 0x0f;
+        let has_ext = hdr & 0x04 != 0;
+        let has_size = hdr & 0x02 != 0;
+        assert!(has_size);
+        let mut cur = pos + 1 + usize::from(has_ext);
+        let mut size = 0usize;
+        let mut shift = 0u32;
+        loop {
+            let b = raw_obus[cur];
+            cur += 1;
+            size |= usize::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let end = cur + size;
+        if obu_type == 1 {
+            seq_obu.extend_from_slice(&raw_obus[pos..end]);
+        } else if obu_type != 2 {
+            non_seq_obus.extend_from_slice(&raw_obus[pos..end]);
+        }
+        pos = end;
+    }
+    assert!(!seq_obu.is_empty() && !non_seq_obus.is_empty());
+    let mut av1c = vec![0x81, 0x04, 0x0c, 0x00];
+    av1c.extend_from_slice(&seq_obu);
+    let cfg = CodecConfig::new(CodecId::Av1, tb).with_private(Arc::from(av1c));
+
+    // Toggleable stop that passes entry checks (2 calls) and trips inside rav1d send_packet.
+    struct KernelTimedStop {
+        armed: std::sync::atomic::AtomicBool,
+        checks: AtomicUsize,
+        trip_on: usize,
+        reason: StopReason,
+    }
+    impl Stop for KernelTimedStop {
+        fn check(&self) -> Result<(), StopReason> {
+            if !self.armed.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let n = self.checks.fetch_add(1, Ordering::Relaxed) + 1;
+            if n >= self.trip_on {
+                Err(self.reason)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let stop = Arc::new(KernelTimedStop {
+        armed: std::sync::atomic::AtomicBool::new(true),
+        checks: AtomicUsize::new(0),
+        trip_on: 3,
+        reason: StopReason::TimedOut,
+    });
+    let mut settings = rav1d_safe::Settings::default();
+    settings.threads = 1;
+    let mut dec = Av1VideoDecoder::with_settings(settings)
+        .unwrap()
+        .with_stop(Arc::clone(&stop) as Arc<dyn Stop>);
+    dec.configure(&cfg, None).unwrap();
+
+    let mut packet = zencodec_media::packet::Packet::from_vec(non_seq_obus.clone())
+        .unwrap()
+        .with_pts(Timestamp::new(0, tb))
+        .with_duration_ticks(1);
+    let send_err = dec.send(&mut packet, None).unwrap_err();
+    assert!(matches!(
+        send_err,
+        SessionError::Cancelled(StopReason::TimedOut)
+    ));
+    assert!(
+        !packet.is_taken(),
+        "cancelled send must restore packet payload"
+    );
+    assert_eq!(packet.bytes(), non_seq_obus.as_slice());
+
+    // Disarm stop, reset, and retry the same packet: must succeed using preserved av1C prefix.
+    stop.armed.store(false, Ordering::Release);
+    dec.reset(None).unwrap();
+    assert_eq!(dec.send(&mut packet, None).unwrap(), SendStatus::Accepted);
+    dec.end_input(None).unwrap();
+    match dec.receive(None).unwrap() {
+        Receive::Ready(f) => {
+            assert_eq!(f.interpretation().geometry.coded_width, 64);
+            assert_eq!(f.interpretation().geometry.coded_height, 64);
+        }
+        other => panic!("expected decoded frame after reset retry, got {other:?}"),
+    }
+}
+
+#[cfg(all(feature = "media", feature = "media-encode"))]
+#[test]
+fn media_sessions_preserve_timed_out_reason_from_codec_kernels() {
+    use zenavif::media::{Av1EncodeSettings, Av1VideoBackend, Av1VideoDecoder, Av1VideoEncoder};
+    use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneFormat};
+    use zencodec::time::{TimeBase, Timestamp};
+    use zencodec_media::frame::{
+        ColorClaim, Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlanes, PlaneRole,
+        Presentation,
+    };
+    use zencodec_media::session::{Receive, SendStatus, SessionError, VideoDecoder, VideoEncoder};
+    use zenpixels::sample::{ChromaSiting, ChromaSubsampling, SampleEncoding};
+    use zenpixels::{Cicp, SampleType};
+
+    #[derive(Clone)]
+    struct TimedOutPulse {
+        checks: Arc<AtomicUsize>,
+        advances: Arc<AtomicU64>,
+        cancel_after_advances: u64,
+        allow_share: bool,
+        sync: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl Stop for TimedOutPulse {
+        fn check(&self) -> Result<(), StopReason> {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            if self.advances.load(Ordering::Relaxed) >= self.cancel_after_advances {
+                let (lock, cv) = &*self.sync;
+                let mut observed = lock.lock().unwrap();
+                *observed = true;
+                cv.notify_all();
+                Err(StopReason::TimedOut)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl Report for TimedOutPulse {
+        fn advance(&self, n: u64) {
+            let prev = self.advances.fetch_add(n, Ordering::Relaxed);
+            if !self.allow_share && prev + n >= self.cancel_after_advances {
+                // Wait deterministically for the relay watcher thread to observe
+                // the TimedOut transition while zenrav1e is still in-kernel.
+                let (lock, cv) = &*self.sync;
+                let guard = lock.lock().unwrap();
+                let (after, _) = cv
+                    .wait_timeout_while(guard, std::time::Duration::from_secs(2), |done| !*done)
+                    .unwrap();
+                assert!(
+                    *after,
+                    "relay watcher did not poll TimedOutPulse after advance"
+                );
+            }
+        }
+    }
+    impl ChildPulse for TimedOutPulse {
+        fn finish(self: Box<Self>, _: Outcome) -> Result<(), PlanError> {
+            Ok(())
+        }
+    }
+    impl Pulse for TimedOutPulse {
+        fn split(
+            &self,
+            _: Execution,
+            parts: &[PhaseSpec<'_>],
+        ) -> Result<Vec<Child<'_>>, PlanError> {
+            PhaseSpec::validate_split(parts)?;
+            Ok(parts.iter().map(|_| Child::new(self.clone())).collect())
+        }
+        fn set_total(&self, _: Total) -> Result<(), PlanError> {
+            Ok(())
+        }
+        fn share(&self) -> Result<SharedPulse, PlanError> {
+            if self.allow_share {
+                Ok(SharedPulse::new(self.clone()))
+            } else {
+                Err(PlanError::NotShareable)
+            }
+        }
+    }
+
+    let tb = TimeBase::MILLIS;
+    let color = Cicp::new(1, 13, 6, false);
+    let s = Av1EncodeSettings::new(128, 128)
+        .with_backend(Av1VideoBackend::Zenrav1e)
+        .with_bit_depth(8)
+        .with_subsampling(ChromaSubsampling::Yuv420)
+        .with_siting(ChromaSiting::Left)
+        .with_speed(10)
+        .with_quantizer(100)
+        .with_color(color)
+        .with_threads(1);
+    let enc_fmt = SampleEncoding::new(SampleType::U8, 8, 0).unwrap();
+    let fmt = |role: PlaneRole| {
+        let mut pf = PlaneFormat::new(role, enc_fmt.storage())
+            .try_with_packing(enc_fmt.to_bit_packing().unwrap())
+            .unwrap();
+        if matches!(role, PlaneRole::Cb | PlaneRole::Cr) {
+            pf = pf.with_chroma_subsampling(ChromaSubsampling::Yuv420);
+        }
+        pf
+    };
+    let layout = PlanarLayout::new(
+        &[fmt(PlaneRole::Y), fmt(PlaneRole::Cb), fmt(PlaneRole::Cr)],
+        ChromaSubsampling::Yuv420,
+        ChromaSiting::Left,
+    )
+    .unwrap();
+    let interp = Arc::new(
+        FrameInterpretation::new(FrameGeometry::full(128, 128), layout.clone())
+            .with_color(ColorClaim::new(None, Some(color), None)),
+    );
+    let y: Vec<u8> = (0..128 * 128).map(|i| ((i * 11) & 0xff) as u8).collect();
+    let frame = Frame::new(
+        Arc::new(OwnedPlanes::new(vec![
+            PlaneBuf::from_samples(y, 128, 128, layout.planes()[0]).unwrap(),
+            PlaneBuf::from_samples(vec![128u8; 64 * 64], 64, 64, layout.planes()[1]).unwrap(),
+            PlaneBuf::from_samples(vec![128u8; 64 * 64], 64, 64, layout.planes()[2]).unwrap(),
+        ])),
+        interp,
+        FrameTiming::at(Timestamp::new(0, tb)).with_duration_ticks(1),
+        Presentation::default(),
+    );
+
+    // 1. Produce a valid 128x128 stream for decoder testing below.
+    let mut source = Av1VideoEncoder::new(s.clone(), tb).unwrap();
+    assert_eq!(source.send(&frame, None).unwrap(), SendStatus::Accepted);
+    source.end_input(None).unwrap();
+    let pkt = match source.receive(None).unwrap() {
+        Receive::Ready(p) => p,
+        other => panic!("unexpected {other:?}"),
+    };
+    let dec_cfg = source.output_config().unwrap().clone();
+
+    // 2a. Shareable call_pulse cancelling mid-kernel in zenrav1e preserves TimedOut.
+    {
+        let mut enc = Av1VideoEncoder::new(s.clone(), tb).unwrap();
+        assert_eq!(enc.send(&frame, None).unwrap(), SendStatus::Accepted);
+        enc.end_input(None).unwrap();
+        let p = TimedOutPulse {
+            checks: Arc::new(AtomicUsize::new(0)),
+            advances: Arc::new(AtomicU64::new(0)),
+            cancel_after_advances: 1,
+            allow_share: true,
+            sync: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+        };
+        let res = enc.receive(Some(&p));
+        assert!(
+            matches!(res, Err(SessionError::Cancelled(StopReason::TimedOut))),
+            "expected Cancelled(TimedOut) for zenrav1e (allow_share=true), got {res:?}"
+        );
+    }
+
+    // 2b. Non-shareable call_pulse relayed via with_relayed_stop + SessionControl
+    // also preserves StopReason::TimedOut inside zenrav1e.
+    {
+        let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        #[derive(Clone)]
+        struct SessionGatePulse {
+            gate: Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>,
+        }
+        impl Stop for SessionGatePulse {
+            fn check(&self) -> Result<(), StopReason> {
+                Ok(())
+            }
+        }
+        impl Report for SessionGatePulse {
+            fn advance(&self, n: u64) {
+                if n > 0 {
+                    let (lock, cv) = &*self.gate;
+                    let mut g = lock.lock().unwrap();
+                    g.0 = true;
+                    cv.notify_all();
+                    let (after, _) = cv
+                        .wait_timeout_while(g, std::time::Duration::from_secs(2), |s| !s.1)
+                        .unwrap();
+                    assert!(after.1, "relay watcher did not observe TimedOut in kernel");
+                }
+            }
+        }
+        impl ChildPulse for SessionGatePulse {
+            fn finish(self: Box<Self>, _: Outcome) -> Result<(), PlanError> {
+                Ok(())
+            }
+        }
+        impl Pulse for SessionGatePulse {
+            fn split(
+                &self,
+                _: Execution,
+                parts: &[PhaseSpec<'_>],
+            ) -> Result<Vec<Child<'_>>, PlanError> {
+                PhaseSpec::validate_split(parts)?;
+                Ok(parts.iter().map(|_| Child::new(self.clone())).collect())
+            }
+            fn set_total(&self, _: Total) -> Result<(), PlanError> {
+                Ok(())
+            }
+            fn share(&self) -> Result<SharedPulse, PlanError> {
+                Ok(SharedPulse::new(self.clone()))
+            }
+        }
+        struct NonShareableTimedOut {
+            gate: Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>,
+        }
+        impl Stop for NonShareableTimedOut {
+            fn check(&self) -> Result<(), StopReason> {
+                let (lock, cv) = &*self.gate;
+                let mut g = lock.lock().unwrap();
+                if g.0 {
+                    g.1 = true;
+                    cv.notify_all();
+                    Err(StopReason::TimedOut)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl Report for NonShareableTimedOut {
+            fn advance(&self, _: u64) {}
+        }
+        impl Pulse for NonShareableTimedOut {
+            fn split(
+                &self,
+                _: Execution,
+                _: &[PhaseSpec<'_>],
+            ) -> Result<Vec<Child<'_>>, PlanError> {
+                Err(PlanError::NotShareable)
+            }
+            fn set_total(&self, _: Total) -> Result<(), PlanError> {
+                Ok(())
+            }
+            fn share(&self) -> Result<SharedPulse, PlanError> {
+                Err(PlanError::NotShareable)
+            }
+        }
+
+        let mut enc = Av1VideoEncoder::new(s, tb)
+            .unwrap()
+            .with_pulse(SharedPulse::new(SessionGatePulse {
+                gate: Arc::clone(&gate),
+            }));
+        assert_eq!(enc.send(&frame, None).unwrap(), SendStatus::Accepted);
+        enc.end_input(None).unwrap();
+        let res = enc.receive(Some(&NonShareableTimedOut { gate }));
+        assert!(
+            matches!(res, Err(SessionError::Cancelled(StopReason::TimedOut))),
+            "expected Cancelled(TimedOut) for zenrav1e (relayed), got {res:?}"
+        );
+    }
+
+    // 3. rav1d kernel cancel via TimedOutPulse preserves StopReason::TimedOut.
+    let mut settings = rav1d_safe::Settings::default();
+    settings.threads = 1;
+    let mut dec = Av1VideoDecoder::with_settings(settings).unwrap();
+    dec.configure(&dec_cfg, None).unwrap();
+    let mut pkt_copy = pkt;
+    let dp = TimedOutPulse {
+        checks: Arc::new(AtomicUsize::new(0)),
+        advances: Arc::new(AtomicU64::new(0)),
+        cancel_after_advances: 1,
+        allow_share: true,
+        sync: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+    };
+    let dec_res = dec.send(&mut pkt_copy, Some(&dp));
+    assert!(
+        matches!(dec_res, Err(SessionError::Cancelled(StopReason::TimedOut))),
+        "expected Cancelled(TimedOut) for rav1d, got {dec_res:?}"
     );
 }
 

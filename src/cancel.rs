@@ -81,6 +81,21 @@ impl<A: enough::Stop + ?Sized, B: enough::Stop + ?Sized> enough::Stop for Stops<
     }
 }
 
+pub(crate) fn encode_stop_reason(reason: enough::StopReason) -> u8 {
+    match reason {
+        enough::StopReason::TimedOut => 2,
+        _ => 1,
+    }
+}
+
+pub(crate) fn decode_stop_reason(code: u8) -> Option<enough::StopReason> {
+    match code {
+        1 => Some(enough::StopReason::Cancelled),
+        2 => Some(enough::StopReason::TimedOut),
+        _ => None,
+    }
+}
+
 /// Persistent wrapper keeping one stable [`zencodec::SharedPulse`] identity
 /// across repeated backend calls so decoders/encoders (`rav1d-safe`,
 /// `zenrav1e`) retain cumulative progress totals while still enforcing an
@@ -95,7 +110,9 @@ pub(crate) struct SessionControl {
 struct SessionControlInner {
     owned_pulse: Option<zencodec::SharedPulse>,
     owned_stop: Option<std::sync::Arc<dyn enough::Stop>>,
-    call_stop: std::sync::Mutex<Option<std::sync::Arc<dyn enough::Stop>>>,
+    call_epoch: std::sync::atomic::AtomicU64,
+    call_stop: std::sync::Mutex<Option<(u64, std::sync::Arc<dyn enough::Stop>)>>,
+    last_stop_reason: std::sync::atomic::AtomicU8,
 }
 
 #[derive(Clone)]
@@ -116,19 +133,38 @@ impl enough::Stop for SessionControlStop {
 
 fn check_session_stops(inner: &SessionControlInner) -> Result<(), enough::StopReason> {
     use enough::Stop as _;
-    if let Some(ref p) = inner.owned_pulse {
-        p.check()?;
+    use std::sync::atomic::Ordering;
+
+    if let Some(ref p) = inner.owned_pulse
+        && let Err(reason) = p.check()
+    {
+        inner
+            .last_stop_reason
+            .store(encode_stop_reason(reason), Ordering::Release);
+        return Err(reason);
     }
-    if let Some(ref s) = inner.owned_stop {
-        s.check()?;
+    if let Some(ref s) = inner.owned_stop
+        && let Err(reason) = s.check()
+    {
+        inner
+            .last_stop_reason
+            .store(encode_stop_reason(reason), Ordering::Release);
+        return Err(reason);
     }
-    let call_stop = inner
+    let entry = inner
         .call_stop
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    if let Some(s) = call_stop {
-        s.check()?;
+    if let Some((epoch, s)) = entry
+        && inner.call_epoch.load(Ordering::Acquire) == epoch
+        && let Err(reason) = s.check()
+        && inner.call_epoch.load(Ordering::Acquire) == epoch
+    {
+        inner
+            .last_stop_reason
+            .store(encode_stop_reason(reason), Ordering::Release);
+        return Err(reason);
     }
     Ok(())
 }
@@ -147,7 +183,7 @@ fn may_session_stop(inner: &SessionControlInner) -> bool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_some_and(enough::Stop::may_stop)
+            .is_some_and(|(_, s)| s.may_stop())
 }
 
 fn split_with_session_control<'a>(
@@ -334,7 +370,9 @@ impl SessionControl {
         let inner = std::sync::Arc::new(SessionControlInner {
             owned_pulse,
             owned_stop,
+            call_epoch: std::sync::atomic::AtomicU64::new(0),
             call_stop: std::sync::Mutex::new(None),
+            last_stop_reason: std::sync::atomic::AtomicU8::new(0),
         });
         let shared =
             zencodec::SharedPulse::new(SessionControlHandle(std::sync::Arc::clone(&inner)));
@@ -345,14 +383,25 @@ impl SessionControl {
         &self.shared
     }
 
+    pub(crate) fn take_last_stop_reason(&self) -> Option<enough::StopReason> {
+        decode_stop_reason(
+            self.inner
+                .last_stop_reason
+                .swap(0, std::sync::atomic::Ordering::AcqRel),
+        )
+    }
+
     pub(crate) fn with_call_stop<T>(
         &self,
         stop: Option<std::sync::Arc<dyn enough::Stop>>,
         f: impl FnOnce() -> T,
     ) -> T {
+        use std::sync::atomic::Ordering;
+
         struct Clear<'a>(&'a SessionControlInner);
         impl Drop for Clear<'_> {
             fn drop(&mut self) {
+                self.0.call_epoch.fetch_add(1, Ordering::AcqRel);
                 *self
                     .0
                     .call_stop
@@ -360,12 +409,18 @@ impl SessionControl {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
         }
-        if stop.is_some() {
+        self.inner.last_stop_reason.store(0, Ordering::Release);
+        if let Some(s) = stop {
+            let epoch = self
+                .inner
+                .call_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
             *self
                 .inner
                 .call_stop
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = stop;
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((epoch, s));
             let _clear = Clear(&self.inner);
             f()
         } else {
@@ -400,11 +455,69 @@ mod stops_tests {
         let inert_both = Stops(Some(&Unstoppable), Some(&Unstoppable));
         assert!(!inert_both.may_stop());
     }
+
+    #[test]
+    fn session_control_ignores_stale_cloned_call_stop_after_guard_drops() {
+        use enough::Stop as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlagStop(Arc<AtomicBool>);
+        impl enough::Stop for FlagStop {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if self.0.load(Ordering::Acquire) {
+                    Err(enough::StopReason::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let session_flag = Arc::new(AtomicBool::new(false));
+        let sc = super::SessionControl::new(
+            None,
+            Some(Arc::new(FlagStop(Arc::clone(&session_flag))) as Arc<dyn enough::Stop>),
+        )
+        .unwrap();
+
+        let call1_flag = Arc::new(AtomicBool::new(false));
+        let mut stale_snapshot = None;
+        sc.with_call_stop(
+            Some(Arc::new(FlagStop(Arc::clone(&call1_flag))) as Arc<dyn enough::Stop>),
+            || {
+                stale_snapshot = sc
+                    .inner
+                    .call_stop
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+            },
+        );
+
+        // Call 1 ended and call1_flag is later cancelled; even if a worker held
+        // a cloned snapshot `(epoch, s)` across the guard drop boundary, calling
+        // `s` after the epoch changed must not trip the next call.
+        let (stale_epoch, stale_stop) = stale_snapshot.expect("captured snapshot during call 1");
+        call1_flag.store(true, Ordering::Release);
+        assert!(stale_stop.check().is_err());
+        assert_ne!(sc.inner.call_epoch.load(Ordering::Acquire), stale_epoch);
+
+        // Starting call 2 with an uncancelled stop keeps the persistent pulse OK.
+        let call2_flag = Arc::new(AtomicBool::new(false));
+        sc.with_call_stop(
+            Some(Arc::new(FlagStop(call2_flag)) as Arc<dyn enough::Stop>),
+            || {
+                assert!(sc.shared().check().is_ok());
+                // Simulate the suspended call-1 check checking the epoch guard.
+                assert_ne!(sc.inner.call_epoch.load(Ordering::Acquire), stale_epoch);
+            },
+        );
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
     use std::time::Duration;
 
@@ -419,36 +532,31 @@ mod native {
     /// perturb the decode (see the bench's uncancelled-throughput control).
     const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
-    /// A `Stop` whose answer is a single atomic flag, set by the watcher thread.
+    /// A `Stop` whose answer is a single atomic code, set by the watcher thread.
     ///
     /// Deliberately minimal: the hot path here is rav1d-safe polling
     /// `should_stop()` once per superblock row on every tile worker, so this must
-    /// be a plain relaxed load with no locking and no allocation.
+    /// be a plain acquire load with no locking and no allocation.
     #[derive(Debug, Default)]
     pub(crate) struct RelayStop {
-        stopped: AtomicBool,
+        stopped: AtomicU8,
     }
 
     impl RelayStop {
-        fn signal(&self) {
+        fn signal(&self, reason: StopReason) {
             // Release so that everything the watcher observed before deciding to
             // stop happens-before a worker's acquire-load below.
-            self.stopped.store(true, Ordering::Release);
+            self.stopped
+                .store(super::encode_stop_reason(reason), Ordering::Release);
         }
     }
 
     impl Stop for RelayStop {
         #[inline]
         fn check(&self) -> Result<(), StopReason> {
-            if self.stopped.load(Ordering::Acquire) {
-                // The relay cannot distinguish cancellation from a deadline: the
-                // borrowed token's own reason is not carried across, and callers
-                // map both to `Error::Cancelled` anyway. `Cancelled` is the
-                // accurate reason at this boundary — same mapping
-                // `error_from_rav1d` uses for rav1d-safe's own `Cancelled`.
-                Err(StopReason::Cancelled)
-            } else {
-                Ok(())
+            match super::decode_stop_reason(self.stopped.load(Ordering::Acquire)) {
+                Some(reason) => Err(reason),
+                None => Ok(()),
             }
         }
     }
@@ -538,8 +646,8 @@ mod native {
             let watcher_shutdown = &shutdown;
             scope.spawn(move || {
                 loop {
-                    if stop.should_stop() {
-                        watcher_relay.signal();
+                    if let Err(reason) = stop.check() {
+                        watcher_relay.signal(reason);
                         // Nothing left to watch: the flag is one-way.
                         return;
                     }

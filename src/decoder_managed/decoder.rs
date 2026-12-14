@@ -397,7 +397,8 @@ impl ManagedAvifDecoder {
         pulse: Option<&zencodec::SharedPulse>,
         stop: &(impl Stop + ?Sized),
     ) -> Result<(PixelBuf, ImageInfo)> {
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        let conv_stop = crate::cancel::Stops(pulse, Some(stop));
+        conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         if self.parser.is_overlay() {
             return self.decode_overlay_with_pulse(pulse, stop);
@@ -428,7 +429,7 @@ impl ManagedAvifDecoder {
                     Some(info.chroma_sampling),
                     self.apply_clean_aperture,
                     self.alloc_pref,
-                    stop,
+                    &conv_stop,
                 )?;
             }
             if self.apply_clean_aperture
@@ -440,7 +441,7 @@ impl ManagedAvifDecoder {
                     clap,
                     Some(info.chroma_sampling),
                 )?;
-                pixels = crop.apply(pixels, self.alloc_pref, stop)?;
+                pixels = crop.apply(pixels, self.alloc_pref, &conv_stop)?;
             }
             info.width = pixels.width();
             info.height = pixels.height();
@@ -474,7 +475,7 @@ impl ManagedAvifDecoder {
                         stop,
                     )
                 })?;
-                stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                 let alpha_frame = match alpha_data {
                     Some(a_data) => Some(batch.next_item(|p| {
                         self.backend.decode_frame_with_borrowed_pulse(
@@ -496,7 +497,7 @@ impl ManagedAvifDecoder {
                 stop,
             )?;
 
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
             let alpha_frame = if let Some(alpha_data) = alpha_data {
                 Some(self.backend.decode_frame_with_pulse(
@@ -515,14 +516,14 @@ impl ManagedAvifDecoder {
         }
         let (primary_frame, alpha_frame) = decoded?;
 
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         if self.parser.pre_transforms().is_empty() {
             return self.convert_backend_frame_from(
                 primary_frame,
                 alpha_frame,
                 MetadataSource::Primary,
-                stop,
+                &conv_stop,
             );
         }
 
@@ -531,15 +532,21 @@ impl ManagedAvifDecoder {
         let mut opts = self.convert_opts();
         // Defer outer `clap` until all inner `pre_transforms` have run.
         opts.apply_clean_aperture = false;
-        let (mut pixels, mut info) =
-            Av1FrameBackend::convert_to_image(primary_frame, alpha_frame, props, sup, opts, stop)?;
+        let (mut pixels, mut info) = Av1FrameBackend::convert_to_image(
+            primary_frame,
+            alpha_frame,
+            props,
+            sup,
+            opts,
+            &conv_stop,
+        )?;
         pixels = crate::overlay::apply_pre_transforms(
             pixels,
             self.parser.pre_transforms(),
             Some(info.chroma_sampling),
             self.apply_clean_aperture,
             self.alloc_pref,
-            stop,
+            &conv_stop,
         )?;
         if self.apply_clean_aperture
             && let Some(clap) = self.parser.clean_aperture().copied()
@@ -550,7 +557,7 @@ impl ManagedAvifDecoder {
                 clap,
                 Some(info.chroma_sampling),
             )?;
-            pixels = crop.apply(pixels, self.alloc_pref, stop)?;
+            pixels = crop.apply(pixels, self.alloc_pref, &conv_stop)?;
         }
         info.width = pixels.width();
         info.height = pixels.height();
@@ -640,6 +647,7 @@ impl ManagedAvifDecoder {
             alloc_pref: self.alloc_pref,
         };
 
+        let conv_stop = crate::cancel::Stops(pulse, Some(stop));
         let is_single_frame = self.backend.is_single_frame();
         let mut layer_batch = super::frame_backend::AomBatchPulse::new(
             is_single_frame
@@ -651,7 +659,7 @@ impl ManagedAvifDecoder {
         );
 
         for idx in 0..layer_count {
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
             let layer = self
                 .parser
                 .overlay_layer(idx)
@@ -723,7 +731,7 @@ impl ManagedAvifDecoder {
                 let mut decode_tiles =
                     |mut tile_batch: super::frame_backend::AomBatchPulse<'_>| -> Result<()> {
                         for t in 0..tile_count {
-                            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                            conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                             let tile_data =
                                 layer.tile_data(t).map_err(|e| e.map_error(Error::Parse))?;
                             let tile_sel =
@@ -762,7 +770,7 @@ impl ManagedAvifDecoder {
                                 layer_props,
                                 FrameSupplements::default(),
                                 base_opts,
-                                stop,
+                                &conv_stop,
                             )?;
                             stitcher.push_tile(tile_px, tile_info.chroma_sampling)?;
                         }
@@ -844,7 +852,7 @@ impl ManagedAvifDecoder {
                     layer_props,
                     FrameSupplements::default(),
                     base_opts,
-                    stop,
+                    &conv_stop,
                 )?;
                 (px, l_info.chroma_sampling)
             };
@@ -876,7 +884,7 @@ impl ManagedAvifDecoder {
                 Some(layer_chroma),
                 self.apply_clean_aperture,
                 self.alloc_pref,
-                stop,
+                &conv_stop,
             )?;
             let layer_px = crate::overlay::apply_outer_transform(
                 layer_px,
@@ -886,7 +894,7 @@ impl ManagedAvifDecoder {
                 Some(layer_chroma),
                 self.apply_clean_aperture,
                 self.alloc_pref,
-                stop,
+                &conv_stop,
             )?;
             let actual_layer_bytes = u64::from(layer_px.width())
                 .saturating_mul(u64::from(layer_px.height()))
@@ -895,7 +903,7 @@ impl ManagedAvifDecoder {
                 self.max_memory_bytes,
                 canvas.byte_len().saturating_add(actual_layer_bytes),
             )?;
-            canvas.composite_layer(idx, &layer_px, self.max_memory_bytes, stop)?;
+            canvas.composite_layer(idx, &layer_px, self.max_memory_bytes, &conv_stop)?;
         }
 
         let mut pixels = canvas.into_pixel_buf()?;
@@ -919,7 +927,7 @@ impl ManagedAvifDecoder {
                 None,
                 self.apply_clean_aperture,
                 self.alloc_pref,
-                stop,
+                &conv_stop,
             )?;
         }
         if self.apply_clean_aperture
@@ -931,7 +939,7 @@ impl ManagedAvifDecoder {
                 clap,
                 None,
             )?;
-            pixels = crop.apply(pixels, self.alloc_pref, stop)?;
+            pixels = crop.apply(pixels, self.alloc_pref, &conv_stop)?;
         }
         info.width = pixels.width();
         info.height = pixels.height();
