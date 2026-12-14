@@ -1,0 +1,2095 @@
+//! Shared `meta` box parser and item-graph resolver (`pitm`, `iinf`, `iloc`,
+//! `iref`, `iprp`/`ipco`/`ipma`, `idat`, `grpl`, item properties, `tmap`, `grid`).
+//!
+//! Consumed identically by [`AvifParser`](crate::AvifParser),
+//! [`SparseAvifMeta`](crate::SparseAvifMeta), and the optional `eager` API so
+//! container validation, essential-property scoping, and item-graph traversal
+//! live in one place.
+
+#![forbid(unsafe_code)]
+
+use std::convert::TryFrom;
+use std::io::Read;
+use std::ops::{Range, RangeFrom};
+
+use arrayvec::ArrayVec;
+use bitreader::BitReader;
+use byteorder::ReadBytesExt;
+use fallible_collections::{TryClone, TryReserveError};
+use log::{debug, warn};
+use whereat::at;
+
+use crate::boxes::{BoxType, FourCC};
+use crate::{
+    AV1Config, AV1LayeredImageIndexing, AmbientViewingEnvironment, BMFFBox, CleanAperture,
+    ColorInformation, ContentColourVolume, ContentLightLevel, Error, GainMapChannel,
+    GainMapMetadata, GridConfig, ImageMirror, ImageRotation, ImageSpatialExtents, LayerSelector,
+    MasteringDisplayColourVolume, OperatingPointSelector, ParseOptions, PixelAspectRatio,
+    ResourceTracker, Result, ToUsize as _, TryString, TryVec, be_i32, be_u16, be_u32,
+    check_parser_state, read_fullbox_extra, read_fullbox_version_no_flags, skip,
+    skip_box_content, skip_box_remain,
+};
+
+// ============================================================================
+// Core item-graph & extent types
+// ============================================================================
+
+/// Handler reference box (`hdlr`).
+#[derive(Debug)]
+pub(crate) struct HandlerBox {
+    pub(crate) handler_type: FourCC,
+}
+
+/// Where an item's data lives: construction method + extent ranges.
+#[derive(Debug)]
+pub(crate) struct ItemExtents {
+    pub(crate) construction_method: ConstructionMethod,
+    pub(crate) extents: TryVec<ExtentRange>,
+}
+
+/// Parsed `meta` box contents prior to item-graph extraction.
+pub(crate) struct AvifInternalMeta {
+    pub(crate) item_references: TryVec<SingleItemTypeReferenceBox>,
+    pub(crate) properties: TryVec<AssociatedProperty>,
+    pub(crate) primary_item_id: u32,
+    pub(crate) iloc_items: TryVec<ItemLocationBoxItem>,
+    pub(crate) item_infos: TryVec<ItemInfoEntry>,
+    pub(crate) idat: Option<TryVec<u8>>,
+    #[allow(dead_code)] // Parsed for future altr group support
+    pub(crate) entity_groups: TryVec<EntityGroup>,
+}
+
+/// Used for `infe` boxes within `iinf` boxes (ISO 14496-12 § 8.11.6).
+#[derive(Debug)]
+pub(crate) struct ItemInfoEntry {
+    pub(crate) item_id: u32,
+    pub(crate) item_type: FourCC,
+    pub(crate) is_xmp: bool,
+}
+
+/// Used for `iref` sub-boxes (ISO 14496-12 § 8.11.12).
+#[derive(Debug)]
+pub(crate) struct SingleItemTypeReferenceBox {
+    pub(crate) item_type: FourCC,
+    pub(crate) from_item_id: u32,
+    pub(crate) to_item_id: u32,
+    /// 0-based index within references of the same type from the same item
+    /// (e.g. `dimgIdx` for grid tiles or `tmap` inputs).
+    pub(crate) reference_index: u16,
+}
+
+/// Potential sizes (in bytes) of variable-sized fields of the `iloc` box.
+#[derive(Debug)]
+enum IlocFieldSize {
+    Zero,
+    Four,
+    Eight,
+}
+
+impl IlocFieldSize {
+    const fn to_bits(&self) -> u8 {
+        match self {
+            Self::Zero => 0,
+            Self::Four => 32,
+            Self::Eight => 64,
+        }
+    }
+}
+
+impl TryFrom<u8> for IlocFieldSize {
+    type Error = whereat::At<Error>;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(Self::Zero),
+            4 => Ok(Self::Four),
+            8 => Ok(Self::Eight),
+            _ => Err(at!(Error::InvalidData("value must be in the set {0, 4, 8}"))),
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum IlocVersion {
+    Zero,
+    One,
+    Two,
+}
+
+impl TryFrom<u8> for IlocVersion {
+    type Error = whereat::At<Error>;
+
+    fn try_from(value: u8) -> Result<Self> {
+        match value {
+            0 => Ok(Self::Zero),
+            1 => Ok(Self::One),
+            2 => Ok(Self::Two),
+            _ => Err(at!(Error::Unsupported("unsupported version in 'iloc' box"))),
+        }
+    }
+}
+
+/// Used for `iloc` boxes (ISO 14496-12 § 8.11.3).
+/// `base_offset` is already folded into `extents`; `data_reference_index != 0`
+/// is rejected.
+#[derive(Debug)]
+pub(crate) struct ItemLocationBoxItem {
+    pub(crate) item_id: u32,
+    pub(crate) construction_method: ConstructionMethod,
+    pub(crate) extents: TryVec<ItemLocationBoxExtent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ConstructionMethod {
+    File,
+    Idat,
+    #[allow(dead_code)] // Reserved for Wave 3B iloc construction_method == 2 (`item_offset`)
+    Item,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ItemLocationBoxExtent {
+    pub(crate) extent_range: ExtentRange,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ExtentRange {
+    WithLength(Range<u64>),
+    ToEnd(RangeFrom<u64>),
+}
+
+impl ExtentRange {
+    pub(crate) const fn start(&self) -> u64 {
+        match self {
+            Self::WithLength(r) => r.start,
+            Self::ToEnd(r) => r.start,
+        }
+    }
+}
+
+/// An entity group from a `GroupsListBox` (`grpl`), ISO 14496-12:2024 § 8.15.3.
+#[allow(dead_code)] // Parsed for future altr group support
+pub(crate) struct EntityGroup {
+    pub(crate) group_type: FourCC,
+    pub(crate) group_id: u32,
+    pub(crate) entity_ids: TryVec<u32>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum ItemProperty {
+    Channels(ArrayVec<u8, 16>),
+    AuxiliaryType(AuxiliaryTypeProperty),
+    ImageSpatialExtents(ImageSpatialExtents),
+    ImageGrid(GridConfig),
+    AV1Config(AV1Config),
+    ColorInformation(ColorInformation),
+    Rotation(ImageRotation),
+    Mirror(ImageMirror),
+    CleanAperture(CleanAperture),
+    PixelAspectRatio(PixelAspectRatio),
+    ContentLightLevel(ContentLightLevel),
+    MasteringDisplayColourVolume(MasteringDisplayColourVolume),
+    ContentColourVolume(ContentColourVolume),
+    AmbientViewingEnvironment(AmbientViewingEnvironment),
+    OperatingPointSelector(OperatingPointSelector),
+    LayerSelector(LayerSelector),
+    AV1LayeredImageIndexing(AV1LayeredImageIndexing),
+    Unsupported,
+}
+
+impl TryClone for ItemProperty {
+    fn try_clone(&self) -> std::result::Result<Self, TryReserveError> {
+        Ok(match self {
+            Self::Channels(val) => Self::Channels(val.clone()),
+            Self::AuxiliaryType(val) => Self::AuxiliaryType(val.try_clone()?),
+            Self::ImageSpatialExtents(val) => Self::ImageSpatialExtents(*val),
+            Self::ImageGrid(val) => Self::ImageGrid(val.clone()),
+            Self::AV1Config(val) => Self::AV1Config(val.clone()),
+            Self::ColorInformation(val) => Self::ColorInformation(val.clone()),
+            Self::Rotation(val) => Self::Rotation(*val),
+            Self::Mirror(val) => Self::Mirror(*val),
+            Self::CleanAperture(val) => Self::CleanAperture(*val),
+            Self::PixelAspectRatio(val) => Self::PixelAspectRatio(*val),
+            Self::ContentLightLevel(val) => Self::ContentLightLevel(*val),
+            Self::MasteringDisplayColourVolume(val) => Self::MasteringDisplayColourVolume(*val),
+            Self::ContentColourVolume(val) => Self::ContentColourVolume(*val),
+            Self::AmbientViewingEnvironment(val) => Self::AmbientViewingEnvironment(*val),
+            Self::OperatingPointSelector(val) => Self::OperatingPointSelector(*val),
+            Self::LayerSelector(val) => Self::LayerSelector(*val),
+            Self::AV1LayeredImageIndexing(val) => Self::AV1LayeredImageIndexing(*val),
+            Self::Unsupported => Self::Unsupported,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct AuxiliaryTypeProperty {
+    aux_data: TryString,
+}
+
+impl AuxiliaryTypeProperty {
+    #[must_use]
+    pub(crate) fn type_subtype(&self) -> (&[u8], &[u8]) {
+        let split = self
+            .aux_data
+            .iter()
+            .position(|&b| b == b'\0')
+            .and_then(|pos| self.aux_data.split_at_checked(pos));
+        if let Some((aux_type, rest)) = split {
+            (aux_type, rest.get(1..).unwrap_or(rest))
+        } else {
+            (&self.aux_data, &[])
+        }
+    }
+}
+
+impl TryClone for AuxiliaryTypeProperty {
+    fn try_clone(&self) -> std::result::Result<Self, TryReserveError> {
+        Ok(Self {
+            aux_data: self.aux_data.try_clone()?,
+        })
+    }
+}
+
+struct Association {
+    item_id: u32,
+    essential: bool,
+    property_index: u16,
+}
+
+pub(crate) struct AssociatedProperty {
+    pub(crate) item_id: u32,
+    pub(crate) property: ItemProperty,
+    /// The `ipma` `essential` flag on this association.
+    pub(crate) essential: bool,
+}
+
+/// A parsed property with its box FourCC, for essential-flag validation.
+struct IndexedProperty {
+    fourcc: FourCC,
+    property: ItemProperty,
+}
+
+// ============================================================================
+// Extracted item-graph output (consumed by AvifParser, SparseAvifMeta, read_avif)
+// ============================================================================
+
+/// Crate-internal extracted `meta` structure shared between [`AvifParser::build`],
+/// [`SparseAvifMeta::parse`], and the eager reader so container metadata logic
+/// is never duplicated.
+pub(crate) struct ExtractedMeta {
+    pub(crate) primary: ItemExtents,
+    pub(crate) alpha: Option<ItemExtents>,
+    pub(crate) alpha_aux_present: bool,
+    pub(crate) premultiplied_alpha: bool,
+    pub(crate) is_grid: bool,
+    pub(crate) tile_ids: TryVec<u32>,
+    pub(crate) tiles: TryVec<ItemExtents>,
+    pub(crate) alpha_tiles: TryVec<ItemExtents>,
+    pub(crate) explicit_grid_prop: Option<GridConfig>,
+    pub(crate) first_tile_spatial_extents: Option<ImageSpatialExtents>,
+    pub(crate) first_tile_av1_config: Option<AV1Config>,
+    pub(crate) spatial_extents: Option<ImageSpatialExtents>,
+    pub(crate) av1_config: Option<AV1Config>,
+    pub(crate) color_info: Option<ColorInformation>,
+    pub(crate) nclx_color_info: Option<ColorInformation>,
+    pub(crate) rotation: Option<ImageRotation>,
+    pub(crate) mirror: Option<ImageMirror>,
+    pub(crate) clean_aperture: Option<CleanAperture>,
+    pub(crate) pixel_aspect_ratio: Option<PixelAspectRatio>,
+    pub(crate) content_light_level: Option<ContentLightLevel>,
+    pub(crate) mastering_display: Option<MasteringDisplayColourVolume>,
+    pub(crate) content_colour_volume: Option<ContentColourVolume>,
+    pub(crate) ambient_viewing: Option<AmbientViewingEnvironment>,
+    pub(crate) operating_point: Option<OperatingPointSelector>,
+    pub(crate) layer_selector: Option<LayerSelector>,
+    pub(crate) layered_image_indexing: Option<AV1LayeredImageIndexing>,
+    pub(crate) exif_item: Option<ItemExtents>,
+    pub(crate) xmp_item: Option<ItemExtents>,
+    pub(crate) tmap_item: Option<ItemExtents>,
+    pub(crate) gain_map: Option<ItemExtents>,
+    pub(crate) gain_map_color_info: Option<ColorInformation>,
+    pub(crate) depth_item: Option<ItemExtents>,
+    pub(crate) depth_width: u32,
+    pub(crate) depth_height: u32,
+    pub(crate) depth_av1_config: Option<AV1Config>,
+    pub(crate) depth_color_info: Option<ColorInformation>,
+}
+
+// ============================================================================
+// Shared meta-box and item-graph helpers
+// ============================================================================
+
+/// Try to get item extents (construction method + ranges) from parsed `iloc` items.
+/// Returns `Ok(None)` when `item_id` has no `iloc` entry.
+pub(crate) fn try_get_item_extents(
+    meta: &AvifInternalMeta,
+    item_id: u32,
+) -> Result<Option<ItemExtents>> {
+    let Some(item) = meta.iloc_items.iter().find(|item| item.item_id == item_id) else {
+        return Ok(None);
+    };
+
+    let mut extents = TryVec::new();
+    for extent in &item.extents {
+        extents
+            .push(extent.extent_range.clone())
+            .map_err(|e| at!(Error::from(e)))?;
+    }
+    Ok(Some(ItemExtents {
+        construction_method: item.construction_method,
+        extents,
+    }))
+}
+
+/// Get item extents (construction method + ranges) from parsed `iloc` items.
+pub(crate) fn get_item_extents(meta: &AvifInternalMeta, item_id: u32) -> Result<ItemExtents> {
+    try_get_item_extents(meta, item_id)?
+        .ok_or_else(|| at!(Error::InvalidData("item not found in iloc")))
+}
+
+/// Check if an auxiliary type URN identifies a depth auxiliary image.
+///
+/// Recognizes two standard URNs:
+/// - `urn:mpeg:mpegB:cicp:systems:auxiliary:depth` (MPEG-B Part 23 / ISO 23091-2)
+/// - `urn:mpeg:hevc:2015:auxid:2` (HEVC-style, auxid 2 = depth)
+pub(crate) fn is_depth_auxiliary_urn(urn: &[u8]) -> bool {
+    urn == b"urn:mpeg:mpegB:cicp:systems:auxiliary:depth" || urn == b"urn:mpeg:hevc:2015:auxid:2"
+}
+
+// ICC describes the RGB color space. nclx must remain available separately
+// for unspecified AV1 color fields and YUV matrix resolution. Different colr
+// representations must not displace each other when their box order changes.
+pub(crate) fn retain_color_property(
+    preferred: &mut Option<ColorInformation>,
+    nclx: &mut Option<ColorInformation>,
+    value: ColorInformation,
+) {
+    match &value {
+        ColorInformation::Nclx { .. } => {
+            if nclx.is_none() {
+                *nclx = Some(value.clone());
+            }
+            if preferred.is_none() {
+                *preferred = Some(value);
+            }
+        }
+        ColorInformation::IccProfile(_) => {
+            if !matches!(preferred, Some(ColorInformation::IccProfile(_))) {
+                *preferred = Some(value);
+            }
+        }
+    }
+}
+
+pub(crate) fn item_color_properties(
+    meta: &AvifInternalMeta,
+    item_id: u32,
+) -> (Option<ColorInformation>, Option<ColorInformation>) {
+    let mut preferred = None;
+    let mut nclx = None;
+    for property in meta.properties.iter().filter(|p| p.item_id == item_id) {
+        if let ItemProperty::ColorInformation(color) = &property.property {
+            retain_color_property(&mut preferred, &mut nclx, color.clone());
+        }
+    }
+    (preferred, nclx)
+}
+
+/// Resolve a `grid` item's layout with the canonical precedence:
+/// explicit `ImageGrid` property > `grid` item descriptor > exact `ispe`
+/// division fallback.
+pub(crate) fn resolve_grid_layout(
+    explicit_grid_prop: Option<&GridConfig>,
+    descriptor: Option<GridConfig>,
+    grid_ispe: Option<ImageSpatialExtents>,
+    first_tile_ispe: Option<ImageSpatialExtents>,
+) -> Result<GridConfig> {
+    if let Some(grid) = explicit_grid_prop {
+        return Ok(grid.clone());
+    }
+    if let Some(grid) = descriptor {
+        return Ok(grid);
+    }
+    if let (Some(grid), Some(tile)) = (grid_ispe, first_tile_ispe)
+        && tile.width != 0
+        && tile.height != 0
+        && grid.width.is_multiple_of(tile.width)
+        && grid.height.is_multiple_of(tile.height)
+    {
+        let columns = grid.width / tile.width;
+        let rows = grid.height / tile.height;
+        if columns <= 255 && rows <= 255 {
+            return Ok(GridConfig {
+                rows: rows as u8,
+                columns: columns as u8,
+                output_width: grid.width,
+                output_height: grid.height,
+            });
+        }
+    }
+    Err(at!(Error::InvalidData(
+        "grid layout cannot be determined: no ImageGrid property, no \
+         readable grid descriptor, and ispe division is not exact",
+    )))
+}
+
+/// Extract all item extents and properties from an already-parsed `meta` box
+/// without touching any `mdat` bytes.
+pub(crate) fn extract_meta_items(
+    meta: &AvifInternalMeta,
+    tracker: &ResourceTracker<'_>,
+) -> Result<ExtractedMeta> {
+    let primary = get_item_extents(meta, meta.primary_item_id)?;
+
+    // Alpha item linked to primary via `auxl`.
+    let alpha_item_id = meta
+        .item_references
+        .iter()
+        .filter(|iref| {
+            iref.to_item_id == meta.primary_item_id
+                && iref.from_item_id != meta.primary_item_id
+                && iref.item_type == b"auxl"
+        })
+        .map(|iref| iref.from_item_id)
+        .find(|&item_id| {
+            meta.properties.iter().any(|prop| {
+                prop.item_id == item_id
+                    && match &prop.property {
+                        ItemProperty::AuxiliaryType(urn) => {
+                            urn.type_subtype().0 == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+                        }
+                        _ => false,
+                    }
+            })
+        });
+
+    let alpha = alpha_item_id
+        .map(|id| get_item_extents(meta, id))
+        .transpose()?;
+
+    let premultiplied_alpha = alpha_item_id.is_some_and(|alpha_id| {
+        meta.item_references.iter().any(|iref| {
+            iref.from_item_id == meta.primary_item_id
+                && iref.to_item_id == alpha_id
+                && iref.item_type == b"prem"
+        })
+    });
+
+    // Depth auxiliary item linked to primary via `auxl`.
+    let depth_item_id = meta
+        .item_references
+        .iter()
+        .filter(|iref| {
+            iref.to_item_id == meta.primary_item_id
+                && iref.from_item_id != meta.primary_item_id
+                && iref.item_type == b"auxl"
+        })
+        .map(|iref| iref.from_item_id)
+        .find(|&item_id| {
+            if alpha_item_id == Some(item_id) {
+                return false;
+            }
+            meta.properties.iter().any(|prop| {
+                prop.item_id == item_id
+                    && match &prop.property {
+                        ItemProperty::AuxiliaryType(urn) => {
+                            is_depth_auxiliary_urn(urn.type_subtype().0)
+                        }
+                        _ => false,
+                    }
+            })
+        });
+
+    let (depth_item, depth_width, depth_height, depth_av1_config, depth_color_info) =
+        if let Some(depth_id) = depth_item_id {
+            let extents = get_item_extents(meta, depth_id)?;
+            let dims = meta.properties.iter().find_map(|p| {
+                if p.item_id == depth_id {
+                    match &p.property {
+                        ItemProperty::ImageSpatialExtents(e) => Some((e.width, e.height)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            let (w, h) = dims.unwrap_or((0, 0));
+            let av1c = meta.properties.iter().find_map(|p| {
+                if p.item_id == depth_id {
+                    match &p.property {
+                        ItemProperty::AV1Config(c) => Some(c.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            let colr = meta.properties.iter().find_map(|p| {
+                if p.item_id == depth_id {
+                    match &p.property {
+                        ItemProperty::ColorInformation(c) => Some(c.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            (Some(extents), w, h, av1c, colr)
+        } else {
+            (None, 0, 0, None, None)
+        };
+
+    // EXIF / XMP items linked via `cdsc` to primary.
+    let mut exif_item = None;
+    let mut xmp_item = None;
+    for iref in meta.item_references.iter() {
+        if iref.to_item_id != meta.primary_item_id || iref.item_type != b"cdsc" {
+            continue;
+        }
+        let desc_item_id = iref.from_item_id;
+        let Some(info) = meta.item_infos.iter().find(|i| i.item_id == desc_item_id) else {
+            continue;
+        };
+        if info.item_type == b"Exif" && exif_item.is_none() {
+            exif_item = try_get_item_extents(meta, desc_item_id)?;
+        } else if info.is_xmp && xmp_item.is_none() {
+            xmp_item = try_get_item_extents(meta, desc_item_id)?;
+        }
+    }
+
+    // Grid item discovery.
+    let is_grid = meta
+        .item_infos
+        .iter()
+        .find(|x| x.item_id == meta.primary_item_id)
+        .is_some_and(|info| info.item_type == b"grid");
+
+    let mut tile_ids = TryVec::new();
+    let mut tiles = TryVec::new();
+    let mut alpha_tiles = TryVec::new();
+    let mut explicit_grid_prop = None;
+    let mut first_tile_spatial_extents = None;
+    let mut first_tile_av1_config = None;
+
+    if is_grid {
+        let mut tiles_with_index: TryVec<(u32, u16)> = TryVec::new();
+        for iref in meta.item_references.iter() {
+            if iref.from_item_id == meta.primary_item_id && iref.item_type == b"dimg" {
+                tiles_with_index
+                    .push((iref.to_item_id, iref.reference_index))
+                    .map_err(|e| at!(Error::from(e)))?;
+            }
+        }
+        tracker.validate_grid_tiles(tiles_with_index.len() as u32)?;
+        tiles_with_index.sort_by_key(|&(_, idx)| idx);
+
+        for (tile_id, _) in tiles_with_index.iter() {
+            tiles
+                .push(get_item_extents(meta, *tile_id)?)
+                .map_err(|e| at!(Error::from(e)))?;
+            tile_ids.push(*tile_id).map_err(|e| at!(Error::from(e)))?;
+        }
+
+        // Discover alpha tile extents (either alpha grid item's `dimg` children,
+        // or per-tile `auxl` alpha items).
+        if let Some(alpha_id) = alpha_item_id
+            && meta
+                .item_infos
+                .iter()
+                .find(|i| i.item_id == alpha_id)
+                .is_some_and(|i| i.item_type == b"grid")
+        {
+            let mut alpha_with_idx: TryVec<(u32, u16)> = TryVec::new();
+            for iref in meta.item_references.iter() {
+                if iref.from_item_id == alpha_id && iref.item_type == b"dimg" {
+                    alpha_with_idx
+                        .push((iref.to_item_id, iref.reference_index))
+                        .map_err(|e| at!(Error::from(e)))?;
+                }
+            }
+            tracker.validate_grid_tiles(alpha_with_idx.len() as u32)?;
+            alpha_with_idx.sort_by_key(|&(_, idx)| idx);
+            for (a_tile_id, _) in alpha_with_idx.iter() {
+                alpha_tiles
+                    .push(get_item_extents(meta, *a_tile_id)?)
+                    .map_err(|e| at!(Error::from(e)))?;
+            }
+        } else if !tile_ids.is_empty() {
+            // Check per-tile `auxl` alpha items; record if every tile has one.
+            let mut per_tile: TryVec<ItemExtents> = TryVec::new();
+            let mut all_present = true;
+            for &tile_id in tile_ids.iter() {
+                let tile_alpha_id = meta
+                    .item_references
+                    .iter()
+                    .filter(|iref| {
+                        iref.to_item_id == tile_id
+                            && iref.from_item_id != tile_id
+                            && iref.item_type == b"auxl"
+                    })
+                    .map(|iref| iref.from_item_id)
+                    .find(|&item_id| {
+                        meta.properties.iter().any(|prop| {
+                            prop.item_id == item_id
+                                && matches!(
+                                    &prop.property,
+                                    ItemProperty::AuxiliaryType(urn)
+                                        if urn.type_subtype().0
+                                            == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+                                )
+                        })
+                    });
+                if let Some(aid) = tile_alpha_id {
+                    per_tile
+                        .push(get_item_extents(meta, aid)?)
+                        .map_err(|e| at!(Error::from(e)))?;
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if all_present && !per_tile.is_empty() {
+                alpha_tiles = per_tile;
+            }
+        }
+
+        for prop in &meta.properties {
+            if prop.item_id == meta.primary_item_id
+                && let ItemProperty::ImageGrid(grid) = &prop.property
+            {
+                explicit_grid_prop = Some(grid.clone());
+                break;
+            }
+        }
+
+        if let Some(&first_tile_id) = tile_ids.first() {
+            for prop in &meta.properties {
+                if prop.item_id == first_tile_id {
+                    match &prop.property {
+                        ItemProperty::ImageSpatialExtents(e)
+                            if first_tile_spatial_extents.is_none() =>
+                        {
+                            first_tile_spatial_extents = Some(*e);
+                        }
+                        ItemProperty::AV1Config(c) if first_tile_av1_config.is_none() => {
+                            first_tile_av1_config = Some(c.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // AVIF 1.2: transformative properties SHALL NOT be on grid tile items.
+        for &tile_id in tile_ids.iter() {
+            for prop in meta.properties.iter() {
+                if prop.item_id == tile_id {
+                    match &prop.property {
+                        ItemProperty::Rotation(_)
+                        | ItemProperty::Mirror(_)
+                        | ItemProperty::CleanAperture(_) => {
+                            warn!(
+                                "grid tile {} has a transformative property (irot/imir/clap), violating AVIF spec",
+                                tile_id
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    } else {
+        // Non-grid primary: enforce total_megapixels_limit on primary ispe.
+        let primary_dims = meta.properties.iter().find_map(|p| {
+            if p.item_id == meta.primary_item_id {
+                match &p.property {
+                    ItemProperty::ImageSpatialExtents(e) => Some((e.width, e.height)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+        if let Some((w, h)) = primary_dims {
+            tracker.validate_total_megapixels(w, h)?;
+        }
+    }
+
+    // Detect gain map (`tmap` derived image item) without reading `tmap` payload yet.
+    let (tmap_item, gain_map, gain_map_color_info) = {
+        let tmap_info = meta
+            .item_infos
+            .iter()
+            .find(|info| info.item_type == b"tmap");
+
+        if let Some(tmap_info) = tmap_info {
+            let tmap_id = tmap_info.item_id;
+            let mut inputs: TryVec<(u32, u16)> = TryVec::new();
+            for iref in meta.item_references.iter() {
+                if iref.from_item_id == tmap_id && iref.item_type == b"dimg" {
+                    inputs
+                        .push((iref.to_item_id, iref.reference_index))
+                        .map_err(|e| at!(Error::from(e)))?;
+                }
+            }
+            inputs.sort_by_key(|&(_, idx)| idx);
+
+            if inputs.len() >= 2 && inputs[0].0 == meta.primary_item_id {
+                let gmap_item_id = inputs[1].0;
+                let tmap_extents = get_item_extents(meta, tmap_id)?;
+                let gmap_extents = get_item_extents(meta, gmap_item_id)?;
+                let alt_color = meta.properties.iter().find_map(|p| {
+                    if p.item_id == tmap_id {
+                        match &p.property {
+                            ItemProperty::ColorInformation(c) => Some(c.clone()),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
+                (Some(tmap_extents), Some(gmap_extents), alt_color)
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        }
+    };
+
+    macro_rules! find_prop {
+        ($variant:ident) => {
+            meta.properties.iter().find_map(|p| {
+                if p.item_id == meta.primary_item_id {
+                    match &p.property {
+                        ItemProperty::$variant(c) => Some(c.clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        };
+    }
+
+    let spatial_extents = find_prop!(ImageSpatialExtents);
+    let av1_config = find_prop!(AV1Config);
+    let (color_info, nclx_color_info) = item_color_properties(meta, meta.primary_item_id);
+    let rotation = find_prop!(Rotation);
+    let mirror = find_prop!(Mirror);
+    let clean_aperture = find_prop!(CleanAperture);
+    let pixel_aspect_ratio = find_prop!(PixelAspectRatio);
+    let content_light_level = find_prop!(ContentLightLevel);
+    let mastering_display = find_prop!(MasteringDisplayColourVolume);
+    let content_colour_volume = find_prop!(ContentColourVolume);
+    let ambient_viewing = find_prop!(AmbientViewingEnvironment);
+    let operating_point = find_prop!(OperatingPointSelector);
+    let layer_selector = find_prop!(LayerSelector);
+    let layered_image_indexing = find_prop!(AV1LayeredImageIndexing);
+
+    let alpha_aux_present = meta.properties.iter().any(|prop| {
+        matches!(
+            &prop.property,
+            ItemProperty::AuxiliaryType(urn)
+                if urn.type_subtype().0 == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+        )
+    });
+
+    Ok(ExtractedMeta {
+        primary,
+        alpha,
+        alpha_aux_present,
+        premultiplied_alpha,
+        is_grid,
+        tile_ids,
+        tiles,
+        alpha_tiles,
+        explicit_grid_prop,
+        first_tile_spatial_extents,
+        first_tile_av1_config,
+        spatial_extents,
+        av1_config,
+        color_info,
+        nclx_color_info,
+        rotation,
+        mirror,
+        clean_aperture,
+        pixel_aspect_ratio,
+        content_light_level,
+        mastering_display,
+        content_colour_volume,
+        ambient_viewing,
+        operating_point,
+        layer_selector,
+        layered_image_indexing,
+        exif_item,
+        xmp_item,
+        tmap_item,
+        gain_map,
+        gain_map_color_info,
+        depth_item,
+        depth_width,
+        depth_height,
+        depth_av1_config,
+        depth_color_info,
+    })
+}
+
+// ============================================================================
+// `meta` box container & item-graph box parsers
+// ============================================================================
+
+/// Parse a top-level `meta` box (requires `pitm` and copies `idat`).
+pub(crate) fn read_avif_meta(
+    src: &mut BMFFBox<'_, '_>,
+    options: &ParseOptions,
+) -> Result<AvifInternalMeta> {
+    read_avif_meta_scoped_inner(src, options, true, true)
+}
+
+/// Parse a top-level `meta` box without copying `idat` payload bytes.
+pub(crate) fn read_avif_meta_sparse(
+    src: &mut BMFFBox<'_, '_>,
+    options: &ParseOptions,
+) -> Result<AvifInternalMeta> {
+    read_avif_meta_scoped_inner(src, options, true, false)
+}
+
+/// Track-local `meta` need not identify a primary image; its descriptive items
+/// belong to the track. Keep primary-image validation for the top-level `meta`.
+pub(crate) fn read_avif_meta_scoped(
+    src: &mut BMFFBox<'_, '_>,
+    options: &ParseOptions,
+    require_primary: bool,
+) -> Result<AvifInternalMeta> {
+    read_avif_meta_scoped_inner(src, options, require_primary, true)
+}
+
+fn read_avif_meta_scoped_inner(
+    src: &mut BMFFBox<'_, '_>,
+    options: &ParseOptions,
+    require_primary: bool,
+    copy_idat: bool,
+) -> Result<AvifInternalMeta> {
+    let version = read_fullbox_version_no_flags(src, options)?;
+
+    if version != 0 {
+        return Err(at!(Error::Unsupported("unsupported meta version")));
+    }
+
+    let mut primary_item_id = None;
+    let mut item_infos = None;
+    let mut iloc_items = None;
+    let mut item_references = TryVec::new();
+    let mut properties = TryVec::new();
+    let mut idat = None;
+    let mut saw_idat = false;
+    let mut entity_groups = TryVec::new();
+
+    let mut iter = src.box_iter();
+    while let Some(mut b) = iter.next_box()? {
+        match b.head.name {
+            BoxType::ItemInfoBox => {
+                if item_infos.is_some() {
+                    return Err(at!(Error::InvalidData(
+                        "There should be zero or one iinf boxes per ISO 14496-12:2015 § 8.11.6.1"
+                    )));
+                }
+                item_infos = Some(read_iinf(&mut b, options)?);
+            }
+            BoxType::ItemLocationBox => {
+                if iloc_items.is_some() {
+                    return Err(at!(Error::InvalidData(
+                        "There should be zero or one iloc boxes per ISO 14496-12:2015 § 8.11.3.1"
+                    )));
+                }
+                iloc_items = Some(read_iloc(&mut b, options)?);
+            }
+            BoxType::PrimaryItemBox => {
+                if primary_item_id.is_some() {
+                    return Err(at!(Error::InvalidData(
+                        "There should be zero or one iloc boxes per ISO 14496-12:2015 § 8.11.4.1"
+                    )));
+                }
+                primary_item_id = Some(read_pitm(&mut b, options)?);
+            }
+            BoxType::ImageReferenceBox => {
+                item_references
+                    .append(&mut read_iref(&mut b, options)?)
+                    .map_err(|e| at!(Error::from(e)))?;
+            }
+            BoxType::ImagePropertiesBox => {
+                properties = read_iprp(&mut b, options)?;
+            }
+            BoxType::ItemDataBox => {
+                if saw_idat {
+                    return Err(at!(Error::InvalidData(
+                        "There should be zero or one idat boxes"
+                    )));
+                }
+                saw_idat = true;
+                if copy_idat {
+                    idat = Some(b.read_into_try_vec().map_err(|e| at!(Error::from(e)))?);
+                } else {
+                    skip_box_content(&mut b)?;
+                }
+            }
+            BoxType::GroupsListBox => {
+                entity_groups
+                    .append(&mut read_grpl(&mut b)?)
+                    .map_err(|e| at!(Error::from(e)))?;
+            }
+            BoxType::HandlerBox => {
+                let hdlr = read_hdlr(&mut b)?;
+                if hdlr.handler_type != b"pict" {
+                    warn!("hdlr handler_type: {}", hdlr.handler_type);
+                    return Err(at!(Error::InvalidData(
+                        "meta handler_type must be 'pict' for AVIF"
+                    )));
+                }
+            }
+            _ => skip_box_content(&mut b)?,
+        }
+
+        check_parser_state(&b.head, &b.content)?;
+    }
+
+    let primary_item_id = if require_primary {
+        primary_item_id.ok_or_else(|| {
+            at!(Error::InvalidData(
+                "Required pitm box not present in meta box"
+            ))
+        })?
+    } else {
+        primary_item_id.unwrap_or(0)
+    };
+
+    let item_infos = item_infos.ok_or_else(|| at!(Error::InvalidData("iinf missing")))?;
+
+    if require_primary {
+        let item_info = item_infos
+            .iter()
+            .find(|x| x.item_id == primary_item_id)
+            .ok_or_else(|| at!(Error::InvalidData("primary_item_id not present in iinf box")))?;
+        // A top-level primary item must be a coded image or a grid.
+        if item_info.item_type != b"av01" && item_info.item_type != b"grid" {
+            warn!("primary_item_id type: {}", item_info.item_type);
+            return Err(at!(Error::InvalidData(
+                "primary_item_id type is not av01 or grid"
+            )));
+        }
+
+        check_essential_property_scope(primary_item_id, &properties, &item_references)?;
+    }
+
+    Ok(AvifInternalMeta {
+        properties,
+        item_references,
+        primary_item_id,
+        iloc_items: iloc_items.ok_or_else(|| at!(Error::InvalidData("iloc missing")))?,
+        item_infos,
+        idat,
+        entity_groups,
+    })
+}
+
+/// Reject when an *unsupported essential* property hangs off an item the
+/// decode actually consumes (imazen/zenavif#56): the primary item, its
+/// `dimg` inputs (grid tiles; a second level covers derived items like a
+/// `tmap`'s gain-map input), and `auxl` items linked to it (alpha, depth).
+fn check_essential_property_scope(
+    primary_item_id: u32,
+    properties: &[AssociatedProperty],
+    item_references: &[SingleItemTypeReferenceBox],
+) -> Result<()> {
+    if !properties
+        .iter()
+        .any(|p| p.essential && p.property == ItemProperty::Unsupported)
+    {
+        return Ok(());
+    }
+    let is_used = |id: u32| {
+        id == primary_item_id
+            || item_references.iter().any(|iref| {
+                (iref.item_type == b"dimg" && iref.from_item_id == primary_item_id
+                    || iref.item_type == b"auxl" && iref.to_item_id == primary_item_id)
+                    && (iref.from_item_id == id || iref.to_item_id == id)
+            })
+            || item_references.iter().any(|iref| {
+                iref.item_type == b"dimg"
+                    && iref.to_item_id == id
+                    && iref.from_item_id != primary_item_id
+                    && item_references.iter().any(|parent| {
+                        parent.item_type == b"dimg"
+                            && parent.from_item_id == primary_item_id
+                            && parent.to_item_id == iref.from_item_id
+                    })
+            })
+    };
+    for p in properties {
+        if p.essential && p.property == ItemProperty::Unsupported && is_used(p.item_id) {
+            return Err(at!(Error::Unsupported(
+                "unsupported property marked as essential",
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parse a Handler Reference Box (`hdlr`), ISO 14496-12:2015 § 8.4.3.
+pub(crate) fn read_hdlr(src: &mut BMFFBox<'_, '_>) -> Result<HandlerBox> {
+    let (_version, _flags) = read_fullbox_extra(src)?;
+    skip(src, 4)?;
+    let handler_type = be_u32(src)?;
+    skip_box_remain(src)?;
+    Ok(HandlerBox {
+        handler_type: FourCC::from(handler_type),
+    })
+}
+
+/// Parse a Primary Item Box (`pitm`), ISO 14496-12:2015 § 8.11.4.
+fn read_pitm(src: &mut BMFFBox<'_, '_>, options: &ParseOptions) -> Result<u32> {
+    let version = read_fullbox_version_no_flags(src, options)?;
+
+    let item_id = match version {
+        0 => be_u16(src)?.into(),
+        1 => be_u32(src)?,
+        _ => return Err(at!(Error::Unsupported("unsupported pitm version"))),
+    };
+
+    Ok(item_id)
+}
+
+/// Parse an Item Information Box (`iinf`), ISO 14496-12:2015 § 8.11.6.
+fn read_iinf(src: &mut BMFFBox<'_, '_>, options: &ParseOptions) -> Result<TryVec<ItemInfoEntry>> {
+    let version = read_fullbox_version_no_flags(src, options)?;
+
+    match version {
+        0 | 1 => (),
+        _ => return Err(at!(Error::Unsupported("unsupported iinf version"))),
+    }
+
+    let entry_count = if version == 0 {
+        be_u16(src)?.to_usize()
+    } else {
+        be_u32(src)?.to_usize()
+    };
+    let mut item_infos =
+        TryVec::with_capacity(entry_count.min(4096)).map_err(|e| at!(Error::from(e)))?;
+
+    let mut iter = src.box_iter();
+    while let Some(mut b) = iter.next_box()? {
+        if b.head.name != BoxType::ItemInfoEntry {
+            return Err(at!(Error::InvalidData(
+                "iinf box should contain only infe boxes"
+            )));
+        }
+
+        item_infos
+            .push(read_infe(&mut b)?)
+            .map_err(|e| at!(Error::from(e)))?;
+
+        check_parser_state(&b.head, &b.content)?;
+    }
+
+    Ok(item_infos)
+}
+
+/// Parse an Item Info Entry (`infe`), ISO 14496-12:2015 § 8.11.6.2.
+fn read_infe(src: &mut BMFFBox<'_, '_>) -> Result<ItemInfoEntry> {
+    let (version, _) = read_fullbox_extra(src)?;
+
+    let item_id = match version {
+        2 => be_u16(src)?.into(),
+        3 => be_u32(src)?,
+        _ => return Err(at!(Error::Unsupported("unsupported version in 'infe' box"))),
+    };
+
+    let item_protection_index = be_u16(src)?;
+
+    if item_protection_index != 0 {
+        return Err(at!(Error::Unsupported(
+            "protected items (infe.item_protection_index != 0) are not supported"
+        )));
+    }
+
+    let item_type = FourCC::from(be_u32(src)?);
+    debug!("infe item_id {item_id} item_type: {item_type}");
+
+    let mut is_xmp = false;
+    if item_type == b"mime" {
+        let fields = src.read_into_try_vec().map_err(|e| at!(Error::from(e)))?;
+        let name_end = fields
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| at!(Error::InvalidData("unterminated MIME item name")))?;
+        let content = &fields[name_end + 1..];
+        let end = content
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| at!(Error::InvalidData("unterminated MIME content type")))?;
+        is_xmp = &content[..end] == b"application/rdf+xml";
+    } else {
+        skip_box_remain(src)?;
+    }
+
+    Ok(ItemInfoEntry {
+        item_id,
+        item_type,
+        is_xmp,
+    })
+}
+
+fn read_iref(
+    src: &mut BMFFBox<'_, '_>,
+    options: &ParseOptions,
+) -> Result<TryVec<SingleItemTypeReferenceBox>> {
+    let mut item_references = TryVec::new();
+    let version = read_fullbox_version_no_flags(src, options)?;
+    if version > 1 {
+        return Err(at!(Error::Unsupported("iref version")));
+    }
+
+    let mut iter = src.box_iter();
+    while let Some(mut b) = iter.next_box()? {
+        let from_item_id = if version == 0 {
+            be_u16(&mut b)?.into()
+        } else {
+            be_u32(&mut b)?
+        };
+        let reference_count = be_u16(&mut b)?;
+        let bytes_per_ref: u64 = if version == 0 { 2 } else { 4 };
+        if (reference_count as u64) * bytes_per_ref > b.bytes_left() {
+            return Err(at!(Error::InvalidData(
+                "iref reference_count exceeds remaining box bytes",
+            )));
+        }
+        for reference_index in 0..reference_count {
+            let to_item_id = if version == 0 {
+                be_u16(&mut b)?.into()
+            } else {
+                be_u32(&mut b)?
+            };
+            if from_item_id == to_item_id {
+                return Err(at!(Error::InvalidData(
+                    "from_item_id and to_item_id must be different"
+                )));
+            }
+            item_references
+                .push(SingleItemTypeReferenceBox {
+                    item_type: b.head.name.into(),
+                    from_item_id,
+                    to_item_id,
+                    reference_index,
+                })
+                .map_err(|e| at!(Error::from(e)))?;
+        }
+        check_parser_state(&b.head, &b.content)?;
+    }
+    Ok(item_references)
+}
+
+/// Parse an Item Location Box (`iloc`), ISO 14496-12:2015 § 8.11.3.
+fn read_iloc(
+    src: &mut BMFFBox<'_, '_>,
+    options: &ParseOptions,
+) -> Result<TryVec<ItemLocationBoxItem>> {
+    let version: IlocVersion = read_fullbox_version_no_flags(src, options)?.try_into()?;
+
+    let iloc = src.read_into_try_vec().map_err(|e| at!(Error::from(e)))?;
+    let mut iloc = BitReader::new(&iloc);
+
+    let offset_size: IlocFieldSize = iloc
+        .read_u8(4)
+        .map_err(|e| at!(Error::from(e)))?
+        .try_into()?;
+    let length_size: IlocFieldSize = iloc
+        .read_u8(4)
+        .map_err(|e| at!(Error::from(e)))?
+        .try_into()?;
+    let base_offset_size: IlocFieldSize = iloc
+        .read_u8(4)
+        .map_err(|e| at!(Error::from(e)))?
+        .try_into()?;
+
+    let index_size: Option<IlocFieldSize> = match version {
+        IlocVersion::One | IlocVersion::Two => Some(
+            iloc.read_u8(4)
+                .map_err(|e| at!(Error::from(e)))?
+                .try_into()?,
+        ),
+        IlocVersion::Zero => {
+            let _reserved = iloc.read_u8(4).map_err(|e| at!(Error::from(e)))?;
+            None
+        }
+    };
+
+    let item_count = match version {
+        IlocVersion::Zero | IlocVersion::One => iloc.read_u32(16).map_err(|e| at!(Error::from(e)))?,
+        IlocVersion::Two => iloc.read_u32(32).map_err(|e| at!(Error::from(e)))?,
+    };
+
+    let extent_bits = index_size.as_ref().map_or(0u64, |s| u64::from(s.to_bits()))
+        + u64::from(offset_size.to_bits())
+        + u64::from(length_size.to_bits());
+    let extent_budget = if extent_bits == 0 {
+        iloc.remaining() / 8
+    } else {
+        u64::MAX
+    };
+    let mut total_extents = 0u64;
+
+    let mut items = TryVec::with_capacity(item_count.to_usize().min(4096))
+        .map_err(|e| at!(Error::from(e)))?;
+
+    for _ in 0..item_count {
+        let item_id = match version {
+            IlocVersion::Zero | IlocVersion::One => {
+                iloc.read_u32(16).map_err(|e| at!(Error::from(e)))?
+            }
+            IlocVersion::Two => iloc.read_u32(32).map_err(|e| at!(Error::from(e)))?,
+        };
+
+        let construction_method = match version {
+            IlocVersion::Zero => ConstructionMethod::File,
+            IlocVersion::One | IlocVersion::Two => {
+                let _reserved = iloc.read_u16(12).map_err(|e| at!(Error::from(e)))?;
+                match iloc.read_u16(4).map_err(|e| at!(Error::from(e)))? {
+                    0 => ConstructionMethod::File,
+                    1 => ConstructionMethod::Idat,
+                    2 => {
+                        return Err(at!(Error::Unsupported(
+                            "construction_method 'item_offset' is not supported"
+                        )));
+                    }
+                    _ => {
+                        return Err(at!(Error::InvalidData(
+                            "construction_method is taken from the set 0, 1 or 2 per ISO 14496-12:2015 § 8.11.3.3"
+                        )));
+                    }
+                }
+            }
+        };
+
+        let data_reference_index = iloc.read_u16(16).map_err(|e| at!(Error::from(e)))?;
+
+        if data_reference_index != 0 {
+            return Err(at!(Error::Unsupported(
+                "external file references (iloc.data_reference_index != 0) are not supported"
+            )));
+        }
+
+        let base_offset = iloc
+            .read_u64(base_offset_size.to_bits())
+            .map_err(|e| at!(Error::from(e)))?;
+        let extent_count = iloc.read_u16(16).map_err(|e| at!(Error::from(e)))?;
+
+        if extent_count < 1 {
+            return Err(at!(Error::InvalidData(
+                "extent_count must have a value 1 or greater per ISO 14496-12:2015 § 8.11.3.3"
+            )));
+        }
+
+        total_extents = total_extents
+            .checked_add(u64::from(extent_count))
+            .ok_or_else(|| at!(Error::InvalidData("iloc extent count overflow")))?;
+        if total_extents > extent_budget {
+            return Err(at!(Error::InvalidData(
+                "iloc extent_count is not credible for the box size",
+            )));
+        }
+
+        let mut extents = TryVec::with_capacity(extent_count.to_usize().min(1024))
+            .map_err(|e| at!(Error::from(e)))?;
+
+        for _ in 0..extent_count {
+            let _extent_index = match &index_size {
+                None | Some(IlocFieldSize::Zero) => None,
+                Some(index_size) => Some(
+                    iloc.read_u64(index_size.to_bits())
+                        .map_err(|e| at!(Error::from(e)))?,
+                ),
+            };
+
+            let extent_offset = iloc
+                .read_u64(offset_size.to_bits())
+                .map_err(|e| at!(Error::from(e)))?;
+            let extent_length = iloc
+                .read_u64(length_size.to_bits())
+                .map_err(|e| at!(Error::from(e)))?;
+
+            let start = base_offset
+                .checked_add(extent_offset)
+                .ok_or_else(|| at!(Error::InvalidData("offset calculation overflow")))?;
+            let extent_range = if extent_length == 0 {
+                ExtentRange::ToEnd(RangeFrom { start })
+            } else {
+                let end = start
+                    .checked_add(extent_length)
+                    .ok_or_else(|| at!(Error::InvalidData("end calculation overflow")))?;
+                ExtentRange::WithLength(Range { start, end })
+            };
+
+            extents
+                .push(ItemLocationBoxExtent { extent_range })
+                .map_err(|e| at!(Error::from(e)))?;
+        }
+
+        items
+            .push(ItemLocationBoxItem {
+                item_id,
+                construction_method,
+                extents,
+            })
+            .map_err(|e| at!(Error::from(e)))?;
+    }
+
+    if iloc.remaining() == 0 {
+        Ok(items)
+    } else {
+        Err(at!(Error::InvalidData("invalid iloc size")))
+    }
+}
+
+/// Parse a `GroupsListBox` (`grpl`), ISO 14496-12:2024 § 8.15.3.
+fn read_grpl(src: &mut BMFFBox<'_, '_>) -> Result<TryVec<EntityGroup>> {
+    let mut groups = TryVec::new();
+    let mut iter = src.box_iter();
+    while let Some(mut b) = iter.next_box()? {
+        let group_type = FourCC::from(u32::from(b.head.name));
+        let _version = b.read_u8().map_err(|e| at!(Error::from(e)))?;
+        let mut flags_buf = [0u8; 3];
+        b.read_exact(&mut flags_buf)
+            .map_err(|e| at!(Error::from(e)))?;
+
+        let group_id = be_u32(&mut b)?;
+        let num_entities = be_u32(&mut b)?;
+        if (num_entities as u64) * 4 > b.bytes_left() {
+            return Err(at!(Error::InvalidData(
+                "grpl num_entities exceeds remaining box bytes",
+            )));
+        }
+
+        let mut entity_ids = TryVec::new();
+        for _ in 0..num_entities {
+            entity_ids
+                .push(be_u32(&mut b)?)
+                .map_err(|e| at!(Error::from(e)))?;
+        }
+
+        groups
+            .push(EntityGroup {
+                group_type,
+                group_id,
+                entity_ids,
+            })
+            .map_err(|e| at!(Error::from(e)))?;
+
+        skip_box_remain(&mut b)?;
+        check_parser_state(&b.head, &b.content)?;
+    }
+    Ok(groups)
+}
+
+// ============================================================================
+// `iprp` / `ipco` / `ipma` & property boxes
+// ============================================================================
+
+/// Properties that MUST be marked essential when associated with an item.
+/// See AVIF § 2.3.2.1.1 (a1op), HEIF § 6.5.11.1 (lsel), MIAF § 7.3.9 (clap, irot, imir).
+const MUST_BE_ESSENTIAL: &[&[u8; 4]] = &[b"a1op", b"lsel", b"clap", b"irot", b"imir"];
+
+/// Properties that MUST NOT be marked essential when associated with an item.
+/// See AVIF § 2.3.2.3.2 (a1lx).
+const MUST_NOT_BE_ESSENTIAL: &[&[u8; 4]] = &[b"a1lx"];
+
+fn read_iprp(src: &mut BMFFBox<'_, '_>, options: &ParseOptions) -> Result<TryVec<AssociatedProperty>> {
+    let mut iter = src.box_iter();
+    let mut properties = TryVec::new();
+    let mut associations = TryVec::new();
+
+    while let Some(mut b) = iter.next_box()? {
+        match b.head.name {
+            BoxType::ItemPropertyContainerBox => {
+                properties = read_ipco(&mut b, options)?;
+            }
+            BoxType::ItemPropertyAssociationBox => {
+                associations = read_ipma(&mut b)?;
+            }
+            _ => skip_box_remain(&mut b)?,
+        }
+    }
+
+    let mut associated = TryVec::new();
+    for a in associations {
+        let index = match a.property_index {
+            0 => {
+                if a.essential {
+                    return Err(at!(Error::InvalidData(
+                        "ipma property_index 0 must not be marked essential",
+                    )));
+                }
+                continue;
+            }
+            x => x as usize - 1,
+        };
+
+        let Some(entry) = properties.get(index) else {
+            continue;
+        };
+
+        let is_supported = entry.property != ItemProperty::Unsupported;
+        let fourcc_bytes = &entry.fourcc.value;
+
+        if is_supported {
+            if a.essential && MUST_NOT_BE_ESSENTIAL.contains(&fourcc_bytes) {
+                warn!(
+                    "item {} has {} marked essential (spec forbids it)",
+                    a.item_id, entry.fourcc
+                );
+                if !options.lenient {
+                    return Err(at!(Error::InvalidData(
+                        "property must not be marked essential",
+                    )));
+                }
+            }
+            // Warned rather than rejected because `clap_irot_imir_non_essential.avif`
+            // marks these non-essential; see `tests/parser_leniency_scope.rs`.
+            if !a.essential && MUST_BE_ESSENTIAL.contains(&fourcc_bytes) {
+                warn!(
+                    "item {} has {} not marked essential (spec requires it)",
+                    a.item_id, entry.fourcc
+                );
+            }
+
+            associated
+                .push(AssociatedProperty {
+                    item_id: a.item_id,
+                    property: entry
+                        .property
+                        .try_clone()
+                        .map_err(|e| at!(Error::from(e)))?,
+                    essential: a.essential,
+                })
+                .map_err(|e| at!(Error::from(e)))?;
+        } else if a.essential {
+            warn!(
+                "item {} has unsupported property {} marked essential; item will be unusable",
+                a.item_id, entry.fourcc
+            );
+            if !options.lenient {
+                associated
+                    .push(AssociatedProperty {
+                        item_id: a.item_id,
+                        property: ItemProperty::Unsupported,
+                        essential: true,
+                    })
+                    .map_err(|e| at!(Error::from(e)))?;
+            }
+        }
+    }
+    Ok(associated)
+}
+
+fn read_ipma(src: &mut BMFFBox<'_, '_>) -> Result<TryVec<Association>> {
+    let (version, flags) = read_fullbox_extra(src)?;
+
+    let mut associations = TryVec::new();
+
+    let entry_count = be_u32(src)?;
+    let min_bytes_per_entry: u64 = if version == 0 { 3 } else { 5 };
+    if (entry_count as u64) * min_bytes_per_entry > src.bytes_left() {
+        return Err(at!(Error::InvalidData(
+            "ipma entry_count exceeds remaining box bytes",
+        )));
+    }
+    for _ in 0..entry_count {
+        let item_id = if version == 0 {
+            be_u16(src)?.into()
+        } else {
+            be_u32(src)?
+        };
+        let association_count = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+        for _ in 0..association_count {
+            let num_association_bytes = if flags & 1 == 1 { 2 } else { 1 };
+            let association = &mut [0; 2][..num_association_bytes];
+            src.read_exact(association)
+                .map_err(|e| at!(Error::from(e)))?;
+            let mut association = BitReader::new(association);
+            let essential = association.read_bool().map_err(|e| at!(Error::from(e)))?;
+            let property_index = association
+                .read_u16(
+                    association
+                        .remaining()
+                        .try_into()
+                        .map_err(|e| at!(Error::from(e)))?,
+                )
+                .map_err(|e| at!(Error::from(e)))?;
+            associations
+                .push(Association {
+                    item_id,
+                    essential,
+                    property_index,
+                })
+                .map_err(|e| at!(Error::from(e)))?;
+        }
+    }
+    Ok(associations)
+}
+
+fn read_ipco(
+    src: &mut BMFFBox<'_, '_>,
+    options: &ParseOptions,
+) -> Result<TryVec<IndexedProperty>> {
+    let mut properties = TryVec::new();
+
+    let mut iter = src.box_iter();
+    while let Some(mut b) = iter.next_box()? {
+        let fourcc: FourCC = b.head.name.into();
+        let prop = match b.head.name {
+            BoxType::PixelInformationBox => ItemProperty::Channels(read_pixi(&mut b, options)?),
+            BoxType::AuxiliaryTypeProperty => {
+                ItemProperty::AuxiliaryType(read_auxc(&mut b, options)?)
+            }
+            BoxType::ImageSpatialExtentsBox => {
+                ItemProperty::ImageSpatialExtents(read_ispe(&mut b, options)?)
+            }
+            BoxType::ImageGridBox => ItemProperty::ImageGrid(read_grid(&mut b, options)?),
+            BoxType::AV1CodecConfigurationBox => ItemProperty::AV1Config(read_av1c(&mut b)?),
+            BoxType::ColorInformationBox => match read_colr(&mut b) {
+                Ok(colr) => ItemProperty::ColorInformation(colr),
+                Err(_) => ItemProperty::Unsupported,
+            },
+            BoxType::ImageRotationBox => ItemProperty::Rotation(read_irot(&mut b)?),
+            BoxType::ImageMirrorBox => ItemProperty::Mirror(read_imir(&mut b)?),
+            BoxType::CleanApertureBox => ItemProperty::CleanAperture(read_clap(&mut b)?),
+            BoxType::PixelAspectRatioBox => ItemProperty::PixelAspectRatio(read_pasp(&mut b)?),
+            BoxType::ContentLightLevelBox => ItemProperty::ContentLightLevel(read_clli(&mut b)?),
+            BoxType::MasteringDisplayColourVolumeBox => {
+                ItemProperty::MasteringDisplayColourVolume(read_mdcv(&mut b)?)
+            }
+            BoxType::ContentColourVolumeBox => ItemProperty::ContentColourVolume(read_cclv(&mut b)?),
+            BoxType::AmbientViewingEnvironmentBox => {
+                ItemProperty::AmbientViewingEnvironment(read_amve(&mut b)?)
+            }
+            BoxType::OperatingPointSelectorBox => {
+                ItemProperty::OperatingPointSelector(read_a1op(&mut b)?)
+            }
+            BoxType::LayerSelectorBox => ItemProperty::LayerSelector(read_lsel(&mut b)?),
+            BoxType::AV1LayeredImageIndexingBox => {
+                ItemProperty::AV1LayeredImageIndexing(read_a1lx(&mut b)?)
+            }
+            _ => {
+                skip_box_remain(&mut b)?;
+                ItemProperty::Unsupported
+            }
+        };
+        properties
+            .push(IndexedProperty {
+                fourcc,
+                property: prop,
+            })
+            .map_err(|e| at!(Error::from(e)))?;
+    }
+    Ok(properties)
+}
+
+/// Bit 0 marks the *extended* `pixi` form, which appends a payload after the
+/// per-channel bit depths.
+const PIXI_FLAG_EXTENDED: u32 = 1;
+
+fn read_pixi(src: &mut BMFFBox<'_, '_>, options: &ParseOptions) -> Result<ArrayVec<u8, 16>> {
+    let (version, flags) = read_fullbox_extra(src)?;
+    let extended = flags == PIXI_FLAG_EXTENDED;
+    if flags != 0 && !extended && !options.lenient {
+        return Err(at!(Error::Unsupported("expected flags to be 0")));
+    }
+    if version != 0 {
+        return Err(at!(Error::Unsupported("pixi version")));
+    }
+
+    let num_channels = usize::from(src.read_u8().map_err(|e| at!(Error::from(e)))?);
+    let mut channels = ArrayVec::new();
+    let clamped = num_channels.min(channels.capacity());
+    channels.extend((0..clamped).map(|_| 0));
+    src.read_exact(&mut channels)
+        .map_err(|_| at!(Error::InvalidData("invalid num_channels")))?;
+
+    if (extended || options.lenient) && src.bytes_left() > 0 {
+        skip(src, src.bytes_left())?;
+    }
+
+    check_parser_state(&src.head, &src.content)?;
+    Ok(channels)
+}
+
+fn read_auxc(
+    src: &mut BMFFBox<'_, '_>,
+    options: &ParseOptions,
+) -> Result<AuxiliaryTypeProperty> {
+    let version = read_fullbox_version_no_flags(src, options)?;
+    if version != 0 {
+        return Err(at!(Error::Unsupported("auxC version")));
+    }
+
+    let aux_data = src.read_into_try_vec().map_err(|e| at!(Error::from(e)))?;
+
+    Ok(AuxiliaryTypeProperty { aux_data })
+}
+
+/// Parse an AV1 Codec Configuration property box (`av1C`), AV1-ISOBMFF § 2.3.
+pub(crate) fn read_av1c(src: &mut BMFFBox<'_, '_>) -> Result<AV1Config> {
+    let byte0 = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let marker = byte0 >> 7;
+    let version = byte0 & 0x7F;
+
+    if marker != 1 {
+        return Err(at!(Error::InvalidData("av1C marker must be 1")));
+    }
+    if version != 1 {
+        return Err(at!(Error::Unsupported("av1C version must be 1")));
+    }
+
+    let byte1 = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let profile = byte1 >> 5;
+    let level = byte1 & 0x1F;
+
+    let byte2 = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let tier = byte2 >> 7;
+    let high_bitdepth = (byte2 >> 6) & 1;
+    let twelve_bit = (byte2 >> 5) & 1;
+    let monochrome = (byte2 >> 4) & 1 != 0;
+    let chroma_subsampling_x = (byte2 >> 3) & 1;
+    let chroma_subsampling_y = (byte2 >> 2) & 1;
+    let chroma_sample_position = byte2 & 0x03;
+
+    let byte3 = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let _ = byte3;
+
+    let bit_depth = if high_bitdepth != 0 {
+        if twelve_bit != 0 { 12 } else { 10 }
+    } else {
+        8
+    };
+
+    skip_box_remain(src)?;
+
+    Ok(AV1Config {
+        profile,
+        level,
+        tier,
+        bit_depth,
+        monochrome,
+        chroma_subsampling_x,
+        chroma_subsampling_y,
+        chroma_sample_position,
+    })
+}
+
+/// Parse a Colour Information property box (`colr`), ISOBMFF § 12.1.5.
+pub(crate) fn read_colr(src: &mut BMFFBox<'_, '_>) -> Result<ColorInformation> {
+    let colour_type = be_u32(src)?;
+
+    match &colour_type.to_be_bytes() {
+        b"nclx" => {
+            let color_primaries = be_u16(src)?;
+            let transfer_characteristics = be_u16(src)?;
+            let matrix_coefficients = be_u16(src)?;
+            let full_range_byte = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+            let full_range = (full_range_byte >> 7) != 0;
+            skip_box_remain(src)?;
+            Ok(ColorInformation::Nclx {
+                color_primaries,
+                transfer_characteristics,
+                matrix_coefficients,
+                full_range,
+            })
+        }
+        b"rICC" | b"prof" => {
+            let icc_data = src.read_into_try_vec().map_err(|e| at!(Error::from(e)))?;
+            Ok(ColorInformation::IccProfile(icc_data.to_vec()))
+        }
+        _ => {
+            skip_box_remain(src)?;
+            Err(at!(Error::Unsupported("unsupported colr colour_type")))
+        }
+    }
+}
+
+/// Parse an Image Rotation property box (`irot`), ISOBMFF § 12.1.4.
+pub(crate) fn read_irot(src: &mut BMFFBox<'_, '_>) -> Result<ImageRotation> {
+    let byte = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let angle_code = byte & 0x03;
+    let angle = match angle_code {
+        0 => 0,
+        1 => 90,
+        2 => 180,
+        _ => 270,
+    };
+    skip_box_remain(src)?;
+    Ok(ImageRotation { angle })
+}
+
+/// Parse an Image Mirror property box (`imir`), ISOBMFF § 12.1.4.
+pub(crate) fn read_imir(src: &mut BMFFBox<'_, '_>) -> Result<ImageMirror> {
+    let byte = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let axis = byte & 0x01;
+    skip_box_remain(src)?;
+    Ok(ImageMirror { axis })
+}
+
+/// Parse a Clean Aperture property box (`clap`), ISOBMFF § 12.1.4.
+pub(crate) fn read_clap(src: &mut BMFFBox<'_, '_>) -> Result<CleanAperture> {
+    let width_n = be_u32(src)?;
+    let width_d = be_u32(src)?;
+    let height_n = be_u32(src)?;
+    let height_d = be_u32(src)?;
+    let horiz_off_n = be_i32(src)?;
+    let horiz_off_d = be_u32(src)?;
+    let vert_off_n = be_i32(src)?;
+    let vert_off_d = be_u32(src)?;
+    if width_d == 0 || height_d == 0 || horiz_off_d == 0 || vert_off_d == 0 {
+        return Err(at!(Error::InvalidData("clap denominator cannot be zero")));
+    }
+    skip_box_remain(src)?;
+    Ok(CleanAperture {
+        width_n,
+        width_d,
+        height_n,
+        height_d,
+        horiz_off_n,
+        horiz_off_d,
+        vert_off_n,
+        vert_off_d,
+    })
+}
+
+/// Parse a Pixel Aspect Ratio property box (`pasp`), ISOBMFF § 12.1.4.
+pub(crate) fn read_pasp(src: &mut BMFFBox<'_, '_>) -> Result<PixelAspectRatio> {
+    let h_spacing = be_u32(src)?;
+    let v_spacing = be_u32(src)?;
+    skip_box_remain(src)?;
+    Ok(PixelAspectRatio {
+        h_spacing,
+        v_spacing,
+    })
+}
+
+/// Parse a Content Light Level Info property box (`clli`), ISOBMFF § 12.1.5 / ITU-T H.274.
+pub(crate) fn read_clli(src: &mut BMFFBox<'_, '_>) -> Result<ContentLightLevel> {
+    let max_content_light_level = be_u16(src)?;
+    let max_pic_average_light_level = be_u16(src)?;
+    skip_box_remain(src)?;
+    Ok(ContentLightLevel {
+        max_content_light_level,
+        max_pic_average_light_level,
+    })
+}
+
+/// Parse a Mastering Display Colour Volume property box (`mdcv`), ISOBMFF § 12.1.5 / SMPTE ST 2086.
+pub(crate) fn read_mdcv(src: &mut BMFFBox<'_, '_>) -> Result<MasteringDisplayColourVolume> {
+    let primaries = [
+        (be_u16(src)?, be_u16(src)?),
+        (be_u16(src)?, be_u16(src)?),
+        (be_u16(src)?, be_u16(src)?),
+    ];
+    let white_point = (be_u16(src)?, be_u16(src)?);
+    let max_luminance = be_u32(src)?;
+    let min_luminance = be_u32(src)?;
+    skip_box_remain(src)?;
+    Ok(MasteringDisplayColourVolume {
+        primaries,
+        white_point,
+        max_luminance,
+        min_luminance,
+    })
+}
+
+/// Parse a Content Colour Volume property box (`cclv`), ISOBMFF § 12.1.5 / H.265 D.2.40.
+pub(crate) fn read_cclv(src: &mut BMFFBox<'_, '_>) -> Result<ContentColourVolume> {
+    let flags = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let primaries_present = flags & 0x20 != 0;
+    let min_lum_present = flags & 0x10 != 0;
+    let max_lum_present = flags & 0x08 != 0;
+    let avg_lum_present = flags & 0x04 != 0;
+
+    let primaries = if primaries_present {
+        Some([
+            (be_i32(src)?, be_i32(src)?),
+            (be_i32(src)?, be_i32(src)?),
+            (be_i32(src)?, be_i32(src)?),
+        ])
+    } else {
+        None
+    };
+
+    let min_luminance = if min_lum_present {
+        Some(be_u32(src)?)
+    } else {
+        None
+    };
+    let max_luminance = if max_lum_present {
+        Some(be_u32(src)?)
+    } else {
+        None
+    };
+    let avg_luminance = if avg_lum_present {
+        Some(be_u32(src)?)
+    } else {
+        None
+    };
+
+    skip_box_remain(src)?;
+    Ok(ContentColourVolume {
+        primaries,
+        min_luminance,
+        max_luminance,
+        avg_luminance,
+    })
+}
+
+/// Parse an Ambient Viewing Environment property box (`amve`), ISOBMFF § 12.1.5 / H.265 D.2.39.
+pub(crate) fn read_amve(src: &mut BMFFBox<'_, '_>) -> Result<AmbientViewingEnvironment> {
+    let ambient_illuminance = be_u32(src)?;
+    let ambient_light_x = be_u16(src)?;
+    let ambient_light_y = be_u16(src)?;
+    skip_box_remain(src)?;
+    Ok(AmbientViewingEnvironment {
+        ambient_illuminance,
+        ambient_light_x,
+        ambient_light_y,
+    })
+}
+
+/// Parse an Operating Point Selector property box (`a1op`), AVIF § 4.3.4.
+fn read_a1op(src: &mut BMFFBox<'_, '_>) -> Result<OperatingPointSelector> {
+    let op_index = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    if op_index > 31 {
+        return Err(at!(Error::InvalidData("a1op op_index must be 0..31")));
+    }
+    skip_box_remain(src)?;
+    Ok(OperatingPointSelector { op_index })
+}
+
+/// Parse a Layer Selector property box (`lsel`), HEIF (ISO 23008-12).
+fn read_lsel(src: &mut BMFFBox<'_, '_>) -> Result<LayerSelector> {
+    let layer_id = be_u16(src)?;
+    skip_box_remain(src)?;
+    Ok(LayerSelector { layer_id })
+}
+
+/// Parse an AV1 Layered Image Indexing property box (`a1lx`), AVIF § 4.3.6.
+fn read_a1lx(src: &mut BMFFBox<'_, '_>) -> Result<AV1LayeredImageIndexing> {
+    let flags = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let large_size = flags & 0x01 != 0;
+    let layer_sizes = if large_size {
+        [be_u32(src)?, be_u32(src)?, be_u32(src)?]
+    } else {
+        [
+            u32::from(be_u16(src)?),
+            u32::from(be_u16(src)?),
+            u32::from(be_u16(src)?),
+        ]
+    };
+    skip_box_remain(src)?;
+    Ok(AV1LayeredImageIndexing { layer_sizes })
+}
+
+/// Parse an Image Spatial Extents property box (`ispe`), ISO/IEC 23008-12:2017 § 6.5.3.
+fn read_ispe(src: &mut BMFFBox<'_, '_>, options: &ParseOptions) -> Result<ImageSpatialExtents> {
+    let _version = read_fullbox_version_no_flags(src, options)?;
+
+    let width = be_u32(src)?;
+    let height = be_u32(src)?;
+
+    if width == 0 || height == 0 {
+        return Err(at!(Error::InvalidData("ispe dimensions cannot be zero")));
+    }
+
+    Ok(ImageSpatialExtents { width, height })
+}
+
+/// Parse an ImageGrid property box (`grid` in `ipco`), ISO/IEC 23008-12:2017 § 6.6.2.3.
+fn read_grid(src: &mut BMFFBox<'_, '_>, options: &ParseOptions) -> Result<GridConfig> {
+    let version = read_fullbox_version_no_flags(src, options)?;
+    if version > 0 {
+        return Err(at!(Error::Unsupported("grid version > 0")));
+    }
+
+    let flags_byte = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let rows = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let columns = src.read_u8().map_err(|e| at!(Error::from(e)))?;
+
+    let (output_width, output_height) = if flags_byte & 1 == 0 {
+        (u32::from(be_u16(src)?), u32::from(be_u16(src)?))
+    } else {
+        (be_u32(src)?, be_u32(src)?)
+    };
+
+    Ok(GridConfig {
+        rows,
+        columns,
+        output_width,
+        output_height,
+    })
+}
+
+// ============================================================================
+// Derived-item payload parsers (`grid` descriptor, `tmap` ISO 21496-1)
+// ============================================================================
+
+/// Parse the `ImageGrid` derived-item descriptor (the payload of a `grid`
+/// item): `version(8) flags(8) rows_minus_one(8) columns_minus_one(8)` then
+/// 16- or 32-bit output dimensions (`flags & 1` selects the field width).
+pub(crate) fn parse_grid_descriptor(data: &[u8]) -> Result<GridConfig> {
+    if data.len() < 4 {
+        return Err(at!(Error::InvalidData("grid descriptor too short")));
+    }
+    let (version, flags) = (data[0], data[1]);
+    if version != 0 {
+        return Err(at!(Error::Unsupported("grid version > 0")));
+    }
+    let rows = u32::from(data[2]) + 1;
+    let columns = u32::from(data[3]) + 1;
+    let need = if flags & 1 == 0 { 8 } else { 12 };
+    if data.len() < need {
+        return Err(at!(Error::InvalidData("grid descriptor truncated")));
+    }
+    let (output_width, output_height) = if flags & 1 == 0 {
+        (
+            u32::from(u16::from_be_bytes([data[4], data[5]])),
+            u32::from(u16::from_be_bytes([data[6], data[7]])),
+        )
+    } else {
+        (
+            u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+            u32::from_be_bytes([data[8], data[9], data[10], data[11]]),
+        )
+    };
+    if rows > 255 || columns > 255 {
+        return Err(at!(Error::InvalidData("grid dimensions exceed 255")));
+    }
+    Ok(GridConfig {
+        rows: rows as u8,
+        columns: columns as u8,
+        output_width,
+        output_height,
+    })
+}
+
+/// Bit 7 — multichannel gain map (`zencodec::gainmap::FLAG_MULTI_CHANNEL`).
+const TMAP_FLAG_MULTI_CHANNEL: u8 = 0x80;
+/// Bit 6 — gain map uses base image colour space (`zencodec::gainmap::FLAG_USE_BASE_COLOUR_SPACE`).
+const TMAP_FLAG_USE_BASE_COLOUR_SPACE: u8 = 0x40;
+/// Bit 3 — common-denominator compact encoding (`zencodec::gainmap::FLAG_COMMON_DENOMINATOR`).
+const TMAP_FLAG_COMMON_DENOMINATOR: u8 = 0x08;
+/// Bit 2 — backward direction: base is HDR, alternate is SDR (`zencodec::gainmap::FLAG_BACKWARD_DIRECTION`).
+const TMAP_FLAG_BACKWARD_DIRECTION: u8 = 0x04;
+
+/// Parse a `ToneMapImage` (`tmap`) item payload into gain map metadata (ISO 21496-1:2025).
+pub(crate) fn parse_tone_map_image(data: &[u8]) -> Result<GainMapMetadata> {
+    let mut cursor = std::io::Cursor::new(data);
+
+    let version = cursor.read_u8().map_err(|e| at!(Error::from(e)))?;
+    if version != 0 {
+        return Err(at!(Error::Unsupported("tmap version")));
+    }
+
+    let minimum_version = be_u16(&mut cursor)?;
+    if minimum_version > 0 {
+        return Err(at!(Error::Unsupported("tmap minimum version")));
+    }
+
+    let writer_version = be_u16(&mut cursor)?;
+    if writer_version < minimum_version {
+        return Err(at!(Error::InvalidData(
+            "tmap writer_version < minimum_version"
+        )));
+    }
+
+    let flags = cursor.read_u8().map_err(|e| at!(Error::from(e)))?;
+    let is_multichannel = (flags & TMAP_FLAG_MULTI_CHANNEL) != 0;
+    let use_base_colour_space = (flags & TMAP_FLAG_USE_BASE_COLOUR_SPACE) != 0;
+    let backward_direction = (flags & TMAP_FLAG_BACKWARD_DIRECTION) != 0;
+    let common_denominator = (flags & TMAP_FLAG_COMMON_DENOMINATOR) != 0;
+
+    let channel_count = if is_multichannel { 3 } else { 1 };
+    let mut channels = [GainMapChannel {
+        gain_map_min_n: 0,
+        gain_map_min_d: 0,
+        gain_map_max_n: 0,
+        gain_map_max_d: 0,
+        gamma_n: 0,
+        gamma_d: 0,
+        base_offset_n: 0,
+        base_offset_d: 0,
+        alternate_offset_n: 0,
+        alternate_offset_d: 0,
+    }; 3];
+
+    let base_hdr_headroom_n;
+    let base_hdr_headroom_d;
+    let alternate_hdr_headroom_n;
+    let alternate_hdr_headroom_d;
+
+    if common_denominator {
+        let common_d = be_u32(&mut cursor)?;
+        if common_d == 0 {
+            return Err(at!(Error::InvalidData("tmap common_denominator is zero")));
+        }
+        base_hdr_headroom_n = be_u32(&mut cursor)?;
+        base_hdr_headroom_d = common_d;
+        alternate_hdr_headroom_n = be_u32(&mut cursor)?;
+        alternate_hdr_headroom_d = common_d;
+
+        for ch in channels.iter_mut().take(channel_count) {
+            ch.gain_map_min_n = be_i32(&mut cursor)?;
+            ch.gain_map_min_d = common_d;
+            ch.gain_map_max_n = be_i32(&mut cursor)?;
+            ch.gain_map_max_d = common_d;
+            ch.gamma_n = be_u32(&mut cursor)?;
+            ch.gamma_d = common_d;
+            ch.base_offset_n = be_i32(&mut cursor)?;
+            ch.base_offset_d = common_d;
+            ch.alternate_offset_n = be_i32(&mut cursor)?;
+            ch.alternate_offset_d = common_d;
+        }
+    } else {
+        base_hdr_headroom_n = be_u32(&mut cursor)?;
+        base_hdr_headroom_d = be_u32(&mut cursor)?;
+        alternate_hdr_headroom_n = be_u32(&mut cursor)?;
+        alternate_hdr_headroom_d = be_u32(&mut cursor)?;
+
+        for ch in channels.iter_mut().take(channel_count) {
+            ch.gain_map_min_n = be_i32(&mut cursor)?;
+            ch.gain_map_min_d = be_u32(&mut cursor)?;
+            ch.gain_map_max_n = be_i32(&mut cursor)?;
+            ch.gain_map_max_d = be_u32(&mut cursor)?;
+            ch.gamma_n = be_u32(&mut cursor)?;
+            ch.gamma_d = be_u32(&mut cursor)?;
+            ch.base_offset_n = be_i32(&mut cursor)?;
+            ch.base_offset_d = be_u32(&mut cursor)?;
+            ch.alternate_offset_n = be_i32(&mut cursor)?;
+            ch.alternate_offset_d = be_u32(&mut cursor)?;
+        }
+    }
+
+    if !is_multichannel {
+        channels[1] = channels[0];
+        channels[2] = channels[0];
+    }
+
+    let _ = writer_version;
+
+    Ok(GainMapMetadata {
+        is_multichannel,
+        use_base_colour_space,
+        backward_direction,
+        base_hdr_headroom_n,
+        base_hdr_headroom_d,
+        alternate_hdr_headroom_n,
+        alternate_hdr_headroom_d,
+        channels,
+    })
+}

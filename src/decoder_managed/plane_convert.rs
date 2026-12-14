@@ -21,26 +21,26 @@ use zenpixels::PixelBuf;
 /// `too_many_arguments` limit and makes it harder to wire up the wrong
 /// dimension to the wrong call site.
 #[derive(Clone, Copy)]
-pub(super) struct ConvertCtx {
+pub(crate) struct ConvertCtx {
     /// Frame width in samples (matches the AV1 buffer, not the cropped display).
-    pub(super) buffer_width: usize,
+    pub(crate) buffer_width: usize,
     /// Frame height in samples.
-    pub(super) buffer_height: usize,
+    pub(crate) buffer_height: usize,
     /// `buffer_width * buffer_height`, pre-checked for overflow by the caller.
-    pub(super) buffer_pixel_count: usize,
+    pub(crate) buffer_pixel_count: usize,
     /// Whether the primary frame carries a sibling alpha plane.
-    pub(super) has_alpha: bool,
+    pub(crate) has_alpha: bool,
     /// Signal range used by the conversion kernels.
-    pub(super) yuv_range: OurYuvRange,
+    pub(crate) yuv_range: OurYuvRange,
     /// Allocation-fallibility preference for the output buffers allocated by
     /// the YUV→RGB(A) helpers. The full-image `out` buffers are sized from the
     /// (untrusted) AV1 frame dimensions, so they default to fallible; the
     /// per-row `rgb_row` scratch is width-bounded and defaults to infallible.
-    pub(super) alloc_pref: crate::alloc_util::AllocPref,
+    pub(crate) alloc_pref: crate::alloc_util::AllocPref,
 }
 
 impl ConvertCtx {
-    pub(super) fn dims(&self) -> (u32, u32) {
+    pub(crate) fn dims(&self) -> (u32, u32) {
         (self.buffer_width as u32, self.buffer_height as u32)
     }
 }
@@ -49,7 +49,7 @@ impl ConvertCtx {
 /// 1 byte/pixel instead of the 3-4x RGB expansion. Range expansion goes
 /// through the same in-house kernel as the RGB path,
 /// so gray output is bit-identical to the R channel of an RGB decode.
-pub(super) fn convert_8bit_monochrome_gray(
+pub(crate) fn convert_8bit_monochrome_gray(
     planes: &Planes8<'_>,
     ctx: ConvertCtx,
 ) -> Result<PixelBuf> {
@@ -76,7 +76,7 @@ pub(super) fn convert_8bit_monochrome_gray(
 
 /// Native Gray16 output for alpha-free 10/12-bit monochrome.
 /// Values are native-depth; the caller's `scale_pixels_to_u16` expands.
-pub(super) fn convert_16bit_monochrome_gray(
+pub(crate) fn convert_16bit_monochrome_gray(
     planes: &Planes16<'_>,
     bit_depth: u8,
     ctx: ConvertCtx,
@@ -102,7 +102,7 @@ pub(super) fn convert_16bit_monochrome_gray(
 }
 
 /// 8-bit monochrome YUV→RGB(A) dispatch. `has_alpha` selects RGBA vs RGB output.
-pub(super) fn convert_8bit_monochrome(planes: &Planes8<'_>, ctx: ConvertCtx) -> Result<PixelBuf> {
+pub(crate) fn convert_8bit_monochrome(planes: &Planes8<'_>, ctx: ConvertCtx) -> Result<PixelBuf> {
     let y_view = planes.y();
     let (w, h) = ctx.dims();
     let our_range = ctx.yuv_range;
@@ -155,7 +155,7 @@ pub(super) fn convert_8bit_monochrome(planes: &Planes8<'_>, ctx: ConvertCtx) -> 
 /// callers guard. `ctx.matrix` is deliberately unread; alpha (when
 /// present) is attached by the caller afterwards, so this emits RGB(A)
 /// with a placeholder A like the planar paths do.
-pub(super) fn convert_8bit_identity(planes: &Planes8<'_>, ctx: ConvertCtx) -> Result<PixelBuf> {
+pub(crate) fn convert_8bit_identity(planes: &Planes8<'_>, ctx: ConvertCtx) -> Result<PixelBuf> {
     let g_view = planes.y();
     let b_view = planes
         .u()
@@ -209,7 +209,7 @@ pub(super) fn convert_8bit_identity(planes: &Planes8<'_>, ctx: ConvertCtx) -> Re
 /// Identity (MC=0) 10/12-bit conversion — see [`convert_8bit_identity`].
 /// Outputs native-bit-depth values; the caller's `scale_pixels_to_u16`
 /// expands to full u16 afterwards (same contract as the planar paths).
-pub(super) fn convert_16bit_identity(
+pub(crate) fn convert_16bit_identity(
     planes: &Planes16<'_>,
     bit_depth: u8,
     ctx: ConvertCtx,
@@ -273,7 +273,7 @@ pub(super) fn convert_16bit_identity(
 /// `has_alpha` selects RGBA vs RGB stores in the shared SIMD kernels.
 /// `info` supplies `color_range` and
 /// `matrix_coefficients` for the RGB path.
-pub(super) fn convert_8bit_planar(
+pub(crate) fn convert_8bit_planar(
     planes: &Planes8<'_>,
     sampling: ChromaSampling,
     info: &ImageInfo,
@@ -461,7 +461,7 @@ fn convert_8bit_planar_rgb(
 
 /// 16-bit (10/12) monochrome YUV→RGB(A) dispatch. `bit_depth` selects
 /// the y010/y012/y016 conversion; `ctx.has_alpha` selects RGBA vs RGB.
-pub(super) fn convert_16bit_monochrome(
+pub(crate) fn convert_16bit_monochrome(
     planes: &Planes16<'_>,
     bit_depth: u8,
     ctx: ConvertCtx,
@@ -507,7 +507,7 @@ pub(super) fn convert_16bit_monochrome(
 }
 
 /// 16-bit (10/12) planar (Cs420/Cs422/Cs444) YUV→RGB(A) dispatch.
-pub(super) fn convert_16bit_planar(
+pub(crate) fn convert_16bit_planar(
     planes: &Planes16<'_>,
     sampling: ChromaSampling,
     bit_depth: u8,

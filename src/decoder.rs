@@ -6,11 +6,15 @@ use crate::config::DecoderConfig;
 use crate::convert::{
     add_alpha8, add_alpha16, downscale_to_8bit, scale_pixels_to_u16, state_widened_depth,
 };
+use crate::decoder_managed::cicp_map::{color_fields_from_container, resolved_matrix_from_nclx};
+use crate::decoder_managed::frame_convert::{ContainerProps, FrameConvertOpts, FrameSupplements};
+use crate::decoder_managed::metadata::MetadataSource;
 use crate::error::{Error, Result};
 use crate::image::{
     ChromaSampling, ColorPrimaries, ColorRange, ImageInfo, MatrixCoefficients,
     TransferCharacteristics,
 };
+use crate::pixel::PixelBufExt as _;
 use crate::yuv_convert::{YuvMatrix, YuvRange};
 use enough::Stop;
 use rgb::{Rgb, Rgba};
@@ -191,6 +195,30 @@ impl Drop for Rav1dDecoder {
 /// Wrapper around Dav1dPicture that handles cleanup
 struct DecodedPicture {
     picture: Dav1dPicture,
+}
+
+/// Safe `pub(crate)` wrapper around an FFI-decoded AV1 frame.
+pub(crate) struct FfiDecodedFrame {
+    picture: DecodedPicture,
+}
+
+/// Safe `pub(crate)` FFI frame decoder handle.
+pub(crate) struct FfiFrameDecoder {
+    config: DecoderConfig,
+}
+
+impl FfiFrameDecoder {
+    pub(crate) fn new(config: &DecoderConfig) -> Self {
+        Self {
+            config: config.clone(),
+        }
+    }
+
+    pub(crate) fn decode_frame(&mut self, data: &[u8]) -> Result<FfiDecodedFrame> {
+        let mut dec = Rav1dDecoder::new(&self.config)?;
+        let picture = dec.decode(data)?;
+        Ok(FfiDecodedFrame { picture })
+    }
 }
 
 impl DecodedPicture {
@@ -590,77 +618,19 @@ impl AvifDecoder {
         // error surface from the decode pipeline (carrying its whereat trace)
         // instead of as an eager container-parse rejection at construction.
         // See tests/whereat_trace_preservation.rs.
-        let info = match parser.primary_metadata() {
-            Ok(metadata) => {
+        let info = match crate::decoder_managed::ManagedAvifDecoder::probe_ffi_info(&parser) {
+            Ok(info) => {
                 // Reject oversized frames up front when a limit is configured.
                 if config.frame_size_limit > 0 {
-                    let total_pixels = metadata
-                        .max_frame_width
-                        .get()
-                        .saturating_mul(metadata.max_frame_height.get());
+                    let total_pixels = info.width.saturating_mul(info.height);
                     if total_pixels > config.frame_size_limit {
                         return Err(at!(Error::ImageTooLarge {
-                            width: metadata.max_frame_width.get(),
-                            height: metadata.max_frame_height.get(),
+                            width: info.width,
+                            height: info.height,
                         }));
                     }
                 }
-
-                let cs = metadata.chroma_subsampling;
-                let chroma_sampling = if cs.horizontal && cs.vertical {
-                    ChromaSampling::Cs420
-                } else if cs.horizontal {
-                    ChromaSampling::Cs422
-                } else {
-                    ChromaSampling::Cs444
-                };
-
-                let (color_primaries, transfer_characteristics) = match parser.nclx_color_info() {
-                    Some(zenavif_parse::ColorInformation::Nclx {
-                        color_primaries,
-                        transfer_characteristics,
-                        ..
-                    }) => (
-                        ColorPrimaries(*color_primaries as u8),
-                        TransferCharacteristics(*transfer_characteristics as u8),
-                    ),
-                    _ => (
-                        ColorPrimaries(metadata.color_primaries),
-                        TransferCharacteristics(metadata.transfer_characteristics),
-                    ),
-                };
-                let icc_profile = match parser.color_info() {
-                    Some(zenavif_parse::ColorInformation::IccProfile(icc)) => Some(icc.clone()),
-                    _ => None,
-                };
-                ImageInfo {
-                    width: metadata.max_frame_width.get(),
-                    height: metadata.max_frame_height.get(),
-                    bit_depth: metadata.bit_depth,
-                    has_alpha: parser.alpha_data().is_some(),
-                    premultiplied_alpha: parser.premultiplied_alpha(),
-                    monochrome: metadata.monochrome,
-                    color_primaries,
-                    transfer_characteristics,
-                    matrix_coefficients: MatrixCoefficients(metadata.matrix_coefficients),
-                    color_range: if metadata.full_range {
-                        ColorRange::Full
-                    } else {
-                        ColorRange::Limited
-                    },
-                    chroma_sampling,
-                    icc_profile,
-                    rotation: None,
-                    mirror: None,
-                    clean_aperture: None,
-                    pixel_aspect_ratio: None,
-                    content_light_level: None,
-                    mastering_display: None,
-                    exif: None,
-                    xmp: None,
-                    gain_map: None,
-                    depth_map: None,
-                }
+                info
             }
             // Corrupt/unreadable metadata: defer to decode(), which produces the
             // real decode-stage error (with its trace) when the payload is fed
@@ -699,648 +669,714 @@ impl AvifDecoder {
             {
                 return Err(at!(Error::ImageTooLarge { width, height }));
             }
-            let count = usize::from(grid.rows) * usize::from(grid.columns);
-            if count == 0 || count != self.parser.grid_tile_count() {
-                return Err(at!(Error::Malformed(
-                    "tile count does not match grid dimensions"
-                )));
-            }
+            let count = crate::decoder_managed::grid::check_grid_tile_count(
+                usize::from(grid.rows),
+                usize::from(grid.columns),
+                self.parser.grid_tile_count(),
+            )?;
             let mut tiles =
                 crate::alloc_util::vec_with_capacity(self.config.alloc_pref, true, count)?;
+            let mut first_tile_info: Option<ImageInfo> = None;
             for i in 0..count {
                 stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                 let data = self
                     .parser
                     .tile_data(i)
                     .map_err(|e| e.map_error(Error::Parse))?;
-                tiles.push(self.decode_coded_item(&data, stop)?);
+                let (tile_px, tile_info) =
+                    self.decode_coded_item(&data, FrameSupplements::default(), stop)?;
+                if first_tile_info.is_none() {
+                    first_tile_info = Some(tile_info);
+                }
+                tiles.push(tile_px);
             }
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-            return crate::decoder_managed::grid::stitch_tile_images(
+            let stitched = crate::decoder_managed::grid::stitch_tile_images(
                 tiles,
                 usize::from(grid.columns),
                 width as usize,
                 height as usize,
                 self.config.alloc_pref,
-            );
+            )?;
+            if let Some(mut info) = first_tile_info {
+                info.width = width;
+                info.height = height;
+                info.has_alpha = false;
+                info.exif = std::mem::take(&mut self.info.exif);
+                info.xmp = std::mem::take(&mut self.info.xmp);
+                info.gain_map = std::mem::take(&mut self.info.gain_map);
+                info.depth_map = std::mem::take(&mut self.info.depth_map);
+                self.info = info;
+            }
+            return Ok(stitched);
         }
         let primary_data = self
             .parser
             .primary_data()
             .map_err(|e| e.map_error(Error::Parse))?;
-        self.decode_coded_item(&primary_data, stop)
+        let sup = FrameSupplements {
+            exif: self.info.exif.clone(),
+            xmp: self.info.xmp.clone(),
+            gain_map: self.info.gain_map.clone(),
+            depth_map: self.info.depth_map.clone(),
+        };
+        let (pixels, info) = self.decode_coded_item(&primary_data, sup, stop)?;
+        self.info = info;
+        Ok(pixels)
     }
 
-    fn decode_coded_item(&self, data: &[u8], stop: &(impl Stop + ?Sized)) -> Result<PixelBuf> {
-        let mut decoder = Rav1dDecoder::new(&self.config)?;
-        let color_picture = decoder.decode(data)?;
-
-        // Check for cancellation after color decode
+    fn decode_coded_item(
+        &self,
+        data: &[u8],
+        sup: FrameSupplements,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<(PixelBuf, ImageInfo)> {
+        let mut ffi_dec = FfiFrameDecoder::new(&self.config);
+        let primary = ffi_dec.decode_frame(data)?;
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-        // Get color info from sequence header
-        let seq_hdr = color_picture.seq_hdr();
-        let yuv_range = seq_hdr
-            .map(|h| to_yuv_range(h.color_range))
-            .unwrap_or(YuvRange::Limited);
-        let _color_range = seq_hdr
+        let alpha = if let Some(alpha_result) = self.parser.alpha_data() {
+            let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
+            Some(ffi_dec.decode_frame(&alpha_data)?)
+        } else {
+            None
+        };
+
+        let props = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
+        let opts = FrameConvertOpts {
+            prefer_8bit: self.config.prefer_8bit,
+            native_gray: false,
+            alloc_pref: self.config.alloc_pref,
+        };
+        convert_ffi_to_image(primary, alpha, props, sup, opts, stop)
+    }
+}
+
+fn ffi_chroma_sampling(layout: Dav1dPixelLayout) -> ChromaSampling {
+    match layout {
+        DAV1D_PIXEL_LAYOUT_I444 => ChromaSampling::Cs444,
+        DAV1D_PIXEL_LAYOUT_I422 => ChromaSampling::Cs422,
+        DAV1D_PIXEL_LAYOUT_I420 => ChromaSampling::Cs420,
+        DAV1D_PIXEL_LAYOUT_I400 => ChromaSampling::Monochrome,
+        _ => ChromaSampling::Cs420,
+    }
+}
+
+/// Convert a decoded FFI rav1d primary (+ optional alpha) frame into a [`PixelBuf`] and [`ImageInfo`].
+pub(crate) fn convert_ffi_to_image(
+    primary: FfiDecodedFrame,
+    alpha: Option<FfiDecodedFrame>,
+    props: ContainerProps<'_>,
+    sup: FrameSupplements,
+    opts: FrameConvertOpts,
+    stop: &(impl Stop + ?Sized),
+) -> Result<(PixelBuf, ImageInfo)> {
+    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+    let color_picture = primary.picture;
+    let (width, height) = color_picture.dimensions();
+    let bit_depth = color_picture.bit_depth();
+    let seq_hdr = color_picture.seq_hdr();
+    let yuv_range = seq_hdr
+        .map(|h| to_yuv_range(h.color_range))
+        .unwrap_or(YuvRange::Limited);
+    let color_range = seq_hdr
+        .map(|h| to_color_range(h.color_range))
+        .unwrap_or(ColorRange::Limited);
+    let matrix_coefficients = MatrixCoefficients(seq_hdr.map(|h| h.mtrx.0).unwrap_or(2));
+    let (color_primaries, transfer_characteristics, icc_profile) = color_fields_from_container(
+        props.nclx,
+        props.color,
+        ColorPrimaries(seq_hdr.map(|h| h.pri.0).unwrap_or(2)),
+        TransferCharacteristics(seq_hdr.map(|h| h.trc.0).unwrap_or(2)),
+    );
+    let chroma_sampling = ffi_chroma_sampling(color_picture.layout());
+    let has_alpha = alpha.is_some();
+
+    let info = ImageInfo {
+        width,
+        height,
+        bit_depth,
+        has_alpha,
+        premultiplied_alpha: props.premultiplied_alpha,
+        monochrome: chroma_sampling == ChromaSampling::Monochrome,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        color_range,
+        chroma_sampling,
+        icc_profile,
+        rotation: props.spatial.rotation,
+        mirror: props.spatial.mirror,
+        clean_aperture: props.spatial.clean_aperture,
+        pixel_aspect_ratio: props.spatial.pixel_aspect_ratio,
+        content_light_level: props.content_light_level,
+        mastering_display: props.mastering_display,
+        exif: sup.exif,
+        xmp: sup.xmp,
+        gain_map: sup.gain_map,
+        depth_map: sup.depth_map,
+    };
+
+    let resolved =
+        resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
+    let is_identity = matches!(resolved, crate::cicp_resolve::ResolvedMatrix::Identity);
+    let matrix = resolved.to_our().unwrap_or(YuvMatrix::Bt601);
+
+    let mut image = if bit_depth == 8 {
+        let planes = color_picture.yuv_planes_u8().ok_or_else(|| {
+            at!(Error::Decode {
+                code: -1,
+                msg: "failed to extract YUV planes",
+            })
+        })?;
+
+        match planes.chroma_sampling() {
+            ChromaSampling::Monochrome => convert_mono8(
+                &planes,
+                yuv_range,
+                has_alpha,
+                opts.native_gray,
+                opts.alloc_pref,
+            )?,
+            ChromaSampling::Cs444 if is_identity => {
+                convert_identity8(&planes, yuv_range, has_alpha)?
+            }
+            _ if is_identity => {
+                return Err(at!(Error::Unsupported(
+                    "matrix_coefficients=0 (identity/GBR) requires 4:4:4 chroma; \
+                     subsampled identity has no defined reconstruction"
+                )));
+            }
+            _ => convert_yuv8(&planes, yuv_range, matrix, has_alpha, opts.alloc_pref)?,
+        }
+    } else {
+        let planes = color_picture.yuv_planes_u16().ok_or_else(|| {
+            at!(Error::Decode {
+                code: -1,
+                msg: "failed to extract YUV planes",
+            })
+        })?;
+
+        match planes.chroma_sampling() {
+            ChromaSampling::Monochrome => convert_mono16(
+                &planes,
+                yuv_range,
+                bit_depth,
+                has_alpha,
+                opts.native_gray,
+                opts.alloc_pref,
+            )?,
+            ChromaSampling::Cs444 if is_identity => {
+                convert_identity16(&planes, yuv_range, bit_depth, has_alpha)?
+            }
+            _ if is_identity => {
+                return Err(at!(Error::Unsupported(
+                    "matrix_coefficients=0 (identity/GBR) requires 4:4:4 chroma; \
+                     subsampled identity has no defined reconstruction"
+                )));
+            }
+            _ => convert_yuv16(
+                &planes,
+                yuv_range,
+                matrix,
+                bit_depth,
+                has_alpha,
+                opts.alloc_pref,
+            )?,
+        }
+    };
+
+    drop(color_picture);
+    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+
+    if bit_depth > 8 && bit_depth < 16 {
+        scale_pixels_to_u16(&mut image, bit_depth);
+    }
+
+    let mut widened_alpha_bits = Some(bit_depth);
+
+    if let Some(alpha_frame) = alpha {
+        let alpha_picture = alpha_frame.picture;
+        if alpha_picture.dimensions() != (width, height) {
+            return Err(at!(Error::Malformed(
+                "alpha item dimensions do not match the primary item"
+            )));
+        }
+        let alpha_color_range = alpha_picture
+            .seq_hdr()
             .map(|h| to_color_range(h.color_range))
             .unwrap_or(ColorRange::Limited);
 
-        // Resolve the same H.273 recipe as the managed decoder, including
-        // container hints for unspecified matrices and derived coefficients.
-        let mut primaries = seq_hdr.map(|h| h.pri.0).unwrap_or(2);
-        let mut hint = crate::cicp_resolve::AVIF_DEFAULT_MC;
-        if let Some(zenavif_parse::ColorInformation::Nclx {
-            color_primaries,
-            matrix_coefficients,
-            ..
-        }) = self.parser.nclx_color_info()
-        {
-            primaries = *color_primaries as u8;
-            if crate::cicp_resolve::is_resolvable_hint(*matrix_coefficients as u8) {
-                hint = *matrix_coefficients as u8;
-            }
-        }
-        let resolved = crate::cicp_resolve::resolve(
-            seq_hdr.map(|h| h.mtrx.0).unwrap_or(2),
-            primaries,
-            Some(hint),
-        )?;
-        let is_identity = matches!(resolved, crate::cicp_resolve::ResolvedMatrix::Identity);
-        // Identity is dispatched separately and does not use this matrix.
-        let matrix = resolved.to_our().unwrap_or(YuvMatrix::Bt601);
+        let alpha_bit_depth = alpha_picture.bit_depth();
+        let premultiplied = props.premultiplied_alpha;
+        widened_alpha_bits = (!premultiplied).then_some(alpha_bit_depth);
 
-        let bit_depth = color_picture.bit_depth();
-        let has_alpha = self.parser.alpha_data().is_some();
-
-        // Convert through the same kernels as managed and raw-OBU decoding
-        let mut image = if bit_depth == 8 {
-            let planes = color_picture.yuv_planes_u8().ok_or_else(|| {
+        if alpha_bit_depth == 8 {
+            let (y_data, w, h, _) = alpha_picture.y_plane_u8().ok_or_else(|| {
                 at!(Error::Decode {
                     code: -1,
-                    msg: "failed to extract YUV planes",
+                    msg: "failed to extract alpha plane",
                 })
             })?;
 
-            match planes.chroma_sampling() {
-                ChromaSampling::Monochrome => {
-                    self.convert_mono8(&planes, yuv_range, matrix, has_alpha)?
-                }
-                ChromaSampling::Cs444 if is_identity => {
-                    self.convert_identity8(&planes, yuv_range, has_alpha)?
-                }
-                _ if is_identity => {
-                    return Err(at!(Error::Unsupported(
-                        "matrix_coefficients=0 (identity/GBR) requires 4:4:4 chroma; \
-                         subsampled identity has no defined reconstruction"
-                    )));
-                }
-                _ => self.convert_yuv8(&planes, yuv_range, matrix, has_alpha)?,
-            }
+            add_alpha8(
+                &mut image,
+                y_data.chunks(w),
+                w,
+                h,
+                alpha_color_range,
+                premultiplied,
+            )?;
         } else {
-            let planes = color_picture.yuv_planes_u16().ok_or_else(|| {
+            let (y_data, w, h, _) = alpha_picture.y_plane_u16().ok_or_else(|| {
                 at!(Error::Decode {
                     code: -1,
-                    msg: "failed to extract YUV planes",
+                    msg: "failed to extract alpha plane",
                 })
             })?;
 
-            match planes.chroma_sampling() {
-                ChromaSampling::Monochrome => {
-                    self.convert_mono16(&planes, yuv_range, matrix, bit_depth, has_alpha)?
-                }
-                ChromaSampling::Cs444 if is_identity => {
-                    self.convert_identity16(&planes, yuv_range, bit_depth, has_alpha)?
-                }
-                _ if is_identity => {
-                    return Err(at!(Error::Unsupported(
-                        "matrix_coefficients=0 (identity/GBR) requires 4:4:4 chroma; \
-                         subsampled identity has no defined reconstruction"
-                    )));
-                }
-                _ => self.convert_yuv16(&planes, yuv_range, matrix, bit_depth, has_alpha)?,
-            }
-        };
-
-        // Drop color picture before decoding alpha
-        drop(color_picture);
-
-        // Check for cancellation before alpha decode
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-
-        // add_alpha16 scales the alpha samples itself and unpremultiplies
-        // against full-range RGB. Expand color before attaching alpha.
-        if bit_depth > 8 && bit_depth < 16 {
-            scale_pixels_to_u16(&mut image, bit_depth);
-        }
-
-        // Widened color stays on its code grid unless it gets unpremultiplied.
-        let mut widened_alpha_bits = Some(bit_depth);
-
-        // Decode alpha channel if present
-        if let Some(alpha_result) = self.parser.alpha_data() {
-            let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
-            let alpha_picture = decoder.decode(&alpha_data)?;
-
-            let alpha_color_range = alpha_picture
-                .seq_hdr()
-                .map(|h| to_color_range(h.color_range))
-                .unwrap_or(ColorRange::Limited);
-
-            let alpha_bit_depth = alpha_picture.bit_depth();
-            let premultiplied = self.parser.premultiplied_alpha();
-            widened_alpha_bits = (!premultiplied).then_some(alpha_bit_depth);
-
-            if alpha_bit_depth == 8 {
-                let (y_data, width, height, _) = alpha_picture.y_plane_u8().ok_or_else(|| {
-                    at!(Error::Decode {
-                        code: -1,
-                        msg: "failed to extract alpha plane",
-                    })
-                })?;
-
-                add_alpha8(
-                    &mut image,
-                    y_data.chunks(width),
-                    width,
-                    height,
-                    alpha_color_range,
-                    premultiplied,
-                )?;
-            } else {
-                let (y_data, width, height, _) = alpha_picture.y_plane_u16().ok_or_else(|| {
-                    at!(Error::Decode {
-                        code: -1,
-                        msg: "failed to extract alpha plane",
-                    })
-                })?;
-
-                add_alpha16(
-                    &mut image,
-                    y_data.chunks(width),
-                    width,
-                    height,
-                    alpha_color_range,
-                    alpha_bit_depth,
-                    premultiplied,
-                )?;
-            }
-        }
-
-        if self.config.prefer_8bit && bit_depth > 8 {
-            image = downscale_to_8bit(image);
-        } else if bit_depth > 8
-            && bit_depth < 16
-            && let Some(alpha_bits) = widened_alpha_bits
-        {
-            state_widened_depth(&mut image, bit_depth, alpha_bits);
-        }
-
-        Ok(image)
-    }
-
-    fn convert_mono8(
-        &self,
-        planes: &YuvPlanes8,
-        yuv_range: YuvRange,
-        _matrix: YuvMatrix,
-        has_alpha: bool,
-    ) -> Result<PixelBuf> {
-        let (width, height) = (planes.width, planes.height);
-        let pixel_count = width
-            .checked_mul(height)
-            .ok_or_else(|| at!(Error::OutOfMemory))?;
-        let range = yuv_range;
-        if has_alpha {
-            let mut out = crate::alloc_util::alloc_zeroed::<Rgba<u8>>(
-                self.config.alloc_pref,
-                true,
-                pixel_count,
+            add_alpha16(
+                &mut image,
+                y_data.chunks(w),
+                w,
+                h,
+                alpha_color_range,
+                alpha_bit_depth,
+                premultiplied,
             )?;
-            crate::yuv_convert::yuv400_to_rgbx_strip::<u8, Rgba<u8>>(
-                &planes.y, width, width, 0, height, range, 8, &mut out,
-            );
-            crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))
-        } else {
-            let mut out = crate::alloc_util::alloc_zeroed::<Rgb<u8>>(
-                self.config.alloc_pref,
-                true,
-                pixel_count,
-            )?;
-            crate::yuv_convert::yuv400_to_rgbx_strip::<u8, Rgb<u8>>(
-                &planes.y, width, width, 0, height, range, 8, &mut out,
-            );
-            crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))
         }
     }
 
-    fn convert_mono16(
-        &self,
-        planes: &YuvPlanes16,
-        yuv_range: YuvRange,
-        _matrix: YuvMatrix,
-        bit_depth: u8,
-        has_alpha: bool,
-    ) -> Result<PixelBuf> {
-        let (width, height) = (planes.width, planes.height);
-        let pixel_count = width
-            .checked_mul(height)
-            .ok_or_else(|| at!(Error::OutOfMemory))?;
-        let range = yuv_range;
-        if has_alpha {
-            let mut out = crate::alloc_util::alloc_zeroed::<Rgba<u16>>(
-                self.config.alloc_pref,
-                true,
-                pixel_count,
-            )?;
-            crate::yuv_convert::yuv400_to_rgbx_strip::<u16, Rgba<u16>>(
-                &planes.y, width, width, 0, height, range, bit_depth, &mut out,
-            );
-            crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))
-        } else {
-            let mut out = crate::alloc_util::alloc_zeroed::<Rgb<u16>>(
-                self.config.alloc_pref,
-                true,
-                pixel_count,
-            )?;
-            crate::yuv_convert::yuv400_to_rgbx_strip::<u16, Rgb<u16>>(
-                &planes.y, width, width, 0, height, range, bit_depth, &mut out,
-            );
-            crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))
-        }
+    if opts.prefer_8bit && bit_depth > 8 {
+        image = downscale_to_8bit(image);
+    } else if bit_depth > 8
+        && bit_depth < 16
+        && let Some(alpha_bits) = widened_alpha_bits
+    {
+        state_widened_depth(&mut image, bit_depth, alpha_bits);
     }
 
-    fn convert_yuv8(
-        &self,
-        planes: &YuvPlanes8,
-        yuv_range: YuvRange,
-        matrix: YuvMatrix,
-        has_alpha: bool,
-    ) -> Result<PixelBuf> {
-        let (width, height) = (planes.width, planes.height);
-        let pixel_count = width
-            .checked_mul(height)
-            .ok_or_else(|| at!(Error::OutOfMemory))?;
-        let range = yuv_range;
-        if has_alpha {
-            let mut out = crate::alloc_util::alloc_zeroed::<Rgba<u8>>(
-                self.config.alloc_pref,
-                true,
-                pixel_count,
-            )?;
-            match planes.chroma_sampling() {
-                ChromaSampling::Cs420 => crate::yuv_convert::yuv420_to_rgba8_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    height,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    &mut out,
-                ),
-                ChromaSampling::Cs422 => crate::yuv_convert::yuv422_to_rgba8_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    &mut out,
-                ),
-                ChromaSampling::Cs444 => crate::yuv_convert::yuv444_to_rgba8_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    &mut out,
-                ),
-                ChromaSampling::Monochrome => {
-                    return Err(at!(Error::Malformed(
-                        "monochrome frame reached planar conversion"
-                    )));
-                }
-            }
-            crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))
-        } else {
-            let mut out = crate::alloc_util::alloc_zeroed::<Rgb<u8>>(
-                self.config.alloc_pref,
-                true,
-                pixel_count,
-            )?;
-            match planes.chroma_sampling() {
-                ChromaSampling::Cs420 => crate::yuv_convert::yuv420_to_rgb8_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    height,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    &mut out,
-                ),
-                ChromaSampling::Cs422 => crate::yuv_convert::yuv422_to_rgb8_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    &mut out,
-                ),
-                ChromaSampling::Cs444 => crate::yuv_convert::yuv444_to_rgb8_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    &mut out,
-                ),
-                ChromaSampling::Monochrome => {
-                    return Err(at!(Error::Malformed(
-                        "monochrome frame reached planar conversion"
-                    )));
-                }
-            }
-            crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))
-        }
-    }
+    let descriptor = crate::convert::descriptor_with_cicp(image.format(), &info);
+    Ok((image.retag(descriptor), info))
+}
 
-    fn convert_identity8(
-        &self,
-        planes: &YuvPlanes8,
-        yuv_range: YuvRange,
-        has_alpha: bool,
-    ) -> Result<PixelBuf> {
-        let (width, height) = (planes.width, planes.height);
-        let pixel_count = width
-            .checked_mul(height)
-            .ok_or_else(|| at!(Error::OutOfMemory))?;
-        let limited = matches!(yuv_range, YuvRange::Limited);
-        // H.273 full-range-flag: limited identity uses the luma range (16–235)
-        // on all three planes.
-        let map = |v: u8| -> u8 {
-            if limited {
-                let c = u32::from(v.saturating_sub(16)).min(219);
-                ((c * 255 + 109) / 219) as u8
-            } else {
-                v
-            }
-        };
-        // planes.y = G, planes.u = B, planes.v = R.
-        if has_alpha {
-            let mut out: Vec<Rgba<u8>> = Vec::with_capacity(pixel_count);
-            for i in 0..pixel_count {
-                out.push(Rgba {
-                    r: map(planes.v[i]),
-                    g: map(planes.y[i]),
-                    b: map(planes.u[i]),
-                    a: 255,
-                });
-            }
-            Ok(crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))?)
-        } else {
-            let mut out: Vec<Rgb<u8>> = Vec::with_capacity(pixel_count);
-            for i in 0..pixel_count {
-                out.push(Rgb {
-                    r: map(planes.v[i]),
-                    g: map(planes.y[i]),
-                    b: map(planes.u[i]),
-                });
-            }
-            Ok(crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))?)
-        }
+fn convert_mono8(
+    planes: &YuvPlanes8,
+    yuv_range: YuvRange,
+    has_alpha: bool,
+    native_gray: bool,
+    alloc_pref: crate::alloc_util::AllocPref,
+) -> Result<PixelBuf> {
+    let (width, height) = (planes.width, planes.height);
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| at!(Error::OutOfMemory))?;
+    let range = yuv_range;
+    if native_gray && !has_alpha {
+        let mut out =
+            crate::alloc_util::alloc_zeroed::<rgb::Gray<u8>>(alloc_pref, true, pixel_count)?;
+        crate::yuv_convert::yuv400_to_rgbx_strip::<u8, rgb::Gray<u8>>(
+            &planes.y, width, width, 0, height, range, 8, &mut out,
+        );
+        crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))
+    } else if has_alpha {
+        let mut out = crate::alloc_util::alloc_zeroed::<Rgba<u8>>(alloc_pref, true, pixel_count)?;
+        crate::yuv_convert::yuv400_to_rgbx_strip::<u8, Rgba<u8>>(
+            &planes.y, width, width, 0, height, range, 8, &mut out,
+        );
+        crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))
+    } else {
+        let mut out = crate::alloc_util::alloc_zeroed::<Rgb<u8>>(alloc_pref, true, pixel_count)?;
+        crate::yuv_convert::yuv400_to_rgbx_strip::<u8, Rgb<u8>>(
+            &planes.y, width, width, 0, height, range, 8, &mut out,
+        );
+        crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))
     }
+}
 
-    /// MC=0 (Identity / GBR), 10/12/16-bit, 4:4:4. Output is native bit depth
-    /// (scaled to full u16 by the caller). Mirrors `convert_16bit_identity`.
-    fn convert_identity16(
-        &self,
-        planes: &YuvPlanes16,
-        yuv_range: YuvRange,
-        bit_depth: u8,
-        has_alpha: bool,
-    ) -> Result<PixelBuf> {
-        let (width, height) = (planes.width, planes.height);
-        let pixel_count = width
-            .checked_mul(height)
-            .ok_or_else(|| at!(Error::OutOfMemory))?;
-        let limited = matches!(yuv_range, YuvRange::Limited);
-        let max = (1u32 << bit_depth) - 1;
-        let smin = 16u32 << (bit_depth - 8);
-        let span = 219u32 << (bit_depth - 8);
-        let map = |v: u16| -> u16 {
-            if limited {
-                let c = u32::from(v).saturating_sub(smin).min(span);
-                ((c * max + span / 2) / span) as u16
-            } else {
-                v
-            }
-        };
-        if has_alpha {
-            let mut out: Vec<Rgba<u16>> = Vec::with_capacity(pixel_count);
-            for i in 0..pixel_count {
-                out.push(Rgba {
-                    r: map(planes.v[i]),
-                    g: map(planes.y[i]),
-                    b: map(planes.u[i]),
-                    a: max as u16,
-                });
-            }
-            Ok(crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))?)
-        } else {
-            let mut out: Vec<Rgb<u16>> = Vec::with_capacity(pixel_count);
-            for i in 0..pixel_count {
-                out.push(Rgb {
-                    r: map(planes.v[i]),
-                    g: map(planes.y[i]),
-                    b: map(planes.u[i]),
-                });
-            }
-            Ok(crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))?)
-        }
+fn convert_mono16(
+    planes: &YuvPlanes16,
+    yuv_range: YuvRange,
+    bit_depth: u8,
+    has_alpha: bool,
+    native_gray: bool,
+    alloc_pref: crate::alloc_util::AllocPref,
+) -> Result<PixelBuf> {
+    let (width, height) = (planes.width, planes.height);
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| at!(Error::OutOfMemory))?;
+    let range = yuv_range;
+    if native_gray && !has_alpha {
+        let mut out =
+            crate::alloc_util::alloc_zeroed::<rgb::Gray<u16>>(alloc_pref, true, pixel_count)?;
+        crate::yuv_convert::yuv400_to_rgbx_strip::<u16, rgb::Gray<u16>>(
+            &planes.y, width, width, 0, height, range, bit_depth, &mut out,
+        );
+        crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))
+    } else if has_alpha {
+        let mut out = crate::alloc_util::alloc_zeroed::<Rgba<u16>>(alloc_pref, true, pixel_count)?;
+        crate::yuv_convert::yuv400_to_rgbx_strip::<u16, Rgba<u16>>(
+            &planes.y, width, width, 0, height, range, bit_depth, &mut out,
+        );
+        crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))
+    } else {
+        let mut out = crate::alloc_util::alloc_zeroed::<Rgb<u16>>(alloc_pref, true, pixel_count)?;
+        crate::yuv_convert::yuv400_to_rgbx_strip::<u16, Rgb<u16>>(
+            &planes.y, width, width, 0, height, range, bit_depth, &mut out,
+        );
+        crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))
     }
+}
 
-    fn convert_yuv16(
-        &self,
-        planes: &YuvPlanes16,
-        yuv_range: YuvRange,
-        matrix: YuvMatrix,
-        bit_depth: u8,
-        has_alpha: bool,
-    ) -> Result<PixelBuf> {
-        let (width, height) = (planes.width, planes.height);
-        let pixel_count = width
-            .checked_mul(height)
-            .ok_or_else(|| at!(Error::OutOfMemory))?;
-        let range = yuv_range;
-        if has_alpha {
-            let mut out = crate::alloc_util::alloc_zeroed::<Rgba<u16>>(
-                self.config.alloc_pref,
-                true,
-                pixel_count,
-            )?;
-            match planes.chroma_sampling() {
-                ChromaSampling::Cs420 => crate::yuv_convert::yuv420_to_rgba16_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    height,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    bit_depth,
-                    &mut out,
-                ),
-                ChromaSampling::Cs422 => crate::yuv_convert::yuv422_to_rgba16_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    bit_depth,
-                    &mut out,
-                ),
-                ChromaSampling::Cs444 => crate::yuv_convert::yuv444_to_rgba16_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    bit_depth,
-                    &mut out,
-                ),
-                ChromaSampling::Monochrome => {
-                    return Err(at!(Error::Malformed(
-                        "monochrome frame reached planar conversion"
-                    )));
-                }
+fn convert_yuv8(
+    planes: &YuvPlanes8,
+    yuv_range: YuvRange,
+    matrix: YuvMatrix,
+    has_alpha: bool,
+    alloc_pref: crate::alloc_util::AllocPref,
+) -> Result<PixelBuf> {
+    let (width, height) = (planes.width, planes.height);
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| at!(Error::OutOfMemory))?;
+    let range = yuv_range;
+    if has_alpha {
+        let mut out = crate::alloc_util::alloc_zeroed::<Rgba<u8>>(alloc_pref, true, pixel_count)?;
+        match planes.chroma_sampling() {
+            ChromaSampling::Cs420 => crate::yuv_convert::yuv420_to_rgba8_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                height,
+                0,
+                height,
+                range,
+                matrix,
+                &mut out,
+            ),
+            ChromaSampling::Cs422 => crate::yuv_convert::yuv422_to_rgba8_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                0,
+                height,
+                range,
+                matrix,
+                &mut out,
+            ),
+            ChromaSampling::Cs444 => crate::yuv_convert::yuv444_to_rgba8_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                0,
+                height,
+                range,
+                matrix,
+                &mut out,
+            ),
+            ChromaSampling::Monochrome => {
+                return Err(at!(Error::Malformed(
+                    "monochrome frame reached planar conversion"
+                )));
             }
-            crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))
-        } else {
-            let mut out = crate::alloc_util::alloc_zeroed::<Rgb<u16>>(
-                self.config.alloc_pref,
-                true,
-                pixel_count,
-            )?;
-            match planes.chroma_sampling() {
-                ChromaSampling::Cs420 => crate::yuv_convert::yuv420_to_rgb16_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    height,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    bit_depth,
-                    &mut out,
-                ),
-                ChromaSampling::Cs422 => crate::yuv_convert::yuv422_to_rgb16_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    bit_depth,
-                    &mut out,
-                ),
-                ChromaSampling::Cs444 => crate::yuv_convert::yuv444_to_rgb16_strip(
-                    &planes.y,
-                    width,
-                    &planes.u,
-                    planes.chroma_width,
-                    &planes.v,
-                    planes.chroma_width,
-                    width,
-                    0,
-                    height,
-                    range,
-                    matrix,
-                    bit_depth,
-                    &mut out,
-                ),
-                ChromaSampling::Monochrome => {
-                    return Err(at!(Error::Malformed(
-                        "monochrome frame reached planar conversion"
-                    )));
-                }
-            }
-            crate::pixel::from_pixels(out, width as u32, height as u32)
-                .map_err(|_| at!(Error::OutOfMemory))
         }
+        crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))
+    } else {
+        let mut out = crate::alloc_util::alloc_zeroed::<Rgb<u8>>(alloc_pref, true, pixel_count)?;
+        match planes.chroma_sampling() {
+            ChromaSampling::Cs420 => crate::yuv_convert::yuv420_to_rgb8_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                height,
+                0,
+                height,
+                range,
+                matrix,
+                &mut out,
+            ),
+            ChromaSampling::Cs422 => crate::yuv_convert::yuv422_to_rgb8_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                0,
+                height,
+                range,
+                matrix,
+                &mut out,
+            ),
+            ChromaSampling::Cs444 => crate::yuv_convert::yuv444_to_rgb8_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                0,
+                height,
+                range,
+                matrix,
+                &mut out,
+            ),
+            ChromaSampling::Monochrome => {
+                return Err(at!(Error::Malformed(
+                    "monochrome frame reached planar conversion"
+                )));
+            }
+        }
+        crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))
+    }
+}
+
+fn convert_identity8(
+    planes: &YuvPlanes8,
+    yuv_range: YuvRange,
+    has_alpha: bool,
+) -> Result<PixelBuf> {
+    let (width, height) = (planes.width, planes.height);
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| at!(Error::OutOfMemory))?;
+    let limited = matches!(yuv_range, YuvRange::Limited);
+    let map = |v: u8| -> u8 {
+        if limited {
+            let c = u32::from(v.saturating_sub(16)).min(219);
+            ((c * 255 + 109) / 219) as u8
+        } else {
+            v
+        }
+    };
+    if has_alpha {
+        let mut out: Vec<Rgba<u8>> = Vec::with_capacity(pixel_count);
+        for i in 0..pixel_count {
+            out.push(Rgba {
+                r: map(planes.v[i]),
+                g: map(planes.y[i]),
+                b: map(planes.u[i]),
+                a: 255,
+            });
+        }
+        Ok(crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))?)
+    } else {
+        let mut out: Vec<Rgb<u8>> = Vec::with_capacity(pixel_count);
+        for i in 0..pixel_count {
+            out.push(Rgb {
+                r: map(planes.v[i]),
+                g: map(planes.y[i]),
+                b: map(planes.u[i]),
+            });
+        }
+        Ok(crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))?)
+    }
+}
+
+fn convert_identity16(
+    planes: &YuvPlanes16,
+    yuv_range: YuvRange,
+    bit_depth: u8,
+    has_alpha: bool,
+) -> Result<PixelBuf> {
+    let (width, height) = (planes.width, planes.height);
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| at!(Error::OutOfMemory))?;
+    let limited = matches!(yuv_range, YuvRange::Limited);
+    let max = (1u32 << bit_depth) - 1;
+    let smin = 16u32 << (bit_depth - 8);
+    let span = 219u32 << (bit_depth - 8);
+    let map = |v: u16| -> u16 {
+        if limited {
+            let c = u32::from(v).saturating_sub(smin).min(span);
+            ((c * max + span / 2) / span) as u16
+        } else {
+            v
+        }
+    };
+    if has_alpha {
+        let mut out: Vec<Rgba<u16>> = Vec::with_capacity(pixel_count);
+        for i in 0..pixel_count {
+            out.push(Rgba {
+                r: map(planes.v[i]),
+                g: map(planes.y[i]),
+                b: map(planes.u[i]),
+                a: max as u16,
+            });
+        }
+        Ok(crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))?)
+    } else {
+        let mut out: Vec<Rgb<u16>> = Vec::with_capacity(pixel_count);
+        for i in 0..pixel_count {
+            out.push(Rgb {
+                r: map(planes.v[i]),
+                g: map(planes.y[i]),
+                b: map(planes.u[i]),
+            });
+        }
+        Ok(crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))?)
+    }
+}
+
+fn convert_yuv16(
+    planes: &YuvPlanes16,
+    yuv_range: YuvRange,
+    matrix: YuvMatrix,
+    bit_depth: u8,
+    has_alpha: bool,
+    alloc_pref: crate::alloc_util::AllocPref,
+) -> Result<PixelBuf> {
+    let (width, height) = (planes.width, planes.height);
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or_else(|| at!(Error::OutOfMemory))?;
+    let range = yuv_range;
+    if has_alpha {
+        let mut out = crate::alloc_util::alloc_zeroed::<Rgba<u16>>(alloc_pref, true, pixel_count)?;
+        match planes.chroma_sampling() {
+            ChromaSampling::Cs420 => crate::yuv_convert::yuv420_to_rgba16_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                height,
+                0,
+                height,
+                range,
+                matrix,
+                bit_depth,
+                &mut out,
+            ),
+            ChromaSampling::Cs422 => crate::yuv_convert::yuv422_to_rgba16_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                0,
+                height,
+                range,
+                matrix,
+                bit_depth,
+                &mut out,
+            ),
+            ChromaSampling::Cs444 => crate::yuv_convert::yuv444_to_rgba16_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                0,
+                height,
+                range,
+                matrix,
+                bit_depth,
+                &mut out,
+            ),
+            ChromaSampling::Monochrome => {
+                return Err(at!(Error::Malformed(
+                    "monochrome frame reached planar conversion"
+                )));
+            }
+        }
+        crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))
+    } else {
+        let mut out = crate::alloc_util::alloc_zeroed::<Rgb<u16>>(alloc_pref, true, pixel_count)?;
+        match planes.chroma_sampling() {
+            ChromaSampling::Cs420 => crate::yuv_convert::yuv420_to_rgb16_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                height,
+                0,
+                height,
+                range,
+                matrix,
+                bit_depth,
+                &mut out,
+            ),
+            ChromaSampling::Cs422 => crate::yuv_convert::yuv422_to_rgb16_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                0,
+                height,
+                range,
+                matrix,
+                bit_depth,
+                &mut out,
+            ),
+            ChromaSampling::Cs444 => crate::yuv_convert::yuv444_to_rgb16_strip(
+                &planes.y,
+                width,
+                &planes.u,
+                planes.chroma_width,
+                &planes.v,
+                planes.chroma_width,
+                width,
+                0,
+                height,
+                range,
+                matrix,
+                bit_depth,
+                &mut out,
+            ),
+            ChromaSampling::Monochrome => {
+                return Err(at!(Error::Malformed(
+                    "monochrome frame reached planar conversion"
+                )));
+            }
+        }
+        crate::pixel::from_pixels(out, width as u32, height as u32)
+            .map_err(|_| at!(Error::OutOfMemory))
     }
 }
 
@@ -1354,5 +1390,199 @@ mod tests {
         // return an error, not poll EAGAIN forever.
         let mut decoder = Rav1dDecoder::new(&DecoderConfig::new().threads(1)).unwrap();
         assert!(decoder.decode(&[0x12, 0]).is_err());
+    }
+
+    fn build_synthetic_2x1_grid_from_mono_5x3() -> Vec<u8> {
+        let base = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+        let parser = zenavif_parse::AvifParser::from_bytes(&base).unwrap();
+        let tile = parser.primary_data().unwrap();
+        let av1c_payload = [0x81u8, 0x00, 0x10, 0x00]; // 8-bit monochrome
+        fn mk_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn mk_full(fourcc: &[u8; 4], v: u8, f: [u8; 3], payload: &[u8]) -> Vec<u8> {
+            let mut p = Vec::with_capacity(4 + payload.len());
+            p.push(v);
+            p.extend_from_slice(&f);
+            p.extend_from_slice(payload);
+            mk_box(fourcc, &p)
+        }
+        let ftyp = mk_box(b"ftyp", b"avif\0\0\0\0avifmif1");
+        let hdlr = mk_full(
+            b"hdlr",
+            0,
+            [0; 3],
+            &[
+                0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        );
+        let pitm = mk_full(b"pitm", 0, [0; 3], &1u16.to_be_bytes());
+        let infe1 = mk_full(b"infe", 2, [0; 3], &[0, 1, 0, 0, b'g', b'r', b'i', b'd', 0]);
+        let infe2 = mk_full(b"infe", 2, [0; 3], &[0, 2, 0, 0, b'a', b'v', b'0', b'1', 0]);
+        let infe3 = mk_full(b"infe", 2, [0; 3], &[0, 3, 0, 0, b'a', b'v', b'0', b'1', 0]);
+        let mut iinf_p = Vec::new();
+        iinf_p.extend_from_slice(&3u16.to_be_bytes());
+        iinf_p.extend_from_slice(&infe1);
+        iinf_p.extend_from_slice(&infe2);
+        iinf_p.extend_from_slice(&infe3);
+        let iinf = mk_full(b"iinf", 0, [0; 3], &iinf_p);
+
+        let mut dimg_p = Vec::new();
+        dimg_p.extend_from_slice(&1u16.to_be_bytes());
+        dimg_p.extend_from_slice(&2u16.to_be_bytes());
+        dimg_p.extend_from_slice(&2u16.to_be_bytes());
+        dimg_p.extend_from_slice(&3u16.to_be_bytes());
+        let iref = mk_full(b"iref", 0, [0; 3], &mk_box(b"dimg", &dimg_p));
+
+        let ispe_grid = mk_full(b"ispe", 0, [0; 3], &[0, 0, 0, 10, 0, 0, 0, 3]);
+        let ispe_tile = mk_full(b"ispe", 0, [0; 3], &[0, 0, 0, 5, 0, 0, 0, 3]);
+        let av1c_box = mk_box(b"av1C", &av1c_payload);
+        let irot = mk_box(b"irot", &[1]); // 90 deg CCW
+        let clli = mk_box(b"clli", &[0x03, 0xe8, 0x01, 0x90]); // 1000, 400
+        let mdcv = mk_box(
+            b"mdcv",
+            &[
+                0x33, 0xc2, 0x86, 0xc4, 0x1d, 0x4c, 0x0b, 0xb8, // G, B
+                0x84, 0xd0, 0x3e, 0x80, 0x3d, 0x13, 0x40, 0x42, // R, W
+                0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x01, // max/min lum
+            ],
+        );
+        let mut ipco_p = Vec::new();
+        ipco_p.extend_from_slice(&ispe_grid); // 1
+        ipco_p.extend_from_slice(&ispe_tile); // 2
+        ipco_p.extend_from_slice(&av1c_box); // 3
+        ipco_p.extend_from_slice(&irot); // 4
+        ipco_p.extend_from_slice(&clli); // 5
+        ipco_p.extend_from_slice(&mdcv); // 6
+        let ipco = mk_box(b"ipco", &ipco_p);
+        let ipma = mk_full(
+            b"ipma",
+            0,
+            [0; 3],
+            &[
+                0, 0, 0, 3, // 3 items
+                0, 1, 4, 0x81, 0x04, 0x05, 0x06, // item 1: ispe_grid + irot + clli + mdcv
+                0, 2, 2, 0x82, 0x83, // item 2: ispe_tile + av1C
+                0, 3, 2, 0x82, 0x83, // item 3: ispe_tile + av1C
+            ],
+        );
+        let iprp = mk_box(b"iprp", &[ipco, ipma].concat());
+        let idat = mk_box(b"idat", &[0, 0, 0, 1, 0, 10, 0, 3]); // 1 row x 2 cols, 10x3
+
+        let build_meta = |mdat_off: u32| -> Vec<u8> {
+            let mut iloc_p = Vec::new();
+            iloc_p.extend_from_slice(&[0x44, 0x00]); // 4B off, 4B len
+            iloc_p.extend_from_slice(&3u16.to_be_bytes()); // 3 items
+            // item 1: idat (method = 1)
+            iloc_p.extend_from_slice(&1u16.to_be_bytes());
+            iloc_p.extend_from_slice(&1u16.to_be_bytes()); // method 1
+            iloc_p.extend_from_slice(&0u16.to_be_bytes()); // dref
+            iloc_p.extend_from_slice(&1u16.to_be_bytes()); // 1 extent
+            iloc_p.extend_from_slice(&0u32.to_be_bytes());
+            iloc_p.extend_from_slice(&8u32.to_be_bytes());
+            // item 2 & 3: file offset mdat_off
+            for id in [2u16, 3u16] {
+                iloc_p.extend_from_slice(&id.to_be_bytes());
+                iloc_p.extend_from_slice(&0u16.to_be_bytes()); // method 0
+                iloc_p.extend_from_slice(&0u16.to_be_bytes()); // dref
+                iloc_p.extend_from_slice(&1u16.to_be_bytes()); // 1 extent
+                iloc_p.extend_from_slice(&mdat_off.to_be_bytes());
+                iloc_p.extend_from_slice(&(tile.len() as u32).to_be_bytes());
+            }
+            let iloc = mk_full(b"iloc", 1, [0; 3], &iloc_p);
+            mk_full(
+                b"meta",
+                0,
+                [0; 3],
+                &[
+                    hdlr.clone(),
+                    pitm.clone(),
+                    iloc,
+                    iinf.clone(),
+                    iref.clone(),
+                    iprp.clone(),
+                    idat.clone(),
+                ]
+                .concat(),
+            )
+        };
+        let dummy = build_meta(0);
+        let mdat_off = (ftyp.len() + dummy.len() + 8) as u32;
+        let meta = build_meta(mdat_off);
+        let mdat = mk_box(b"mdat", &tile);
+        [ftyp, meta, mdat].concat()
+    }
+
+    #[test]
+    fn info_populates_container_metadata_and_hdr_fields() {
+        // Every fixture here is git-tracked (clean checkout safe).
+        let sidecars =
+            std::fs::read("zenavif-parse/tests/colors-animated-8bpc-alpha-exif-xmp.avif").unwrap();
+        let managed = crate::ManagedAvifDecoder::new(&sidecars, &DecoderConfig::default()).unwrap();
+        let managed_info = managed.probe_info().unwrap();
+        let mut ffi_dec = AvifDecoder::new(&sidecars, &DecoderConfig::default()).unwrap();
+        assert_eq!(ffi_dec.info().exif, managed_info.exif);
+        assert_eq!(ffi_dec.info().xmp, managed_info.xmp);
+        assert!(ffi_dec.info().exif.is_some());
+        assert!(ffi_dec.info().xmp.is_some());
+        ffi_dec.decode(&enough::Unstoppable).unwrap();
+        assert_eq!(ffi_dec.info().exif, managed_info.exif);
+        assert_eq!(ffi_dec.info().xmp, managed_info.xmp);
+
+        let icc = std::fs::read("tests/vectors/zenavif/mono_gradient_8b_rgbicc.avif").unwrap();
+        let managed_icc = crate::ManagedAvifDecoder::new(&icc, &DecoderConfig::default()).unwrap();
+        let managed_icc_info = managed_icc.probe_info().unwrap();
+        let mut ffi_icc = AvifDecoder::new(&icc, &DecoderConfig::default()).unwrap();
+        assert_eq!(ffi_icc.info().icc_profile, managed_icc_info.icc_profile);
+        assert!(ffi_icc.info().icc_profile.is_some());
+        ffi_icc.decode(&enough::Unstoppable).unwrap();
+        assert_eq!(ffi_icc.info().icc_profile, managed_icc_info.icc_profile);
+
+        let orient =
+            std::fs::read("tests/vectors/libavif/clap_irot_imir_non_essential.avif").unwrap();
+        let managed_o = crate::ManagedAvifDecoder::new(&orient, &DecoderConfig::default()).unwrap();
+        let managed_o_info = managed_o.probe_info().unwrap();
+        let mut ffi_o = AvifDecoder::new(&orient, &DecoderConfig::default()).unwrap();
+        assert_eq!(ffi_o.info().rotation, managed_o_info.rotation);
+        assert_eq!(ffi_o.info().mirror, managed_o_info.mirror);
+        assert_eq!(ffi_o.info().clean_aperture, managed_o_info.clean_aperture);
+        ffi_o.decode(&enough::Unstoppable).unwrap();
+        assert_eq!(ffi_o.info().rotation, managed_o_info.rotation);
+        assert_eq!(ffi_o.info().mirror, managed_o_info.mirror);
+        assert_eq!(ffi_o.info().clean_aperture, managed_o_info.clean_aperture);
+
+        let grid = build_synthetic_2x1_grid_from_mono_5x3();
+        let managed_g = crate::ManagedAvifDecoder::new(&grid, &DecoderConfig::default()).unwrap();
+        let managed_g_info = managed_g.probe_info().unwrap();
+        let mut ffi_g = AvifDecoder::new(&grid, &DecoderConfig::default()).unwrap();
+        assert_eq!((ffi_g.info().width, ffi_g.info().height), (10, 3));
+        assert_eq!(ffi_g.info().rotation, managed_g_info.rotation);
+        assert!(ffi_g.info().content_light_level.is_some());
+        assert!(ffi_g.info().mastering_display.is_some());
+        assert_eq!(
+            ffi_g.info().content_light_level,
+            managed_g_info.content_light_level
+        );
+        assert_eq!(
+            ffi_g.info().mastering_display,
+            managed_g_info.mastering_display
+        );
+        assert_eq!(ffi_g.info().chroma_sampling, ChromaSampling::Monochrome);
+        let px_g = ffi_g.decode(&enough::Unstoppable).unwrap();
+        assert_eq!((px_g.width(), px_g.height()), (10, 3));
+        assert_eq!((ffi_g.info().width, ffi_g.info().height), (10, 3));
+        assert_eq!(ffi_g.info().rotation, managed_g_info.rotation);
+        assert_eq!(
+            ffi_g.info().content_light_level,
+            managed_g_info.content_light_level
+        );
+        assert_eq!(
+            ffi_g.info().mastering_display,
+            managed_g_info.mastering_display
+        );
     }
 }

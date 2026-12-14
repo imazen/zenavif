@@ -8,9 +8,8 @@
 use super::ManagedAvifDecoder;
 use crate::error::{Error, Result};
 use enough::Stop;
-use rav1d_safe::Frame;
 use whereat::at;
-use zenpixels::PixelBuf;
+use zenpixels::{PixelBuf, PixelFormat, PixelViewMut};
 
 impl ManagedAvifDecoder {
     /// Decode a grid-based AVIF (tiled image)
@@ -28,70 +27,31 @@ impl ManagedAvifDecoder {
 
         self.reject_grid_alpha()?;
 
-        // Decode all tiles
-        let mut tile_frames = Vec::new();
-        for i in 0..self.parser.grid_tile_count() {
+        let rows = grid_config.rows as usize;
+        let cols = grid_config.columns as usize;
+        let tile_count = check_grid_tile_count(rows, cols, self.parser.grid_tile_count())?;
+
+        // Decode and convert one tile at a time so each tile's decoded YUV
+        // planes are released before decoding the next tile.
+        let mut tile_images = Vec::with_capacity(tile_count);
+        for i in 0..tile_count {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
             let tile_data = self
                 .parser
                 .tile_data(i)
                 .map_err(|e| e.map_error(Error::Parse))?;
-            let frame = Self::decode_frame(
-                &mut self.decoder,
-                &tile_data,
-                "Failed to decode grid tile",
-                stop,
-            )?;
-
-            tile_frames.push(frame);
+            let frame =
+                self.backend
+                    .decode_frame(&tile_data, "Failed to decode grid tile", stop)?;
+            let img = self.convert_tile_frame(frame, stop)?;
+            tile_images.push(img);
         }
 
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-        // Stitch tiles together
-        self.stitch_tiles(tile_frames, &grid_config, stop)
-    }
-
-    /// Grid alpha (per-tile `auxl` alpha items or an alpha grid item) is not
-    /// stitched yet. Decoding the color grid alone would silently return
-    /// opaque pixels for a file that carries transparency — refuse instead.
-    pub(super) fn reject_grid_alpha(&self) -> Result<()> {
-        if self.parser.alpha_data().is_some() || self.parser.has_alpha_aux_items() {
-            return Err(at!(Error::Unsupported(
-                "grid AVIF with alpha auxiliary items: alpha-grid stitching is \
-                 not implemented, and decoding only the color grid would \
-                 silently drop transparency"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Stitch decoded tile frames into a single image
-    fn stitch_tiles(
-        &self,
-        tiles: Vec<Frame>,
-        grid_config: &zenavif_parse::GridConfig,
-        stop: &(impl Stop + ?Sized),
-    ) -> Result<PixelBuf> {
-        if tiles.is_empty() {
-            return Err(at!(Error::Malformed("No tiles to stitch")));
-        }
-
-        let rows = grid_config.rows as usize;
-        let cols = grid_config.columns as usize;
-
-        if tiles.len() != rows * cols {
-            return Err(at!(Error::Malformed(
-                "Tile count doesn't match grid dimensions"
-            )));
-        }
-
-        // Get dimensions from first tile (all tiles should be same size)
-        let tile_width = tiles[0].width() as usize;
-        let tile_height = tiles[0].height() as usize;
-
-        // Calculate output dimensions
+        let tile_width = tile_images[0].width() as usize;
+        let tile_height = tile_images[0].height() as usize;
         let output_width = if grid_config.output_width > 0 {
             grid_config.output_width as usize
         } else {
@@ -103,15 +63,21 @@ impl ManagedAvifDecoder {
             tile_height * rows
         };
 
-        // Convert each tile to RGB/RGBA
-        let mut tile_images = Vec::new();
-        for tile in tiles {
-            let (img, _info) = self.convert_to_image(tile, None, stop)?;
-            tile_images.push(img);
-        }
-
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
         self.stitch_tile_images(tile_images, cols, output_width, output_height)
+    }
+
+    /// Grid alpha (per-tile `auxl` alpha items or an alpha grid item) is not
+    /// stitched yet. Decoding the color grid alone would silently return
+    /// opaque pixels for a file that carries transparency — refuse instead.
+    pub(crate) fn reject_grid_alpha(&self) -> Result<()> {
+        if self.parser.alpha_data().is_some() || self.parser.has_alpha_aux_items() {
+            return Err(at!(Error::Unsupported(
+                "grid AVIF with alpha auxiliary items: alpha-grid stitching is \
+                 not implemented, and decoding only the color grid would \
+                 silently drop transparency"
+            )));
+        }
+        Ok(())
     }
 
     /// Byte-stitch converted tile images into the grid canvas
@@ -143,6 +109,7 @@ impl ManagedAvifDecoder {
         cols: usize,
         stop: &(impl Stop + ?Sized),
     ) -> Result<Vec<PixelBuf>> {
+        self.reject_grid_alpha()?;
         let mut row_tiles = Vec::with_capacity(cols);
         for col in 0..cols {
             let tile_idx = grid_row * cols + col;
@@ -150,13 +117,10 @@ impl ManagedAvifDecoder {
                 .parser
                 .tile_data(tile_idx)
                 .map_err(|e| e.map_error(Error::Parse))?;
-            let frame = Self::decode_frame(
-                &mut self.decoder,
-                &tile_data,
-                "Failed to decode grid tile",
-                stop,
-            )?;
-            let (pixels, _info) = self.convert_to_image(frame, None, stop)?;
+            let frame =
+                self.backend
+                    .decode_frame(&tile_data, "Failed to decode grid tile", stop)?;
+            let pixels = self.convert_tile_frame(frame, stop)?;
             row_tiles.push(pixels);
         }
         Ok(row_tiles)
@@ -224,6 +188,146 @@ pub(crate) fn stitch_tile_images(
     }
 
     Ok(output)
+}
+
+/// Verify every decoded grid tile has uniform dimensions and pixel format.
+pub(crate) fn check_grid_tile_uniformity(
+    expected: &mut Option<(u32, u32, PixelFormat)>,
+    tile: &PixelBuf,
+) -> Result<()> {
+    match expected {
+        None => {
+            *expected = Some((tile.width(), tile.height(), tile.format().clone()));
+            Ok(())
+        }
+        Some((w, h, fmt)) => {
+            if tile.width() != *w || tile.height() != *h {
+                return Err(at!(Error::Malformed(
+                    "grid tiles decoded to non-uniform dimensions"
+                )));
+            }
+            if tile.format() != fmt {
+                return Err(at!(Error::Malformed(
+                    "grid tiles decoded to non-uniform pixel formats"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Stitch one horizontal row of decoded grid tiles into an already-allocated view.
+pub(crate) fn stitch_tile_row_into_view(
+    tiles: &[PixelBuf],
+    dst: &mut PixelViewMut<'_>,
+    output_width: usize,
+    strip_h: usize,
+    bpp: usize,
+) {
+    for py in 0..strip_h {
+        let dst_row = dst.row_mut(py as u32);
+        let mut x_offset = 0usize;
+        for tile in tiles {
+            let tile_w = tile.width() as usize;
+            let actual_w = tile_w.min(output_width.saturating_sub(x_offset));
+            // Guard the source row by each tile's own height: tiles in a grid
+            // row may decode to different heights and `strip_h` comes from the
+            // first tile, so a shorter tile would make `tile.row(py)` panic.
+            // Off-canvas (actual_w == 0) or too-short tiles contribute nothing;
+            // still advance `x_offset` so later tiles in the row line up.
+            if actual_w != 0 && (py as u32) < tile.height() {
+                let tile_slice = tile.as_view();
+                let src = tile_slice.row(py as u32);
+                let copy_bytes = actual_w * bpp;
+                let dst_start = x_offset * bpp;
+                dst_row[dst_start..dst_start + copy_bytes].copy_from_slice(&src[..copy_bytes]);
+            }
+            x_offset += tile_w;
+        }
+    }
+}
+
+/// Validate that `rows * cols` is non-zero and matches `tile_count` (`dimg` entries).
+pub(crate) fn check_grid_tile_count(rows: usize, cols: usize, tile_count: usize) -> Result<usize> {
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| at!(Error::Malformed("grid dimensions overflow")))?;
+    if expected == 0 || tile_count != expected {
+        return Err(at!(Error::Malformed(
+            "Tile count doesn't match grid dimensions"
+        )));
+    }
+    Ok(expected)
+}
+
+/// Validate one decoded tile-row against the grid's running `(w, h, format)`
+/// expectation and verify full canvas coverage (`tile_w * cols >= output_width`,
+/// `tile_h * rows >= output_height`).
+pub(crate) fn validate_grid_row_coverage(
+    row_tiles: &[PixelBuf],
+    expected_tile: &mut Option<(u32, u32, PixelFormat)>,
+    rows: usize,
+    cols: usize,
+    output_width: usize,
+    output_height: usize,
+) -> Result<()> {
+    if row_tiles.is_empty() || row_tiles.len() != cols {
+        return Err(at!(Error::Malformed(
+            "Tile count doesn't match grid dimensions"
+        )));
+    }
+    for tile in row_tiles {
+        check_grid_tile_uniformity(expected_tile, tile)?;
+    }
+    let &(tile_w, tile_h, _) = expected_tile.as_ref().expect("row_tiles is non-empty");
+    if (tile_w as usize).saturating_mul(cols) < output_width
+        || (tile_h as usize).saturating_mul(rows) < output_height
+    {
+        return Err(at!(Error::Malformed(
+            "grid tiles do not cover the declared output dimensions"
+        )));
+    }
+    Ok(())
+}
+
+/// Stitch one horizontal row of decoded grid tiles into a freshly allocated strip buffer.
+pub(crate) fn stitch_tile_row(
+    tiles: &[PixelBuf],
+    output_width: u32,
+    strip_h: u32,
+    strip_desc: &PixelFormat,
+) -> Result<PixelBuf> {
+    let Some(first) = tiles.first() else {
+        return Err(at!(Error::Malformed("grid row has no tiles")));
+    };
+    let first_fmt = first.format();
+    let first_w = first.width();
+    let first_h = first.height();
+    if first_fmt.layout() != strip_desc.layout() {
+        return Err(at!(Error::Malformed(
+            "grid tile pixel layout does not match strip format"
+        )));
+    }
+    for tile in tiles {
+        if tile.width() != first_w || tile.height() != first_h || tile.format() != first_fmt {
+            return Err(at!(Error::Malformed(
+                "grid tiles decoded to non-uniform dimensions or formats"
+            )));
+        }
+    }
+    if (first_w as usize).saturating_mul(tiles.len()) < output_width as usize {
+        return Err(at!(Error::Malformed(
+            "grid tiles do not cover the declared output dimensions"
+        )));
+    }
+    let bpp = strip_desc.layout().bytes_per_pixel();
+    let mut strip = PixelBuf::new(output_width, strip_h, strip_desc.clone())
+        .map_err(|_| at!(Error::OutOfMemory))?;
+    {
+        let mut sm = strip.as_view_mut();
+        stitch_tile_row_into_view(tiles, &mut sm, output_width as usize, strip_h as usize, bpp);
+    }
+    Ok(strip)
 }
 
 fn validate_tile_uniformity(
@@ -388,5 +492,31 @@ mod stitch_tests {
         stitch_tile_into_buffer(&tile, &mut output, 0, 0, 16, 16, 4);
         // First row, first pixel byte should now be 0x42.
         assert_eq!(output.as_view().row(0)[0], 0x42);
+    }
+
+    #[test]
+    fn stitch_tile_row_rejects_mismatched_tile_formats() {
+        let tile16 = PixelBuf::new(4, 4, PixelFormat::RGB16_SRGB).unwrap();
+        let tile8 = PixelBuf::new(4, 4, PixelFormat::RGB8_SRGB).unwrap();
+        let err = stitch_tile_row(&[tile16, tile8], 8, 4, &PixelFormat::RGB16_SRGB)
+            .expect_err("mixed 16-bit and 8-bit tiles must error instead of panicking");
+        assert!(
+            matches!(err.error(), Error::Malformed(_)),
+            "expected Malformed error, got {err}"
+        );
+    }
+
+    #[test]
+    fn check_grid_tile_uniformity_rejects_mismatched_formats() {
+        let tile16 = PixelBuf::new(4, 4, PixelFormat::RGB16_SRGB).unwrap();
+        let tile8 = PixelBuf::new(4, 4, PixelFormat::RGB8_SRGB).unwrap();
+        let mut expected = None;
+        check_grid_tile_uniformity(&mut expected, &tile16).unwrap();
+        let err = check_grid_tile_uniformity(&mut expected, &tile8)
+            .expect_err("mixed tile formats must be rejected");
+        assert!(
+            matches!(err.error(), Error::Malformed(_)),
+            "expected Malformed error, got {err}"
+        );
     }
 }

@@ -7,10 +7,9 @@
 
 use super::ManagedAvifDecoder;
 use super::cicp_map::{
-    convert_chroma_sampling, convert_color_primaries, convert_color_range, convert_matrix,
-    convert_transfer,
+    color_fields_from_container, convert_chroma_sampling, convert_color_primaries,
+    convert_color_range, convert_matrix, convert_transfer,
 };
-use crate::cicp_resolve::{self, ResolvedMatrix};
 use crate::error::{Error, Result};
 use crate::image::{
     ChromaSampling, ColorPrimaries, ColorRange, ImageInfo, MatrixCoefficients,
@@ -20,7 +19,7 @@ use rav1d_safe::{Frame, PixelLayout};
 
 /// Which independently coded image owns the properties used for conversion.
 #[derive(Clone, Copy)]
-pub(super) enum MetadataSource {
+pub(crate) enum MetadataSource {
     Primary,
     Animation,
 }
@@ -52,22 +51,12 @@ impl ManagedAvifDecoder {
         fallback_primaries: ColorPrimaries,
         fallback_transfer: TransferCharacteristics,
     ) -> (ColorPrimaries, TransferCharacteristics, Option<Vec<u8>>) {
-        let (primaries, transfer) = match self.nclx_info_for(source) {
-            Some(zenavif_parse::ColorInformation::Nclx {
-                color_primaries,
-                transfer_characteristics,
-                ..
-            }) => (
-                ColorPrimaries(*color_primaries as u8),
-                TransferCharacteristics(*transfer_characteristics as u8),
-            ),
-            _ => (fallback_primaries, fallback_transfer),
-        };
-        let icc = match self.color_info_for(source) {
-            Some(zenavif_parse::ColorInformation::IccProfile(icc)) => Some(icc.clone()),
-            _ => None,
-        };
-        (primaries, transfer, icc)
+        color_fields_from_container(
+            self.nclx_info_for(source),
+            self.color_info_for(source),
+            fallback_primaries,
+            fallback_transfer,
+        )
     }
 
     /// EXIF for `source`, or `None` when the EXIF item is absent or
@@ -93,22 +82,6 @@ impl ManagedAvifDecoder {
             .map_err(|e| e.map_error(Error::Parse))
     }
 
-    pub(super) fn spatial_for(&self, source: MetadataSource) -> crate::AnimationSpatialMetadata {
-        match source {
-            MetadataSource::Primary => crate::AnimationSpatialMetadata {
-                rotation: self.parser.rotation().copied(),
-                mirror: self.parser.mirror().copied(),
-                clean_aperture: self.parser.clean_aperture().copied(),
-                pixel_aspect_ratio: self.parser.pixel_aspect_ratio().copied(),
-            },
-            MetadataSource::Animation => self
-                .parser
-                .animation_info()
-                .map(|a| a.spatial)
-                .unwrap_or_default(),
-        }
-    }
-
     pub(super) fn premultiplied_for(&self, source: MetadataSource) -> bool {
         match source {
             MetadataSource::Primary => self.parser.premultiplied_alpha(),
@@ -116,46 +89,6 @@ impl ManagedAvifDecoder {
                 self.parser.animation_premultiplied_alpha().unwrap_or(false)
             }
         }
-    }
-
-    /// Resolve the H.273 matrix for conversion, honestly.
-    ///
-    /// `info.matrix_coefficients` carries the *signaled* AV1-bitstream
-    /// code (kept raw for metadata passthrough); `info.color_primaries`
-    /// already carries the container-precedence effective primaries.
-    /// The container `nclx` matrix — discarded by the bitstream-
-    /// authoritative precedence — is consulted only as the hint for
-    /// MC=2/reserved, per the zenpixels#36 resolution contract.
-    pub(super) fn resolved_matrix_for(&self, info: &ImageInfo) -> Result<ResolvedMatrix> {
-        self.resolved_matrix_for_source(info, MetadataSource::Primary)
-    }
-
-    pub(super) fn resolved_matrix_for_source(
-        &self,
-        info: &ImageInfo,
-        source: MetadataSource,
-    ) -> Result<ResolvedMatrix> {
-        // Hint chain for an unspecified/reserved bitstream MC, per the
-        // documented AVIF precedence ("container colr > AV1 bitstream >
-        // AVIF defaults 1/13/6"): a *valid* container `nclx` matrix
-        // first (its MC is otherwise discarded by the bitstream-
-        // authoritative precedence), else the AVIF-spec default —
-        // including when the nclx itself says MC=2, which the av1-avif
-        // guidance disambiguates to the defaults exactly like absent
-        // signaling (and which real ICC-centric writers emit). A spec
-        // default is documented disambiguation, not a guess; the
-        // honest-error class stays with genuinely unimplemented math
-        // (YCgCo/CL/ICtCp/underivable MC=12).
-        let hint = match self.nclx_info_for(source) {
-            Some(zenavif_parse::ColorInformation::Nclx {
-                matrix_coefficients,
-                ..
-            }) if cicp_resolve::is_resolvable_hint(*matrix_coefficients as u8) => {
-                Some(*matrix_coefficients as u8)
-            }
-            _ => Some(cicp_resolve::AVIF_DEFAULT_MC),
-        };
-        cicp_resolve::resolve(info.matrix_coefficients.0, info.color_primaries.0, hint)
     }
 
     /// Build ImageInfo from a decoded primary frame and parser metadata.
@@ -317,6 +250,74 @@ impl ManagedAvifDecoder {
         })
     }
 
+    /// Probe primary (single-frame or grid) metadata for the FFI decoder (`unsafe-asm`),
+    /// deriving bitstream fields from `primary_metadata()` or tile 0 for grids.
+    #[cfg(feature = "unsafe-asm")]
+    pub(crate) fn probe_ffi_info(parser: &zenavif_parse::AvifParser<'_>) -> Result<ImageInfo> {
+        let (width, height, metadata) = if let Some(grid) = parser.grid_config() {
+            let tile0 = parser.tile_data(0).map_err(|e| e.map_error(Error::Parse))?;
+            let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(&tile0)
+                .map_err(|e| e.map_error(Error::Parse))?;
+            (grid.output_width, grid.output_height, meta)
+        } else {
+            let meta = parser
+                .primary_metadata()
+                .map_err(|e| e.map_error(Error::Parse))?;
+            (
+                meta.max_frame_width.get(),
+                meta.max_frame_height.get(),
+                meta,
+            )
+        };
+
+        let cs = metadata.chroma_subsampling;
+        let chroma_sampling = if metadata.monochrome {
+            ChromaSampling::Monochrome
+        } else if cs.horizontal && cs.vertical {
+            ChromaSampling::Cs420
+        } else if cs.horizontal {
+            ChromaSampling::Cs422
+        } else {
+            ChromaSampling::Cs444
+        };
+
+        let (color_primaries, transfer_characteristics, icc_profile) = color_fields_from_container(
+            parser.nclx_color_info(),
+            parser.color_info(),
+            ColorPrimaries(metadata.color_primaries),
+            TransferCharacteristics(metadata.transfer_characteristics),
+        );
+
+        Ok(ImageInfo {
+            width,
+            height,
+            bit_depth: metadata.bit_depth,
+            has_alpha: parser.alpha_data().is_some(),
+            premultiplied_alpha: parser.premultiplied_alpha(),
+            monochrome: metadata.monochrome,
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients: MatrixCoefficients(metadata.matrix_coefficients),
+            color_range: if metadata.full_range {
+                ColorRange::Full
+            } else {
+                ColorRange::Limited
+            },
+            chroma_sampling,
+            icc_profile,
+            rotation: parser.rotation().cloned(),
+            mirror: parser.mirror().cloned(),
+            clean_aperture: parser.clean_aperture().cloned(),
+            pixel_aspect_ratio: parser.pixel_aspect_ratio().cloned(),
+            content_light_level: parser.content_light_level().cloned(),
+            mastering_display: parser.mastering_display().cloned(),
+            exif: parser.exif().and_then(|r| r.ok()).map(|c| c.into_owned()),
+            xmp: parser.xmp().and_then(|r| r.ok()).map(|c| c.into_owned()),
+            gain_map: extract_gain_map_from_parser(parser),
+            depth_map: extract_depth_map_from_parser(parser),
+        })
+    }
+
     /// Probe the animation color track independently of its optional poster.
     pub fn probe_animation_info(&self) -> Result<ImageInfo> {
         let source = MetadataSource::Animation;
@@ -393,22 +394,14 @@ impl ManagedAvifDecoder {
     /// Bundles gain_map_metadata, gain_map_data, and gain_map_color_info from
     /// the parser into a single [`AvifGainMap`](crate::image::AvifGainMap).
     pub(super) fn extract_gain_map(&self) -> Option<crate::image::AvifGainMap> {
-        let metadata = self.parser.gain_map_metadata()?.clone();
-        let data = self.parser.gain_map_data()?.ok()?.into_owned();
-        let alt_color_info = self.parser.gain_map_color_info().cloned();
-        Some(crate::image::AvifGainMap {
-            metadata,
-            gain_map_data: data,
-            alt_color_info,
-        })
+        extract_gain_map_from_parser(&self.parser)
     }
 
     /// Extract the depth auxiliary image bundle, if the container has one
     /// (`auxl`-linked item with the MPEG-B depth `auxC` URN). Mirrors
     /// [`extract_gain_map`](Self::extract_gain_map) (imazen/zenavif#58).
     pub(super) fn extract_depth_map(&self) -> Option<crate::image::AvifDepthMap> {
-        let dm = self.parser.depth_map()?.ok()?;
-        Some(crate::image::AvifDepthMap { data: dm.data })
+        extract_depth_map_from_parser(&self.parser)
     }
 
     /// Whether this image is a grid (tiled) image.
@@ -422,4 +415,26 @@ impl ManagedAvifDecoder {
     pub(crate) fn grid_config(&self) -> Option<zenavif_parse::GridConfig> {
         self.parser.grid_config().cloned()
     }
+}
+
+/// Extract the gain map bundle from a parsed [`zenavif_parse::AvifParser`], if present.
+pub(crate) fn extract_gain_map_from_parser(
+    parser: &zenavif_parse::AvifParser<'_>,
+) -> Option<crate::image::AvifGainMap> {
+    let metadata = parser.gain_map_metadata()?.clone();
+    let data = parser.gain_map_data()?.ok()?.into_owned();
+    let alt_color_info = parser.gain_map_color_info().cloned();
+    Some(crate::image::AvifGainMap {
+        metadata,
+        gain_map_data: data,
+        alt_color_info,
+    })
+}
+
+/// Extract the depth auxiliary image bundle from a parsed [`zenavif_parse::AvifParser`], if present.
+pub(crate) fn extract_depth_map_from_parser(
+    parser: &zenavif_parse::AvifParser<'_>,
+) -> Option<crate::image::AvifDepthMap> {
+    let dm = parser.depth_map()?.ok()?;
+    Some(crate::image::AvifDepthMap { data: dm.data })
 }

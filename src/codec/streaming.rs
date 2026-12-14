@@ -49,6 +49,7 @@ pub struct AvifStreamingDecoder {
     pub(super) grid_rows: u32,
     pub(super) grid_cols: u32,
     pub(super) current_grid_row: u32,
+    pub(super) expected_tile: Option<(u32, u32, PixelFormat)>,
     /// Pixel descriptor with CICP metadata for strip buffers.
     pub(super) strip_descriptor: PixelFormat,
     /// Reusable strip buffer for the current tile-row or strip conversion.
@@ -86,52 +87,12 @@ pub struct AvifStreamingDecoder {
 impl AvifStreamingDecoder {
     /// Stitch decoded tiles horizontally into `self.strip_buffer`.
     fn stitch_tiles(&mut self, tiles: &[PixelBuf], strip_h: u32) -> crate::error::Result<()> {
-        let Some(first) = tiles.first() else {
-            return Err(at!(Error::Malformed("grid row has no tiles")));
-        };
-        let first_fmt = first.format();
-        if first_fmt.layout() != self.strip_descriptor.layout() {
-            return Err(at!(Error::Malformed(
-                "grid tile pixel layout does not match strip format"
-            )));
-        }
-        for tile in tiles {
-            if tile.format() != first_fmt {
-                return Err(at!(Error::Malformed(
-                    "grid tiles decoded to non-uniform pixel formats"
-                )));
-            }
-        }
-        let bpp = self.strip_descriptor.layout().bytes_per_pixel();
-        let mut strip = PixelBuf::new(self.output_width, strip_h, self.strip_descriptor.clone())
-            .map_err(|_| at!(Error::OutOfMemory))?;
-        {
-            let mut sm = strip.as_view_mut();
-            for py in 0..strip_h {
-                let dst_row = sm.row_mut(py);
-                let mut x_offset = 0usize;
-                for tile in tiles {
-                    let tile_w = tile.width() as usize;
-                    let actual_w =
-                        tile_w.min((self.output_width as usize).saturating_sub(x_offset));
-                    // Guard the source row by each tile's own height: grid tiles in
-                    // a row may decode to different heights, and `strip_h` is taken
-                    // from the first tile, so a shorter tile would make
-                    // `tile.row(py)` panic. A tile that is off-canvas (actual_w ==
-                    // 0) or too short for this row contributes nothing; still
-                    // advance x_offset so later tiles in the row line up.
-                    if actual_w != 0 && py < tile.height() {
-                        let tile_slice = tile.as_view();
-                        let src = tile_slice.row(py);
-                        let copy_bytes = actual_w * bpp;
-                        let dst_start = x_offset * bpp;
-                        dst_row[dst_start..dst_start + copy_bytes]
-                            .copy_from_slice(&src[..copy_bytes]);
-                    }
-                    x_offset += tile_w;
-                }
-            }
-        }
+        let strip = crate::decoder_managed::grid::stitch_tile_row(
+            tiles,
+            self.output_width,
+            strip_h,
+            &self.strip_descriptor,
+        )?;
         self.strip_buffer = Some(strip);
         Ok(())
     }
@@ -230,6 +191,11 @@ impl AvifStreamingDecoder {
         if self.decoder.is_some() {
             // Grid path: decode one tile-row per call.
             if self.current_grid_row >= self.grid_rows {
+                if self.y_offset < self.output_height {
+                    return Err(at!(Error::Malformed(
+                        "grid tiles do not cover the declared output dimensions"
+                    )));
+                }
                 return Ok(None);
             }
 
@@ -243,9 +209,14 @@ impl AvifStreamingDecoder {
                     &self.pulse,
                 )?;
 
-            if tiles.is_empty() {
-                return Ok(None);
-            }
+            crate::decoder_managed::grid::validate_grid_row_coverage(
+                &tiles,
+                &mut self.expected_tile,
+                self.grid_rows as usize,
+                self.grid_cols as usize,
+                self.output_width as usize,
+                self.output_height as usize,
+            )?;
 
             let tile_h = tiles[0].height();
             let strip_h = tile_h.min(self.output_height.saturating_sub(self.y_offset));
@@ -308,6 +279,7 @@ mod tests {
             grid_rows: 1,
             grid_cols: 2,
             current_grid_row: 0,
+            expected_tile: None,
             strip_descriptor: PixelFormat::RGB16_SRGB,
             strip_buffer: None,
             strip_converter: None,
