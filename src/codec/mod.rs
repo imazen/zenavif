@@ -36,6 +36,7 @@ mod anim_encoder;
 mod animation_repetition;
 mod animation_spatial;
 mod color;
+mod controlled;
 #[cfg(feature = "encode")]
 mod declared;
 mod decode_config;
@@ -58,6 +59,7 @@ mod negotiate;
 #[cfg(feature = "encode")]
 mod operating_point;
 mod orientation;
+mod seekable;
 mod streaming;
 mod threads;
 

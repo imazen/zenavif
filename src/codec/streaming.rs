@@ -86,6 +86,22 @@ pub struct AvifStreamingDecoder {
 impl AvifStreamingDecoder {
     /// Stitch decoded tiles horizontally into `self.strip_buffer`.
     fn stitch_tiles(&mut self, tiles: &[PixelBuf], strip_h: u32) -> crate::error::Result<()> {
+        let Some(first) = tiles.first() else {
+            return Err(at!(Error::Malformed("grid row has no tiles")));
+        };
+        let first_fmt = first.format();
+        if first_fmt.layout() != self.strip_descriptor.layout() {
+            return Err(at!(Error::Malformed(
+                "grid tile pixel layout does not match strip format"
+            )));
+        }
+        for tile in tiles {
+            if tile.format() != first_fmt {
+                return Err(at!(Error::Malformed(
+                    "grid tiles decoded to non-uniform pixel formats"
+                )));
+            }
+        }
         let bpp = self.strip_descriptor.layout().bytes_per_pixel();
         let mut strip = PixelBuf::new(self.output_width, strip_h, self.strip_descriptor.clone())
             .map_err(|_| at!(Error::OutOfMemory))?;
@@ -273,5 +289,43 @@ impl AvifStreamingDecoder {
         }
 
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_stitch_tiles_rejects_mismatched_tile_formats() {
+        let mut dec = AvifStreamingDecoder {
+            info: ImageInfo::new(8, 4, zencodec::ImageFormat::Avif),
+            y_offset: 0,
+            output_width: 8,
+            output_height: 4,
+            decoder: None,
+            pulse: zencodec::SharedPulse::default(),
+            grid_rows: 1,
+            grid_cols: 2,
+            current_grid_row: 0,
+            strip_descriptor: PixelFormat::RGB16_SRGB,
+            strip_buffer: None,
+            strip_converter: None,
+            strip_height: 4,
+            strip_hdr: zenpixels::HdrMetadata::default(),
+            strip_origin: zenpixels::ColorOrigin::default(),
+            baked: None,
+            output_descriptor: None,
+            output_buffer: None,
+        };
+        let tile16 = PixelBuf::new(4, 4, PixelFormat::RGB16_SRGB).unwrap();
+        let tile8 = PixelBuf::new(4, 4, PixelFormat::RGB8_SRGB).unwrap();
+        let err = dec
+            .stitch_tiles(&[tile16, tile8], 4)
+            .expect_err("mixed 16-bit and 8-bit tiles must error instead of panicking");
+        assert!(
+            matches!(err.error(), Error::Malformed(_)),
+            "expected Malformed error, got {err}"
+        );
     }
 }
