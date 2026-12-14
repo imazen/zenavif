@@ -22,6 +22,12 @@ pub(crate) struct ManagedRav1d {
 
 struct InvalidateOnUnwind<'a>(Option<&'a mut bool>);
 
+impl InvalidateOnUnwind<'_> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
 impl Drop for InvalidateOnUnwind<'_> {
     fn drop(&mut self) {
         if let Some(reusable) = self.0.take() {
@@ -38,8 +44,13 @@ impl ManagedRav1d {
         }
     }
 
-    pub(super) fn with_decoder<T>(
+    pub(super) fn clear_pulse(&mut self) {
+        self.decoder.set_pulse(None);
+    }
+
+    pub(super) fn with_decoder_pulse<T>(
         &mut self,
+        pulse: Option<&zencodec::SharedPulse>,
         stop: &(impl Stop + ?Sized),
         decode: impl FnOnce(&mut Rav1dDecoder) -> Result<T>,
     ) -> Result<T> {
@@ -49,11 +60,22 @@ impl ManagedRav1d {
             )));
         }
 
+        if let Some(p) = pulse {
+            let invalidate = InvalidateOnUnwind(Some(&mut self.reusable));
+            // Keep `SharedPulse` installed across calls within one decode so
+            // rav1d-safe preserves cumulative progress across primary+alpha or
+            // grid tiles; callers clear once via `clear_pulse`.
+            self.decoder.set_pulse(Some(p.clone()));
+            let out = decode(&mut self.decoder);
+            invalidate.disarm();
+            return out;
+        }
+
         crate::cancel::with_relayed_stop(stop, |token| {
             // rav1d may have advanced the stream when it panicked. Keep the
             // handle inaccessible after an unwind and let its usual Drop own
             // teardown. Calling reset here would need a panic-recovery contract.
-            let mut invalidate = InvalidateOnUnwind(Some(&mut self.reusable));
+            let invalidate = InvalidateOnUnwind(Some(&mut self.reusable));
             let relayed = token.is_some();
             if relayed {
                 self.decoder.set_stop(token);
@@ -62,22 +84,42 @@ impl ManagedRav1d {
             if relayed {
                 self.decoder.set_stop(None);
             }
-            invalidate.0 = None;
+            invalidate.disarm();
             out
         })
     }
 
+    pub(super) fn with_decoder<T>(
+        &mut self,
+        stop: &(impl Stop + ?Sized),
+        decode: impl FnOnce(&mut Rav1dDecoder) -> Result<T>,
+    ) -> Result<T> {
+        self.with_decoder_pulse(None, stop, decode)
+    }
+
+    #[allow(dead_code)]
     pub(super) fn decode_frame(
         &mut self,
         data: &[u8],
         context: &'static str,
         stop: &(impl Stop + ?Sized),
     ) -> Result<Frame> {
-        self.with_decoder(stop, |decoder| {
+        self.decode_frame_with_pulse(data, context, None, stop)
+    }
+
+    pub(super) fn decode_frame_with_pulse(
+        &mut self,
+        data: &[u8],
+        context: &'static str,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<Frame> {
+        self.with_decoder_pulse(pulse, stop, |decoder| {
             decode_rav1d_frame_inner(decoder, data, context)
         })
     }
 
+    #[allow(dead_code)]
     pub(super) fn decode_layered_frame(
         &mut self,
         data: &[u8],
@@ -86,7 +128,26 @@ impl ManagedRav1d {
         context: &'static str,
         stop: &(impl Stop + ?Sized),
     ) -> Result<Frame> {
-        self.with_decoder(stop, |decoder| {
+        self.decode_layered_frame_with_pulse(
+            data,
+            target_layer,
+            visible_spatial_ids,
+            context,
+            None,
+            stop,
+        )
+    }
+
+    pub(super) fn decode_layered_frame_with_pulse(
+        &mut self,
+        data: &[u8],
+        target_layer: Option<u8>,
+        visible_spatial_ids: &[u8],
+        context: &'static str,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<Frame> {
+        self.with_decoder_pulse(pulse, stop, |decoder| {
             decode_rav1d_layered_inner(decoder, data, target_layer, visible_spatial_ids, context)
         })
     }
@@ -287,6 +348,10 @@ impl ManagedAvifDecoder {
         Av1FrameBackend::convert_to_image(primary, alpha, props, sup, opts, stop)
     }
 
+    pub(crate) fn clear_decoder_pulse(&mut self) {
+        self.backend.clear_pulse();
+    }
+
     /// Decode the primary image and optionally alpha channel
     pub fn decode(&mut self, stop: &(impl Stop + ?Sized)) -> Result<PixelBuf> {
         self.decode_full(stop).map(|(pixels, _info)| pixels)
@@ -294,15 +359,23 @@ impl ManagedAvifDecoder {
 
     /// Decode the primary image and return both pixels and metadata.
     pub fn decode_full(&mut self, stop: &(impl Stop + ?Sized)) -> Result<(PixelBuf, ImageInfo)> {
+        self.decode_full_with_pulse(None, stop)
+    }
+
+    pub(crate) fn decode_full_with_pulse(
+        &mut self,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<(PixelBuf, ImageInfo)> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         if self.parser.is_overlay() {
-            return self.decode_overlay(stop);
+            return self.decode_overlay_with_pulse(pulse, stop);
         }
 
         if self.parser.grid_config().is_some() {
             let mut info = self.probe_info()?;
-            let mut pixels = self.decode_grid(stop)?;
+            let mut pixels = self.decode_grid_with_pulse(pulse, stop)?;
             if !self.parser.pre_transforms().is_empty() || self.apply_clean_aperture {
                 crate::overlay::check_iovl_transform_budget(
                     pixels.width(),
@@ -345,28 +418,43 @@ impl ManagedAvifDecoder {
         }
 
         let sel = crate::layer_select::LayerSelection::from_parser_primary(&self.parser)?;
-        let primary_data = self
-            .parser
-            .primary_data()
-            .map_err(|e| e.map_error(Error::Parse))?;
-        let primary_frame = self.backend.decode_frame_with_selection(
-            &primary_data,
-            sel,
-            "Failed to decode primary frame",
-            stop,
-        )?;
+        let decoded: Result<(DecodedAv1Frame, Option<DecodedAv1Frame>)> = (|| {
+            let primary_data = self
+                .parser
+                .primary_data()
+                .map_err(|e| e.map_error(Error::Parse))?;
+            let primary_frame = self.backend.decode_frame_with_selection_pulse(
+                &primary_data,
+                sel,
+                "Failed to decode primary frame",
+                pulse,
+                stop,
+            )?;
 
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-        let alpha_frame = if let Some(alpha_result) = self.parser.alpha_data() {
-            let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
-            Some(
-                self.backend
-                    .decode_frame(&alpha_data, "Failed to decode alpha frame", stop)?,
-            )
-        } else {
-            None
-        };
+            let alpha_pulse = if self.backend.is_single_frame() {
+                None
+            } else {
+                pulse
+            };
+            let alpha_frame = if let Some(alpha_result) = self.parser.alpha_data() {
+                let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
+                Some(self.backend.decode_frame_with_pulse(
+                    &alpha_data,
+                    "Failed to decode alpha frame",
+                    alpha_pulse,
+                    stop,
+                )?)
+            } else {
+                None
+            };
+            Ok((primary_frame, alpha_frame))
+        })();
+        if pulse.is_some() {
+            self.backend.clear_pulse();
+        }
+        let (primary_frame, alpha_frame) = decoded?;
 
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
@@ -410,7 +498,23 @@ impl ManagedAvifDecoder {
         Ok((pixels, info))
     }
 
-    fn decode_overlay(&mut self, stop: &(impl Stop + ?Sized)) -> Result<(PixelBuf, ImageInfo)> {
+    fn decode_overlay_with_pulse(
+        &mut self,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<(PixelBuf, ImageInfo)> {
+        let res = self.decode_overlay_inner(pulse, stop);
+        if pulse.is_some() {
+            self.backend.clear_pulse();
+        }
+        res
+    }
+
+    fn decode_overlay_inner(
+        &mut self,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<(PixelBuf, ImageInfo)> {
         use crate::pixel::PixelBufExt as _;
 
         let overlay = self
@@ -546,15 +650,21 @@ impl ManagedAvifDecoder {
                     self.max_memory_bytes,
                     canvas.byte_len(),
                 );
+                let item_pulse = if self.backend.is_single_frame() {
+                    None
+                } else {
+                    pulse
+                };
                 for t in 0..tile_count {
                     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                     let tile_data = layer.tile_data(t).map_err(|e| e.map_error(Error::Parse))?;
                     let tile_sel =
                         crate::layer_select::LayerSelection::from_parser_overlay_tile(&layer, t)?;
-                    let frame = self.backend.decode_frame_with_selection(
+                    let frame = self.backend.decode_frame_with_selection_pulse(
                         &tile_data,
                         tile_sel,
                         "Failed to decode overlay grid tile",
+                        item_pulse,
                         stop,
                     )?;
                     let (tile_w, tile_h, tile_bd, _) = frame.dims_depth_mono();
@@ -571,21 +681,28 @@ impl ManagedAvifDecoder {
                 }
                 stitcher.finish()?
             } else {
+                let item_pulse = if self.backend.is_single_frame() {
+                    None
+                } else {
+                    pulse
+                };
                 let sel = crate::layer_select::LayerSelection::from_parser_overlay_layer(&layer)?;
                 let data = layer
                     .primary_data()
                     .map_err(|e| e.map_error(Error::Parse))?;
-                let p_frame = self.backend.decode_frame_with_selection(
+                let p_frame = self.backend.decode_frame_with_selection_pulse(
                     &data,
                     sel,
                     "Failed to decode overlay layer",
+                    item_pulse,
                     stop,
                 )?;
                 let a_frame = if let Some(a_res) = layer.alpha_data() {
                     let a_data = a_res.map_err(|e| e.map_error(Error::Parse))?;
-                    Some(self.backend.decode_frame(
+                    Some(self.backend.decode_frame_with_pulse(
                         &a_data,
                         "Failed to decode overlay layer alpha",
+                        item_pulse,
                         stop,
                     )?)
                 } else {

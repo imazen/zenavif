@@ -23,10 +23,22 @@ use whereat::at;
 use zenpixels::PixelBuf;
 
 /// Decode a single AV1 item payload via `zenav1-aom`.
+#[allow(dead_code)]
 pub(crate) fn decode_item_aom(
     data: &[u8],
     frame_size_limit: u32,
     alloc_pref: crate::alloc_util::AllocPref,
+    stop: &(impl Stop + ?Sized),
+) -> Result<aom_decode::frame::FrameDecode> {
+    decode_item_aom_with_pulse(data, frame_size_limit, alloc_pref, None, stop)
+}
+
+/// Decode a single AV1 item payload via `zenav1-aom` with optional `Pulse` progress/cancellation.
+pub(crate) fn decode_item_aom_with_pulse(
+    data: &[u8],
+    frame_size_limit: u32,
+    alloc_pref: crate::alloc_util::AllocPref,
+    pulse: Option<&zencodec::SharedPulse>,
     stop: &(impl Stop + ?Sized),
 ) -> Result<aom_decode::frame::FrameDecode> {
     let config = crate::DecoderConfig {
@@ -34,7 +46,12 @@ pub(crate) fn decode_item_aom(
         alloc_pref,
         ..crate::DecoderConfig::default()
     };
-    let aom_config = crate::decode_av1::aom_config_from(&config).with_stop(&stop);
+    let aom_config = crate::decode_av1::aom_config_from(&config);
+    let aom_config = if let Some(p) = pulse {
+        aom_config.with_pulse(p.as_pulse())
+    } else {
+        aom_config.with_stop(&stop)
+    };
     aom_decode::frame::decode_frame_obus_with(data, &aom_config)
         .map_err(crate::decode_av1::map_aom_error)
 }

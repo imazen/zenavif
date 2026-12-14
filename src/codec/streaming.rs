@@ -223,12 +223,13 @@ impl AvifStreamingDecoder {
                     .decoder
                     .as_mut()
                     .expect(GRID_DECODER_JUST_CHECKED)
-                    .decode_tile_row_into_strip_stitcher(
+                    .decode_tile_row_into_strip_stitcher_with_pulse(
                         self.current_grid_row as usize,
                         self.grid_cols as usize,
                         &mut stitcher,
                         &mut expected_tile,
                         &strip_desc,
+                        Some(&self.pulse),
                         &self.pulse,
                     );
                 self.expected_tile = expected_tile;
@@ -293,6 +294,14 @@ impl AvifStreamingDecoder {
         }
 
         Ok(None)
+    }
+}
+
+impl Drop for AvifStreamingDecoder {
+    fn drop(&mut self) {
+        if let Some(ref mut dec) = self.decoder {
+            dec.clear_decoder_pulse();
+        }
     }
 }
 

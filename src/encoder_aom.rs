@@ -573,8 +573,12 @@ fn encode_key_frame_checked(
     planes: aom_encode::key_frame::KeyFramePlanes<'_>,
     cfg: &aom_encode::key_frame::KeyFrameConfig,
     stop: &almost_enough::StopToken,
+    pulse: Option<&dyn zencodec::Pulse>,
 ) -> Result<Vec<u8>> {
-    let opts = aom_encode::key_frame::EncodeConfig::new().with_stop(stop);
+    let mut opts = aom_encode::key_frame::EncodeConfig::new().with_stop(stop);
+    if let Some(pulse) = pulse {
+        opts = opts.with_pulse(pulse);
+    }
     aom_encode::key_frame::encode_key_frame_with(planes, cfg, &opts).map_err(|e| match e {
         aom_encode::key_frame::KeyFrameError::Cancelled(r) => at!(Error::from(r)),
         e => at!(Error::Encode(format!("zenav1-aom key-frame encode: {e}"))),
@@ -976,6 +980,7 @@ fn finish_color(
     height: usize,
     bit_depth: u8,
     stop: &almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
     use almost_enough::Stop;
     let (y, u, v) = planes;
@@ -985,6 +990,7 @@ fn finish_color(
         aom_encode::key_frame::KeyFramePlanes::new(&y, &u, &v),
         &cfg,
         stop,
+        pulse.map(zencodec::SharedPulse::as_pulse),
     )?;
 
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1057,10 +1063,12 @@ fn encode_alpha_plane(
         aom_encode::key_frame::KeyFramePlanes::new(alpha, &[], &[]),
         &cfg,
         stop,
+        None,
     )
 }
 
 /// Shared tail of the RGBA entry points: colour + alpha, then mux both.
+#[expect(clippy::too_many_arguments, reason = "internal color+alpha helper")]
 fn finish_color_with_alpha(
     src: ColorSource<'_>,
     alpha: Vec<u16>,
@@ -1069,6 +1077,7 @@ fn finish_color_with_alpha(
     height: usize,
     bit_depth: u8,
     stop: &almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
     use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1086,6 +1095,7 @@ fn finish_color_with_alpha(
         aom_encode::key_frame::KeyFramePlanes::new(&y, &u, &v),
         &cfg,
         stop,
+        pulse.map(zencodec::SharedPulse::as_pulse),
     )?;
 
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1112,10 +1122,11 @@ fn finish_color_with_alpha(
 
 /// Encode an 8-bit RGBA image to AVIF via the zenav1-aom backend: a colour
 /// item plus a Cs400 alpha auxiliary item.
-pub(crate) fn encode_rgba8_aom(
+pub(crate) fn encode_rgba8_aom_with_pulse(
     img: ImgRef<'_, rgb::Rgba<u8>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
     use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1150,14 +1161,16 @@ pub(crate) fn encode_rgba8_aom(
         height,
         bit_depth,
         &stop,
+        pulse,
     )
 }
 
 /// Encode a 16-bit RGBA image to AVIF via the zenav1-aom backend.
-pub(crate) fn encode_rgba16_aom(
+pub(crate) fn encode_rgba16_aom_with_pulse(
     img: ImgRef<'_, rgb::Rgba<u16>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
     use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1186,6 +1199,7 @@ pub(crate) fn encode_rgba16_aom(
         height,
         bit_depth,
         &stop,
+        pulse,
     )
 }
 
@@ -1211,10 +1225,11 @@ fn reject_empty(width: usize, height: usize) -> Result<()> {
 /// 12 all encode. At 10 or 12 the conversion quantizes at the OUTPUT depth, so
 /// an 8-bit source gains chroma-average precision it would lose through an
 /// 8-bit quantize-then-widen — it does not gain luma detail it never had.
-pub(crate) fn encode_rgb8_aom(
+pub(crate) fn encode_rgb8_aom_with_pulse(
     img: ImgRef<'_, Rgb<u8>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
     use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1239,7 +1254,7 @@ pub(crate) fn encode_rgb8_aom(
         fwd_range(config),
         wants_identity(config),
     );
-    finish_color(planes, config, width, height, bit_depth, &stop)
+    finish_color(planes, config, width, height, bit_depth, &stop, pulse)
 }
 
 /// Encode a 16-bit RGB image to AVIF via the zenav1-aom backend.
@@ -1254,10 +1269,11 @@ pub(crate) fn encode_rgb8_aom(
 /// shape this seam has. That is the same shape as the zenav1-svt 16-bit path,
 /// and it is why [`crate::EncoderConfig::validate_for_input`] allows
 /// `16-bit + Yuv420` for these two backends and no other.
-pub(crate) fn encode_rgb16_aom(
+pub(crate) fn encode_rgb16_aom_with_pulse(
     img: ImgRef<'_, rgb::Rgb<u16>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
     use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1282,7 +1298,7 @@ pub(crate) fn encode_rgb16_aom(
         fwd_range(config),
         wants_identity(config),
     );
-    finish_color(planes, config, width, height, bit_depth, &stop)
+    finish_color(planes, config, width, height, bit_depth, &stop, pulse)
 }
 
 /// Encode an 8-bit grayscale image to AVIF as true monochrome (Cs400) via the
@@ -1293,10 +1309,21 @@ pub(crate) fn encode_rgb16_aom(
 /// handed in, and the sequence header's `color_range = 0` is signalled in the
 /// container as `full_color_range = false`.
 #[cfg(feature = "encode-mono")]
+#[expect(dead_code)]
 pub(crate) fn encode_gray8_aom(
     img: ImgRef<'_, u8>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+) -> Result<EncodedImage> {
+    encode_gray8_aom_with_pulse(img, config, stop, None)
+}
+
+#[cfg(feature = "encode-mono")]
+pub(crate) fn encode_gray8_aom_with_pulse(
+    img: ImgRef<'_, u8>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
     use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1352,6 +1379,7 @@ pub(crate) fn encode_gray8_aom(
         aom_encode::key_frame::KeyFramePlanes::new(&y, &[], &[]),
         &cfg,
         &stop,
+        pulse.map(zencodec::SharedPulse::as_pulse),
     )?;
 
     stop.check().map_err(|e| at!(Error::from(e)))?;

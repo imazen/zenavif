@@ -81,6 +81,8 @@ pub(crate) struct AnimationControl<'a> {
     #[cfg(feature = "stop")]
     pub(crate) stop_token: Option<almost_enough::StopToken>,
     #[cfg(feature = "stop")]
+    pub(crate) pulse: Option<how_far::SharedPulse>,
+    #[cfg(feature = "stop")]
     pub(crate) call_stop: Option<&'a dyn almost_enough::Stop>,
     pub(crate) marker: core::marker::PhantomData<&'a ()>,
 }
@@ -106,6 +108,14 @@ impl AnimationControl<'_> {
             return Err(Error::Cancelled);
         }
         #[cfg(feature = "stop")]
+        if self
+            .pulse
+            .as_ref()
+            .is_some_and(|p| almost_enough::Stop::check(p).is_err())
+        {
+            return Err(Error::Cancelled);
+        }
+        #[cfg(feature = "stop")]
         if self.call_stop.is_some_and(|t| t.check().is_err()) {
             return Err(Error::Cancelled);
         }
@@ -118,6 +128,7 @@ impl AnimationControl<'_> {
             cancellation_token: self.cancellation_token.clone(),
             deadline: self.deadline,
             stop_token: self.stop_token.clone(),
+            pulse: self.pulse.clone(),
             call_stop: None,
             marker: core::marker::PhantomData,
         }
@@ -732,7 +743,27 @@ fn encode_sequence_av1_timed<P: Pixel + Default>(
     // zenrav1e's own trace instead of starting a fresh one here.
     let mut ctx: Context<P> = cfg.new_context().map_err(|e| at!(Error::from(e)))?;
     #[cfg(feature = "stop")]
-    ctx.set_stop(std::sync::Arc::new(control.owned()));
+    {
+        if !is_alpha && let Some(ref pulse) = control.pulse {
+            let owned = control.owned();
+            if control.cancellation_token.is_none()
+                && control.deadline.is_none()
+                && control
+                    .stop_token
+                    .as_ref()
+                    .is_none_or(|t| !almost_enough::Stop::may_stop(t))
+            {
+                ctx.set_pulse(pulse.clone());
+            } else {
+                let combined =
+                    how_far::Pulse::share(&how_far::WithStop::new(pulse.as_pulse(), owned))
+                        .unwrap_or_else(|_| pulse.clone());
+                ctx.set_pulse(combined);
+            }
+        } else {
+            ctx.set_stop(std::sync::Arc::new(control.owned()));
+        }
+    }
 
     // Per-frame send loop: propagate without tracing per-iteration. Plain `?`
     // uses the location-free `From<Error>`/`From<EncoderStatus>` wrap, so no

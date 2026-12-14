@@ -13,7 +13,16 @@ use zenpixels::{PixelBuf, PixelFormat, PixelViewMut};
 
 impl ManagedAvifDecoder {
     /// Decode a grid-based AVIF (tiled image)
+    #[allow(dead_code)]
     pub(super) fn decode_grid(&mut self, stop: &(impl Stop + ?Sized)) -> Result<PixelBuf> {
+        self.decode_grid_with_pulse(None, stop)
+    }
+
+    pub(super) fn decode_grid_with_pulse(
+        &mut self,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<PixelBuf> {
         let grid_config = self
             .parser
             .grid_config()
@@ -44,31 +53,44 @@ impl ManagedAvifDecoder {
         )
         .with_native_gray(self.native_gray);
 
-        for i in 0..tile_count {
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        let tile_pulse = if self.backend.is_single_frame() {
+            None
+        } else {
+            pulse
+        };
+        let loop_res: Result<()> = (|| {
+            for i in 0..tile_count {
+                stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-            let tile_data = self
-                .parser
-                .tile_data(i)
-                .map_err(|e| e.map_error(Error::Parse))?;
-            let sel = crate::layer_select::LayerSelection::from_parser_tile(&self.parser, i)?;
-            let frame = self.backend.decode_frame_with_selection(
-                &tile_data,
-                sel,
-                "Failed to decode grid tile",
-                stop,
-            )?;
-            let (tile_w, tile_h, tile_bd, tile_mono) = frame.dims_depth_mono();
-            stitcher.precheck_decoded_tile_with_mono(
-                tile_w,
-                tile_h,
-                tile_bd,
-                tile_mono,
-                self.prefer_8bit,
-            )?;
-            let img = self.convert_tile_frame(frame, stop)?;
-            stitcher.push_tile(img, crate::image::ChromaSampling::Cs420)?;
+                let tile_data = self
+                    .parser
+                    .tile_data(i)
+                    .map_err(|e| e.map_error(Error::Parse))?;
+                let sel = crate::layer_select::LayerSelection::from_parser_tile(&self.parser, i)?;
+                let frame = self.backend.decode_frame_with_selection_pulse(
+                    &tile_data,
+                    sel,
+                    "Failed to decode grid tile",
+                    tile_pulse,
+                    stop,
+                )?;
+                let (tile_w, tile_h, tile_bd, tile_mono) = frame.dims_depth_mono();
+                stitcher.precheck_decoded_tile_with_mono(
+                    tile_w,
+                    tile_h,
+                    tile_bd,
+                    tile_mono,
+                    self.prefer_8bit,
+                )?;
+                let img = self.convert_tile_frame(frame, stop)?;
+                stitcher.push_tile(img, crate::image::ChromaSampling::Cs420)?;
+            }
+            Ok(())
+        })();
+        if pulse.is_some() {
+            self.backend.clear_pulse();
         }
+        loop_res?;
 
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
         let (stitched, _) = stitcher.finish()?;
@@ -91,6 +113,7 @@ impl ManagedAvifDecoder {
 
     /// Decode one tile-row of a grid image, converting and blitting one tile at a time
     /// directly into `stitcher` so peak memory stays `strip + 1 tile`.
+    #[allow(dead_code)]
     pub(crate) fn decode_tile_row_into_strip_stitcher(
         &mut self,
         grid_row: usize,
@@ -100,7 +123,37 @@ impl ManagedAvifDecoder {
         strip_desc: &PixelFormat,
         stop: &(impl Stop + ?Sized),
     ) -> Result<()> {
+        self.decode_tile_row_into_strip_stitcher_with_pulse(
+            grid_row,
+            cols,
+            stitcher,
+            expected_tile,
+            strip_desc,
+            None,
+            stop,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal streaming grid row helper"
+    )]
+    pub(crate) fn decode_tile_row_into_strip_stitcher_with_pulse(
+        &mut self,
+        grid_row: usize,
+        cols: usize,
+        stitcher: &mut GridRowStripStitcher,
+        expected_tile: &mut Option<(u32, u32, PixelFormat)>,
+        strip_desc: &PixelFormat,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<()> {
         self.reject_grid_alpha()?;
+        let tile_pulse = if self.backend.is_single_frame() {
+            None
+        } else {
+            pulse
+        };
         for col in 0..cols {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
             let tile_idx = grid_row * cols + col;
@@ -110,10 +163,11 @@ impl ManagedAvifDecoder {
                 .map_err(|e| e.map_error(Error::Parse))?;
             let sel =
                 crate::layer_select::LayerSelection::from_parser_tile(&self.parser, tile_idx)?;
-            let frame = self.backend.decode_frame_with_selection(
+            let frame = self.backend.decode_frame_with_selection_pulse(
                 &tile_data,
                 sel,
                 "Failed to decode grid tile",
+                tile_pulse,
                 stop,
             )?;
             let (tw, th, tbd, tmono) = frame.dims_depth_mono();

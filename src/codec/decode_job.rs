@@ -620,7 +620,7 @@ impl AvifDecodeJob {
                     &cfg,
                 )?;
             }
-            let (pixels, native_info) = decoder.decode_full(&pulse)?;
+            let (pixels, native_info) = decoder.decode_full_with_pulse(Some(&pulse), &pulse)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
             let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
@@ -689,7 +689,7 @@ impl AvifDecodeJob {
             || decoder.is_overlay()
             || !decoder.pre_transforms().is_empty()
         {
-            let (pixels, native_info) = decoder.decode_full(&pulse)?;
+            let (pixels, native_info) = decoder.decode_full_with_pulse(Some(&pulse), &pulse)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
             let mono_source = native_info.monochrome && !native_info.has_alpha;
@@ -829,7 +829,8 @@ impl AvifDecodeJob {
         // Use the frame-era info the converter returns (not the probe-era
         // one): the buffered path attaches its context from decode_full's
         // info, and strips must describe pixels identically.
-        let (converter, frame_native) = decoder.decode_to_strip_converter(&pulse)?;
+        let (converter, frame_native) =
+            decoder.decode_to_strip_converter_with_pulse(Some(&pulse), &pulse)?;
         // Already carries the container's CICP: `decode_to_strip_converter`
         // stamps the descriptor it mints (zenavif#37). Re-deriving it here
         // from probe-era info would be wrong — the comment below on
@@ -1058,7 +1059,8 @@ impl AvifDecodeJob {
             pending: None,
             budget_err: None,
         };
-        let res = decoder.decode_to_sink_with_frame_info(
+        let res = decoder.decode_to_sink_with_frame_info_pulse(
+            self.pulse.as_ref(),
             stop,
             &mut recorder,
             |rec, info, direct_grid_sink, retained_raster_bytes| {

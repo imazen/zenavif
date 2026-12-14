@@ -802,7 +802,18 @@ impl AnimationDecoder {
     /// Decode and return the next frame, or `None` if all frames have been decoded.
     /// Restart playback with a new decoder after an unwind.
     pub fn next_frame(&mut self, stop: &(impl Stop + ?Sized)) -> Result<Option<DecodedFrame>> {
+        self.next_frame_with_pulse(None, stop)
+    }
+
+    pub(crate) fn next_frame_with_pulse(
+        &mut self,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<Option<DecodedFrame>> {
         if self.frame_index >= self.info.frame_count {
+            if pulse.is_some() {
+                self.clear_pulse();
+            }
             return Ok(None);
         }
 
@@ -853,7 +864,7 @@ impl AnimationDecoder {
                             "AnimationDecoder frame path requires Rav1dSafe backend"
                         ))
                     })?
-                    .with_decoder(&enough::Unstoppable, |decoder| {
+                    .with_decoder_pulse(pulse, &enough::Unstoppable, |decoder| {
                         ManagedAvifDecoder::decode_anim_frame(
                             decoder,
                             &frame_ref.data,
@@ -937,10 +948,11 @@ impl AnimationDecoder {
                             cached_seq_obu,
                             &mut scratch,
                         )?;
-                        let p = super::aom::decode_item_aom(
+                        let p = super::aom::decode_item_aom_with_pulse(
                             color_obus,
                             *frame_size_limit,
                             *alloc_pref,
+                            pulse,
                             stop,
                         )
                         .map_err(|e| {
@@ -961,10 +973,11 @@ impl AnimationDecoder {
                                 &mut a_scratch,
                             )?;
                             Some(
-                                super::aom::decode_item_aom(
+                                super::aom::decode_item_aom_with_pulse(
                                     a_obus,
                                     *frame_size_limit,
                                     *alloc_pref,
+                                    None,
                                     stop,
                                 )
                                 .map(DecodedAv1Frame::Zenav1Aom)?,
@@ -981,13 +994,14 @@ impl AnimationDecoder {
                                 "AnimationDecoder frame path requires Rav1dSafe backend"
                             ))
                         })?;
-                        let p = rav1d.with_decoder(&enough::Unstoppable, |decoder| {
-                            ManagedAvifDecoder::decode_anim_frame(
-                                decoder,
-                                &frame.data,
-                                "Failed to decode animation frame",
-                            )
-                        })?;
+                        let p =
+                            rav1d.with_decoder_pulse(pulse, &enough::Unstoppable, |decoder| {
+                                ManagedAvifDecoder::decode_anim_frame(
+                                    decoder,
+                                    &frame.data,
+                                    "Failed to decode animation frame",
+                                )
+                            })?;
                         let a = match (&mut self.alpha_decoder, &frame.alpha_data) {
                             (Some(dec), Some(alpha_data)) => Some(DecodedAv1Frame::Rav1dSafe(
                                 ManagedAvifDecoder::decode_anim_frame(
@@ -1029,6 +1043,23 @@ impl AnimationDecoder {
     /// Index of the next frame that will be decoded (0-based).
     pub fn frame_index(&self) -> usize {
         self.frame_index
+    }
+
+    pub(crate) fn clear_pulse(&mut self) {
+        match &mut self.backend {
+            AnimDecoderBackend::Buffered { inner, .. } => inner.clear_decoder_pulse(),
+            AnimDecoderBackend::Seekable { color_decoder, .. } => {
+                if let Some(rav1d) = color_decoder.as_mut() {
+                    rav1d.clear_pulse();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AnimationDecoder {
+    fn drop(&mut self) {
+        self.clear_pulse();
     }
 }
 

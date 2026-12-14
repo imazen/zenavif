@@ -15,6 +15,8 @@
 
 use crate::config::DecoderConfig;
 use crate::encoder::{EncodedImage, EncoderConfig, encode_rgb8_once, encode_rgba8_once};
+#[cfg(feature = "auto-tune")]
+use crate::encoder::{encode_rgb8_once_with_pulse, encode_rgba8_once_with_pulse};
 use crate::error::{Error, Result};
 use crate::pixel::PixelBufExt as _;
 use almost_enough::{Stop, StopToken};
@@ -309,15 +311,32 @@ fn probe_eligible_speed(speed: u8) -> bool {
 ///
 /// # Errors
 /// Returns the first encode/decode/score error, or cancellation via `stop`.
-#[cfg(feature = "auto-tune")]
+#[cfg(all(test, feature = "auto-tune"))]
 pub(crate) fn encode_rgb8_monotone(
     img: ImgRef<'_, Rgb<u8>>,
     config: &EncoderConfig,
     stop: StopToken,
 ) -> Result<MonotoneEncoded> {
+    encode_rgb8_monotone_with_pulse(img, config, stop, None)
+}
+
+#[cfg(feature = "auto-tune")]
+fn encode_rgb8_monotone_with_pulse(
+    img: ImgRef<'_, Rgb<u8>>,
+    config: &EncoderConfig,
+    stop: StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<MonotoneEncoded> {
     probe_monotone_core(
         config.speed_value(),
-        |sp| encode_rgb8_once(img, &config.clone().speed(sp), stop.clone()),
+        |sp, primary| {
+            encode_rgb8_once_with_pulse(
+                img,
+                &config.clone().speed(sp),
+                stop.clone(),
+                if primary { pulse } else { None },
+            )
+        },
         || patch_fraction_rgb8(img),
         |e| score_rgb8(TargetMetric::Ssim2(0.0), img, &e.avif_file, &stop),
     )
@@ -325,8 +344,9 @@ pub(crate) fn encode_rgb8_monotone(
 
 /// The shared selective-probe core used by every pixel type's monotone path.
 ///
-/// `encode_at(speed)` produces an encode at that speed (the requested encode is
-/// always run; the anchor is run only when probing). `patch_fraction()` is called
+/// `encode_at(speed, is_primary)` produces an encode at that speed (the
+/// requested encode is always run with `is_primary = true`; the anchor is run
+/// with `is_primary = false` only when probing). `patch_fraction()` is called
 /// lazily — **never on registry / non-bundle speeds**, so no feature extraction
 /// happens where the probe can't fire. `score(&enc)` gives an encode's perceptual
 /// score (SSIMULACRA2 for the pick). Returns the requested encode unless the
@@ -335,11 +355,11 @@ pub(crate) fn encode_rgb8_monotone(
 #[cfg(feature = "auto-tune")]
 fn probe_monotone_core(
     requested: u8,
-    encode_at: impl Fn(u8) -> Result<EncodedImage>,
+    encode_at: impl Fn(u8, bool) -> Result<EncodedImage>,
     patch_fraction: impl FnOnce() -> Option<f32>,
     score: impl Fn(&EncodedImage) -> Result<f64>,
 ) -> Result<MonotoneEncoded> {
-    let enc_req = encode_at(requested)?;
+    let enc_req = encode_at(requested, true)?;
     // `score` is NaN on the no-probe paths — never computed there (the whole point
     // of the near-1× property is that registry/photo encodes pay nothing extra).
     let unscored = |e: EncodedImage, probed: bool| MonotoneEncoded {
@@ -374,7 +394,7 @@ fn probe_monotone_core(
     let Ok(score_req) = score(&enc_req) else {
         return Ok(unscored(enc_req, true));
     };
-    let enc_a = encode_at(PROBE_ANCHOR_SPEED)?;
+    let enc_a = encode_at(PROBE_ANCHOR_SPEED, false)?;
     let Ok(score_a) = score(&enc_a) else {
         return Ok(unscored(enc_req, true));
     };
@@ -401,29 +421,48 @@ fn probe_monotone_core(
 }
 
 /// The automatic monotonicity path behind [`crate::encode_rgb8`]: runs
-/// [`encode_rgb8_monotone`] and returns just the chosen encode. Inert (a single
-/// [`encode_rgb8_once`]) on registry, non-bundle speeds, and photo-like content.
+/// `encode_rgb8_monotone_with_pulse` and returns just the chosen encode. Inert
+/// (a single `encode_rgb8_once_with_pulse`) on registry, non-bundle speeds, and
+/// photo-like content.
 #[cfg(feature = "auto-tune")]
-pub(crate) fn encode_rgb8_auto_monotone(
+pub(crate) fn encode_rgb8_auto_monotone_with_pulse(
     img: ImgRef<'_, Rgb<u8>>,
     config: &EncoderConfig,
     stop: StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
-    encode_rgb8_monotone(img, config, stop).map(|m| m.encoded)
+    encode_rgb8_monotone_with_pulse(img, config, stop, pulse).map(|m| m.encoded)
 }
 
-/// RGBA8 counterpart of [`encode_rgb8_monotone`] — same selective probe, scoring
-/// via [`score_rgba8`] (ssim2 composites alpha on mid-gray). `patch_fraction` is
-/// taken over the color channels (alpha dropped).
-#[cfg(feature = "auto-tune")]
+/// RGBA8 counterpart of [`encode_rgb8_monotone_with_pulse`] — same selective probe,
+/// scoring via [`score_rgba8`] (ssim2 composites alpha on mid-gray). `patch_fraction`
+/// is taken over the color channels (alpha dropped).
+#[cfg(all(test, feature = "auto-tune"))]
 pub(crate) fn encode_rgba8_monotone(
     img: ImgRef<'_, rgb::Rgba<u8>>,
     config: &EncoderConfig,
     stop: StopToken,
 ) -> Result<MonotoneEncoded> {
+    encode_rgba8_monotone_with_pulse(img, config, stop, None)
+}
+
+#[cfg(feature = "auto-tune")]
+fn encode_rgba8_monotone_with_pulse(
+    img: ImgRef<'_, rgb::Rgba<u8>>,
+    config: &EncoderConfig,
+    stop: StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<MonotoneEncoded> {
     probe_monotone_core(
         config.speed_value(),
-        |sp| encode_rgba8_once(img, &config.clone().speed(sp), stop.clone()),
+        |sp, primary| {
+            encode_rgba8_once_with_pulse(
+                img,
+                &config.clone().speed(sp),
+                stop.clone(),
+                if primary { pulse } else { None },
+            )
+        },
         || patch_fraction_rgba8(img),
         |e| score_rgba8(TargetMetric::Ssim2(0.0), img, &e.avif_file, &stop),
     )
@@ -432,12 +471,13 @@ pub(crate) fn encode_rgba8_monotone(
 /// The automatic monotonicity path behind [`crate::encode_rgba8`] — returns just
 /// the chosen encode.
 #[cfg(feature = "auto-tune")]
-pub(crate) fn encode_rgba8_auto_monotone(
+pub(crate) fn encode_rgba8_auto_monotone_with_pulse(
     img: ImgRef<'_, rgb::Rgba<u8>>,
     config: &EncoderConfig,
     stop: StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
-    encode_rgba8_monotone(img, config, stop).map(|m| m.encoded)
+    encode_rgba8_monotone_with_pulse(img, config, stop, pulse).map(|m| m.encoded)
 }
 
 /// Extract `patch_fraction` (zenanalyze id 23) from an RGB8 source, or `None`

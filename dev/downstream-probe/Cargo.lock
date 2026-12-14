@@ -126,9 +126,9 @@ dependencies = [
 
 [[package]]
 name = "autocfg"
-version = "1.5.1"
+version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "av1-grain"
@@ -276,14 +276,13 @@ dependencies = [
 
 [[package]]
 name = "generator"
-version = "0.8.13"
+version = "0.8.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66831419d9074e766421508dff218bf79d99616bc5e56e34599d3b433714a4a4"
+checksum = "3f4c75492d92a9ef4d26223a3d35070a9a652e5ad0c8bec7af0fdea63797c344"
 dependencies = [
  "libc",
  "log",
- "windows-core",
- "windows-sys",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -700,8 +699,7 @@ dependencies = [
 [[package]]
 name = "rav1d-disjoint-mut"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cbd2760c57ac46ac60694819d029ab8c909698b8b3a43905e77f366680339a7"
+source = "git+https://github.com/imazen/rav1d-safe?rev=08bc6548ebd68d0852d39e71b7904cf39006918d#08bc6548ebd68d0852d39e71b7904cf39006918d"
 dependencies = [
  "aligned",
  "loom",
@@ -712,8 +710,7 @@ dependencies = [
 [[package]]
 name = "rav1d-safe"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b43cdfd13a50bd907cc346a1d619cc7c17f8e213ed4c34c69626611837e00c60"
+source = "git+https://github.com/imazen/rav1d-safe?rev=08bc6548ebd68d0852d39e71b7904cf39006918d#08bc6548ebd68d0852d39e71b7904cf39006918d"
 dependencies = [
  "aligned",
  "archmage",
@@ -723,6 +720,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "enough",
+ "how-far",
  "likely_stable",
  "nasm-rs",
  "parking_lot",
@@ -1073,41 +1071,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d107c80dd656e1a2c254dfb1d57ece73b7f515b8a8684c270c23cab68f4a440d"
 
 [[package]]
-name = "windows-core"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "803590c6856f51d15fa2e9fabe4f4703122c8737f72ef2741b4ac09d4c2192f5"
-dependencies = [
- "windows-implement",
- "windows-interface",
- "windows-link 0.100.0",
- "windows-result",
- "windows-strings",
-]
-
-[[package]]
-name = "windows-implement"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bc1bc82e5a1b1a4d7255861b07881a0407b552f50a4d8543c0c7276fa96f6e8"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "windows-interface"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3f7005c3b757b9b82c2f40c0e71094ff1080adddaf3e8b6ce99b545d3c48796"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1115,27 +1078,9 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "windows-link"
-version = "0.100.0"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
-
-[[package]]
-name = "windows-result"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44873a1ef61c85d5e2991db91fe656cfcf0731097e00dff1ac860f1cb3b752a0"
-dependencies = [
- "windows-link 0.100.0",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.100.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
-dependencies = [
- "windows-link 0.100.0",
-]
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
 
 [[package]]
 name = "windows-sys"
@@ -1155,11 +1100,11 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "zenav1-svt"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "815f8b8801a1b8790d49d16ed06806ffd9a68244350240f063eac2797ddec2f8"
+source = "git+https://github.com/imazen/zenav1-svt?rev=00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1#00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1"
 dependencies = [
  "almost-enough",
  "enough",
+ "how-far",
  "whereat",
  "zenav1-svt-dsp",
  "zenav1-svt-encoder",
@@ -1170,8 +1115,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-dsp"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd893a0d3bca6eeb518b4569426706d3ad13dbd035df9097b53640c018ee38af"
+source = "git+https://github.com/imazen/zenav1-svt?rev=00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1#00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1"
 dependencies = [
  "archmage",
  "magetypes",
@@ -1181,8 +1125,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-encoder"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a93439431272100836451df6cceba523c1b7cd2a83747c4286486ff54bf674bf"
+source = "git+https://github.com/imazen/zenav1-svt?rev=00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1#00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1"
 dependencies = [
  "almost-enough",
  "archmage",
@@ -1199,8 +1142,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-types"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf3284bc8037ebaa3b968bca7eda9155e0653911b071878a5bcb7d49d5c89c23"
+source = "git+https://github.com/imazen/zenav1-svt?rev=00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1#00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1"
 dependencies = [
  "enough",
  "whereat",
@@ -1385,7 +1327,7 @@ dependencies = [
 [[package]]
 name = "zenrav1e"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zenrav1e?rev=203b6fc5f68032f272f08e496804d4c1e9c450ba#203b6fc5f68032f272f08e496804d4c1e9c450ba"
+source = "git+https://github.com/imazen/zenrav1e?rev=17898a59c50d23ce20c501b1dace40db9fe6b659#17898a59c50d23ce20c501b1dace40db9fe6b659"
 dependencies = [
  "aligned-vec",
  "arbitrary",
@@ -1396,6 +1338,7 @@ dependencies = [
  "built",
  "cfg-if",
  "enough",
+ "how-far",
  "interpolate_name",
  "itertools",
  "libfuzzer-sys",
@@ -1420,6 +1363,7 @@ name = "zenravif"
 version = "0.2.0"
 dependencies = [
  "almost-enough",
+ "how-far",
  "imgref",
  "loop9",
  "quick-error",

@@ -325,7 +325,8 @@ fn query_one(
                 .with_bit_depth(depth)
                 .with_chroma_subsampling(chroma)
                 .with_speed(preset)
-                .with_reference(reference);
+                .with_reference(reference)
+                .with_fast_decode(candidate.svt_fast_decode);
             if let Some(policy) = candidate.svt_route_policy {
                 encoder = encoder.with_policy(policy);
             }

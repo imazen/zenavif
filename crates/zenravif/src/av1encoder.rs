@@ -253,6 +253,11 @@ pub struct Encoder<'exif_slice> {
     /// per-superblock cancellation via `Context::set_stop()`.
     #[cfg(feature = "stop")]
     stop_token: Option<almost_enough::StopToken>,
+    /// Optional cooperative cancellation and progress pulse.
+    /// When the `stop` feature is enabled, this is forwarded to zenrav1e's
+    /// per-superblock cancellation and progress tracking via `Context::set_pulse()`.
+    #[cfg(feature = "stop")]
+    pulse: Option<how_far::SharedPulse>,
     /// Borrowed per-operation cancellation, checked at animation row/packet boundaries.
     #[cfg(feature = "stop")]
     animation_stop: Option<AnimationStopRef<'exif_slice>>,
@@ -366,6 +371,8 @@ impl<'exif_slice> Default for Encoder<'exif_slice> {
             cancellation_token: None,
             #[cfg(feature = "stop")]
             stop_token: None,
+            #[cfg(feature = "stop")]
+            pulse: None,
             #[cfg(feature = "stop")]
             animation_stop: None,
             timeout: None,
@@ -766,6 +773,8 @@ impl<'exif_slice> Encoder<'exif_slice> {
             #[cfg(feature = "stop")]
             stop_token: self.stop_token.clone(),
             #[cfg(feature = "stop")]
+            pulse: self.pulse.clone(),
+            #[cfg(feature = "stop")]
             call_stop: self.animation_stop.map(|stop| stop.0),
             marker: core::marker::PhantomData,
         }
@@ -800,6 +809,20 @@ impl<'exif_slice> Encoder<'exif_slice> {
     #[must_use]
     pub fn with_stop(mut self, stop: almost_enough::StopToken) -> Self {
         self.stop_token = Some(stop);
+        self
+    }
+
+    /// Set a cooperative cancellation and progress pulse for per-superblock
+    /// tracking and cancellation.
+    ///
+    /// When the `stop` feature is enabled, this pulse is forwarded to
+    /// zenrav1e's `Context::set_pulse()`, reporting superblock and
+    /// frame-packaging progress alongside cooperative cancellation.
+    #[cfg(feature = "stop")]
+    #[inline(always)]
+    #[must_use]
+    pub fn with_pulse(mut self, pulse: how_far::SharedPulse) -> Self {
+        self.pulse = Some(pulse);
         self
     }
 
@@ -1681,6 +1704,8 @@ impl Encoder<'_> {
                 max_pixels: self.max_pixels,
                 #[cfg(feature = "stop")]
                 stop_token: self.stop_token.clone(),
+                #[cfg(feature = "stop")]
+                pulse: self.pulse.clone(),
             },
             cancel_token,
             deadline,
@@ -2020,6 +2045,8 @@ impl Encoder<'_> {
                     max_pixels: self.max_pixels,
                     #[cfg(feature = "stop")]
                     stop_token: self.stop_token.clone(),
+                    #[cfg(feature = "stop")]
+                    pulse: self.pulse.clone(),
                 },
                 cancel_token,
                 deadline,
@@ -2088,7 +2115,24 @@ impl Encoder<'_> {
                         frame_hints_sb_q_scale: None,
                         max_pixels: self.max_pixels,
                         #[cfg(feature = "stop")]
-                        stop_token: self.stop_token.clone(),
+                        stop_token: match (&self.stop_token, &self.pulse) {
+                            (Some(stop), Some(pulse)) if almost_enough::Stop::may_stop(stop) => {
+                                Some(almost_enough::StopToken::new(almost_enough::OrStop::new(
+                                    stop.clone(),
+                                    pulse.clone(),
+                                )))
+                            }
+                            (Some(stop), _) => Some(stop.clone()),
+                            (None, Some(pulse)) => {
+                                Some(almost_enough::StopToken::new(pulse.clone()))
+                            }
+                            (None, None) => None,
+                        },
+                        // Progress is tracked on the color encode; alpha only
+                        // inherits cancellation so parallel tracks cannot race
+                        // on `set_total`.
+                        #[cfg(feature = "stop")]
+                        pulse: None,
                     },
                     cancel_token_alpha,
                     deadline,
@@ -2954,6 +2998,8 @@ struct Av1EncodeConfig {
     pub max_pixels: u64,
     #[cfg(feature = "stop")]
     pub stop_token: Option<almost_enough::StopToken>,
+    #[cfg(feature = "stop")]
+    pub pulse: Option<how_far::SharedPulse>,
 }
 
 fn rav1e_config(p: &Av1EncodeConfig) -> Config {
@@ -3369,12 +3415,23 @@ fn encode_to_av1<P: zenrav1e::Pixel>(
         .new_context()
         .map_err(|e| at!(Error::from(e)))?;
 
-    // Wire per-superblock cooperative cancellation via zenrav1e's stop feature.
-    // This enables cancellation DURING encoding, not just between packets.
-    // Prefer the direct stop token; fall back to wrapping CancellationToken.
+    // Wire per-superblock cooperative cancellation and progress via zenrav1e's
+    // stop feature. Prefer a live pulse (`Context::set_pulse`); fall back to
+    // `Context::set_stop` when only a stop token or CancellationToken exists.
     #[cfg(feature = "stop")]
     {
-        if let Some(ref stop) = p.stop_token {
+        if let Some(ref pulse) = p.pulse {
+            if let Some(ref stop) = p.stop_token
+                && almost_enough::Stop::may_stop(stop)
+            {
+                let combined =
+                    how_far::Pulse::share(&how_far::WithStop::new(pulse.as_pulse(), stop.clone()))
+                        .unwrap_or_else(|_| pulse.clone());
+                ctx.set_pulse(combined);
+            } else {
+                ctx.set_pulse(pulse.clone());
+            }
+        } else if let Some(ref stop) = p.stop_token {
             ctx.set_stop(std::sync::Arc::new(stop.clone()));
         } else if let Some(token) = cancel_token {
             ctx.set_stop(std::sync::Arc::new(token.clone()));

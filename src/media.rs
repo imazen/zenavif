@@ -181,6 +181,7 @@ fn config_obus(private: &[u8]) -> Option<&[u8]> {
 pub struct Av1VideoDecoder {
     dec: rav1d_safe::Decoder,
     owned_stop: Option<Arc<dyn Stop>>,
+    owned_pulse: Option<zencodec::SharedPulse>,
     config: Option<Arc<CodecConfig>>,
     max_extent: Option<(u32, u32)>,
     expected_av1c: Option<(u8, Subsampling, ChromaSiting)>,
@@ -242,6 +243,7 @@ impl Av1VideoDecoder {
         Ok(Self {
             dec,
             owned_stop: None,
+            owned_pulse: None,
             config: None,
             max_extent: None,
             expected_av1c: None,
@@ -287,6 +289,40 @@ impl Av1VideoDecoder {
         self
     }
 
+    /// Install an owned cooperative progress and cancellation pulse that rav1d
+    /// can report to and poll while decoding.
+    ///
+    /// This supplements the borrowed pulse on each session call and is kept
+    /// across reset.
+    pub fn with_pulse(mut self, pulse: zencodec::SharedPulse) -> Self {
+        self.dec.set_pulse(Some(pulse.clone()));
+        self.owned_pulse = Some(pulse);
+        self
+    }
+
+    fn check_owned_cancel(&self) -> Res<()> {
+        if let Some(owned) = &self.owned_stop {
+            owned.check()?;
+        }
+        if let Some(owned) = &self.owned_pulse {
+            owned.check()?;
+        }
+        Ok(())
+    }
+
+    fn maybe_attach_call_pulse(&mut self, pulse: Option<&dyn zencodec::Pulse>) {
+        use zencodec::how_far::ProgressExt as _;
+        if self.owned_pulse.is_none()
+            && self.owned_stop.is_none()
+            && let Some(p) = pulse
+            && p.live().is_some()
+            && let Ok(shared) = p.share()
+        {
+            self.dec.set_pulse(Some(shared.clone()));
+            self.owned_pulse = Some(shared);
+        }
+    }
+
     fn arm_prefix(&mut self) {
         self.prefix = self
             .config
@@ -301,9 +337,7 @@ impl Av1VideoDecoder {
             return Ok(true);
         };
         let result = self.dec.send_packet(p);
-        if let Some(owned) = &self.owned_stop {
-            owned.check()?;
-        }
+        self.check_owned_cancel()?;
         match result.map_err(decode_err)? {
             rav1d_safe::SendStatus::Accepted => {
                 self.stash = None;
@@ -467,11 +501,10 @@ impl VideoDecoder for Av1VideoDecoder {
     type Error = Av1SessionError;
 
     fn configure(&mut self, config: &CodecConfig, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
+        self.maybe_attach_call_pulse(pulse);
         let pulse = pulse.unwrap_or(&zencodec::NoPulse);
         pulse.check()?;
-        if let Some(owned) = &self.owned_stop {
-            owned.check()?;
-        }
+        self.check_owned_cancel()?;
         if config.codec != CodecId::Av1 {
             return Err(SessionError::Unsupported(UnsupportedMedia::Codec));
         }
@@ -485,11 +518,10 @@ impl VideoDecoder for Av1VideoDecoder {
         packet: &mut Packet,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Res<SendStatus> {
+        self.maybe_attach_call_pulse(pulse);
         let pulse = pulse.unwrap_or(&zencodec::NoPulse);
         pulse.check()?;
-        if let Some(owned) = &self.owned_stop {
-            owned.check()?;
-        }
+        self.check_owned_cancel()?;
         let Some(config) = &self.config else {
             return Err(SessionError::Protocol(ProtocolViolation::NotConfigured));
         };
@@ -553,9 +585,7 @@ impl VideoDecoder for Av1VideoDecoder {
             .with_offset(ordinal as i64)
             .with_context(Arc::new(context));
         let result = self.dec.send_packet(&mut p);
-        if let Some(owned) = &self.owned_stop {
-            owned.check()?;
-        }
+        self.check_owned_cancel()?;
         match result.map_err(decode_err)? {
             rav1d_safe::SendStatus::Accepted => {}
             // Accepted by the session; rav1d takes it once output drains.
@@ -565,20 +595,17 @@ impl VideoDecoder for Av1VideoDecoder {
     }
 
     fn receive(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<Receive<Frame>> {
+        self.maybe_attach_call_pulse(pulse);
         let pulse = pulse.unwrap_or(&zencodec::NoPulse);
         pulse.check()?;
-        if let Some(owned) = &self.owned_stop {
-            owned.check()?;
-        }
+        self.check_owned_cancel()?;
         if self.config.is_none() {
             return Err(SessionError::Protocol(ProtocolViolation::NotConfigured));
         }
         loop {
             self.tell_end_if_ready()?;
             let result = self.dec.receive();
-            if let Some(owned) = &self.owned_stop {
-                owned.check()?;
-            }
+            self.check_owned_cancel()?;
             match result.map_err(decode_err)? {
                 rav1d_safe::ReceiveStatus::Frame(f) => return Ok(Receive::Ready(self.frame(f)?)),
                 rav1d_safe::ReceiveStatus::EndOfStream => return Ok(Receive::EndOfStream),
@@ -599,24 +626,25 @@ impl VideoDecoder for Av1VideoDecoder {
     }
 
     fn end_input(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
+        self.maybe_attach_call_pulse(pulse);
         if let Some(p) = pulse {
             p.check()?;
         }
-        if let Some(owned) = &self.owned_stop {
-            owned.check()?;
-        }
+        self.check_owned_cancel()?;
         self.ended = true;
         self.tell_end_if_ready()
     }
 
     fn reset(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
+        self.maybe_attach_call_pulse(pulse);
         if let Some(p) = pulse {
             p.check()?;
         }
-        if let Some(owned) = &self.owned_stop {
-            owned.check()?;
-        }
+        self.check_owned_cancel()?;
         self.dec.reset();
+        if let Some(ref owned) = self.owned_pulse {
+            self.dec.set_pulse(Some(owned.clone()));
+        }
         self.stash = None;
         self.ended = false;
         self.told_end = false;
@@ -853,20 +881,6 @@ mod tests {
     }
 }
 
-/// Adapter forwarding a [`zencodec::SharedPulse`] as an [`enough::Stop`] for
-/// native decoder/encoder backends.
-struct PulseStop(zencodec::SharedPulse);
-
-impl Stop for PulseStop {
-    fn check(&self) -> Result<(), enough::StopReason> {
-        self.0.check()
-    }
-
-    fn may_stop(&self) -> bool {
-        self.0.may_stop()
-    }
-}
-
 /// Shareable [`VideoDecodeFactory`](zencodec_media::registry::VideoDecodeFactory)
 /// for AV1 streams backed by `rav1d-safe` ([`Av1VideoDecoder`]).
 #[derive(Clone, Debug, Default)]
@@ -937,7 +951,7 @@ impl Av1DecodeFactory {
             .map_err(zencodec_media::registry::MediaError::backend)?
             .with_max_extent((bound_w, bound_h))
             .with_max_caller_held(plan.max_retained_pictures.saturating_sub(8).max(1))
-            .with_stop(Arc::new(PulseStop(run.pulse().clone())));
+            .with_pulse(run.pulse().clone());
         if let Some(hint) = plan.config.private.as_deref().and_then(av1c_layout_hint) {
             let expected_gbr = if matches!(hint.1, Subsampling::Yuv444) {
                 plan.config
@@ -1346,6 +1360,7 @@ mod encode {
         clock: TimeBase,
         output: CodecConfig,
         owned_stop: Option<Arc<dyn Stop>>,
+        owned_pulse: Option<zencodec::SharedPulse>,
         /// Timing of frames sent and not yet out, by input frame number.
         queued: BTreeMap<u64, (Timestamp, Option<u64>)>,
         submitted: u64,
@@ -1526,6 +1541,7 @@ mod encode {
                 clock,
                 output,
                 owned_stop: None,
+                owned_pulse: None,
                 queued: BTreeMap::new(),
                 submitted: 0,
                 emitted: 0,
@@ -1550,6 +1566,47 @@ mod encode {
             }
             self.owned_stop = Some(stop);
             self
+        }
+
+        /// Install an owned cooperative progress and cancellation pulse that the
+        /// encoder backend can report to and poll.
+        pub fn with_pulse(mut self, pulse: zencodec::SharedPulse) -> Self {
+            self.install_pulse(&pulse);
+            self.owned_pulse = Some(pulse);
+            self
+        }
+
+        fn install_pulse(&mut self, pulse: &zencodec::SharedPulse) {
+            match &mut self.backend {
+                Backend::U8(c) => c.set_pulse(pulse.clone()),
+                Backend::U16(c) => c.set_pulse(pulse.clone()),
+                Backend::Svt(svt) => {
+                    svt.pipeline.stop = almost_enough::StopToken::new(pulse.clone());
+                }
+            }
+        }
+
+        fn check_owned_cancel(&self) -> Res<()> {
+            if let Some(owned) = &self.owned_stop {
+                owned.check()?;
+            }
+            if let Some(owned) = &self.owned_pulse {
+                owned.check()?;
+            }
+            Ok(())
+        }
+
+        fn maybe_attach_call_pulse(&mut self, pulse: Option<&dyn zencodec::Pulse>) {
+            use zencodec::how_far::ProgressExt as _;
+            if self.owned_pulse.is_none()
+                && self.owned_stop.is_none()
+                && let Some(p) = pulse
+                && p.live().is_some()
+                && let Ok(shared) = p.share()
+            {
+                self.install_pulse(&shared);
+                self.owned_pulse = Some(shared);
+            }
         }
 
         fn matches(&self, frame: &Frame) -> bool {
@@ -1597,9 +1654,7 @@ mod encode {
                         });
                     }
                 };
-                if let Some(owned) = &self.owned_stop {
-                    owned.check()?;
-                }
+                self.check_owned_cancel()?;
                 let encode_err = |m: String| SessionError::Codec(Av1SessionError::Encode(m));
                 match got {
                     Ok((data, input, frame_type)) => {
@@ -1914,11 +1969,11 @@ mod encode {
         type Error = Av1SessionError;
 
         fn send(&mut self, frame: &Frame, pulse: Option<&dyn zencodec::Pulse>) -> Res<SendStatus> {
+            self.maybe_attach_call_pulse(pulse);
+            let call_pulse = pulse;
             let pulse = pulse.unwrap_or(&zencodec::NoPulse);
             pulse.check()?;
-            if let Some(owned) = &self.owned_stop {
-                owned.check()?;
-            }
+            self.check_owned_cancel()?;
             if self.ended {
                 return Err(SessionError::Protocol(ProtocolViolation::SendAfterEnd));
             }
@@ -1961,7 +2016,18 @@ mod encode {
                     if let Some(owned) = &self.owned_stop {
                         owned.check()?;
                     }
+                    if let Some(owned) = &self.owned_pulse {
+                        owned.check()?;
+                    }
                     let (bytes, key) = encoded.map_err(input_err)?;
+                    {
+                        use zencodec::how_far::ProgressExt as _;
+                        if let Some(p) = call_pulse.filter(|p| p.live().is_some()) {
+                            p.advance(1);
+                        } else if let Some(ref owned) = self.owned_pulse {
+                            owned.as_pulse().advance(1);
+                        }
+                    }
                     let mut p = Packet::from_vec(bytes)
                         .map_err(|e| SessionError::Codec(Av1SessionError::Encode(e.to_string())))?
                         .with_pts(pts)
@@ -2022,11 +2088,10 @@ mod encode {
         }
 
         fn receive(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<Receive<Packet>> {
+            self.maybe_attach_call_pulse(pulse);
             let pulse = pulse.unwrap_or(&zencodec::NoPulse);
             pulse.check()?;
-            if let Some(owned) = &self.owned_stop {
-                owned.check()?;
-            }
+            self.check_owned_cancel()?;
             if let Some(p) = self.ready.take() {
                 return Ok(Receive::Ready(p));
             }
@@ -2044,12 +2109,11 @@ mod encode {
         }
 
         fn end_input(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
+            self.maybe_attach_call_pulse(pulse);
             if let Some(p) = pulse {
                 p.check()?;
             }
-            if let Some(owned) = &self.owned_stop {
-                owned.check()?;
-            }
+            self.check_owned_cancel()?;
             if !self.ended {
                 match &mut self.backend {
                     Backend::U8(c) => c.flush(),
@@ -2307,7 +2371,7 @@ mod encode {
                     }
                     other => zencodec_media::registry::MediaError::backend(other),
                 })?
-                .with_stop(Arc::new(super::PulseStop(run.pulse().clone())));
+                .with_pulse(run.pulse().clone());
             Ok(enc)
         }
     }

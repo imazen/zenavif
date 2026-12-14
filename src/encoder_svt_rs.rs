@@ -39,8 +39,8 @@
 
 mod animation;
 pub(crate) use animation::{
-    encode_animation_rgb8, encode_animation_rgb16, encode_animation_rgba8, encode_animation_rgba16,
-    svt_animation_gate,
+    encode_animation_rgb8_with_pulse, encode_animation_rgb16_with_pulse,
+    encode_animation_rgba8_with_pulse, encode_animation_rgba16_with_pulse, svt_animation_gate,
 };
 
 use crate::Result;
@@ -611,10 +611,15 @@ fn encode_mono_plane_svt(
     preset: i8,
     qp: u8,
     threads: usize,
+    fast_decode: svtav1::avif::FastDecode,
     color_description: svtav1::pipeline::ColorDescription,
     stop: &almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
     mode: FrameMode,
 ) -> Result<Vec<u8>> {
+    if let Some(p) = pulse {
+        p.check().map_err(|e| at!(Error::from(e)))?;
+    }
     let w = u32::try_from(width).map_err(|_| at!(Error::Encode("width exceeds u32".into())))?;
     let h = u32::try_from(height).map_err(|_| at!(Error::Encode("height exceeds u32".into())))?;
     let rc = svtav1::pipeline::RcConfig {
@@ -630,7 +635,8 @@ fn encode_mono_plane_svt(
         rc,
         0,
         1,
-    );
+    )
+    .with_fast_decode(fast_decode);
     pipeline.bit_depth = match plane {
         MonoPlane::Eight(_) => 8,
         MonoPlane::Ten(_) => 10,
@@ -640,7 +646,13 @@ fn encode_mono_plane_svt(
     // backend-seam obligation 3: a capability the backend accepts must be
     // threaded through in the same change.
     pipeline = mode.configure(pipeline);
-    pipeline.stop = stop.clone();
+    pipeline = match pulse {
+        Some(p) if stop.may_stop() => {
+            pipeline.with_stop(almost_enough::OrStop::new(stop.clone(), p.clone()))
+        }
+        Some(p) => pipeline.with_stop(p.clone()),
+        None => pipeline.with_stop(stop.clone()),
+    };
     // Bounded tile-parallel threading (byte-inert — tiles reassemble in
     // order; inert on today's single-tile frames but wired so a future
     // tile knob inherits the caller's thread budget). 0 = auto.
@@ -664,6 +676,10 @@ fn encode_mono_plane_svt(
         MonoPlane::Ten(plane) => pipeline.try_encode_frame_hbd(plane, stride),
     }
     .map_err(map_svt_encode_error)?;
+    if let Some(p) = pulse {
+        use zencodec::how_far::ProgressExt as _;
+        p.step(1).map_err(|e| at!(Error::from(e)))?;
+    }
     Ok(payload)
 }
 
@@ -819,8 +835,12 @@ fn encode_color_svt(
     color_primaries: u8,
     transfer_characteristics: u8,
     stop: &almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
     mode: FrameMode,
 ) -> Result<Vec<u8>> {
+    if let Some(p) = pulse {
+        p.check().map_err(|e| at!(Error::from(e)))?;
+    }
     let w = u32::try_from(width).map_err(|_| at!(Error::Encode("width exceeds u32".into())))?;
     let h = u32::try_from(height).map_err(|_| at!(Error::Encode("height exceeds u32".into())))?;
     let qp = if config.lossless {
@@ -847,7 +867,8 @@ fn encode_color_svt(
             svtav1::pipeline::ChromaFormat::Yuv444
         } else {
             svtav1::pipeline::ChromaFormat::Yuv420
-        }));
+        }))
+        .with_fast_decode(config.svt_fast_decode);
     apply_svt_params(&mut pipeline, config);
     pipeline.enhancements = config.svt_route_enhancements;
     pipeline.film_grain = config.svt_film_grain.clone();
@@ -866,12 +887,18 @@ fn encode_color_svt(
         full_range: true,
     };
     pipeline = mode.configure(pipeline);
-    pipeline.stop = stop.clone();
+    pipeline = match pulse {
+        Some(p) if stop.may_stop() => {
+            pipeline.with_stop(almost_enough::OrStop::new(stop.clone(), p.clone()))
+        }
+        Some(p) => pipeline.with_stop(p.clone()),
+        None => pipeline.with_stop(stop.clone()),
+    };
     // Caller's thread budget (see encode_mono_plane_svt for semantics).
     pipeline.thread_count = config.threads.unwrap_or(0);
 
     // TD + sequence header + frame OBUs, muxed verbatim (module docs).
-    match planes {
+    let payload = match planes {
         ColorPlanes::Eight { y, u, v } => {
             if is_444 {
                 pipeline.try_encode_frame_444(y, u, v, width)
@@ -887,7 +914,12 @@ fn encode_color_svt(
             }
         }
     }
-    .map_err(map_svt_encode_error)
+    .map_err(map_svt_encode_error)?;
+    if let Some(p) = pulse {
+        use zencodec::how_far::ProgressExt as _;
+        p.step(1).map_err(|e| at!(Error::from(e)))?;
+    }
+    Ok(payload)
 }
 
 /// Build the AVIF muxer with the config's container-level metadata applied
@@ -1053,6 +1085,7 @@ fn encode_rgb8_frame(
     img: ImgRef<'_, Rgb<u8>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
     mode: FrameMode,
 ) -> Result<CodedSvtFrame> {
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1109,6 +1142,7 @@ fn encode_rgb8_frame(
         color_primaries,
         transfer_characteristics,
         &stop,
+        pulse,
         mode,
     )?;
 
@@ -1143,6 +1177,7 @@ fn alpha_color_description() -> svtav1::pipeline::ColorDescription {
 /// Encode a colour 4:2:0 payload plus a Cs400 alpha payload — the
 /// shared tail of the RGBA entry points. `alpha` is a tight plane at
 /// `bit_depth` (8 or 10).
+#[expect(clippy::too_many_arguments, reason = "internal color+alpha helper")]
 fn encode_rgba_planes_svt(
     planes: &ColorPlanes,
     alpha: MonoPlane<'_>,
@@ -1150,6 +1185,7 @@ fn encode_rgba_planes_svt(
     height: usize,
     config: &EncoderConfig,
     stop: &almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
     mode: FrameMode,
 ) -> Result<CodedSvtFrame> {
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1171,6 +1207,7 @@ fn encode_rgba_planes_svt(
         color_primaries,
         transfer_characteristics,
         stop,
+        pulse,
         mode,
     )?;
 
@@ -1183,8 +1220,10 @@ fn encode_rgba_planes_svt(
         preset as i8,
         alpha_qp,
         config.threads.unwrap_or(0),
+        config.svt_fast_decode,
         alpha_color_description(),
         stop,
+        pulse,
         mode,
     )?;
 
@@ -1213,6 +1252,7 @@ fn encode_rgba8_frame(
     img: ImgRef<'_, rgb::Rgba<u8>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
     mode: FrameMode,
 ) -> Result<CodedSvtFrame> {
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1265,6 +1305,7 @@ fn encode_rgba8_frame(
             height,
             config,
             &stop,
+            pulse,
             mode,
         )
     } else {
@@ -1279,6 +1320,7 @@ fn encode_rgba8_frame(
             height,
             config,
             &stop,
+            pulse,
             mode,
         )
     }
@@ -1296,6 +1338,7 @@ fn encode_rgb16_frame(
     img: ImgRef<'_, Rgb<u16>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
     mode: FrameMode,
 ) -> Result<CodedSvtFrame> {
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1327,6 +1370,7 @@ fn encode_rgb16_frame(
         color_primaries,
         transfer_characteristics,
         &stop,
+        pulse,
         mode,
     )?;
 
@@ -1350,6 +1394,7 @@ fn encode_rgba16_frame(
     img: ImgRef<'_, rgb::Rgba<u16>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
     mode: FrameMode,
 ) -> Result<CodedSvtFrame> {
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1379,6 +1424,7 @@ fn encode_rgba16_frame(
             height,
             config,
             &stop,
+            pulse,
             mode,
         )
     } else {
@@ -1396,6 +1442,7 @@ fn encode_rgba16_frame(
             height,
             config,
             &stop,
+            pulse,
             mode,
         )
     }
@@ -1410,6 +1457,7 @@ fn encode_gray8_frame(
     img: ImgRef<'_, u8>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
     mode: FrameMode,
 ) -> Result<CodedSvtFrame> {
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1453,8 +1501,10 @@ fn encode_gray8_frame(
             preset,
             qp,
             config.threads.unwrap_or(0),
+            config.svt_fast_decode,
             color_description,
             &stop,
+            pulse,
             mode,
         )?
     } else {
@@ -1470,8 +1520,10 @@ fn encode_gray8_frame(
             preset,
             qp,
             config.threads.unwrap_or(0),
+            config.svt_fast_decode,
             color_description,
             &stop,
+            pulse,
             mode,
         )?
     };
@@ -1489,45 +1541,50 @@ fn encode_gray8_frame(
     )
 }
 
-pub(crate) fn encode_rgb8_svt_rs(
+pub(crate) fn encode_rgb8_svt_rs_with_pulse(
     img: ImgRef<'_, Rgb<u8>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
-    encode_rgb8_frame(img, config, stop, FrameMode::Still)?.mux_still(config)
+    encode_rgb8_frame(img, config, stop, pulse, FrameMode::Still)?.mux_still(config)
 }
 
-pub(crate) fn encode_rgba8_svt_rs(
+pub(crate) fn encode_rgba8_svt_rs_with_pulse(
     img: ImgRef<'_, rgb::Rgba<u8>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
-    encode_rgba8_frame(img, config, stop, FrameMode::Still)?.mux_still(config)
+    encode_rgba8_frame(img, config, stop, pulse, FrameMode::Still)?.mux_still(config)
 }
 
-pub(crate) fn encode_rgb16_svt_rs(
+pub(crate) fn encode_rgb16_svt_rs_with_pulse(
     img: ImgRef<'_, Rgb<u16>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
-    encode_rgb16_frame(img, config, stop, FrameMode::Still)?.mux_still(config)
+    encode_rgb16_frame(img, config, stop, pulse, FrameMode::Still)?.mux_still(config)
 }
 
-pub(crate) fn encode_rgba16_svt_rs(
+pub(crate) fn encode_rgba16_svt_rs_with_pulse(
     img: ImgRef<'_, rgb::Rgba<u16>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
-    encode_rgba16_frame(img, config, stop, FrameMode::Still)?.mux_still(config)
+    encode_rgba16_frame(img, config, stop, pulse, FrameMode::Still)?.mux_still(config)
 }
 
 #[cfg(feature = "encode-mono")]
-pub(crate) fn encode_gray8_svt_rs(
+pub(crate) fn encode_gray8_svt_rs_with_pulse(
     img: ImgRef<'_, u8>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
-    encode_gray8_frame(img, config, stop, FrameMode::Still)?.mux_still(config)
+    encode_gray8_frame(img, config, stop, pulse, FrameMode::Still)?.mux_still(config)
 }
 
 #[cfg(test)]

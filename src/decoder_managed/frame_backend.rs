@@ -230,6 +230,12 @@ impl Av1FrameBackend {
         }
     }
 
+    pub(crate) fn clear_pulse(&mut self) {
+        if let Some(rav1d) = self.rav1d_mut() {
+            rav1d.clear_pulse();
+        }
+    }
+
     pub(crate) fn rav1d_mut(&mut self) -> Option<&mut ManagedRav1d> {
         match self {
             Self::Rav1dSafe { rav1d, .. } => Some(rav1d),
@@ -240,16 +246,35 @@ impl Av1FrameBackend {
 
     /// Decode a single AV1 still-image payload using this backend with default
     /// operating-point and layer selection.
+    #[allow(dead_code)]
     pub(crate) fn decode_frame(
         &mut self,
         data: &[u8],
         context: &'static str,
         stop: &(impl Stop + ?Sized),
     ) -> Result<DecodedAv1Frame> {
-        self.decode_frame_with_selection(data, LayerSelection::default(), context, stop)
+        self.decode_frame_with_selection_pulse(data, LayerSelection::default(), context, None, stop)
+    }
+
+    /// Decode a single AV1 still-image payload with optional `Pulse` progress/cancellation.
+    pub(crate) fn decode_frame_with_pulse(
+        &mut self,
+        data: &[u8],
+        context: &'static str,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
+        self.decode_frame_with_selection_pulse(
+            data,
+            LayerSelection::default(),
+            context,
+            pulse,
+            stop,
+        )
     }
 
     /// Decode a single AV1 item payload honoring `a1op`/`lsel`/`a1lx` selection.
+    #[allow(dead_code)]
     pub(crate) fn decode_frame_with_selection(
         &mut self,
         data: &[u8],
@@ -257,10 +282,23 @@ impl Av1FrameBackend {
         context: &'static str,
         stop: &(impl Stop + ?Sized),
     ) -> Result<DecodedAv1Frame> {
+        self.decode_frame_with_selection_pulse(data, sel, context, None, stop)
+    }
+
+    /// Decode a single AV1 item payload honoring `a1op`/`lsel`/`a1lx` selection
+    /// and optional `Pulse` progress/cancellation.
+    pub(crate) fn decode_frame_with_selection_pulse(
+        &mut self,
+        data: &[u8],
+        sel: LayerSelection,
+        context: &'static str,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
         self.check_selection_supported(sel)?;
         if !self.is_single_frame() && sel.is_default() {
-            return self.decode_resolved_frame(data, sel, &[], context, stop);
+            return self.decode_resolved_frame_with_pulse(data, sel, &[], context, pulse, stop);
         }
         let (alloc_pref, max_memory_bytes) = self.alloc_pref_and_budget();
         let resolved = sel
@@ -277,22 +315,38 @@ impl Av1FrameBackend {
                     at!(Error::ResourceLimit(err.to_string()))
                 }
             })?;
-        self.decode_resolved_frame(
+        self.decode_resolved_frame_with_pulse(
             resolved.bytes.as_slice(),
             sel,
             resolved.visible_spatial_ids.as_slice(),
             context,
+            pulse,
             stop,
         )
     }
 
     /// Decode an already-resolved (and optionally pruned) AV1 bitstream.
+    #[allow(dead_code)]
     pub(crate) fn decode_resolved_frame(
         &mut self,
         data: &[u8],
         sel: LayerSelection,
         visible_spatial_ids: &[u8],
         context: &'static str,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
+        self.decode_resolved_frame_with_pulse(data, sel, visible_spatial_ids, context, None, stop)
+    }
+
+    /// Decode an already-resolved (and optionally pruned) AV1 bitstream with
+    /// optional `Pulse` progress/cancellation.
+    pub(crate) fn decode_resolved_frame_with_pulse(
+        &mut self,
+        data: &[u8],
+        sel: LayerSelection,
+        visible_spatial_ids: &[u8],
+        context: &'static str,
+        pulse: Option<&zencodec::SharedPulse>,
         stop: &(impl Stop + ?Sized),
     ) -> Result<DecodedAv1Frame> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -307,7 +361,7 @@ impl Av1FrameBackend {
             } => {
                 if sel.is_default() {
                     return rav1d
-                        .decode_frame(data, context, stop)
+                        .decode_frame_with_pulse(data, context, pulse, stop)
                         .map(DecodedAv1Frame::Rav1dSafe);
                 }
                 let mut settings = Settings::default();
@@ -322,14 +376,18 @@ impl Av1FrameBackend {
                         .at()
                 })?;
                 let mut temp = ManagedRav1d::new(decoder);
-                temp.decode_layered_frame(
+                let out = temp.decode_layered_frame_with_pulse(
                     data,
                     sel.target_layer,
                     visible_spatial_ids,
                     context,
+                    pulse,
                     stop,
-                )
-                .map(DecodedAv1Frame::Rav1dSafe)
+                );
+                if pulse.is_some() {
+                    temp.clear_pulse();
+                }
+                out.map(DecodedAv1Frame::Rav1dSafe)
             }
             #[cfg(feature = "zenav1-aom")]
             Self::Zenav1Aom {
@@ -338,8 +396,14 @@ impl Av1FrameBackend {
                 ..
             } => {
                 validate_single_frame_visible_layers(sel, visible_spatial_ids)?;
-                super::aom::decode_item_aom(data, *frame_size_limit, *alloc_pref, stop)
-                    .map(DecodedAv1Frame::Zenav1Aom)
+                super::aom::decode_item_aom_with_pulse(
+                    data,
+                    *frame_size_limit,
+                    *alloc_pref,
+                    pulse,
+                    stop,
+                )
+                .map(DecodedAv1Frame::Zenav1Aom)
             }
         }
     }
@@ -405,6 +469,12 @@ impl Av1FrameBackend {
                 Ok((StripConverter::new_from_pixels(pixels), info))
             }
         }
+    }
+}
+
+impl Drop for Av1FrameBackend {
+    fn drop(&mut self) {
+        self.clear_pulse();
     }
 }
 

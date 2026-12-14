@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenravif.txt 170 lines (supported surface) | zenravif.features.txt 19 added (features: asm,imazen,stop,threading) | zenravif.internal.txt 30 lines (23 hidden + 21 excluded-feature)
+# files: zenravif.txt 170 lines (supported surface) | zenravif.features.txt 20 added (features: asm,imazen,stop,threading) | zenravif.internal.txt 30 lines (23 hidden + 21 excluded-feature)
 
 ## summary
 #

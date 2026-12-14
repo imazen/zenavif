@@ -427,50 +427,126 @@ fn aom_restoration_stops_collapse_at_fast_presets() {
 
 #[cfg(feature = "zenav1-svt")]
 #[test]
-fn svt_collapses_aliased_speeds_and_explicitly_refuses_filter_controls() {
+fn svt_exposes_fast_decode_tiers_and_collapses_aliased_speeds_and_lossless() {
     use zenavif::Av1Backend;
+    use zencodec::encode::Fidelity;
+
+    // SVT disables loop restoration on frames with width or height < 64
+    // (small_frame_disables_restoration), so exercise a 128x96 input where
+    // Normal / Fast / Fastest produce distinct in-loop filter bitstreams.
+    let (sw, sh) = (128u32, 96u32);
+    let svt_rgb: Vec<u8> = (0..sw * sh)
+        .flat_map(|i| {
+            let (x, y) = (i % sw, i / sw);
+            [(x * 13 + y) as u8, (y * 11 + x) as u8, (i * 7) as u8]
+        })
+        .collect();
     let config = config();
-    let image = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
-    let base = EncodeParams::new().with_custom(
+    let image = ImageCharacteristics::new(sw, sh, PixelFormat::RGB8_SRGB);
+    let pixels = PixelView::from_bytes(&svt_rgb, sw, sh, &formats::RGB8_SRGB).unwrap();
+    let base_no_effort = EncodeParams::new().with_custom(
         AvifCustomParams::new()
             .with_backend(Av1Backend::Zenav1Svt)
             .with_chroma_subsampling(EncodeChromaSubsampling::Yuv420),
     );
+    let base = base_no_effort
+        .clone()
+        .with_effort(Effort::codec_specific(5));
     let current = base.apply(config.clone()).unwrap();
     assert_eq!(current.supported_efforts().steps().len(), 7);
     assert_eq!(current.supported_efforts().native_range(), Some([9, 0]));
-    assert_eq!(current.supported_decode_complexities().len(), 1);
+    assert_eq!(current.supported_decode_complexities().len(), 3);
     assert!(
         current
+            .clone()
             .try_with_decode_complexity(DecodeComplexity::Fast)
-            .is_err()
+            .is_ok()
     );
-    let request = base
+    assert!(
+        current
+            .try_with_decode_complexity(DecodeComplexity::Fastest)
+            .is_ok()
+    );
+
+    let resolve = |params| {
+        config
+            .try_resolve_operating_point_with(params, &image)
+            .unwrap()
+    };
+    let fast_params = base.clone().with_decode_complexity(DecodeComplexity::Fast);
+    let fastest_params = base
         .clone()
         .with_decode_complexity(DecodeComplexity::Fastest);
-    let snap = request.with_conflict_policy(ConflictPolicy::SnapToSupported);
-    let point = config
-        .try_resolve_operating_point_with(&snap, &image)
-        .unwrap();
+    let normal_pt = resolve(&base);
+    let fast_pt = resolve(&fast_params);
+    let fastest_pt = resolve(&fastest_params);
     assert_eq!(
-        point.effective_decode_complexity(),
+        normal_pt.effective_decode_complexity(),
         DecodeComplexity::Unconstrained
     );
-    assert!(matches!(
-        point.adjustments(),
-        [ResolutionAdjustment::Snapped {
-            axis: ResolutionAxis::DecodeComplexity,
-            ..
-        }]
-    ));
+    assert_eq!(
+        fast_pt.effective_decode_complexity(),
+        DecodeComplexity::Fast
+    );
+    assert_eq!(
+        fastest_pt.effective_decode_complexity(),
+        DecodeComplexity::Fastest
+    );
+    assert!(!normal_pt.collapses_with(&fast_pt));
+    assert!(!fast_pt.collapses_with(&fastest_pt));
+    assert!(!normal_pt.collapses_with(&fastest_pt));
+
+    let normal_bytes = encode(&config, &base, pixels.clone());
+    let fast_bytes = encode(&config, &fast_params, pixels.clone());
+    let fastest_bytes = encode(&config, &fastest_params, pixels.clone());
+    assert_ne!(normal_bytes, fast_bytes);
+    assert_ne!(fast_bytes, fastest_bytes);
+    assert_ne!(normal_bytes, fastest_bytes);
+    assert_eq!(
+        fast_bytes,
+        encode(
+            &config,
+            &fast_pt.apply_to_params(&fast_params),
+            pixels.clone()
+        )
+    );
+    assert_eq!(
+        fastest_bytes,
+        encode(
+            &config,
+            &fastest_pt.apply_to_params(&fastest_params),
+            pixels
+        )
+    );
+    witness("svt-normal", &normal_bytes);
+    witness("svt-fast", &fast_bytes);
+    witness("svt-fastest", &fastest_bytes);
+
+    let lossless_base = EncodeParams::new().with_custom(
+        AvifCustomParams::new()
+            .with_backend(Av1Backend::Zenav1Svt)
+            .with_color_model(zenavif::EncodeColorModel::Rgb)
+            .with_chroma_subsampling(EncodeChromaSubsampling::Yuv444),
+    );
+    let lossless_normal = lossless_base.clone().with_fidelity(Fidelity::Lossless);
+    let lossless_fastest = lossless_normal
+        .clone()
+        .with_decode_complexity(DecodeComplexity::Fastest);
+    let normal_ll_pt = resolve(&lossless_normal);
+    let fastest_ll_pt = resolve(&lossless_fastest);
+    assert_eq!(
+        fastest_ll_pt.effective_decode_complexity(),
+        DecodeComplexity::Unconstrained
+    );
+    assert!(normal_ll_pt.collapses_with(&fastest_ll_pt));
     let by_speed = |speed| {
-        let custom = base
+        let custom = base_no_effort
             .custom_as::<AvifCustomParams>()
             .unwrap()
             .clone()
             .with_speed(speed);
         config
-            .try_resolve_operating_point_with(&base.clone().with_custom(custom), &image)
+            .try_resolve_operating_point_with(&base_no_effort.clone().with_custom(custom), &image)
             .unwrap()
     };
     assert!(by_speed(7).collapses_with(&by_speed(10)));

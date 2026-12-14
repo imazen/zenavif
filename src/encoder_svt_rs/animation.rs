@@ -7,12 +7,13 @@ use zenavif_serialize::{
     animated::{AnimFrame, AnimatedImage},
 };
 
-pub(crate) fn encode_animation_rgb8<F: AnimationInput<RGB8>>(
+pub(crate) fn encode_animation_rgb8_with_pulse<F: AnimationInput<RGB8>>(
     frames: &[F],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<crate::EncodedAnimation> {
     encode_frames(
         frames,
@@ -22,16 +23,17 @@ pub(crate) fn encode_animation_rgb8<F: AnimationInput<RGB8>>(
         call_stop,
         |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
         false,
-        |f, mode, token| encode_rgb8_frame(f.pixels(), config, token, mode),
+        |f, mode, token| encode_rgb8_frame(f.pixels(), config, token, pulse, mode),
     )
 }
 
-pub(crate) fn encode_animation_rgba8<F: AnimationInput<RGBA8>>(
+pub(crate) fn encode_animation_rgba8_with_pulse<F: AnimationInput<RGBA8>>(
     frames: &[F],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<crate::EncodedAnimation> {
     encode_frames(
         frames,
@@ -41,16 +43,17 @@ pub(crate) fn encode_animation_rgba8<F: AnimationInput<RGBA8>>(
         call_stop,
         |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
         false,
-        |f, mode, token| encode_rgba8_frame(f.pixels(), config, token, mode),
+        |f, mode, token| encode_rgba8_frame(f.pixels(), config, token, pulse, mode),
     )
 }
 
-pub(crate) fn encode_animation_rgb16<F: AnimationInput<RGB16>>(
+pub(crate) fn encode_animation_rgb16_with_pulse<F: AnimationInput<RGB16>>(
     frames: &[F],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<crate::EncodedAnimation> {
     encode_frames(
         frames,
@@ -60,16 +63,17 @@ pub(crate) fn encode_animation_rgb16<F: AnimationInput<RGB16>>(
         call_stop,
         |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
         true,
-        |f, mode, token| encode_rgb16_frame(f.pixels(), config, token, mode),
+        |f, mode, token| encode_rgb16_frame(f.pixels(), config, token, pulse, mode),
     )
 }
 
-pub(crate) fn encode_animation_rgba16<F: AnimationInput<RGBA16>>(
+pub(crate) fn encode_animation_rgba16_with_pulse<F: AnimationInput<RGBA16>>(
     frames: &[F],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<crate::EncodedAnimation> {
     encode_frames(
         frames,
@@ -79,7 +83,7 @@ pub(crate) fn encode_animation_rgba16<F: AnimationInput<RGBA16>>(
         call_stop,
         |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
         true,
-        |f, mode, token| encode_rgba16_frame(f.pixels(), config, token, mode),
+        |f, mode, token| encode_rgba16_frame(f.pixels(), config, token, pulse, mode),
     )
 }
 

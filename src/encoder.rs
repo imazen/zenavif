@@ -380,6 +380,8 @@ pub struct EncoderConfig {
     pub(crate) svt_route_enhancements: svtav1::avif::ZenEnhancements,
     #[cfg(feature = "zenav1-svt")]
     pub(crate) svt_film_grain: svtav1::pipeline::FilmGrainConfig,
+    #[cfg(feature = "zenav1-svt")]
+    pub(crate) svt_fast_decode: svtav1::avif::FastDecode,
     pub(crate) quality: f32,
     pub(crate) speed: u8,
     #[cfg(feature = "zenav1-aom-encode")]
@@ -523,6 +525,8 @@ impl Default for EncoderConfig {
             svt_route_enhancements: Default::default(),
             #[cfg(feature = "zenav1-svt")]
             svt_film_grain: Default::default(),
+            #[cfg(feature = "zenav1-svt")]
+            svt_fast_decode: svtav1::avif::FastDecode::Normal,
             quality: 75.0,
             speed: 4,
             #[cfg(feature = "zenav1-aom-encode")]
@@ -1392,11 +1396,12 @@ pub(crate) fn zenravif_lossless_error(config: &EncoderConfig) -> Option<&'static
         .then_some("zenravif lossless requires the `encode-imazen` cargo feature")
 }
 
-fn build_ravif_encoder(
-    config: &EncoderConfig,
+fn build_ravif_encoder<'a>(
+    config: &'a EncoderConfig,
     stop: almost_enough::StopToken,
     input_is_16bit: bool,
-) -> Result<ravif::Encoder<'_>> {
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<ravif::Encoder<'a>> {
     if let Some(reason) = zenravif_lossless_error(config) {
         return Err(at!(Error::Unsupported(reason)));
     }
@@ -1562,8 +1567,13 @@ fn build_ravif_encoder(
         // }
         let _ = &config.palette_preference; // release-gated; silence unused-field until the bump
     }
-    // Forward stop token for per-superblock cooperative cancellation.
-    enc = enc.with_stop(stop);
+    // Forward pulse (preferred, carries superblock progress + cancellation)
+    // or stop token for per-superblock cooperative cancellation.
+    if let Some(pulse) = pulse {
+        enc = enc.with_pulse(pulse.clone());
+    } else {
+        enc = enc.with_stop(stop);
+    }
     Ok(enc)
 }
 
@@ -1590,6 +1600,15 @@ pub fn encode_rgb8(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedImage> {
+    encode_rgb8_with_pulse(img, config, stop, None)
+}
+
+pub(crate) fn encode_rgb8_with_pulse(
+    img: ImgRef<'_, Rgb<u8>>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<EncodedImage> {
     let config = &*crate::backend_router::resolve_still_backend(
         config,
         crate::backend_router::StillInput::Rgb8 {
@@ -1601,25 +1620,35 @@ pub fn encode_rgb8(
     // zenravif speed ladder; the zenav1-svt backend takes the plain
     // single-encode path (its own speed↔RD behavior is unmeasured here).
     if config.backend == Av1Backend::Zenav1Svt || config.backend == Av1Backend::Zenav1Aom {
-        return encode_rgb8_once(img, config, stop);
+        return encode_rgb8_once_with_pulse(img, config, stop, pulse);
     }
     #[cfg(all(feature = "target-quality", feature = "auto-tune"))]
     {
-        crate::target_quality::encode_rgb8_auto_monotone(img, config, stop)
+        crate::target_quality::encode_rgb8_auto_monotone_with_pulse(img, config, stop, pulse)
     }
     #[cfg(not(all(feature = "target-quality", feature = "auto-tune")))]
     {
-        encode_rgb8_once(img, config, stop)
+        encode_rgb8_once_with_pulse(img, config, stop, pulse)
     }
 }
 
 /// Single-encode primitive with no monotonicity probe — the building block used
 /// by [`encode_rgb8`], the target-quality search, and the two-pass path (each of
 /// which must control its own repeated encodes without nesting the probe).
+#[allow(dead_code)]
 pub(crate) fn encode_rgb8_once(
     img: ImgRef<'_, Rgb<u8>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+) -> Result<EncodedImage> {
+    encode_rgb8_once_with_pulse(img, config, stop, None)
+}
+
+pub(crate) fn encode_rgb8_once_with_pulse(
+    img: ImgRef<'_, Rgb<u8>>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
     let config = &*crate::backend_router::resolve_still_backend(
         config,
@@ -1646,7 +1675,7 @@ pub(crate) fn encode_rgb8_once(
     if config.backend == Av1Backend::Zenav1Svt {
         #[cfg(feature = "zenav1-svt")]
         {
-            return crate::encoder_svt_rs::encode_rgb8_svt_rs(img, config, stop);
+            return crate::encoder_svt_rs::encode_rgb8_svt_rs_with_pulse(img, config, stop, pulse);
         }
         #[cfg(not(feature = "zenav1-svt"))]
         {
@@ -1660,7 +1689,7 @@ pub(crate) fn encode_rgb8_once(
     if config.backend == Av1Backend::Zenav1Aom {
         #[cfg(feature = "zenav1-aom-encode")]
         {
-            return crate::encoder_aom::encode_rgb8_aom(img, config, stop);
+            return crate::encoder_aom::encode_rgb8_aom_with_pulse(img, config, stop, pulse);
         }
         #[cfg(not(feature = "zenav1-aom-encode"))]
         {
@@ -1670,7 +1699,7 @@ pub(crate) fn encode_rgb8_once(
         }
     }
 
-    let enc = build_ravif_encoder(config, stop, false)?;
+    let enc = build_ravif_encoder(config, stop, false, pulse)?;
     let result = enc
         .encode_rgb(img)
         .map_err_at(error_from_ravif)
@@ -1699,6 +1728,16 @@ pub fn encode_gray8(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedImage> {
+    encode_gray8_with_pulse(img, config, stop, None)
+}
+
+#[cfg(feature = "encode-mono")]
+pub(crate) fn encode_gray8_with_pulse(
+    img: ImgRef<'_, u8>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<EncodedImage> {
     let config = &*crate::backend_router::resolve_still_backend(
         config,
         crate::backend_router::StillInput::Gray8 {
@@ -1717,11 +1756,11 @@ pub fn encode_gray8(
         .map_err(|e| at!(Error::InvalidParameters(e.to_string())))?;
     #[cfg(feature = "zenav1-svt")]
     if config.backend == Av1Backend::Zenav1Svt {
-        return crate::encoder_svt_rs::encode_gray8_svt_rs(img, config, stop);
+        return crate::encoder_svt_rs::encode_gray8_svt_rs_with_pulse(img, config, stop, pulse);
     }
     #[cfg(feature = "zenav1-aom-encode")]
     if config.backend == Av1Backend::Zenav1Aom {
-        return crate::encoder_aom::encode_gray8_aom(img, config, stop);
+        return crate::encoder_aom::encode_gray8_aom_with_pulse(img, config, stop, pulse);
     }
     // Without the feature the fall-through below would reach
     // `reject_aom_backend`, whose message says the backend "does not support
@@ -1737,7 +1776,7 @@ pub fn encode_gray8(
     }
     reject_svt_rs_backend(config, "encode_gray8")?;
 
-    let enc = build_ravif_encoder(config, stop, false)?;
+    let enc = build_ravif_encoder(config, stop, false, pulse)?;
     let result = enc
         .encode_gray8(img)
         .map_err_at(error_from_ravif)
@@ -1767,6 +1806,15 @@ pub fn encode_rgba8(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedImage> {
+    encode_rgba8_with_pulse(img, config, stop, None)
+}
+
+pub(crate) fn encode_rgba8_with_pulse(
+    img: ImgRef<'_, Rgba<u8>>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<EncodedImage> {
     let config = &*crate::backend_router::resolve_still_backend(
         config,
         crate::backend_router::StillInput::Rgba8 {
@@ -1777,23 +1825,33 @@ pub fn encode_rgba8(
     // Skip the probe machinery for the zenav1-svt backend: `encode_rgba8_once`
     // dispatches it directly (no monotonicity-probe support there).
     if config.backend == Av1Backend::Zenav1Svt {
-        return encode_rgba8_once(img, config, stop);
+        return encode_rgba8_once_with_pulse(img, config, stop, pulse);
     }
     #[cfg(all(feature = "target-quality", feature = "auto-tune"))]
     {
-        crate::target_quality::encode_rgba8_auto_monotone(img, config, stop)
+        crate::target_quality::encode_rgba8_auto_monotone_with_pulse(img, config, stop, pulse)
     }
     #[cfg(not(all(feature = "target-quality", feature = "auto-tune")))]
     {
-        encode_rgba8_once(img, config, stop)
+        encode_rgba8_once_with_pulse(img, config, stop, pulse)
     }
 }
 
 /// Single-encode RGBA8 primitive (no monotonicity probe) — see [encode_rgb8_once](https://github.com/imazen/zenavif/blob/3be52e05d7bba4ca615bee0a065985d609766be3/src/encoder.rs).
+#[allow(dead_code)]
 pub(crate) fn encode_rgba8_once(
     img: ImgRef<'_, Rgba<u8>>,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
+) -> Result<EncodedImage> {
+    encode_rgba8_once_with_pulse(img, config, stop, None)
+}
+
+pub(crate) fn encode_rgba8_once_with_pulse(
+    img: ImgRef<'_, Rgba<u8>>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedImage> {
     let config = &*crate::backend_router::resolve_still_backend(
         config,
@@ -1815,14 +1873,14 @@ pub(crate) fn encode_rgba8_once(
     stop.check().map_err(|e| at!(Error::from(e)))?;
     #[cfg(feature = "zenav1-svt")]
     if config.backend == Av1Backend::Zenav1Svt {
-        return crate::encoder_svt_rs::encode_rgba8_svt_rs(img, config, stop);
+        return crate::encoder_svt_rs::encode_rgba8_svt_rs_with_pulse(img, config, stop, pulse);
     }
     // Alpha is wired for the aom backend as of the Cs400 auxiliary-item
     // landing: a colour item plus a full-range monochrome alpha item. It used
     // to fall through to `reject_aom_backend`.
     #[cfg(feature = "zenav1-aom-encode")]
     if config.backend == Av1Backend::Zenav1Aom {
-        return crate::encoder_aom::encode_rgba8_aom(img, config, stop);
+        return crate::encoder_aom::encode_rgba8_aom_with_pulse(img, config, stop, pulse);
     }
     #[cfg(not(feature = "zenav1-aom-encode"))]
     if config.backend == Av1Backend::Zenav1Aom {
@@ -1831,7 +1889,7 @@ pub(crate) fn encode_rgba8_once(
         )));
     }
     reject_svt_rs_backend(config, "encode_rgba8")?;
-    let enc = build_ravif_encoder(config, stop, false)?;
+    let enc = build_ravif_encoder(config, stop, false, pulse)?;
     let result = enc
         .encode_rgba(img)
         .map_err_at(error_from_ravif)
@@ -1870,6 +1928,15 @@ pub fn encode_rgb16(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedImage> {
+    encode_rgb16_with_pulse(img, config, stop, None)
+}
+
+pub(crate) fn encode_rgb16_with_pulse(
+    img: ImgRef<'_, Rgb<u16>>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<EncodedImage> {
     let config = &*crate::backend_router::resolve_still_backend(
         config,
         crate::backend_router::StillInput::Rgb16 {
@@ -1891,7 +1958,7 @@ pub fn encode_rgb16(
     stop.check().map_err(|e| at!(Error::from(e)))?;
     #[cfg(feature = "zenav1-svt")]
     if config.backend == Av1Backend::Zenav1Svt {
-        return crate::encoder_svt_rs::encode_rgb16_svt_rs(img, config, stop);
+        return crate::encoder_svt_rs::encode_rgb16_svt_rs_with_pulse(img, config, stop, pulse);
     }
     // The zenav1-aom seam converts 16-bit RGB to YCbCr 4:2:0 at 8, 10 or 12
     // bits (`EncodeBitDepth::Twelve` is what reaches profile 2). Same
@@ -1902,7 +1969,7 @@ pub fn encode_rgb16(
     if config.backend == Av1Backend::Zenav1Aom {
         #[cfg(feature = "zenav1-aom-encode")]
         {
-            return crate::encoder_aom::encode_rgb16_aom(img, config, stop);
+            return crate::encoder_aom::encode_rgb16_aom_with_pulse(img, config, stop, pulse);
         }
         #[cfg(not(feature = "zenav1-aom-encode"))]
         {
@@ -1912,7 +1979,7 @@ pub fn encode_rgb16(
         }
     }
     reject_svt_rs_backend(config, "encode_rgb16")?;
-    let enc = build_ravif_encoder(config, stop, true)?;
+    let enc = build_ravif_encoder(config, stop, true, pulse)?;
     let width = img.width();
     let height = img.height();
     // Identity (MC=0) signaling means GBR plane order — plane 0 is G,
@@ -2009,6 +2076,15 @@ pub fn encode_rgba16(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedImage> {
+    encode_rgba16_with_pulse(img, config, stop, None)
+}
+
+pub(crate) fn encode_rgba16_with_pulse(
+    img: ImgRef<'_, Rgba<u16>>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<EncodedImage> {
     let config = &*crate::backend_router::resolve_still_backend(
         config,
         crate::backend_router::StillInput::Rgba16 {
@@ -2030,14 +2106,14 @@ pub fn encode_rgba16(
     stop.check().map_err(|e| at!(Error::from(e)))?;
     #[cfg(feature = "zenav1-svt")]
     if config.backend == Av1Backend::Zenav1Svt {
-        return crate::encoder_svt_rs::encode_rgba16_svt_rs(img, config, stop);
+        return crate::encoder_svt_rs::encode_rgba16_svt_rs_with_pulse(img, config, stop, pulse);
     }
     // Alpha is wired for the aom backend as of the Cs400 auxiliary-item
     // landing: a colour item plus a full-range monochrome alpha item. It used
     // to fall through to `reject_aom_backend`.
     #[cfg(feature = "zenav1-aom-encode")]
     if config.backend == Av1Backend::Zenav1Aom {
-        return crate::encoder_aom::encode_rgba16_aom(img, config, stop);
+        return crate::encoder_aom::encode_rgba16_aom_with_pulse(img, config, stop, pulse);
     }
     #[cfg(not(feature = "zenav1-aom-encode"))]
     if config.backend == Av1Backend::Zenav1Aom {
@@ -2046,7 +2122,7 @@ pub fn encode_rgba16(
         )));
     }
     reject_svt_rs_backend(config, "encode_rgba16")?;
-    let enc = build_ravif_encoder(config, stop, true)?;
+    let enc = build_ravif_encoder(config, stop, true, pulse)?;
     let width = img.width();
     let height = img.height();
     // GBR plane order under identity signaling — see encode_rgb16.
@@ -2245,7 +2321,7 @@ pub fn encode_animation_rgb8(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgb8_inner(frames, 1000, config, stop, None)
+    encode_animation_rgb8_inner(frames, 1000, config, stop, None, None)
 }
 
 /// Encode RGB8 animation with exact tick durations and ticks per second.
@@ -2256,18 +2332,18 @@ pub fn encode_animation_rgb8_timed(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgb8_inner(frames, timescale, config, stop, None)
+    encode_animation_rgb8_inner(frames, timescale, config, stop, None, None)
 }
 
-// The zencodec finish call owns this borrow only for the encode invocation.
-pub(crate) fn encode_animation_rgb8_timed_with_stop(
+pub(crate) fn encode_animation_rgb8_timed_with_pulse(
     frames: &[TimedAnimationFrame<RGB8>],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgb8_inner(frames, timescale, config, stop, call_stop)
+    encode_animation_rgb8_inner(frames, timescale, config, stop, call_stop, pulse)
 }
 
 impl AnimationInput<RGB8> for AnimationFrame {
@@ -2285,6 +2361,7 @@ fn encode_animation_rgb8_inner<F: AnimationInput<RGB8>>(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedAnimation> {
     let config = &*crate::backend_router::resolve_animation_backend(
         config,
@@ -2308,8 +2385,8 @@ fn encode_animation_rgb8_inner<F: AnimationInput<RGB8>>(
     }
     #[cfg(feature = "zenav1-svt")]
     if config.backend == Av1Backend::Zenav1Svt {
-        let result = crate::encoder_svt_rs::encode_animation_rgb8(
-            frames, timescale, config, stop, call_stop,
+        let result = crate::encoder_svt_rs::encode_animation_rgb8_with_pulse(
+            frames, timescale, config, stop, call_stop, pulse,
         )?;
         if let Some(stop) = call_stop {
             stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -2331,9 +2408,9 @@ fn encode_animation_rgb8_inner<F: AnimationInput<RGB8>>(
                 duration_ticks: f.duration_ticks(),
             })
         })?;
-        return encode_animation_rgb16_inner(&converted, timescale, config, stop, call_stop);
+        return encode_animation_rgb16_inner(&converted, timescale, config, stop, call_stop, pulse);
     }
-    let enc = build_ravif_encoder(config, stop, false)?;
+    let enc = build_ravif_encoder(config, stop, false, pulse)?;
     let enc = match call_stop {
         Some(stop) => enc.with_animation_stop_ref(stop),
         None => enc,
@@ -2376,7 +2453,7 @@ pub fn encode_animation_rgba8(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgba8_inner(frames, 1000, config, stop, None)
+    encode_animation_rgba8_inner(frames, 1000, config, stop, None, None)
 }
 
 /// Encode RGBA8 animation with exact tick durations and ticks per second.
@@ -2387,18 +2464,18 @@ pub fn encode_animation_rgba8_timed(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgba8_inner(frames, timescale, config, stop, None)
+    encode_animation_rgba8_inner(frames, timescale, config, stop, None, None)
 }
 
-// The zencodec finish call owns this borrow only for the encode invocation.
-pub(crate) fn encode_animation_rgba8_timed_with_stop(
+pub(crate) fn encode_animation_rgba8_timed_with_pulse(
     frames: &[TimedAnimationFrame<RGBA8>],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgba8_inner(frames, timescale, config, stop, call_stop)
+    encode_animation_rgba8_inner(frames, timescale, config, stop, call_stop, pulse)
 }
 
 impl AnimationInput<RGBA8> for AnimationFrameRgba {
@@ -2416,6 +2493,7 @@ fn encode_animation_rgba8_inner<F: AnimationInput<RGBA8>>(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedAnimation> {
     let config = &*crate::backend_router::resolve_animation_backend(
         config,
@@ -2439,8 +2517,8 @@ fn encode_animation_rgba8_inner<F: AnimationInput<RGBA8>>(
     }
     #[cfg(feature = "zenav1-svt")]
     if config.backend == Av1Backend::Zenav1Svt {
-        let result = crate::encoder_svt_rs::encode_animation_rgba8(
-            frames, timescale, config, stop, call_stop,
+        let result = crate::encoder_svt_rs::encode_animation_rgba8_with_pulse(
+            frames, timescale, config, stop, call_stop, pulse,
         )?;
         if let Some(stop) = call_stop {
             stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -2463,9 +2541,11 @@ fn encode_animation_rgba8_inner<F: AnimationInput<RGBA8>>(
                 duration_ticks: f.duration_ticks(),
             })
         })?;
-        return encode_animation_rgba16_inner(&converted, timescale, config, stop, call_stop);
+        return encode_animation_rgba16_inner(
+            &converted, timescale, config, stop, call_stop, pulse,
+        );
     }
-    let enc = build_ravif_encoder(config, stop, false)?;
+    let enc = build_ravif_encoder(config, stop, false, pulse)?;
     let enc = match call_stop {
         Some(stop) => enc.with_animation_stop_ref(stop),
         None => enc,
@@ -2528,7 +2608,7 @@ pub fn encode_animation_rgb16(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgb16_inner(frames, 1000, config, stop, None)
+    encode_animation_rgb16_inner(frames, 1000, config, stop, None, None)
 }
 
 /// Encode RGB16 animation with exact tick durations and ticks per second.
@@ -2539,18 +2619,18 @@ pub fn encode_animation_rgb16_timed(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgb16_inner(frames, timescale, config, stop, None)
+    encode_animation_rgb16_inner(frames, timescale, config, stop, None, None)
 }
 
-// The zencodec finish call owns this borrow only for the encode invocation.
-pub(crate) fn encode_animation_rgb16_timed_with_stop(
+pub(crate) fn encode_animation_rgb16_timed_with_pulse(
     frames: &[TimedAnimationFrame<RGB16>],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgb16_inner(frames, timescale, config, stop, call_stop)
+    encode_animation_rgb16_inner(frames, timescale, config, stop, call_stop, pulse)
 }
 
 impl AnimationInput<RGB16> for AnimationFrame16 {
@@ -2568,6 +2648,7 @@ fn encode_animation_rgb16_inner<F: AnimationInput<RGB16>>(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedAnimation> {
     let config = &*crate::backend_router::resolve_animation_backend(
         config,
@@ -2592,8 +2673,8 @@ fn encode_animation_rgb16_inner<F: AnimationInput<RGB16>>(
     }
     #[cfg(feature = "zenav1-svt")]
     if config.backend == Av1Backend::Zenav1Svt {
-        let result = crate::encoder_svt_rs::encode_animation_rgb16(
-            frames, timescale, config, stop, call_stop,
+        let result = crate::encoder_svt_rs::encode_animation_rgb16_with_pulse(
+            frames, timescale, config, stop, call_stop, pulse,
         )?;
         if let Some(stop) = call_stop {
             stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -2615,9 +2696,9 @@ fn encode_animation_rgb16_inner<F: AnimationInput<RGB16>>(
                 duration_ticks: f.duration_ticks(),
             })
         })?;
-        return encode_animation_rgb8_inner(&converted, timescale, config, stop, call_stop);
+        return encode_animation_rgb8_inner(&converted, timescale, config, stop, call_stop, pulse);
     }
-    let enc = build_ravif_encoder(config, stop.clone(), true)?;
+    let enc = build_ravif_encoder(config, stop.clone(), true, pulse)?;
     let enc = match call_stop {
         Some(stop) => enc.with_animation_stop_ref(stop),
         None => enc,
@@ -2673,7 +2754,7 @@ pub fn encode_animation_rgba16(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgba16_inner(frames, 1000, config, stop, None)
+    encode_animation_rgba16_inner(frames, 1000, config, stop, None, None)
 }
 
 /// Encode RGBA16 animation with exact tick durations and ticks per second.
@@ -2684,18 +2765,18 @@ pub fn encode_animation_rgba16_timed(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgba16_inner(frames, timescale, config, stop, None)
+    encode_animation_rgba16_inner(frames, timescale, config, stop, None, None)
 }
 
-// The zencodec finish call owns this borrow only for the encode invocation.
-pub(crate) fn encode_animation_rgba16_timed_with_stop(
+pub(crate) fn encode_animation_rgba16_timed_with_pulse(
     frames: &[TimedAnimationFrame<RGBA16>],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedAnimation> {
-    encode_animation_rgba16_inner(frames, timescale, config, stop, call_stop)
+    encode_animation_rgba16_inner(frames, timescale, config, stop, call_stop, pulse)
 }
 
 impl AnimationInput<RGBA16> for AnimationFrameRgba16 {
@@ -2713,6 +2794,7 @@ fn encode_animation_rgba16_inner<F: AnimationInput<RGBA16>>(
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
+    pulse: Option<&zencodec::SharedPulse>,
 ) -> Result<EncodedAnimation> {
     let config = &*crate::backend_router::resolve_animation_backend(
         config,
@@ -2737,8 +2819,8 @@ fn encode_animation_rgba16_inner<F: AnimationInput<RGBA16>>(
     }
     #[cfg(feature = "zenav1-svt")]
     if config.backend == Av1Backend::Zenav1Svt {
-        let result = crate::encoder_svt_rs::encode_animation_rgba16(
-            frames, timescale, config, stop, call_stop,
+        let result = crate::encoder_svt_rs::encode_animation_rgba16_with_pulse(
+            frames, timescale, config, stop, call_stop, pulse,
         )?;
         if let Some(stop) = call_stop {
             stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -2761,9 +2843,9 @@ fn encode_animation_rgba16_inner<F: AnimationInput<RGBA16>>(
                 duration_ticks: f.duration_ticks(),
             })
         })?;
-        return encode_animation_rgba8_inner(&converted, timescale, config, stop, call_stop);
+        return encode_animation_rgba8_inner(&converted, timescale, config, stop, call_stop, pulse);
     }
-    let enc = build_ravif_encoder(config, stop.clone(), true)?;
+    let enc = build_ravif_encoder(config, stop.clone(), true, pulse)?;
     let enc = match call_stop {
         Some(stop) => enc.with_animation_stop_ref(stop),
         None => enc,
@@ -2941,8 +3023,14 @@ mod borrowed_stop_tests {
         let owned = almost_enough::StopToken::new(almost_enough::Unstoppable);
         // Entry check passes, the first frame starts, then the stop fires.
         let call_stop = StopOnCall(AtomicUsize::new(0), 3);
-        let result =
-            encode_animation_rgb8_timed_with_stop(&frames, 10, &config, owned, Some(&call_stop));
+        let result = encode_animation_rgb8_timed_with_pulse(
+            &frames,
+            10,
+            &config,
+            owned,
+            Some(&call_stop),
+            None,
+        );
         assert!(result.is_err(), "the stop must land before the last frame");
         assert!(
             call_stop.0.load(Ordering::Relaxed) <= 3,
@@ -2951,6 +3039,7 @@ mod borrowed_stop_tests {
         // Unfired, the same request encodes.
         let quiet = StopOnCall(AtomicUsize::new(0), usize::MAX);
         let owned = almost_enough::StopToken::new(almost_enough::Unstoppable);
-        encode_animation_rgb8_timed_with_stop(&frames, 10, &config, owned, Some(&quiet)).unwrap();
+        encode_animation_rgb8_timed_with_pulse(&frames, 10, &config, owned, Some(&quiet), None)
+            .unwrap();
     }
 }

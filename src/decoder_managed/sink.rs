@@ -338,10 +338,18 @@ impl ManagedAvifDecoder {
         &mut self,
         stop: &(impl Stop + ?Sized),
     ) -> Result<(crate::strip_convert::StripConverter, ImageInfo)> {
+        self.decode_to_strip_converter_with_pulse(None, stop)
+    }
+
+    pub(crate) fn decode_to_strip_converter_with_pulse(
+        &mut self,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<(crate::strip_convert::StripConverter, ImageInfo)> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         if self.parser.is_overlay() || !self.parser.pre_transforms().is_empty() {
-            let (pixels, info) = self.decode_full(stop)?;
+            let (pixels, info) = self.decode_full_with_pulse(pulse, stop)?;
             return Ok((
                 crate::strip_convert::StripConverter::new_from_pixels(pixels),
                 info,
@@ -349,28 +357,46 @@ impl ManagedAvifDecoder {
         }
 
         let sel = crate::layer_select::LayerSelection::from_parser_primary(&self.parser)?;
-        let primary_data = self
-            .parser
-            .primary_data()
-            .map_err(|e| e.map_error(Error::Parse))?;
-        let primary_frame = self.backend.decode_frame_with_selection(
-            &primary_data,
-            sel,
-            "Failed to decode primary frame",
-            stop,
-        )?;
+        let decoded: Result<(
+            super::frame_backend::DecodedAv1Frame,
+            Option<super::frame_backend::DecodedAv1Frame>,
+        )> = (|| {
+            let primary_data = self
+                .parser
+                .primary_data()
+                .map_err(|e| e.map_error(Error::Parse))?;
+            let primary_frame = self.backend.decode_frame_with_selection_pulse(
+                &primary_data,
+                sel,
+                "Failed to decode primary frame",
+                pulse,
+                stop,
+            )?;
 
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-        let alpha_frame = if let Some(alpha_result) = self.parser.alpha_data() {
-            let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
-            Some(
-                self.backend
-                    .decode_frame(&alpha_data, "Failed to decode alpha frame", stop)?,
-            )
-        } else {
-            None
-        };
+            let alpha_pulse = if self.backend.is_single_frame() {
+                None
+            } else {
+                pulse
+            };
+            let alpha_frame = if let Some(alpha_result) = self.parser.alpha_data() {
+                let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
+                Some(self.backend.decode_frame_with_pulse(
+                    &alpha_data,
+                    "Failed to decode alpha frame",
+                    alpha_pulse,
+                    stop,
+                )?)
+            } else {
+                None
+            };
+            Ok((primary_frame, alpha_frame))
+        })();
+        if pulse.is_some() {
+            self.backend.clear_pulse();
+        }
+        let (primary_frame, alpha_frame) = decoded?;
 
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
@@ -406,8 +432,23 @@ impl ManagedAvifDecoder {
         self.decode_to_sink_with_frame_info(stop, sink, |_, _, _, _| {}, |_, _| Ok(()))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn decode_to_sink_with_frame_info<S>(
         &mut self,
+        stop: &(impl Stop + ?Sized),
+        sink: &mut S,
+        on_info: impl FnOnce(&mut S, &ImageInfo, bool, u64),
+        on_row_end: impl FnMut(&mut S, &mut Option<PixelBuf>) -> Result<()>,
+    ) -> Result<ImageInfo>
+    where
+        S: zencodec::decode::DecodeRowSink + ?Sized,
+    {
+        self.decode_to_sink_with_frame_info_pulse(None, stop, sink, on_info, on_row_end)
+    }
+
+    pub(crate) fn decode_to_sink_with_frame_info_pulse<S>(
+        &mut self,
+        pulse: Option<&zencodec::SharedPulse>,
         stop: &(impl Stop + ?Sized),
         sink: &mut S,
         on_info: impl FnOnce(&mut S, &ImageInfo, bool, u64),
@@ -422,12 +463,13 @@ impl ManagedAvifDecoder {
             && self.parser.pre_transforms().is_empty()
             && self.parser.grid_config().is_some()
         {
-            return self.decode_grid_to_sink_with_frame_info(stop, sink, on_info, on_row_end);
+            return self
+                .decode_grid_to_sink_with_frame_info_pulse(pulse, stop, sink, on_info, on_row_end);
         }
 
         // Single image (or full-raster fallback such as `iden`-wrapped grid / `iovl`):
         // strip conversion, then copy rows to sink.
-        let (mut converter, info) = self.decode_to_strip_converter(stop)?;
+        let (mut converter, info) = self.decode_to_strip_converter_with_pulse(pulse, stop)?;
         let retained_raster_bytes = converter.retained_raster_bytes();
         on_info(sink, &info, false, retained_raster_bytes);
         let width = converter.display_width() as u32;
@@ -500,8 +542,9 @@ impl ManagedAvifDecoder {
     }
 
     /// Stream a grid image tile-row by tile-row to a sink.
-    fn decode_grid_to_sink_with_frame_info<S>(
+    fn decode_grid_to_sink_with_frame_info_pulse<S>(
         &mut self,
+        pulse: Option<&zencodec::SharedPulse>,
         stop: &(impl Stop + ?Sized),
         sink: &mut S,
         on_info: impl FnOnce(&mut S, &ImageInfo, bool, u64),
@@ -548,65 +591,145 @@ impl ManagedAvifDecoder {
         let mut began = false;
         let mut expected_tile: Option<(u32, u32, PixelFormat)> = None;
 
-        for grid_row in 0..grid_rows {
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        let tile_pulse = if self.backend.is_single_frame() {
+            None
+        } else {
+            pulse
+        };
+        let res: Result<()> = (|| {
+            for grid_row in 0..grid_rows {
+                stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-            // Decode, convert, and blit one tile at a time directly into the sink
-            // buffer so peak memory stays `strip + 1 tile` instead of retaining all tiles.
-            let tile0_idx = grid_row * cols;
-            let tile0_data = self
-                .parser
-                .tile_data(tile0_idx)
-                .map_err(|e| e.map_error(Error::Parse))?;
-            let sel0 =
-                crate::layer_select::LayerSelection::from_parser_tile(&self.parser, tile0_idx)?;
-            let frame0 = self.backend.decode_frame_with_selection(
-                &tile0_data,
-                sel0,
-                "Failed to decode grid tile",
-                stop,
-            )?;
-            let (tw0, th0, tbd0, tmono0) = frame0.dims_depth_mono();
-            if tw0 == 0 || th0 == 0 {
-                return Err(at!(Error::Malformed("grid tile has zero dimensions")));
-            }
-            if (tw0 as usize).saturating_mul(cols) < output_width
-                || (th0 as usize).saturating_mul(grid_rows) < output_height
-            {
-                return Err(at!(Error::Malformed(
-                    "grid tiles do not cover the declared output dimensions"
-                )));
-            }
-            let row_h = (th0 as usize).min(output_height.saturating_sub(y_offset));
-            let row_y0 = y_offset;
-            let row_y1 = y_offset + row_h;
-            y_offset = row_y1;
-            let ov_y0 = row_y0.max(crop_y);
-            let ov_y1 = row_y1.min(crop_y + crop_h);
-            let overlaps = row_h > 0 && ov_y0 < ov_y1;
-            let strip_h = if overlaps { ov_y1 - ov_y0 } else { 0 };
-            check_tile_row_strip_budget(
-                self.max_memory_bytes,
-                TileRowBudgetSpec {
-                    tile_w: tw0,
-                    tile_h: th0,
-                    bit_depth: tbd0,
-                    is_monochrome: tmono0,
-                    native_gray: self.native_gray,
-                    prefer_8bit: self.prefer_8bit,
-                    strip_w: if overlaps { crop_w as u32 } else { 0 },
-                    strip_h: strip_h as u32,
-                    strip_bpp: None,
-                },
-            )?;
+                // Decode, convert, and blit one tile at a time directly into the sink
+                // buffer so peak memory stays `strip + 1 tile` instead of retaining all tiles.
+                let tile0_idx = grid_row * cols;
+                let tile0_data = self
+                    .parser
+                    .tile_data(tile0_idx)
+                    .map_err(|e| e.map_error(Error::Parse))?;
+                let sel0 =
+                    crate::layer_select::LayerSelection::from_parser_tile(&self.parser, tile0_idx)?;
+                let frame0 = self.backend.decode_frame_with_selection_pulse(
+                    &tile0_data,
+                    sel0,
+                    "Failed to decode grid tile",
+                    tile_pulse,
+                    stop,
+                )?;
+                let (tw0, th0, tbd0, tmono0) = frame0.dims_depth_mono();
+                if tw0 == 0 || th0 == 0 {
+                    return Err(at!(Error::Malformed("grid tile has zero dimensions")));
+                }
+                if (tw0 as usize).saturating_mul(cols) < output_width
+                    || (th0 as usize).saturating_mul(grid_rows) < output_height
+                {
+                    return Err(at!(Error::Malformed(
+                        "grid tiles do not cover the declared output dimensions"
+                    )));
+                }
+                let row_h = (th0 as usize).min(output_height.saturating_sub(y_offset));
+                let row_y0 = y_offset;
+                let row_y1 = y_offset + row_h;
+                y_offset = row_y1;
+                let ov_y0 = row_y0.max(crop_y);
+                let ov_y1 = row_y1.min(crop_y + crop_h);
+                let overlaps = row_h > 0 && ov_y0 < ov_y1;
+                let strip_h = if overlaps { ov_y1 - ov_y0 } else { 0 };
+                check_tile_row_strip_budget(
+                    self.max_memory_bytes,
+                    TileRowBudgetSpec {
+                        tile_w: tw0,
+                        tile_h: th0,
+                        bit_depth: tbd0,
+                        is_monochrome: tmono0,
+                        native_gray: self.native_gray,
+                        prefer_8bit: self.prefer_8bit,
+                        strip_w: if overlaps { crop_w as u32 } else { 0 },
+                        strip_h: strip_h as u32,
+                        strip_bpp: None,
+                    },
+                )?;
 
-            let pixels0 = self.convert_tile_frame(frame0, stop)?;
-            check_grid_tile_uniformity(&mut expected_tile, &pixels0)?;
-            if row_h == 0 {
-                break;
-            }
-            if !overlaps {
+                let pixels0 = self.convert_tile_frame(frame0, stop)?;
+                check_grid_tile_uniformity(&mut expected_tile, &pixels0)?;
+                if row_h == 0 {
+                    break;
+                }
+                if !overlaps {
+                    drop(pixels0);
+                    for col in 1..cols {
+                        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                        let tile_idx = grid_row * cols + col;
+                        let tile_data = self
+                            .parser
+                            .tile_data(tile_idx)
+                            .map_err(|e| e.map_error(Error::Parse))?;
+                        let sel = crate::layer_select::LayerSelection::from_parser_tile(
+                            &self.parser,
+                            tile_idx,
+                        )?;
+                        let frame = self.backend.decode_frame_with_selection_pulse(
+                            &tile_data,
+                            sel,
+                            "Failed to decode grid tile",
+                            tile_pulse,
+                            stop,
+                        )?;
+                        let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+                        check_tile_row_strip_budget(
+                            self.max_memory_bytes,
+                            TileRowBudgetSpec {
+                                tile_w: tw,
+                                tile_h: th,
+                                bit_depth: tbd,
+                                is_monochrome: tmono,
+                                native_gray: self.native_gray,
+                                prefer_8bit: self.prefer_8bit,
+                                strip_w: 0,
+                                strip_h: 0,
+                                strip_bpp: None,
+                            },
+                        )?;
+                        let pixels = self.convert_tile_frame(frame, stop)?;
+                        check_grid_tile_uniformity(&mut expected_tile, &pixels)?;
+                    }
+                    continue;
+                }
+
+                let local_y0 = ov_y0 - row_y0;
+                // Get descriptor from the first tile, described with the container's
+                // CICP (zenavif#37) — the streaming grid path does the same.
+                let desc = crate::convert::descriptor_with_cicp(pixels0.format(), &grid_info);
+                let bpp = desc.layout().bytes_per_pixel();
+                let tile_w = pixels0.width() as usize;
+
+                // Signal begin on the first overlapping strip.
+                if !began {
+                    sink.begin(crop_w as u32, crop_h as u32, desc.clone())
+                        .map_err(|e| at!(Error::Io(e.to_string())))?;
+                    began = true;
+                }
+
+                // Provide buffer from sink and blit one tile at a time directly into it.
+                let mut sink_buf = sink
+                    .provide_next_buffer(
+                        zencodec::decode::RowStrip::new(emitted_y, crop_w as u32, strip_h as u32),
+                        &desc,
+                    )
+                    .map_err(|e| at!(Error::Io(e.to_string())))?;
+                blit_tile_into_strip_view(
+                    &pixels0,
+                    0,
+                    tile_w,
+                    &mut sink_buf,
+                    crop_x,
+                    crop_w,
+                    local_y0,
+                    strip_h,
+                    bpp,
+                );
                 drop(pixels0);
+
                 for col in 1..cols {
                     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                     let tile_idx = grid_row * cols + col;
@@ -618,10 +741,11 @@ impl ManagedAvifDecoder {
                         &self.parser,
                         tile_idx,
                     )?;
-                    let frame = self.backend.decode_frame_with_selection(
+                    let frame = self.backend.decode_frame_with_selection_pulse(
                         &tile_data,
                         sel,
                         "Failed to decode grid tile",
+                        tile_pulse,
                         stop,
                     )?;
                     let (tw, th, tbd, tmono) = frame.dims_depth_mono();
@@ -634,100 +758,36 @@ impl ManagedAvifDecoder {
                             is_monochrome: tmono,
                             native_gray: self.native_gray,
                             prefer_8bit: self.prefer_8bit,
-                            strip_w: 0,
-                            strip_h: 0,
-                            strip_bpp: None,
+                            strip_w: crop_w as u32,
+                            strip_h: strip_h as u32,
+                            strip_bpp: Some(bpp as u64),
                         },
                     )?;
                     let pixels = self.convert_tile_frame(frame, stop)?;
                     check_grid_tile_uniformity(&mut expected_tile, &pixels)?;
+                    blit_tile_into_strip_view(
+                        &pixels,
+                        col,
+                        tile_w,
+                        &mut sink_buf,
+                        crop_x,
+                        crop_w,
+                        local_y0,
+                        strip_h,
+                        bpp,
+                    );
                 }
-                continue;
+
+                drop(sink_buf);
+                on_row_end(sink, &mut None)?;
+                emitted_y += strip_h as u32;
             }
-
-            let local_y0 = ov_y0 - row_y0;
-            // Get descriptor from the first tile, described with the container's
-            // CICP (zenavif#37) — the streaming grid path does the same.
-            let desc = crate::convert::descriptor_with_cicp(pixels0.format(), &grid_info);
-            let bpp = desc.layout().bytes_per_pixel();
-            let tile_w = pixels0.width() as usize;
-
-            // Signal begin on the first overlapping strip.
-            if !began {
-                sink.begin(crop_w as u32, crop_h as u32, desc.clone())
-                    .map_err(|e| at!(Error::Io(e.to_string())))?;
-                began = true;
-            }
-
-            // Provide buffer from sink and blit one tile at a time directly into it.
-            let mut sink_buf = sink
-                .provide_next_buffer(
-                    zencodec::decode::RowStrip::new(emitted_y, crop_w as u32, strip_h as u32),
-                    &desc,
-                )
-                .map_err(|e| at!(Error::Io(e.to_string())))?;
-            blit_tile_into_strip_view(
-                &pixels0,
-                0,
-                tile_w,
-                &mut sink_buf,
-                crop_x,
-                crop_w,
-                local_y0,
-                strip_h,
-                bpp,
-            );
-            drop(pixels0);
-
-            for col in 1..cols {
-                stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-                let tile_idx = grid_row * cols + col;
-                let tile_data = self
-                    .parser
-                    .tile_data(tile_idx)
-                    .map_err(|e| e.map_error(Error::Parse))?;
-                let sel =
-                    crate::layer_select::LayerSelection::from_parser_tile(&self.parser, tile_idx)?;
-                let frame = self.backend.decode_frame_with_selection(
-                    &tile_data,
-                    sel,
-                    "Failed to decode grid tile",
-                    stop,
-                )?;
-                let (tw, th, tbd, tmono) = frame.dims_depth_mono();
-                check_tile_row_strip_budget(
-                    self.max_memory_bytes,
-                    TileRowBudgetSpec {
-                        tile_w: tw,
-                        tile_h: th,
-                        bit_depth: tbd,
-                        is_monochrome: tmono,
-                        native_gray: self.native_gray,
-                        prefer_8bit: self.prefer_8bit,
-                        strip_w: crop_w as u32,
-                        strip_h: strip_h as u32,
-                        strip_bpp: Some(bpp as u64),
-                    },
-                )?;
-                let pixels = self.convert_tile_frame(frame, stop)?;
-                check_grid_tile_uniformity(&mut expected_tile, &pixels)?;
-                blit_tile_into_strip_view(
-                    &pixels,
-                    col,
-                    tile_w,
-                    &mut sink_buf,
-                    crop_x,
-                    crop_w,
-                    local_y0,
-                    strip_h,
-                    bpp,
-                );
-            }
-
-            drop(sink_buf);
-            on_row_end(sink, &mut None)?;
-            emitted_y += strip_h as u32;
+            Ok(())
+        })();
+        if pulse.is_some() {
+            self.backend.clear_pulse();
         }
+        res?;
 
         if began {
             sink.finish().map_err(|e| at!(Error::Io(e.to_string())))?;

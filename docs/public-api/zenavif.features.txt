@@ -13,7 +13,7 @@
 #   pub types (struct/enum/trait/alias)        94
 #   pub consts/statics                         40
 #   free functions                             32
-#   inherent methods                          250
+#   inherent methods                          252
 #   struct fields                             238
 #   enum variants                              83
 #   re-exports                                  4
@@ -26,11 +26,11 @@
 #   backend_router                   79
 #   backend_tuner                   132
 #   heuristics                        1
-#   media                            48
+#   media                            50
 #   two_pass                         22
 #   two_pass_zensim                  52
 
-## items (721 lines)
+## items (723 lines)
 
 pub use StopToken
 pub use zenpsy_api
@@ -274,10 +274,12 @@ pub fn media::Av1EncodeSettings::with_subsampling(self, zenpixels::sample::plane
 pub fn media::Av1EncodeSettings::with_threads(self, usize) -> Self
 pub struct media::Av1VideoDecoder
 pub fn media::Av1VideoDecoder::new() -> core::result::Result<Self, media::Av1SessionError>
+pub fn media::Av1VideoDecoder::with_pulse(self, how_far::pulse::SharedPulse) -> Self
 pub fn media::Av1VideoDecoder::with_settings(rav1d_safe::src::managed::Settings) -> core::result::Result<Self, media::Av1SessionError>
 pub fn media::Av1VideoDecoder::with_stop(self, alloc::rcs::arc::Arc<dyn enough::Stop>) -> Self
 pub struct media::Av1VideoEncoder
 pub fn media::Av1VideoEncoder::new(media::Av1EncodeSettings, zencodec::time::TimeBase) -> core::result::Result<Self, media::Av1SessionError>
+pub fn media::Av1VideoEncoder::with_pulse(self, how_far::pulse::SharedPulse) -> Self
 pub fn media::Av1VideoEncoder::with_stop(self, alloc::rcs::arc::Arc<dyn enough::Stop>) -> Self
 pub mod two_pass
 pub two_pass::TwoPassMetric::Butteraugli

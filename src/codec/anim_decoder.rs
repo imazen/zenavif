@@ -164,7 +164,16 @@ impl AvifAnimationFrameDecoder {
                 Ok(())
             }
         }
+        use zencodec::how_far::ProgressExt as _;
         let job = self.pulse.clone();
+        let frame_pulse_owned = if job.is_none() {
+            pulse
+                .filter(|p| p.live().is_some())
+                .and_then(|p| p.share().ok())
+        } else {
+            None
+        };
+        let active_pulse = job.as_ref().or(frame_pulse_owned.as_ref());
         let stops = Stops(job.as_ref(), pulse);
         let stop: &dyn enough::Stop = &stops;
         self.current_frame = None;
@@ -172,6 +181,7 @@ impl AvifAnimationFrameDecoder {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
             if self.frames_decoded == self.total_frames {
                 self.failed = false;
+                self.anim_decoder.clear_pulse();
                 return Ok(None);
             }
             let count = self
@@ -188,7 +198,10 @@ impl AvifAnimationFrameDecoder {
                         .saturating_mul(u64::from(count)),
                 )
                 .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
-            let frame = self.anim_decoder.next_frame(stop).at()?;
+            let frame = self
+                .anim_decoder
+                .next_frame_with_pulse(active_pulse, stop)
+                .at()?;
             let Some(frame) = frame else {
                 return Err(at!(Error::InvalidState(
                     "animation ended before its declared frame count".into()
