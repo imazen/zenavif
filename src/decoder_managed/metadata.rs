@@ -202,8 +202,24 @@ impl ManagedAvifDecoder {
             self.parser.alpha_metadata().is_some()
         };
 
-        // AV1 config for bit depth
-        let bit_depth = self.parser.av1_config().map(|c| c.bit_depth).unwrap_or(8);
+        // AV1 config for bit depth and chroma sampling (aggregating overlay layers without
+        // synthesizing a fake AV1Config property).
+        let (ovl_depth, ovl_chroma) = if self.parser.is_overlay() {
+            crate::overlay::overlay_composite_depth_and_chroma(
+                self.parser.av1_config(),
+                (0..self.parser.overlay_layer_count()).map(|i| {
+                    self.parser
+                        .overlay_layer(i)
+                        .and_then(|l| l.av1_config().or_else(|| l.tile_av1_config()).cloned())
+                        .map(std::borrow::Cow::Owned)
+                }),
+            )
+        } else {
+            (None, None)
+        };
+        let bit_depth = ovl_depth
+            .or_else(|| self.parser.av1_config().map(|c| c.bit_depth))
+            .unwrap_or(8);
 
         let (color_primaries, transfer_characteristics, icc_profile) = self.color_fields_for(
             MetadataSource::Primary,
@@ -226,19 +242,19 @@ impl ManagedAvifDecoder {
             _ => (MatrixCoefficients::BT601, ColorRange::Full),
         };
 
-        let chroma_sampling = self
-            .parser
-            .av1_config()
-            .map(|c| {
-                if c.monochrome {
-                    ChromaSampling::Monochrome
-                } else if c.chroma_subsampling_x != 0 && c.chroma_subsampling_y != 0 {
-                    ChromaSampling::Cs420
-                } else if c.chroma_subsampling_x != 0 {
-                    ChromaSampling::Cs422
-                } else {
-                    ChromaSampling::Cs444
-                }
+        let chroma_sampling = ovl_chroma
+            .or_else(|| {
+                self.parser.av1_config().map(|c| {
+                    if c.monochrome {
+                        ChromaSampling::Monochrome
+                    } else if c.chroma_subsampling_x != 0 && c.chroma_subsampling_y != 0 {
+                        ChromaSampling::Cs420
+                    } else if c.chroma_subsampling_x != 0 {
+                        ChromaSampling::Cs422
+                    } else {
+                        ChromaSampling::Cs444
+                    }
+                })
             })
             .unwrap_or(ChromaSampling::Cs420);
 

@@ -1736,7 +1736,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             };
             job.check_streaming_decode_limits(
                 &provisional_native,
-                cfg.prefer_8bit && prov_grid_rows.is_some(),
+                cfg.prefer_8bit && (prov_grid_rows.is_some() || meta.is_overlay()),
                 prov_grid_rows,
             )?;
             let mut provisional_info = super::orientation::apply_reported_orientation(
@@ -1923,6 +1923,16 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             None
         };
 
+        // Once controlled decode adopts an interpretation format (`adopted_format`),
+        // hold finalized output to that adopted format instead of rejecting post-composite
+        // surprises such as monochrome layers covering a colored canvas fill.
+        let effective_preferred: &[PixelFormat] =
+            if S::CONTROLLED && plan.reconstruct_headroom.is_none() {
+                core::slice::from_ref(&adopted_format)
+            } else {
+                &preferred
+            };
+
         let mut avif_probe = None;
         let (pixels, native_info) = if meta.is_overlay() {
             decode_overlay_coro(
@@ -1941,7 +1951,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 gain_map.clone(),
                 super::orientation::will_auto_orient(job.orientation),
                 plan.reconstruct_headroom.is_some(),
-                &preferred,
+                effective_preferred,
                 stop,
             )
             .await?
@@ -2178,7 +2188,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             &job,
             pixels,
             &native_info,
-            &preferred,
+            effective_preferred,
             plan.reconstruct_headroom,
             stop,
         )?;

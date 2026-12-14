@@ -1789,29 +1789,11 @@ pub(crate) fn extract_meta_items_with_bounds(
                 }
             }
         }
-        let mut av1_config: Option<AV1Config> = None;
-        for layer in overlay_layers.iter() {
-            let Some(cfg) = layer
-                .av1_config
-                .as_ref()
-                .or(layer.first_tile_av1_config.as_ref())
-            else {
-                continue;
-            };
-            match &mut av1_config {
-                None => av1_config = Some(cfg.clone()),
-                Some(acc) => {
-                    acc.bit_depth = acc.bit_depth.max(cfg.bit_depth);
-                    if acc.monochrome && !cfg.monochrome {
-                        acc.monochrome = false;
-                        acc.profile = cfg.profile;
-                        acc.chroma_subsampling_x = cfg.chroma_subsampling_x;
-                        acc.chroma_subsampling_y = cfg.chroma_subsampling_y;
-                        acc.chroma_sample_position = cfg.chroma_sample_position;
-                    }
-                }
-            }
-        }
+        let av1_config = overlay_layers.iter().find_map(|l| {
+            l.av1_config
+                .clone()
+                .or_else(|| l.first_tile_av1_config.clone())
+        });
         let ResolvedChainTransforms {
             clean_aperture,
             rotation,
@@ -3975,5 +3957,120 @@ mod tests {
             Some(19_999 * 100 + 72)
         );
         assert_eq!(bounds.enclosing_mdat_end(19_999 * 100 + 72), None);
+    }
+
+    #[test]
+    fn mixed_overlay_preserves_genuine_av1_config_without_synthesis() {
+        let mut meta = make_empty_meta();
+        meta.primary_item_id = 1;
+        meta.item_infos
+            .push(ItemInfoEntry {
+                item_id: 1,
+                item_type: FourCC { value: *b"iovl" },
+                is_xmp: false,
+            })
+            .unwrap();
+        meta.item_infos
+            .push(ItemInfoEntry {
+                item_id: 2,
+                item_type: FourCC { value: *b"av01" },
+                is_xmp: false,
+            })
+            .unwrap();
+        meta.item_infos
+            .push(ItemInfoEntry {
+                item_id: 3,
+                item_type: FourCC { value: *b"av01" },
+                is_xmp: false,
+            })
+            .unwrap();
+        meta.item_references
+            .push(SingleItemTypeReferenceBox {
+                item_type: FourCC { value: *b"dimg" },
+                from_item_id: 1,
+                to_item_id: 2,
+                reference_index: 0,
+            })
+            .unwrap();
+        meta.item_references
+            .push(SingleItemTypeReferenceBox {
+                item_type: FourCC { value: *b"dimg" },
+                from_item_id: 1,
+                to_item_id: 3,
+                reference_index: 1,
+            })
+            .unwrap();
+
+        let layer0_cfg = AV1Config {
+            profile: 0,
+            level: 0,
+            tier: 0,
+            bit_depth: 8,
+            monochrome: false,
+            chroma_subsampling_x: 1,
+            chroma_subsampling_y: 1,
+            chroma_sample_position: 0,
+        };
+        let layer1_cfg = AV1Config {
+            profile: 2,
+            level: 0,
+            tier: 0,
+            bit_depth: 12,
+            monochrome: false,
+            chroma_subsampling_x: 1,
+            chroma_subsampling_y: 1,
+            chroma_sample_position: 0,
+        };
+        meta.properties
+            .push(AssociatedProperty {
+                item_id: 2,
+                essential: true,
+                property: ItemProperty::AV1Config(layer0_cfg.clone()),
+            })
+            .unwrap();
+        meta.properties
+            .push(AssociatedProperty {
+                item_id: 3,
+                essential: true,
+                property: ItemProperty::AV1Config(layer1_cfg.clone()),
+            })
+            .unwrap();
+
+        let mut iovl_ext = TryVec::new();
+        iovl_ext
+            .push(ItemLocationBoxExtent {
+                extent_index: None,
+                extent_range: ExtentRange::WithLength(0..8),
+            })
+            .unwrap();
+        meta.iloc_items
+            .push(ItemLocationBoxItem {
+                item_id: 1,
+                construction_method: ConstructionMethod::Idat,
+                extents: iovl_ext,
+            })
+            .unwrap();
+        for id in [2u32, 3] {
+            let mut ext = TryVec::new();
+            ext.push(ItemLocationBoxExtent {
+                extent_index: None,
+                extent_range: ExtentRange::WithLength(0..16),
+            })
+            .unwrap();
+            meta.iloc_items
+                .push(ItemLocationBoxItem {
+                    item_id: id,
+                    construction_method: ConstructionMethod::File,
+                    extents: ext,
+                })
+                .unwrap();
+        }
+
+        let extracted =
+            extract_meta_items(&meta, &ResourceTracker::new(&crate::DecodeConfig::unlimited()))
+                .unwrap();
+        assert_eq!(extracted.av1_config.as_ref(), Some(&layer0_cfg));
+        assert_eq!(extracted.overlay_layers[0].av1_config.as_ref(), Some(&layer0_cfg));
+        assert_eq!(extracted.overlay_layers[1].av1_config.as_ref(), Some(&layer1_cfg));
     }
 }

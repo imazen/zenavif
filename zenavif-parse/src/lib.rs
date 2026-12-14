@@ -2404,6 +2404,12 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
 
     fn read_track_sidecar_item(&mut self, item: &ItemExtents) -> Result<std::vec::Vec<u8>> {
         let total_len = usize::try_from(self.total_len).unwrap_or(usize::MAX);
+        let retained_idat_bytes = self
+            .animation_data
+            .sidecars
+            .idat
+            .as_ref()
+            .map_or(0u64, |v| v.len() as u64);
         let mut total_bytes: u64 = 0;
         for ext in item.extents.iter() {
             let chunk_len = match ext {
@@ -2425,7 +2431,7 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
                 .ok_or_else(|| at!(Error::InvalidData("animation sidecar size overflow")))?;
         }
         if let Some(cap) = self.peak_memory_limit
-            && total_bytes > cap
+            && retained_idat_bytes.saturating_add(total_bytes) > cap
         {
             return Err(at!(Error::ResourceLimitExceeded(
                 "animation sidecar exceeds peak_memory_limit",
@@ -2469,12 +2475,21 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
     /// Read color-track EXIF (with 4-byte AVIF prefix stripped), if present.
     pub fn animation_exif(&mut self) -> Option<Result<std::vec::Vec<u8>>> {
         let cloned = self.animation_data.sidecars.exif.as_ref()?.clone();
+        let retained_idat_bytes = self
+            .animation_data
+            .sidecars
+            .idat
+            .as_ref()
+            .map_or(0u64, |v| v.len() as u64);
         let limit = self.peak_memory_limit;
         Some(self.read_track_sidecar_item(&cloned).and_then(|raw| {
             let start = AvifParser::exif_payload_start(&raw)?;
             let stripped_len = raw.len().saturating_sub(start);
             if let Some(cap) = limit
-                && (raw.len() as u64).saturating_add(stripped_len as u64) > cap
+                && retained_idat_bytes
+                    .saturating_add(raw.len() as u64)
+                    .saturating_add(stripped_len as u64)
+                    > cap
             {
                 return Err(at!(Error::ResourceLimitExceeded(
                     "animation EXIF strip exceeds peak_memory_limit",
@@ -6125,6 +6140,74 @@ mod sidecar_extent_tests {
         let tiff = s_ok.animation_exif().unwrap().unwrap();
         assert_eq!(tiff.len(), 96);
         assert!(tiff.iter().all(|&b| b == 0x5A));
+    }
+
+    #[test]
+    fn seekable_animation_exif_includes_retained_idat_in_live_limit() {
+        use fallible_collections::TryClone as _;
+
+        let orig = include_bytes!("../tests/colors-animated-8bpc.avif");
+        let unlimited = DecodeConfig::unlimited();
+
+        // 100 KiB retained `idat` holding a 100 KiB EXIF item whose TIFF payload is 40 KiB
+        // (4-byte offset = 60 KiB - 4 + 40 KiB TIFF):
+        // live memory during assembly = 100 + 100 = 200 KiB;
+        // live memory during `strip_exif` = 100 + 100 + 40 = 240 KiB.
+        const KIB: usize = 1024;
+        let idat_len = 100 * KIB;
+        let prefix_len = 60 * KIB - 4;
+        let tiff_len = 40 * KIB;
+        let mut idat_buf = TryVec::new();
+        idat_buf.reserve(idat_len).unwrap();
+        idat_buf.extend_from_slice(&u32::try_from(prefix_len).unwrap().to_be_bytes()).unwrap();
+        idat_buf.resize_with(4 + prefix_len, || 0x22).unwrap();
+        idat_buf.resize_with(idat_len, || 0x7E).unwrap();
+
+        let mut exif_ext = TryVec::new();
+        exif_ext
+            .push(meta_graph::ResolvedExtent::Idat(ExtentRange::WithLength(
+                0..idat_len as u64,
+            )))
+            .unwrap();
+        let exif_item = ItemExtents {
+            extents: exif_ext.as_slice().into(),
+            ..ItemExtents::default()
+        };
+
+        // 150 KiB MUST reject (`idat` 100 KiB + `raw` 100 KiB = 200 KiB > 150 KiB).
+        let mut s_150 =
+            SeekableAnimationParser::new(std::io::Cursor::new(&orig[..]), &unlimited, &Unstoppable)
+                .unwrap();
+        s_150.animation_data.sidecars.idat = Some(idat_buf.try_clone().unwrap());
+        s_150.animation_data.sidecars.exif = Some(exif_item.clone());
+        s_150.peak_memory_limit = Some((150 * KIB) as u64);
+        assert!(matches!(
+            s_150.animation_exif().unwrap().unwrap_err().error(),
+            Error::ResourceLimitExceeded(_)
+        ));
+
+        // 239 KiB fits assembly (`200 KiB`), MUST reject `strip_exif` (`240 KiB > 239 KiB`).
+        let mut s_239 =
+            SeekableAnimationParser::new(std::io::Cursor::new(&orig[..]), &unlimited, &Unstoppable)
+                .unwrap();
+        s_239.animation_data.sidecars.idat = Some(idat_buf.try_clone().unwrap());
+        s_239.animation_data.sidecars.exif = Some(exif_item.clone());
+        s_239.peak_memory_limit = Some((239 * KIB) as u64);
+        assert!(matches!(
+            s_239.animation_exif().unwrap().unwrap_err().error(),
+            Error::ResourceLimitExceeded(_)
+        ));
+
+        // 240 KiB fits all three buffers (`idat` + `raw` + `stripped`) cleanly.
+        let mut s_240 =
+            SeekableAnimationParser::new(std::io::Cursor::new(&orig[..]), &unlimited, &Unstoppable)
+                .unwrap();
+        s_240.animation_data.sidecars.idat = Some(idat_buf);
+        s_240.animation_data.sidecars.exif = Some(exif_item);
+        s_240.peak_memory_limit = Some((240 * KIB) as u64);
+        let tiff = s_240.animation_exif().unwrap().unwrap();
+        assert_eq!(tiff.len(), tiff_len);
+        assert!(tiff.iter().all(|&b| b == 0x7E));
     }
 
     #[test]

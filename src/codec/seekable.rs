@@ -713,12 +713,27 @@ pub(super) fn build_probe_native_info(
         .av1_config()
         .or_else(|| meta.is_grid().then(|| meta.tile_av1_config()).flatten());
 
-    let bit_depth = av1c
-        .map(|c| c.bit_depth)
+    let (ovl_depth, ovl_chroma) = if meta.is_overlay() {
+        crate::overlay::overlay_composite_depth_and_chroma(
+            av1c,
+            (0..meta.overlay_layer_count()).map(|i| {
+                meta.overlay_layer(i)
+                    .and_then(|l| l.av1_config().or_else(|| l.tile_av1_config()))
+                    .map(std::borrow::Cow::Borrowed)
+            }),
+        )
+    } else {
+        (None, None)
+    };
+
+    let bit_depth = ovl_depth
+        .or_else(|| av1c.map(|c| c.bit_depth))
         .or_else(|| av1_meta.map(|m| m.bit_depth))
         .unwrap_or(8);
 
-    let chroma_sampling = if let Some(c) = av1c {
+    let chroma_sampling = if let Some(ovl_cs) = ovl_chroma {
+        ovl_cs
+    } else if let Some(c) = av1c {
         if c.monochrome {
             ChromaSampling::Monochrome
         } else if c.chroma_subsampling_x != 0 && c.chroma_subsampling_y != 0 {
@@ -969,7 +984,7 @@ pub(super) fn build_decode_plan(
     };
     job.check_streaming_decode_limits(
         native_info,
-        cfg.prefer_8bit && grid_rows.is_some(),
+        cfg.prefer_8bit && (grid_rows.is_some() || meta.is_overlay()),
         grid_rows,
     )?;
 
@@ -1060,10 +1075,7 @@ pub(super) fn build_decode_plan(
         let is_whole_image_non_overlay =
             !meta.is_overlay() && (will_bake || !meta.pre_transforms().is_empty());
         let overlay_neutral_candidate = meta.is_overlay()
-            && meta.overlay_config().is_some_and(|ovl| {
-                ovl.canvas_fill_value[0] == ovl.canvas_fill_value[1]
-                    && ovl.canvas_fill_value[1] == ovl.canvas_fill_value[2]
-            });
+            && crate::overlay::overlay_opaque_mono_covers_canvas(meta, cfg.apply_clean_aperture);
         let target = if (is_whole_image_non_overlay || overlay_neutral_candidate)
             && !native_gray
             && mono_source

@@ -10,8 +10,108 @@ use crate::error::{Error, Result};
 use crate::image::ChromaSampling;
 use enough::Stop;
 use whereat::at;
-use zenavif_parse::{ImageOverlay, ItemTransform};
+use zenavif_parse::{AV1Config, ImageOverlay, ItemTransform, SparseAvifMeta};
 use zenpixels::{PixelBuf, PixelFormat, SampleType};
+
+/// Compute the composited canvas `(bit_depth, chroma_sampling)` across an
+/// overlay's layers without mutating or synthesizing container `av1C` metadata.
+pub(crate) fn overlay_composite_depth_and_chroma<'a>(
+    primary_av1c: Option<&'a AV1Config>,
+    layers: impl Iterator<Item = Option<std::borrow::Cow<'a, AV1Config>>>,
+) -> (Option<u8>, Option<ChromaSampling>) {
+    let mut max_depth: Option<u8> = None;
+    let mut all_mono: Option<bool> = None;
+    let mut color_chroma: Option<ChromaSampling> = None;
+    for cfg in layers.flatten() {
+        max_depth = Some(max_depth.map_or(cfg.bit_depth, |d| d.max(cfg.bit_depth)));
+        if cfg.monochrome {
+            all_mono.get_or_insert(true);
+        } else {
+            all_mono = Some(false);
+            if color_chroma.is_none() {
+                color_chroma = Some(chroma_from_av1c(&cfg));
+            }
+        }
+    }
+    let chroma = match all_mono {
+        Some(true) => Some(ChromaSampling::Monochrome),
+        Some(false) => color_chroma,
+        None => primary_av1c.map(chroma_from_av1c),
+    };
+    let bit_depth = max_depth.or_else(|| primary_av1c.map(|c| c.bit_depth));
+    (bit_depth, chroma)
+}
+
+#[inline]
+fn chroma_from_av1c(cfg: &AV1Config) -> ChromaSampling {
+    if cfg.monochrome {
+        ChromaSampling::Monochrome
+    } else if cfg.chroma_subsampling_x != 0 && cfg.chroma_subsampling_y != 0 {
+        ChromaSampling::Cs420
+    } else if cfg.chroma_subsampling_x != 0 {
+        ChromaSampling::Cs422
+    } else {
+        ChromaSampling::Cs444
+    }
+}
+
+/// Returns `true` when an `iovl`'s canvas pixels are guaranteed neutral if
+/// every monochrome layer decodes neutral (either neutral `canvas_fill_value`,
+/// or an opaque monochrome layer covering the full output canvas).
+pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_clap: bool) -> bool {
+    let Some(ovl) = meta.overlay_config() else {
+        return false;
+    };
+    if ovl.canvas_fill_value[0] == ovl.canvas_fill_value[1]
+        && ovl.canvas_fill_value[1] == ovl.canvas_fill_value[2]
+    {
+        return true;
+    }
+    let cw = i64::from(ovl.output_width);
+    let ch = i64::from(ovl.output_height);
+    if cw <= 0 || ch <= 0 {
+        return false;
+    }
+    for i in 0..meta.overlay_layer_count() {
+        let Some(layer) = meta.overlay_layer(i) else {
+            continue;
+        };
+        if layer.alpha_extents().is_some() {
+            continue;
+        }
+        let Some(av1c) = layer.av1_config().or_else(|| layer.tile_av1_config()) else {
+            continue;
+        };
+        if !av1c.monochrome {
+            continue;
+        }
+        let raw_dims = layer
+            .grid_config()
+            .map(|g| (g.output_width, g.output_height))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .or_else(|| layer.spatial_extents().map(|s| (s.width, s.height)));
+        let Ok(Some((lw, lh))) = overlay_layer_post_transform_dims(
+            raw_dims,
+            Some(av1c),
+            layer.pre_transforms(),
+            layer.clean_aperture().copied(),
+            layer.rotation(),
+            layer.mirror(),
+            apply_clap,
+        ) else {
+            continue;
+        };
+        let (ox, oy) = ovl.layer_offsets.get(i).copied().unwrap_or((0, 0));
+        if ox <= 0
+            && oy <= 0
+            && i64::from(ox).saturating_add(i64::from(lw)) >= cw
+            && i64::from(oy).saturating_add(i64::from(lh)) >= ch
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Apply a single container transform step (`clap` -> `irot` -> `imir`) to pixels.
 #[allow(clippy::too_many_arguments)]
