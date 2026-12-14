@@ -1075,30 +1075,30 @@ pub(super) fn build_decode_plan(
     } else {
         let is_whole_image_non_overlay =
             !meta.is_overlay() && (will_bake || !meta.pre_transforms().is_empty());
-        let requests_gray8 = super::negotiate::wants_whole_image_gray8_collapse(
-            &native_strip_format,
-            preferred,
-            icc_allows_native_gray(native_info),
-        );
-        let overlay_neutral_candidate = meta.is_overlay()
-            && !native_gray
+        let whole_image_target =
+            if !native_gray && mono_source && (is_whole_image_non_overlay || meta.is_overlay()) {
+                super::negotiate::negotiate_whole_image_descriptor(
+                    &native_strip_format,
+                    &source_color,
+                    preferred,
+                    icc_allows_native_gray(native_info),
+                )
+            } else {
+                None
+            };
+        let target = if !native_gray
             && mono_source
-            && requests_gray8
-            && crate::overlay::overlay_opaque_mono_covers_canvas(
-                meta,
-                cfg.apply_clean_aperture,
-                stop,
-            )?;
-        let target = if (is_whole_image_non_overlay || overlay_neutral_candidate)
-            && !native_gray
-            && mono_source
-        {
-            super::negotiate::negotiate_whole_image_descriptor(
-                &native_strip_format,
-                &source_color,
-                preferred,
-                icc_allows_native_gray(native_info),
-            )
+            && (is_whole_image_non_overlay
+                || (meta.is_overlay()
+                    && whole_image_target
+                        .as_ref()
+                        .is_some_and(|d| d.layout() == zenpixels::SampleLayout::GRAY8)
+                    && crate::overlay::overlay_opaque_mono_covers_canvas(
+                        meta,
+                        cfg.apply_clean_aperture,
+                        stop,
+                    )?)) {
+            whole_image_target
         } else {
             negotiate_strip_descriptor(&native_strip_format, preferred)
         };

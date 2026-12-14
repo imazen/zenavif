@@ -472,21 +472,11 @@ pub(crate) fn negotiate_peak_bytes_with_neutral(
     fallback_floor.unwrap_or((native_bytes, native_bpp))
 }
 
-/// Returns `true` when `preferred` could trigger whole-image neutral `Gray8`
-/// collapse from `native`. Used to avoid running overlay coverage sweeps when
-/// no grayscale output format can be selected.
-pub(super) fn wants_whole_image_gray8_collapse(
-    native: &PixelFormat,
-    preferred: &[PixelFormat],
-    icc_allows_gray: bool,
-) -> bool {
-    icc_allows_gray
-        && !preferred.is_empty()
-        && !preferred.iter().any(|p| format_matches(p, native))
-        && preferred.iter().any(|p| {
-            p.layout().order() == zenpixels::ChannelOrder::Gray
-                && p.layout().sample() == SampleType::U8
-        })
+/// Returns `true` when `preferred` includes an 8-bit grayscale preference.
+fn has_gray8_preference(preferred: &[PixelFormat]) -> bool {
+    preferred.iter().any(|p| {
+        p.layout().order() == zenpixels::ChannelOrder::Gray && p.layout().sample() == SampleType::U8
+    })
 }
 
 /// Predict the exact output [`PixelFormat`] that [`negotiate_format`] will produce on
@@ -500,7 +490,8 @@ pub(crate) fn negotiate_whole_image_descriptor(
     if preferred.is_empty() || preferred.iter().any(|p| format_matches(p, native)) {
         return None;
     }
-    if wants_whole_image_gray8_collapse(native, preferred, icc_allows_gray)
+    if icc_allows_gray
+        && has_gray8_preference(preferred)
         && let Ok(probe) = PixelBuf::new(1, 1, native.clone())
     {
         let probe = probe.with_origin(source_color.color_origin());
@@ -937,6 +928,26 @@ mod tests {
                 );
             assert_eq!(non_neutral_bpp, 3);
             assert_eq!(non_neutral_peak, px_count * 9);
+
+            // Earlier satisfiable preferences (`[RGB8, Gray8]`) take precedence over `Gray8`.
+            let src_color = zencodec::SourceColor::default();
+            let rgb8_first = super::super::negotiate_whole_image_descriptor(
+                &PixelFormat::RGB16_SRGB,
+                &src_color,
+                &[PixelFormat::RGB8_SRGB, PixelFormat::GRAY8_SRGB],
+                true,
+            )
+            .expect("RGB8 should be selected");
+            assert_eq!(rgb8_first.layout(), SampleLayout::RGB8);
+
+            let gray8_first = super::super::negotiate_whole_image_descriptor(
+                &PixelFormat::RGB16_SRGB,
+                &src_color,
+                &[PixelFormat::GRAY8_SRGB, PixelFormat::RGB8_SRGB],
+                true,
+            )
+            .expect("Gray8 should be selected");
+            assert_eq!(gray8_first.layout(), SampleLayout::GRAY8);
         }
     }
 }
