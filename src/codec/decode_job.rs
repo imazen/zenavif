@@ -749,7 +749,8 @@ impl AvifDecodeJob {
                     self.effective_config().apply_clean_aperture,
                 )?;
 
-            let base_desc = if native_info.bit_depth > 8 {
+            let effective_16 = native_info.bit_depth > 8 && !self.effective_config().prefer_8bit;
+            let base_desc = if effective_16 {
                 if native_info.has_alpha {
                     PixelFormat::RGBA16_SRGB
                 } else {
@@ -1017,9 +1018,20 @@ impl AvifDecodeJob {
             pending: None,
             budget_err: None,
         };
-        let res = decoder.decode_to_sink_with_frame_info(stop, &mut recorder, |rec, info| {
-            rec.source_color = native_source_color(info);
-        });
+        let res = decoder.decode_to_sink_with_frame_info(
+            stop,
+            &mut recorder,
+            |rec, info| {
+                rec.source_color = native_source_color(info);
+            },
+            |rec| {
+                rec.flush_pending().map_err(|e| {
+                    rec.budget_err
+                        .take()
+                        .unwrap_or_else(|| at!(Error::Io(e.to_string())))
+                })
+            },
+        );
         if let Some(err) = recorder.budget_err.take() {
             return Err(err);
         }
@@ -1030,7 +1042,8 @@ impl AvifDecodeJob {
 
         // Fallback only for a decode that emitted no strips at all (so the
         // sink was never told a format): keep the historical derivation.
-        let desc = recorded.unwrap_or(if native_info.bit_depth > 8 {
+        let effective_16 = native_info.bit_depth > 8 && !cfg.prefer_8bit;
+        let desc = recorded.unwrap_or(if effective_16 {
             if native_info.has_alpha {
                 PixelFormat::RGBA16_SRGB
             } else {

@@ -4177,6 +4177,10 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
         check_parser_state(&b.head, &b.content)?;
     }
 
+    if mdats.windows(2).any(|w| w[0].offset > w[1].offset) {
+        mdats.sort_unstable_by_key(|m| m.offset);
+    }
+
     // meta is required for still images; pure sequences can have only moov+mdat
     if meta.is_none() && animation_data.is_none() {
         return Err(at!(Error::InvalidData("missing meta")));
@@ -4246,7 +4250,7 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
         ..Default::default()
     };
 
-    let mut extractor = ItemDataExtractor { mdats: &mut mdats, idat: meta.idat.as_ref() };
+    let mut extractor = ItemDataExtractor::new(&mut mdats, meta.idat.as_ref());
 
     if extracted.is_overlay {
         return Err(at!(Error::Unsupported(
@@ -4348,6 +4352,26 @@ struct ItemDataExtractor<'a> {
 }
 
 #[cfg(feature = "eager")]
+fn ensure_mdats_sorted(mdats: &mut [MediaDataBox]) {
+    if mdats.windows(2).any(|w| w[0].offset > w[1].offset) {
+        mdats.sort_unstable_by_key(|m| m.offset);
+    }
+}
+
+#[cfg(feature = "eager")]
+fn find_enclosing_mdat_idx(mdats: &[MediaDataBox], start: u64) -> Option<usize> {
+    mdats.partition_point(|m| m.offset <= start).checked_sub(1)
+}
+
+#[cfg(feature = "eager")]
+impl<'a> ItemDataExtractor<'a> {
+    fn new(mdats: &'a mut TryVec<MediaDataBox>, idat: Option<&'a TryVec<u8>>) -> Self {
+        ensure_mdats_sorted(mdats);
+        Self { mdats, idat }
+    }
+}
+
+#[cfg(feature = "eager")]
 impl ItemDataExtractor<'_> {
     fn extract_extents(&mut self, item: &ItemExtents, buf: &mut TryVec<u8>) -> Result<()> {
         for ext in item.extents.iter() {
@@ -4360,26 +4384,21 @@ impl ItemDataExtractor<'_> {
     }
 
     fn extract_single_mdat(&mut self, extent: &ExtentRange, buf: &mut TryVec<u8>) -> Result<()> {
-        let mut found = false;
-        for mdat in self.mdats.iter_mut() {
+        if let Some(idx) = find_enclosing_mdat_idx(self.mdats, extent.start()) {
+            let mdat = &mut self.mdats[idx];
             if mdat.matches_extent(extent) {
                 if buf.is_empty() {
                     *buf = core::mem::take(&mut mdat.data);
                 } else {
                     buf.append(&mut mdat.data).map_err(|e| at!(Error::from(e)))?;
                 }
-                found = true;
-                break;
+                return Ok(());
             } else if mdat.contains_extent(extent) {
                 mdat.read_extent(extent, buf)?;
-                found = true;
-                break;
+                return Ok(());
             }
         }
-        if !found {
-            return Err(at!(Error::InvalidData("iloc contains an extent that is not in mdat")));
-        }
-        Ok(())
+        Err(at!(Error::InvalidData("iloc contains an extent that is not in mdat")))
     }
 
     fn extract_single_idat(&self, extent: &ExtentRange, buf: &mut TryVec<u8>) -> Result<()> {
@@ -4431,7 +4450,9 @@ fn resolve_track_sidecar_eager(item: &ItemExtents, sidecars: &TrackSidecars, mda
                 bytes.extend_from_slice(slice).map_err(|e| at!(Error::from(e)))?;
             }
             ResolvedExtent::File(extent) => {
-                let mdat = mdats.iter().find(|mdat| mdat.contains_extent(extent))
+                let mdat = find_enclosing_mdat_idx(mdats, extent.start())
+                    .and_then(|idx| mdats.get(idx))
+                    .filter(|mdat| mdat.contains_extent(extent))
                     .ok_or_else(|| at!(Error::InvalidData("track metadata extent outside mdat")))?;
                 mdat.read_extent(extent, &mut bytes)?;
             }
@@ -4451,6 +4472,7 @@ fn extract_animation(
     tracker: &mut ResourceTracker,
     context: &mut AvifData,
 ) -> Result<()> {
+    ensure_mdats_sorted(mdats);
     let frame_count = anim.color_sample_table.sample_sizes.len() as u32;
     tracker.validate_animation_frames(frame_count)?;
 
@@ -5225,6 +5247,7 @@ fn extract_animation_frames(
     media_timescale: u32,
     mdats: &mut [MediaDataBox],
 ) -> Result<TryVec<AnimationFrame>> {
+    ensure_mdats_sorted(mdats);
     let mut frames = TryVec::new();
 
     // Calculate frame durations from time-to-sample
@@ -5255,16 +5278,15 @@ fn extract_animation_frames(
             .checked_add(sample_size as u64)
             .ok_or_else(|| at!(Error::InvalidData("sample offset overflow")))?;
 
-        for mdat in mdats.iter_mut() {
-            let range = ExtentRange::WithLength(Range {
-                start: sample_offset,
-                end,
-            });
-
+        let range = ExtentRange::WithLength(Range {
+            start: sample_offset,
+            end,
+        });
+        if let Some(idx) = find_enclosing_mdat_idx(mdats, sample_offset) {
+            let mdat = &mut mdats[idx];
             if mdat.contains_extent(&range) {
                 mdat.read_extent(&range, &mut frame_data)?;
                 found = true;
-                break;
             }
         }
 
@@ -5526,6 +5548,47 @@ mod sidecar_extent_tests {
         let item = ItemExtents { extents: extents.as_slice().into(), ..ItemExtents::default() };
         assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[mdat]).unwrap(), b"efgh");
         assert!(resolve_track_sidecar_eager(&item, &sidecars, &[]).is_err());
+    }
+
+    #[cfg(feature = "eager")]
+    #[test]
+    fn eager_item_data_extractor_handles_20000_mdats_via_binary_search() {
+        let mdat_count = 20_000u64;
+        let mut mdats = TryVec::new();
+        for i in 0..mdat_count {
+            let mut data = TryVec::new();
+            data.extend_from_slice(&[(i & 0xFF) as u8, 0xAA, 0xBB, 0xCC])
+                .unwrap();
+            mdats
+                .push(MediaDataBox {
+                    offset: 1_000 + i * 16,
+                    data,
+                })
+                .unwrap();
+        }
+        // Reverse order to also verify `ItemDataExtractor::new` sorts cleanly.
+        mdats.reverse();
+        let mut extractor = ItemDataExtractor::new(&mut mdats, None);
+        for probe in [0u64, 9_999, 15_432, 19_999] {
+            let off = 1_000 + probe * 16;
+            let mut out = TryVec::new();
+            extractor
+                .extract_single_mdat(&ExtentRange::WithLength(off + 1..off + 4), &mut out)
+                .unwrap();
+            assert_eq!(out.as_slice(), &[0xAA, 0xBB, 0xCC]);
+
+            let mut whole = TryVec::new();
+            extractor
+                .extract_single_mdat(&ExtentRange::ToEnd(off..), &mut whole)
+                .unwrap();
+            assert_eq!(whole.as_slice(), &[(probe & 0xFF) as u8, 0xAA, 0xBB, 0xCC]);
+        }
+        let mut missing = TryVec::new();
+        assert!(
+            extractor
+                .extract_single_mdat(&ExtentRange::WithLength(500..502), &mut missing)
+                .is_err()
+        );
     }
 
     #[test]

@@ -403,7 +403,7 @@ impl ManagedAvifDecoder {
         stop: &(impl Stop + ?Sized),
         sink: &mut dyn zencodec::decode::DecodeRowSink,
     ) -> Result<ImageInfo> {
-        self.decode_to_sink_with_frame_info(stop, sink, |_, _| {})
+        self.decode_to_sink_with_frame_info(stop, sink, |_, _| {}, |_| Ok(()))
     }
 
     pub(crate) fn decode_to_sink_with_frame_info<S>(
@@ -411,6 +411,7 @@ impl ManagedAvifDecoder {
         stop: &(impl Stop + ?Sized),
         sink: &mut S,
         on_info: impl FnOnce(&mut S, &ImageInfo),
+        mut on_row_end: impl FnMut(&mut S) -> Result<()>,
     ) -> Result<ImageInfo>
     where
         S: zencodec::decode::DecodeRowSink + ?Sized,
@@ -421,7 +422,7 @@ impl ManagedAvifDecoder {
             && self.parser.pre_transforms().is_empty()
             && self.parser.grid_config().is_some()
         {
-            return self.decode_grid_to_sink_with_frame_info(stop, sink, on_info);
+            return self.decode_grid_to_sink_with_frame_info(stop, sink, on_info, on_row_end);
         }
 
         // Single image: strip conversion, then copy rows to sink
@@ -470,6 +471,8 @@ impl ManagedAvifDecoder {
                 dst_row[..row_bytes].copy_from_slice(&src_row[..row_bytes]);
             }
 
+            drop(sink_buf);
+            on_row_end(sink)?;
             y_offset += h;
         }
 
@@ -484,6 +487,7 @@ impl ManagedAvifDecoder {
         stop: &(impl Stop + ?Sized),
         sink: &mut S,
         on_info: impl FnOnce(&mut S, &ImageInfo),
+        mut on_row_end: impl FnMut(&mut S) -> Result<()>,
     ) -> Result<ImageInfo>
     where
         S: zencodec::decode::DecodeRowSink + ?Sized,
@@ -574,7 +578,7 @@ impl ManagedAvifDecoder {
                     prefer_8bit: self.prefer_8bit,
                     strip_w: if overlaps { crop_w as u32 } else { 0 },
                     strip_h: strip_h as u32,
-                    strip_already_allocated: false,
+                    strip_bpp: None,
                 },
             )?;
 
@@ -614,7 +618,7 @@ impl ManagedAvifDecoder {
                             prefer_8bit: self.prefer_8bit,
                             strip_w: 0,
                             strip_h: 0,
-                            strip_already_allocated: false,
+                            strip_bpp: None,
                         },
                     )?;
                     let pixels = self.convert_tile_frame(frame, stop)?;
@@ -684,7 +688,7 @@ impl ManagedAvifDecoder {
                         prefer_8bit: self.prefer_8bit,
                         strip_w: crop_w as u32,
                         strip_h: strip_h as u32,
-                        strip_already_allocated: true,
+                        strip_bpp: Some(bpp as u64),
                     },
                 )?;
                 let pixels = self.convert_tile_frame(frame, stop)?;
@@ -702,6 +706,8 @@ impl ManagedAvifDecoder {
                 );
             }
 
+            drop(sink_buf);
+            on_row_end(sink)?;
             emitted_y += strip_h as u32;
         }
 

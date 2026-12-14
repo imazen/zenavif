@@ -576,13 +576,14 @@ pub(crate) struct TileRowBudgetSpec {
     pub(crate) prefer_8bit: bool,
     pub(crate) strip_w: u32,
     pub(crate) strip_h: u32,
-    pub(crate) strip_already_allocated: bool,
+    pub(crate) strip_bpp: Option<u64>,
 }
 
 /// Check `max_memory_bytes` for one grid tile in a strip row, modeling sequential peaks:
 /// - Before the row strip exists (`col == 0`): Peak 1 = `conv_bytes` (including 16->8 transient),
 ///   Peak 2 = `tile_out_bytes + strip_bytes` (once 16-bit intermediate has been dropped).
-/// - Once the row strip exists (`col > 0`): `strip_bytes + conv_bytes` simultaneously live.
+/// - Once the row strip exists (`col > 0`): `strip_bytes + conv_bytes` simultaneously live,
+///   using the allocated strip's actual `strip_bpp`.
 pub(crate) fn check_tile_row_strip_budget(
     max_memory_bytes: Option<u64>,
     spec: TileRowBudgetSpec,
@@ -608,10 +609,11 @@ pub(crate) fn check_tile_row_strip_budget(
     let tile_out_bytes = u64::from(spec.tile_w)
         .saturating_mul(u64::from(spec.tile_h))
         .saturating_mul(tile_out_bpp);
+    let strip_bpp = spec.strip_bpp.unwrap_or(tile_out_bpp);
     let strip_bytes = u64::from(spec.strip_w)
         .saturating_mul(u64::from(spec.strip_h))
-        .saturating_mul(tile_out_bpp);
-    let required = if spec.strip_already_allocated {
+        .saturating_mul(strip_bpp);
+    let required = if spec.strip_bpp.is_some() {
         strip_bytes.saturating_add(conv_bytes)
     } else {
         conv_bytes.max(tile_out_bytes.saturating_add(strip_bytes))
@@ -719,8 +721,12 @@ impl GridRowStripStitcher {
                 "grid tiles do not cover the declared output dimensions"
             )));
         }
-        let (strip_w, strip_h, strip_already_allocated) = match &self.strip {
-            Some(s) => (s.width(), s.height(), true),
+        let (strip_w, strip_h, strip_bpp) = match &self.strip {
+            Some(s) => (
+                s.width(),
+                s.height(),
+                Some(s.format().layout().bytes_per_pixel() as u64),
+            ),
             None => {
                 let row_h = tile_h.min(self.coded_h.saturating_sub(self.coded_y_offset));
                 let row_y0 = self.coded_y_offset;
@@ -732,7 +738,7 @@ impl GridRowStripStitcher {
                 } else {
                     ov_y1 - ov_y0
                 };
-                (self.out_w, sh, false)
+                (self.out_w, sh, None)
             }
         };
         check_tile_row_strip_budget(
@@ -746,7 +752,7 @@ impl GridRowStripStitcher {
                 prefer_8bit,
                 strip_w,
                 strip_h,
-                strip_already_allocated,
+                strip_bpp,
             },
         )
     }
@@ -1138,5 +1144,37 @@ mod stitch_tests {
                 .precheck_decoded_tile(100, 100, 10, false, true)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn mixed_depth_tile_budget_charges_allocated_16bit_strip_bpp() {
+        // 1x3 grid: 300x100 strip allocated for 16-bit tile 0 (300*100*6 = 180,000 B).
+        // Tile 0 (100x100 RGB16 = 60,000 B) fits within 269,999 B (180,000 + 60,000 = 240,000 B).
+        // Tile 1 arrives as an oversized 8-bit tile (300*100 RGB8 = 90,000 B):
+        // real simultaneous memory is 180,000 + 90,000 = 270,000 B (not 90,000 + 90,000).
+        let mut stitcher =
+            GridRowStripStitcher::new(1, 3, 300, 100, 0, 0, 100, 0, 300, Some(269_999));
+        let tile16 = PixelBuf::new(100, 100, PixelFormat::RGB16_SRGB).unwrap();
+        let mut expected = None;
+        stitcher
+            .push_tile_at(0, tile16, &mut expected, |_| PixelFormat::RGB16_SRGB)
+            .expect("tile 0 (240,000 B total) fits within 269,999 B");
+        let err = stitcher
+            .precheck_decoded_tile(300, 100, 8, false, false)
+            .expect_err(
+                "oversized 8-bit tile 1 must charge the 16-bit strip (180,000 + 90,000 > 269,999)",
+            );
+        assert!(matches!(err.error(), Error::ResourceLimit(_)));
+
+        let mut ok_stitcher =
+            GridRowStripStitcher::new(1, 3, 300, 100, 0, 0, 100, 0, 300, Some(270_000));
+        let tile16_ok = PixelBuf::new(100, 100, PixelFormat::RGB16_SRGB).unwrap();
+        let mut expected_ok = None;
+        ok_stitcher
+            .push_tile_at(0, tile16_ok, &mut expected_ok, |_| PixelFormat::RGB16_SRGB)
+            .unwrap();
+        ok_stitcher
+            .precheck_decoded_tile(300, 100, 8, false, false)
+            .expect("270,000 B exact budget fits 180,000 B 16-bit strip + 90,000 B 8-bit tile");
     }
 }

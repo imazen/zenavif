@@ -505,6 +505,7 @@ pub(super) fn negotiate_format(
                     return pixels;
                 }
                 if let Some(gray) = collapse_neutral_rgb(&pixels) {
+                    drop(pixels);
                     return crate::convert::downscale_to_8bit(gray);
                 }
             }
@@ -780,6 +781,32 @@ mod tests {
                 &PixelFormat::GRAY8_SRGB,
                 &PixelFormat::GRAY8_SRGB
             ));
+        }
+
+        #[test]
+        fn rgb16_to_gray8_drops_rgb16_and_matches_8bpp_peak() {
+            let w = 8u32;
+            let h = 4u32;
+            let px_count = u64::from(w) * u64::from(h);
+            let (peak, out_bpp) = super::super::negotiate_peak_bytes(
+                &PixelFormat::RGB16_SRGB,
+                w,
+                h,
+                &[PixelFormat::GRAY8_SRGB],
+                true,
+            );
+            assert_eq!(out_bpp, 1);
+            assert_eq!(peak, px_count * 8);
+
+            let px: alloc::vec::Vec<rgb::Rgb<u16>> = (0..px_count)
+                .map(|i| {
+                    let g = ((i * 1024) & 0xFFFF) as u16;
+                    rgb::Rgb { r: g, g, b: g }
+                })
+                .collect();
+            let buf = crate::pixel::from_pixels(px, w, h).unwrap();
+            let out = negotiate_format(buf, &[PixelFormat::GRAY8_SRGB], true);
+            assert_eq!(out.format().layout(), SampleLayout::GRAY8);
         }
     }
 }

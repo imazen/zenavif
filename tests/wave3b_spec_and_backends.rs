@@ -5085,3 +5085,389 @@ fn ten_bit_mono_grid_rgb16_to_gray8_accounts_for_gray16_intermediate() {
     );
     assert_eq!((ok_buf.info().width, ok_buf.info().height), (w, h));
 }
+
+#[test]
+fn streaming_decoder_10bit_grid_honors_prefer_8bit() {
+    use zencodec::decode::StreamingDecode as _;
+    let mono10 = std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").unwrap();
+    let mono_p = AvifParser::from_bytes(&mono10).unwrap();
+    let tile_bytes = mono_p.primary_data().unwrap().into_owned();
+    let av1c = mono_p.av1_config().cloned().unwrap();
+    let ispe = mono_p.spatial_extents().unwrap();
+    let (tw, th) = (ispe.width, ispe.height);
+    let (w, h) = (tw * 2, th * 2);
+    let grid_desc = grid_descriptor(2, 2, w as u16, h as u16);
+
+    let avif_grid = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &grid_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(w, h),                // 1
+                    prop_ispe(tw, th),              // 2
+                    prop_av1c(&av1c),               // 3
+                    prop_colr_nclx(1, 13, 6, true), // 4
+                ],
+                &[
+                    (1, &[(1, false), (4, false)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                    (3, &[(2, false), (3, true), (4, false)]),
+                    (4, &[(2, false), (3, true), (4, false)]),
+                    (5, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2, 3, 4, 5])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, grid_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 4,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 5,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"grid"),
+                    infe_v2(2, b"av01"),
+                    infe_v2(3, b"av01"),
+                    infe_v2(4, b"av01"),
+                    infe_v2(5, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_bytes,
+    );
+
+    let mut cfg = AvifDecoderConfig::new();
+    *cfg.inner_mut() = cfg.inner().clone().prefer_8bit(true);
+
+    let full = cfg
+        .clone()
+        .job()
+        .decoder(Cow::Borrowed(&avif_grid), &[])
+        .unwrap()
+        .decode()
+        .expect("whole-image prefer_8bit 10-bit grid decode");
+    assert_eq!(
+        full.pixels().format().layout(),
+        zenpixels::SampleLayout::RGB8
+    );
+
+    let mut stream = cfg
+        .clone()
+        .job()
+        .streaming_decoder(Cow::Borrowed(&avif_grid), &[])
+        .expect("streaming prefer_8bit 10-bit grid open");
+    let mut streamed_bytes = Vec::new();
+    while let Some((_y, strip)) = stream
+        .next_batch()
+        .expect("streaming 10-bit prefer_8bit strip")
+    {
+        assert_eq!(strip.format().layout(), zenpixels::SampleLayout::RGB8);
+        let row_bytes = strip.width() as usize * 3;
+        for row in 0..strip.height() {
+            streamed_bytes.extend_from_slice(&strip.row(row)[..row_bytes]);
+        }
+    }
+    let full_view = full.pixels();
+    let mut expected_bytes = Vec::new();
+    let row_bytes = w as usize * 3;
+    for row in 0..h {
+        expected_bytes.extend_from_slice(&full_view.row(row)[..row_bytes]);
+    }
+    assert_eq!(streamed_bytes, expected_bytes);
+
+    // Also confirm negotiated RGBA8 output works cleanly with prefer_8bit on 10-bit grid.
+    let mut stream_rgba = cfg
+        .job()
+        .streaming_decoder(Cow::Borrowed(&avif_grid), &[PixelFormat::RGBA8_SRGB])
+        .expect("streaming prefer_8bit 10-bit grid -> RGBA8");
+    let mut rows = 0u32;
+    while let Some((_y, strip)) = stream_rgba.next_batch().expect("RGBA8 strip") {
+        assert_eq!(strip.format().layout(), zenpixels::SampleLayout::RGBA8);
+        rows += strip.height();
+    }
+    assert_eq!(rows, h);
+}
+
+#[test]
+fn push_decoder_multi_row_grid_flushes_row_before_next_row() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zencodec::decode::{
+        BatchMeta, DecodeRowSink, RowMetadata, RowStrip, SinkError, StripDimensions,
+    };
+
+    struct FlushTrackSink {
+        inner: CollectSink,
+        delivered_batches: Arc<AtomicUsize>,
+    }
+
+    impl DecodeRowSink for FlushTrackSink {
+        fn begin(&mut self, width: u32, height: u32, format: PixelFormat) -> Result<(), SinkError> {
+            self.inner.begin(width, height, format)
+        }
+
+        fn provide_next_buffer(
+            &mut self,
+            strip: RowStrip,
+            format: &PixelFormat,
+        ) -> Result<zenpixels::PixelViewMut<'_>, SinkError> {
+            self.inner.provide_next_buffer(strip, format)
+        }
+
+        fn provide_buffer_with_metadata(
+            &mut self,
+            meta: BatchMeta,
+            dimensions: StripDimensions,
+            format: &PixelFormat,
+            row_meta: &RowMetadata,
+        ) -> Result<zenpixels::PixelViewMut<'_>, SinkError> {
+            self.delivered_batches.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .provide_buffer_with_metadata(meta, dimensions, format, row_meta)
+        }
+
+        fn finish(&mut self) -> Result<(), SinkError> {
+            self.inner.finish()
+        }
+    }
+
+    let anim = std::fs::read("zenavif-parse/tests/colors-animated-8bpc.avif").unwrap();
+    let anim_p = AvifParser::from_bytes(&anim).unwrap();
+    let tile_bytes = anim_p.primary_data().unwrap().into_owned();
+    let av1c = anim_p.av1_config().cloned().unwrap();
+
+    // Part A: 2x4 8-bit grid (`600x300`, `1 tile = 67,500 B`, `RGB8 strip = 270,000 B`,
+    // `RGBA8 strip = 360,000 B`). `flush_pending` peak = 630,000 B (vs 697,500 B if
+    // row 1's tile 0 overlapped with `flush_pending`).
+    let grid_desc_2x4 = grid_descriptor(2, 4, 600, 300);
+    let avif_2x4 = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &grid_desc_2x4);
+            let props = iprp_box(
+                &[
+                    prop_ispe(600, 300),
+                    prop_ispe(150, 150),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                ],
+                &[
+                    (1, &[(1, false), (4, false)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                    (3, &[(2, false), (3, true), (4, false)]),
+                    (4, &[(2, false), (3, true), (4, false)]),
+                    (5, &[(2, false), (3, true), (4, false)]),
+                    (6, &[(2, false), (3, true), (4, false)]),
+                    (7, &[(2, false), (3, true), (4, false)]),
+                    (8, &[(2, false), (3, true), (4, false)]),
+                    (9, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2, 3, 4, 5, 6, 7, 8, 9])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, grid_desc_2x4.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 4,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 5,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 6,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 7,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 8,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 9,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"grid"),
+                    infe_v2(2, b"av01"),
+                    infe_v2(3, b"av01"),
+                    infe_v2(4, b"av01"),
+                    infe_v2(5, b"av01"),
+                    infe_v2(6, b"av01"),
+                    infe_v2(7, b"av01"),
+                    infe_v2(8, b"av01"),
+                    infe_v2(9, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_bytes,
+    );
+
+    let expected_cat = zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+        zencodec::errors::LimitKind::Memory,
+    ));
+    let mut sink_fail = CollectSink::new();
+    let err = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(629_999))
+        .push_decoder(
+            Cow::Borrowed(&avif_2x4),
+            &mut sink_fail,
+            &[PixelFormat::RGBA8_SRGB],
+        )
+        .unwrap_err();
+    assert_eq!(err.error().category(), expected_cat);
+
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let mut sink_ok = FlushTrackSink {
+        inner: CollectSink::new(),
+        delivered_batches: delivered.clone(),
+    };
+    let info = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(630_000))
+        .push_decoder(
+            Cow::Borrowed(&avif_2x4),
+            &mut sink_ok,
+            &[PixelFormat::RGBA8_SRGB],
+        )
+        .expect("push_decoder multi-row grid must fit 630,000 B");
+    assert_eq!((info.width, info.height), (600, 300));
+    assert_eq!(delivered.load(Ordering::SeqCst), 2);
+    assert_eq!(sink_ok.inner.bytes().len(), 600 * 300 * 4);
+
+    // Part B: 2x1 grid with valid tile 0 (row 0) and corrupt tile 1 (row 1).
+    // Row 0 MUST flush its converted strip to the inner sink BEFORE row 1 fails.
+    let grid_desc_2x1 = grid_descriptor(2, 1, 150, 300);
+    let mut mdat_payload = tile_bytes.clone();
+    let bad_offset_rel = mdat_payload.len() as u64;
+    mdat_payload.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let avif_2x1_bad_row1 = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &grid_desc_2x1);
+            let props = iprp_box(
+                &[
+                    prop_ispe(150, 300),
+                    prop_ispe(150, 150),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                ],
+                &[
+                    (1, &[(1, false), (4, false)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                    (3, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2, 3])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, grid_desc_2x1.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off + bad_offset_rel, 4)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"grid"),
+                    infe_v2(2, b"av01"),
+                    infe_v2(3, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &mdat_payload,
+    );
+
+    let delivered_before_err = Arc::new(AtomicUsize::new(0));
+    let mut sink_partial = FlushTrackSink {
+        inner: CollectSink::new(),
+        delivered_batches: delivered_before_err.clone(),
+    };
+    let _err_row1 = AvifDecoderConfig::new()
+        .job()
+        .push_decoder(
+            Cow::Borrowed(&avif_2x1_bad_row1),
+            &mut sink_partial,
+            &[PixelFormat::RGBA8_SRGB],
+        )
+        .unwrap_err();
+    assert_eq!(
+        delivered_before_err.load(Ordering::SeqCst),
+        1,
+        "row 0 must be converted and flushed to inner sink BEFORE row 1 decodes"
+    );
+}
