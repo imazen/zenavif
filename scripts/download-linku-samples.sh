@@ -2,49 +2,114 @@
 set -euo pipefail
 shopt -s nullglob
 
-VECTORS_DIR="${1:-tests/vectors/link-u}"
-LINKU_REPO="https://github.com/link-u/avif-sample-images.git"
+VERIFY_ONLY=0
+if [ "${1:-}" = "--verify-only" ]; then
+    VERIFY_ONLY=1
+    shift
+fi
 
-sha256_tool() {
+VECTORS_DIR="${1:-tests/vectors/link-u}"
+LINKU_REPO="${LINKU_REPO:-https://github.com/link-u/avif-sample-images.git}"
+
+sha256_cmd() {
     if command -v sha256sum >/dev/null 2>&1; then
-        echo "sha256sum"
+        sha256sum "$@"
     else
-        echo "shasum -a 256"
+        shasum -a 256 "$@"
     fi
 }
 
-SHA_CMD="$(sha256_tool)"
+verify_manifest_checksums() {
+    local dir="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        if sha256sum --help 2>&1 | grep -q -- '--strict'; then
+            (cd "$dir" && sha256sum -c --strict .manifest >/dev/null 2>&1)
+        else
+            (cd "$dir" && sha256sum -c .manifest >/dev/null 2>&1)
+        fi
+    else
+        (cd "$dir" && shasum -a 256 -c .manifest >/dev/null 2>&1)
+    fi
+}
 
 verify_existing() {
     local dir="$1"
     local expected_sha="${2:-}"
     [ -d "$dir" ] || return 1
     [ -f "$dir/.complete" ] && [ -f "$dir/.manifest" ] || return 1
-    local got_sha
-    got_sha=$(head -n 1 "$dir/.complete")
+
+    # .complete must be a single line: "<resolved_sha> <count> <manifest_sha256>"
+    if [ "$(wc -l < "$dir/.complete" | tr -d ' ')" -ne 1 ]; then
+        return 1
+    fi
+    local complete_line
+    complete_line=$(cat "$dir/.complete")
+    if ! printf '%s\n' "$complete_line" | LC_ALL=C grep -Eq '^[0-9a-f]{40,64} [1-9][0-9]* [0-9a-f]{64}$'; then
+        return 1
+    fi
+
+    local got_sha got_count got_manifest_sha extra=""
+    read -r got_sha got_count got_manifest_sha extra <<< "$complete_line"
+    [ -z "$extra" ] || return 1
+
     if [ -n "$expected_sha" ] && [ "$got_sha" != "$expected_sha" ]; then
         return 1
     fi
-    (cd "$dir" && $SHA_CMD -c .manifest >/dev/null 2>&1)
+    if [ "$got_count" -le 100 ]; then
+        return 1
+    fi
+
+    local disk_files=("$dir/"*.avif "$dir/"*.avifs)
+    if [ "${#disk_files[@]}" -ne "$got_count" ]; then
+        return 1
+    fi
+
+    local manifest_lines
+    manifest_lines=$(wc -l < "$dir/.manifest" | tr -d ' ')
+    if [ "$manifest_lines" -ne "$got_count" ]; then
+        return 1
+    fi
+
+    local actual_manifest_sha
+    actual_manifest_sha=$(cd "$dir" && sha256_cmd -- .manifest | awk '{print $1}')
+    if [ "$actual_manifest_sha" != "$got_manifest_sha" ]; then
+        return 1
+    fi
+
+    # Confirm every line in .manifest is "<64-hex>  <filename>.avif[s]" (or " *")
+    # with no path separators, CRs, duplicate names, or missing trailing newline.
+    if LC_ALL=C grep -Eqv '^[0-9a-f]{64} [ *][^/]+\.avifs?$' "$dir/.manifest"; then
+        return 1
+    fi
+    awk -v expected="$got_count" '
+        /\r/ { bad=1; exit }
+        {
+            fname = substr($0, 67)
+            if (fname == "" || seen[fname]++) { bad=1; exit }
+        }
+        END { if (bad || NR != expected) exit 1 }
+    ' "$dir/.manifest" || return 1
+
+    verify_manifest_checksums "$dir"
 }
 
 if verify_existing "$VECTORS_DIR" "${LINKU_SHA:-}"; then
-    COUNT=$(find "$VECTORS_DIR" -maxdepth 1 \( -name '*.avif' -o -name '*.avifs' \) | wc -l | tr -d ' ')
-    echo "link-u samples verified in $VECTORS_DIR ($COUNT files)"
+    disk_files=("$VECTORS_DIR/"*.avif "$VECTORS_DIR/"*.avifs)
+    echo "link-u samples verified in $VECTORS_DIR (${#disk_files[@]} files)"
     exit 0
 fi
 
-if [ -d "$VECTORS_DIR" ] && [ -z "${LINKU_SHA:-}" ] && [ "$(find "$VECTORS_DIR" -maxdepth 1 -name '*.avif' 2>/dev/null | wc -l)" -gt 100 ]; then
-    echo "link-u samples already present in $VECTORS_DIR ($(find "$VECTORS_DIR" -maxdepth 1 -name '*.avif' | wc -l) files)"
-    exit 0
+if [ "$VERIFY_ONLY" -eq 1 ]; then
+    exit 1
 fi
 
 echo "Downloading link-u/avif-sample-images..."
-rm -rf "$VECTORS_DIR"
 mkdir -p "$VECTORS_DIR"
 
 TMPDIR=$(mktemp -d)
-trap 'rm -rf "$TMPDIR"' EXIT
+tmp_manifest=""
+tmp_complete=""
+trap 'rm -rf "$TMPDIR"; rm -f "${tmp_manifest:-}" "${tmp_complete:-}"' EXIT
 
 if [ -n "${LINKU_SHA:-}" ]; then
     git init -q "$TMPDIR/link-u"
@@ -67,16 +132,24 @@ if [ "${#src_files[@]}" -le 100 ]; then
     exit 1
 fi
 
+# Clear only our own marker files before copying; never delete $VECTORS_DIR or unrelated files.
+rm -f "$VECTORS_DIR/.complete" "$VECTORS_DIR/.manifest"
+
+manifest_names=()
 for f in "${src_files[@]}"; do
-    cp -- "$f" "$VECTORS_DIR/"
+    cp -f -- "$f" "$VECTORS_DIR/"
+    manifest_names+=("${f##*/}")
 done
 
-dst_files=("$VECTORS_DIR/"*.avif "$VECTORS_DIR/"*.avifs)
-if [ "${#dst_files[@]}" -ne "${#src_files[@]}" ]; then
-    echo "ERROR: copied ${#dst_files[@]} files, expected ${#src_files[@]}" >&2
-    exit 1
-fi
+tmp_manifest=$(mktemp "$VECTORS_DIR/.manifest.XXXXXX")
+tmp_complete=$(mktemp "$VECTORS_DIR/.complete.XXXXXX")
 
-(cd "$VECTORS_DIR" && $SHA_CMD -- *.avif *.avifs > .manifest)
-printf '%s\n' "$RESOLVED_SHA" > "$VECTORS_DIR/.complete"
-echo "Downloaded ${#dst_files[@]} AVIF files to $VECTORS_DIR ($RESOLVED_SHA)"
+(cd "$VECTORS_DIR" && sha256_cmd -- "${manifest_names[@]}" > "${tmp_manifest##*/}")
+MANIFEST_SHA=$(cd "$VECTORS_DIR" && sha256_cmd -- "${tmp_manifest##*/}" | awk '{print $1}')
+printf '%s %s %s\n' "$RESOLVED_SHA" "${#src_files[@]}" "$MANIFEST_SHA" > "$tmp_complete"
+
+mv -f "$tmp_manifest" "$VECTORS_DIR/.manifest"
+tmp_manifest=""
+mv -f "$tmp_complete" "$VECTORS_DIR/.complete"
+tmp_complete=""
+echo "Downloaded ${#src_files[@]} AVIF files to $VECTORS_DIR ($RESOLVED_SHA)"
