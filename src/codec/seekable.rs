@@ -44,7 +44,7 @@ use crate::decoder_managed::cicp_map::color_fields_from_container;
 use crate::decoder_managed::frame_backend::{Av1FrameBackend, DecodedAv1Frame};
 use crate::decoder_managed::frame_convert::{ContainerProps, FrameConvertOpts, FrameSupplements};
 pub(super) use crate::decoder_managed::grid::{
-    check_grid_tile_uniformity, stitch_tile_row, validate_grid_row_coverage,
+    check_grid_tile_count, check_grid_tile_uniformity, stitch_tile_row, validate_grid_row_coverage,
 };
 use crate::error::{Error, Result};
 use crate::image::{
@@ -1643,8 +1643,9 @@ fn push_decoder_from_source_inner(
                 .ok_or_else(|| at!(Error::Malformed("missing grid config")))?
                 .clone();
             let cols = grid.columns as usize;
-            let mut tile_images = Vec::with_capacity(meta.grid_tile_count());
-            for i in 0..meta.grid_tile_count() {
+            let count = check_grid_tile_count(grid.rows as usize, cols, meta.grid_tile_count())?;
+            let mut tile_images = Vec::with_capacity(count);
+            for i in 0..count {
                 stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                 let loc = meta
                     .tile_extents(i)
@@ -1741,6 +1742,7 @@ fn push_decoder_from_source_inner(
             .clone();
         let grid_rows = grid.rows as usize;
         let cols = grid.columns as usize;
+        check_grid_tile_count(grid_rows, cols, meta.grid_tile_count())?;
         let out_w = grid.output_width;
         let out_h = grid.output_height;
         let source_color = native_source_color(&probe_native);

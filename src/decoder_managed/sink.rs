@@ -13,7 +13,7 @@ use super::frame_convert::{
     ContainerProps, FrameConvertOpts, FrameSupplements, build_rav1d_frame_info,
     check_rav1d_alpha_dims, convert_rav1d_to_image,
 };
-use super::grid::{stitch_tile_row_into_view, validate_grid_row_coverage};
+use super::grid::{check_grid_tile_count, stitch_tile_row_into_view, validate_grid_row_coverage};
 use super::metadata::MetadataSource;
 use crate::error::{Error, Result};
 use crate::image::{ChromaSampling, ColorRange, ImageInfo};
@@ -303,10 +303,12 @@ impl ManagedAvifDecoder {
 
         self.reject_grid_alpha()?;
 
-        let grid_info = self.probe_info()?;
-        on_info(sink, &grid_info);
         let grid_rows = grid_config.rows as usize;
         let cols = grid_config.columns as usize;
+        check_grid_tile_count(grid_rows, cols, self.parser.grid_tile_count())?;
+
+        let grid_info = self.probe_info()?;
+        on_info(sink, &grid_info);
         let output_width = grid_config.output_width as usize;
         let output_height = grid_config.output_height as usize;
 
@@ -491,7 +493,9 @@ mod tests {
 
     #[test]
     fn oob_optional_xmp_delivers_pixels_on_strip_and_row_sink_paths() {
-        let orig = std::fs::read("tests/vectors/libavif/paris_icc_exif_xmp.avif").unwrap();
+        // Git-tracked fixture (clean checkout safe).
+        let orig =
+            std::fs::read("zenavif-parse/tests/colors-animated-8bpc-alpha-exif-xmp.avif").unwrap();
         let mutated = make_xmp_extent_oob(&orig);
         let parser = zenavif_parse::AvifParser::from_bytes(&mutated).unwrap();
         assert!(

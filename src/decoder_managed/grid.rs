@@ -27,18 +27,9 @@ impl ManagedAvifDecoder {
 
         self.reject_grid_alpha()?;
 
-        let tile_count = self.parser.grid_tile_count();
-        if tile_count == 0 {
-            return Err(at!(Error::Malformed("No tiles to stitch")));
-        }
-
         let rows = grid_config.rows as usize;
         let cols = grid_config.columns as usize;
-        if tile_count != rows * cols {
-            return Err(at!(Error::Malformed(
-                "Tile count doesn't match grid dimensions"
-            )));
-        }
+        let tile_count = check_grid_tile_count(rows, cols, self.parser.grid_tile_count())?;
 
         // Decode and convert one tile at a time so each tile's decoded YUV
         // planes are released before decoding the next tile.
@@ -254,6 +245,19 @@ pub(crate) fn stitch_tile_row_into_view(
             x_offset += tile_w;
         }
     }
+}
+
+/// Validate that `rows * cols` is non-zero and matches `tile_count` (`dimg` entries).
+pub(crate) fn check_grid_tile_count(rows: usize, cols: usize, tile_count: usize) -> Result<usize> {
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| at!(Error::Malformed("grid dimensions overflow")))?;
+    if expected == 0 || tile_count != expected {
+        return Err(at!(Error::Malformed(
+            "Tile count doesn't match grid dimensions"
+        )));
+    }
+    Ok(expected)
 }
 
 /// Validate one decoded tile-row against the grid's running `(w, h, format)`

@@ -17,6 +17,14 @@ use rav1d_safe::{Decoder as Rav1dDecoder, Frame, Settings};
 use whereat::at;
 
 impl ManagedAvifDecoder {
+    fn animation_rav1d_settings(&self) -> Settings {
+        let mut settings = Settings::default();
+        settings.threads = self.threads;
+        settings.apply_grain = self.apply_grain;
+        settings.frame_size_limit = self.frame_size_limit;
+        settings
+    }
+
     fn decoded_animation_info(
         &self,
     ) -> Result<(zenavif_parse::AnimationInfo, DecodedAnimationInfo)> {
@@ -68,12 +76,12 @@ impl ManagedAvifDecoder {
         let mut frames = crate::alloc_util::vec_with_capacity(self.alloc_pref, true, frame_count)?;
 
         let mut alpha_decoder = if anim_info.has_alpha {
-            let mut settings = Settings::default();
-            settings.threads = 0;
-            Some(Rav1dDecoder::with_settings(settings).map_err(|e| {
-                e.map_error(|re| error_from_rav1d(re, "Failed to create alpha decoder"))
-                    .at()
-            })?)
+            Some(
+                Rav1dDecoder::with_settings(self.animation_rav1d_settings()).map_err(|e| {
+                    e.map_error(|re| error_from_rav1d(re, "Failed to create alpha decoder"))
+                        .at()
+                })?,
+            )
         } else {
             None
         };
@@ -84,13 +92,11 @@ impl ManagedAvifDecoder {
         // concatenated `decode_frames_with` rejects). Create a rav1d-safe
         // decoder lazily here if the primary backend is not rav1d-safe.
         let mut lazy_rav1d = if self.backend.rav1d_mut().is_none() {
-            let mut settings = Settings::default();
-            settings.threads = 0;
-            settings.frame_size_limit = self.frame_size_limit;
-            let decoder = Rav1dDecoder::with_settings(settings).map_err(|e| {
-                e.map_error(|re| error_from_rav1d(re, "Failed to create animation decoder"))
-                    .at()
-            })?;
+            let decoder =
+                Rav1dDecoder::with_settings(self.animation_rav1d_settings()).map_err(|e| {
+                    e.map_error(|re| error_from_rav1d(re, "Failed to create animation decoder"))
+                        .at()
+                })?;
             Some(super::decoder::ManagedRav1d::new(decoder))
         } else {
             None
@@ -479,4 +485,33 @@ fn native_animation_metadata_retains_maximum_finite_count() {
     assert_eq!(decoder.info().loop_count, 4_294_967_296);
     let managed = ManagedAvifDecoder::new(&data, &config).unwrap();
     assert_eq!(managed.animation_info().unwrap().loop_count, 4_294_967_296);
+}
+
+#[cfg(test)]
+#[test]
+fn animation_fallback_preserves_threads_and_apply_grain_settings() {
+    let data = include_bytes!("../../zenavif-parse/tests/colors-animated-8bpc.avif");
+    let cfg = DecoderConfig::new()
+        .threads(1)
+        .apply_grain(false)
+        .frame_size_limit(4096 * 4096);
+    let dec = ManagedAvifDecoder::new(data, &cfg).unwrap();
+    let settings = dec.animation_rav1d_settings();
+    assert_eq!(settings.threads, 1);
+    assert!(!settings.apply_grain);
+    assert_eq!(settings.frame_size_limit, 4096 * 4096);
+
+    #[cfg(feature = "zenav1-aom")]
+    {
+        let aom_cfg = DecoderConfig::new()
+            .decode_backend(crate::DecodeBackend::Zenav1Aom)
+            .threads(1)
+            .apply_grain(false);
+        let mut aom_dec = ManagedAvifDecoder::new(data, &aom_cfg).unwrap();
+        let aom_settings = aom_dec.animation_rav1d_settings();
+        assert_eq!(aom_settings.threads, 1);
+        assert!(!aom_settings.apply_grain);
+        let anim = aom_dec.decode_animation(&enough::Unstoppable).unwrap();
+        assert!(!anim.frames.is_empty());
+    }
 }

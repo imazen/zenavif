@@ -32,11 +32,11 @@ use super::decode_job::AvifDecodeJob;
 use super::seekable::{
     INITIAL_SEQ_HEADER_PEEK_BYTES, IdatFileRange, MAX_SEQ_HEADER_PEEK_BYTES, MdatRange,
     PlannedExtent, any_item_needs_mdat_bounds, build_avif_probe, build_decode_details,
-    build_decode_plan, build_probe_native_info, check_grid_tile_uniformity, check_input_limit,
-    check_memory_limit, compute_streams_before_eof, convert_sparse_frame, decode_exif_lenient,
-    finalize_strip, finalize_whole_image, location_needs_eof_bounds, needs_av1_seq_header_peek,
-    parse_config_from, plan_bounded_prefix_read, plan_item_read, reject_grid_alpha,
-    resolve_extent_range, sparse_frame_to_strip_converter, stitch_tile_row,
+    build_decode_plan, build_probe_native_info, check_grid_tile_count, check_grid_tile_uniformity,
+    check_input_limit, check_memory_limit, compute_streams_before_eof, convert_sparse_frame,
+    decode_exif_lenient, finalize_strip, finalize_whole_image, location_needs_eof_bounds,
+    needs_av1_seq_header_peek, parse_config_from, plan_bounded_prefix_read, plan_item_read,
+    reject_grid_alpha, resolve_extent_range, sparse_frame_to_strip_converter, stitch_tile_row,
     validate_grid_row_coverage,
 };
 use crate::alloc_util::{AllocPref, alloc_zeroed};
@@ -572,7 +572,7 @@ fn alloc_with_cache_eviction<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn read_item_coro<S: DecodeBufStrategy>(
+async fn read_item_coro_inner<S: DecodeBufStrategy>(
     ctx: &mut CoroutineContext,
     strategy: &S,
     loc: &ItemLocation,
@@ -583,6 +583,7 @@ async fn read_item_coro<S: DecodeBufStrategy>(
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
     mut peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
+    match_spans: bool,
 ) -> Result<S::Bytes, S::Error> {
     sync_known_total_len(known_total, total_len);
     if location_needs_eof_bounds(loc) && total_len.is_none() {
@@ -597,13 +598,75 @@ async fn read_item_coro<S: DecodeBufStrategy>(
         &plan.slices,
         S::as_mut_slice(&mut buf),
         job_pulse,
-        peek_cache.as_deref_mut(),
+        if match_spans {
+            peek_cache.as_deref_mut()
+        } else {
+            None
+        },
     )
     .await?;
-    if let Some(slot) = peek_cache {
+    if match_spans && let Some(slot) = peek_cache {
         *slot = None;
     }
     Ok(buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_item_coro<S: DecodeBufStrategy>(
+    ctx: &mut CoroutineContext,
+    strategy: &S,
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    known_total: &AtomicU64,
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    job_pulse: Option<&zencodec::SharedPulse>,
+    peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
+) -> Result<S::Bytes, S::Error> {
+    read_item_coro_inner(
+        ctx,
+        strategy,
+        loc,
+        mdat_ranges,
+        idat_range,
+        known_total,
+        total_len,
+        limits,
+        job_pulse,
+        peek_cache,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_item_coro_evict_only<S: DecodeBufStrategy>(
+    ctx: &mut CoroutineContext,
+    strategy: &S,
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    known_total: &AtomicU64,
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    job_pulse: Option<&zencodec::SharedPulse>,
+    peek_cache: &mut Option<PeekPrefixCache<S::Bytes>>,
+) -> Result<S::Bytes, S::Error> {
+    read_item_coro_inner(
+        ctx,
+        strategy,
+        loc,
+        mdat_ranges,
+        idat_range,
+        known_total,
+        total_len,
+        limits,
+        job_pulse,
+        Some(peek_cache),
+        false,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1419,7 +1482,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 .gain_map_extents()
                 .ok_or_else(|| at!(Error::Malformed("missing gain map extents")))?
                 .clone();
-            let gm_buf = read_item_coro(
+            let gm_buf = read_item_coro_evict_only(
                 &mut ctx,
                 &strategy,
                 &gm_loc,
@@ -1429,7 +1492,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 &mut total_len,
                 &job.limits,
                 job_pulse.as_ref(),
-                None,
+                &mut peek_cache,
             )
             .await?;
             let gm_bytes = S::into_vec(gm_buf);
@@ -1454,7 +1517,8 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 .clone();
             let cols = grid.columns as usize;
             let rows = grid.rows as usize;
-            let mut tile_images = Vec::with_capacity(meta.grid_tile_count());
+            let count = check_grid_tile_count(rows, cols, meta.grid_tile_count())?;
+            let mut tile_images = Vec::with_capacity(count);
             for row in 0..rows {
                 let row_px = decode_grid_tile_row(
                     &mut ctx,
@@ -1630,6 +1694,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             .clone();
         let grid_rows = grid.rows as usize;
         let cols = grid.columns as usize;
+        check_grid_tile_count(grid_rows, cols, meta.grid_tile_count())?;
         let out_w = grid.output_width;
         let out_h = grid.output_height;
         let source_color = native_source_color(&probe_native);

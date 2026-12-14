@@ -3459,10 +3459,41 @@ fn underfilling_grid_rejected_across_all_decode_paths() {
 #[test]
 fn controlled_tight_budget_admits_primary_after_evicting_peek_cache() {
     let base = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
-    // Pad the AV1 OBU payload so `primary_len` exceeds both the 64B prefix cache
-    // and the decoded 5x3 strip output (~45 bytes), ensuring the tight budget
-    // succeeds iff `peek_cache` is evicted before admitting `primary_len`.
-    let data = build_padded_obu_avif(&base, 2048);
+    // Append trailing OBU temporal delimiters so `OBU_SEQUENCE_HEADER` stays in
+    // the initial 64B peek (`cache_bytes == 64`) while `primary_len > 2048`.
+    let sparse_base = parse_sparse_bytes(&base);
+    let (p_off, p_len) = match sparse_base.primary_extents().extents()[0] {
+        ExtentSource::FileRange { offset, len } => (offset as usize, len as usize),
+        _ => panic!("expected FileRange extent"),
+    };
+    let tail_pad = 2048usize;
+    let boxes = scan_top_boxes(&base);
+    let mdat = boxes.iter().find(|b| b.fourcc() == *b"mdat").unwrap();
+    let mdat_off = mdat.offset() as usize;
+    let mut data = base[..mdat_off].to_vec();
+    let new_mdat_payload_len =
+        (mdat.end_offset().unwrap() as usize - mdat.payload_offset() as usize) + tail_pad;
+    data.extend_from_slice(&((8 + new_mdat_payload_len) as u32).to_be_bytes());
+    data.extend_from_slice(b"mdat");
+    data.extend_from_slice(
+        &base[mdat.payload_offset() as usize..mdat.end_offset().unwrap() as usize],
+    );
+    for _ in 0..(tail_pad / 2) {
+        data.extend_from_slice(&[0x12, 0x00]);
+    }
+    let meta_pos = data.windows(4).position(|w| w == b"meta").unwrap();
+    let iloc_rel = data[meta_pos..]
+        .windows(4)
+        .position(|w| w == b"iloc")
+        .unwrap();
+    let iloc_start = meta_pos + iloc_rel;
+    let pair = [(p_off as u32).to_be_bytes(), (p_len as u32).to_be_bytes()].concat();
+    let rel = data[iloc_start..]
+        .windows(pair.len())
+        .position(|w| w == pair.as_slice())
+        .expect("find primary offset+len in iloc");
+    data[iloc_start + rel + 4..iloc_start + rel + 8]
+        .copy_from_slice(&((p_len + tail_pad) as u32).to_be_bytes());
 
     let sparse = parse_sparse_bytes(&data);
     let primary_len: usize = sparse
@@ -3474,67 +3505,534 @@ fn controlled_tight_budget_admits_primary_after_evicting_peek_cache() {
             _ => panic!("expected FileRange extent"),
         })
         .sum();
-    assert!(primary_len > 64, "primary item must exceed peek prefix");
+    assert!(primary_len > 2048, "primary item must exceed peek prefix");
 
-    let total_budget = 512 * 1024usize;
-    let budget = StorageBudget::new(total_budget, 256);
-    let dec = AvifDecoderConfig::new()
+    let run_with_headroom_delta = |extra_shortfall: usize| -> Result<(OutputInfo, usize), String> {
+        let total_budget = 512 * 1024usize;
+        let budget = StorageBudget::new(total_budget, 256);
+        let dec = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut src = SliceReadAt::new(&data);
+        let mut sink = CollectSink::new();
+        let mut stepper = ControlledStepper::new(dec, &mut sink);
+        let mut cursor = ReadAtCursor::new(DriveOptions::default());
+
+        let mut reserved_at_provisional = 0usize;
+        let final_boundary = loop {
+            match cursor.next(&mut src, &mut stepper, None).unwrap() {
+                Yield::Output(ControlledEvent::Suspended(b)) => match b.facts().state {
+                    InterpretationState::Provisional => {
+                        reserved_at_provisional = budget.reserved_bytes();
+                        stepper
+                            .resume(b.id(), BoundaryAction::ContinueReading, None)
+                            .unwrap();
+                    }
+                    InterpretationState::Final => break b,
+                    other => panic!("unexpected boundary state {other:?}"),
+                },
+                Yield::Output(ControlledEvent::Decode(_)) => continue,
+                other => panic!("unexpected event before Final: {other:?}"),
+            }
+        };
+
+        let reserved_at_final = budget.reserved_bytes();
+        let cache_bytes = reserved_at_final.saturating_sub(reserved_at_provisional);
+        assert_eq!(cache_bytes, 64, "expected 64B peek_cache at Final");
+
+        // Pin so free bytes BEFORE eviction = `primary_len - extra_shortfall` (< `primary_len`),
+        // forcing the first `strategy.alloc(primary_len)` to FAIL and retry after
+        // evicting `peek_cache` (which restores `cache_bytes` = 64B of headroom).
+        let avail = total_budget - reserved_at_final;
+        let pin = budget
+            .bytes(avail - (primary_len - extra_shortfall))
+            .unwrap();
+        stepper
+            .resume(
+                final_boundary.id(),
+                BoundaryAction::AdoptInterpretation,
+                None,
+            )
+            .unwrap();
+        let res = loop {
+            match cursor.next(&mut src, &mut stepper, None) {
+                Ok(Yield::Output(ControlledEvent::Decode(_))) => continue,
+                Ok(Yield::Finished(ControlledEvent::Decode(Event::Done(info)))) => {
+                    break Ok((info, cache_bytes));
+                }
+                Ok(other) => panic!("unexpected event after AdoptInterpretation: {other:?}"),
+                Err(e) => break Err(format!("{e:?}")),
+            }
+        };
+        drop(stepper);
+        drop(pin);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+        res
+    };
+
+    let (done_info, cache_bytes) =
+        run_with_headroom_delta(32).expect("evicting peek_cache must satisfy primary");
+    assert!(done_info.width > 0 && done_info.height > 0);
+
+    let err = run_with_headroom_delta(cache_bytes + 1)
+        .expect_err("shortfall larger than evicted cache must still fail");
+    assert!(
+        err.contains("Storage(Bytes"),
+        "expected Storage(Bytes) error, got: {err}"
+    );
+}
+
+fn build_synthetic_grid_avif(
+    rows: u8,
+    cols: u8,
+    out_w: u16,
+    out_h: u16,
+    dimg_tile_count: usize,
+) -> Vec<u8> {
+    let base = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+    let sparse = parse_sparse_bytes(&base);
+    let tile_payload = match sparse.primary_extents().extents()[0] {
+        ExtentSource::FileRange { offset, len } => {
+            base[offset as usize..(offset + len) as usize].to_vec()
+        }
+        _ => panic!("expected FileRange primary"),
+    };
+    fn mk_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn mk_full(fourcc: &[u8; 4], v: u8, f: [u8; 3], payload: &[u8]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(4 + payload.len());
+        p.push(v);
+        p.extend_from_slice(&f);
+        p.extend_from_slice(payload);
+        mk_box(fourcc, &p)
+    }
+    let ftyp = mk_box(b"ftyp", b"avif\0\0\0\0avifmif1");
+    let hdlr = mk_full(
+        b"hdlr",
+        0,
+        [0; 3],
+        &[
+            0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    );
+    let pitm = mk_full(b"pitm", 0, [0; 3], &1u16.to_be_bytes());
+
+    let mut iinf_p = Vec::new();
+    iinf_p.extend_from_slice(&((1 + dimg_tile_count) as u16).to_be_bytes());
+    iinf_p.extend_from_slice(&mk_full(
+        b"infe",
+        2,
+        [0; 3],
+        &[0, 1, 0, 0, b'g', b'r', b'i', b'd', 0],
+    ));
+    for idx in 0..dimg_tile_count {
+        let id = (2 + idx) as u16;
+        let mut p = Vec::new();
+        p.extend_from_slice(&id.to_be_bytes());
+        p.extend_from_slice(&[0, 0, b'a', b'v', b'0', b'1', 0]);
+        iinf_p.extend_from_slice(&mk_full(b"infe", 2, [0; 3], &p));
+    }
+    let iinf = mk_full(b"iinf", 0, [0; 3], &iinf_p);
+
+    let mut dimg_p = Vec::new();
+    dimg_p.extend_from_slice(&1u16.to_be_bytes());
+    dimg_p.extend_from_slice(&(dimg_tile_count as u16).to_be_bytes());
+    for idx in 0..dimg_tile_count {
+        dimg_p.extend_from_slice(&((2 + idx) as u16).to_be_bytes());
+    }
+    let iref = mk_full(b"iref", 0, [0; 3], &mk_box(b"dimg", &dimg_p));
+
+    let mut ispe_grid_p = Vec::new();
+    ispe_grid_p.extend_from_slice(&u32::from(out_w).to_be_bytes());
+    ispe_grid_p.extend_from_slice(&u32::from(out_h).to_be_bytes());
+    let ispe_grid = mk_full(b"ispe", 0, [0; 3], &ispe_grid_p);
+    let ispe_tile = mk_full(b"ispe", 0, [0; 3], &[0, 0, 0, 5, 0, 0, 0, 3]);
+    let av1c = mk_box(b"av1C", &[0x81, 0x00, 0x10, 0x00]); // 8-bit monochrome
+    let ipco = mk_box(b"ipco", &[ispe_grid, ispe_tile, av1c].concat());
+
+    let mut ipma_p = Vec::new();
+    ipma_p.extend_from_slice(&((1 + dimg_tile_count) as u32).to_be_bytes());
+    ipma_p.extend_from_slice(&[0, 1, 1, 0x81]); // item 1 -> ispe_grid (essential)
+    for idx in 0..dimg_tile_count {
+        let id = (2 + idx) as u16;
+        ipma_p.extend_from_slice(&id.to_be_bytes());
+        ipma_p.extend_from_slice(&[2, 0x82, 0x83]); // ispe_tile + av1C
+    }
+    let ipma = mk_full(b"ipma", 0, [0; 3], &ipma_p);
+    let iprp = mk_box(b"iprp", &[ipco, ipma].concat());
+
+    let mut idat_p = vec![0, 0, rows - 1, cols - 1];
+    idat_p.extend_from_slice(&out_w.to_be_bytes());
+    idat_p.extend_from_slice(&out_h.to_be_bytes());
+    let idat = mk_box(b"idat", &idat_p);
+
+    let build_meta = |mdat_off: u32| -> Vec<u8> {
+        let mut iloc_p = Vec::new();
+        iloc_p.extend_from_slice(&[0x44, 0x00]);
+        iloc_p.extend_from_slice(&((1 + dimg_tile_count) as u16).to_be_bytes());
+        // item 1 in idat
+        iloc_p.extend_from_slice(&1u16.to_be_bytes());
+        iloc_p.extend_from_slice(&1u16.to_be_bytes());
+        iloc_p.extend_from_slice(&0u16.to_be_bytes());
+        iloc_p.extend_from_slice(&1u16.to_be_bytes());
+        iloc_p.extend_from_slice(&0u32.to_be_bytes());
+        iloc_p.extend_from_slice(&8u32.to_be_bytes());
+        for idx in 0..dimg_tile_count {
+            let id = (2 + idx) as u16;
+            iloc_p.extend_from_slice(&id.to_be_bytes());
+            iloc_p.extend_from_slice(&0u16.to_be_bytes());
+            iloc_p.extend_from_slice(&0u16.to_be_bytes());
+            iloc_p.extend_from_slice(&1u16.to_be_bytes());
+            iloc_p.extend_from_slice(&mdat_off.to_be_bytes());
+            iloc_p.extend_from_slice(&(tile_payload.len() as u32).to_be_bytes());
+        }
+        let iloc = mk_full(b"iloc", 1, [0; 3], &iloc_p);
+        mk_full(
+            b"meta",
+            0,
+            [0; 3],
+            &[
+                hdlr.clone(),
+                pitm.clone(),
+                iloc,
+                iinf.clone(),
+                iref.clone(),
+                iprp.clone(),
+                idat.clone(),
+            ]
+            .concat(),
+        )
+    };
+    let dummy = build_meta(0);
+    let mdat_off = (ftyp.len() + dummy.len() + 8) as u32;
+    let meta = build_meta(mdat_off);
+    let mdat = mk_box(b"mdat", &tile_payload);
+    [ftyp, meta, mdat].concat()
+}
+
+fn build_tiny_gainmap_avif_with_untagged_primary(gm_padding_bytes: usize) -> Vec<u8> {
+    let base = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+    let sparse_base = parse_sparse_bytes(&base);
+    let tile_payload = match sparse_base.primary_extents().extents()[0] {
+        ExtentSource::FileRange { offset, len } => {
+            base[offset as usize..(offset + len) as usize].to_vec()
+        }
+        _ => panic!("expected FileRange primary"),
+    };
+    let seine = std::fs::read("zenavif-parse/tests/gainmap/seine_sdr_gainmap_srgb.avif").unwrap();
+    let sparse_seine = parse_sparse_bytes(&seine);
+    let tmap_payload = match sparse_seine.gain_map_tmap_extents().unwrap().extents()[0] {
+        ExtentSource::FileRange { offset, len } => {
+            seine[offset as usize..(offset + len) as usize].to_vec()
+        }
+        ExtentSource::IdatRange { offset, len } => {
+            let boxes = scan_top_boxes(&seine);
+            let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
+            let (idat_start, _) = sparse_seine.idat_range_in_meta().unwrap();
+            let start = meta.payload_offset() as usize + idat_start + offset as usize;
+            seine[start..start + len as usize].to_vec()
+        }
+        _ => panic!("unexpected tmap extent"),
+    };
+
+    // Pad gain map with valid OBU_TEMPORAL_DELIMITERs so gm_len > primary_len and
+    // gm_len > decoded 5x3 RGBAF32 strip (~240 bytes).
+    let mut gm_payload = Vec::with_capacity(gm_padding_bytes + tile_payload.len());
+    for _ in 0..(gm_padding_bytes / 2) {
+        gm_payload.extend_from_slice(&[0x12, 0x00]);
+    }
+    gm_payload.extend_from_slice(&tile_payload);
+
+    fn mk_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn mk_full(fourcc: &[u8; 4], v: u8, f: [u8; 3], payload: &[u8]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(4 + payload.len());
+        p.push(v);
+        p.extend_from_slice(&f);
+        p.extend_from_slice(payload);
+        mk_box(fourcc, &p)
+    }
+
+    let ftyp = mk_box(b"ftyp", b"avif\0\0\0\0avifmif1tmap");
+    let hdlr = mk_full(
+        b"hdlr",
+        0,
+        [0; 3],
+        &[
+            0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    );
+    let pitm = mk_full(b"pitm", 0, [0; 3], &1u16.to_be_bytes());
+    let infe1 = mk_full(b"infe", 2, [0; 3], &[0, 1, 0, 0, b'a', b'v', b'0', b'1', 0]);
+    let infe2 = mk_full(b"infe", 2, [0; 3], &[0, 2, 0, 0, b'a', b'v', b'0', b'1', 0]);
+    let infe3 = mk_full(b"infe", 2, [0; 3], &[0, 3, 0, 0, b't', b'm', b'a', b'p', 0]);
+    let iinf = mk_full(
+        b"iinf",
+        0,
+        [0; 3],
+        &[&3u16.to_be_bytes()[..], &infe1, &infe2, &infe3].concat(),
+    );
+    let dimg = mk_box(
+        b"dimg",
+        &[
+            &3u16.to_be_bytes()[..],
+            &2u16.to_be_bytes(),
+            &1u16.to_be_bytes(),
+            &2u16.to_be_bytes(),
+        ]
+        .concat(),
+    );
+    let iref = mk_full(b"iref", 0, [0; 3], &dimg);
+
+    let ispe = mk_full(b"ispe", 0, [0; 3], &[0, 0, 0, 5, 0, 0, 0, 3]);
+    let av1c = mk_box(b"av1C", &[0x81, 0x00, 0x10, 0x00]);
+    let nclx_tmap = mk_box(b"colr", &[b'n', b'c', b'l', b'x', 0, 1, 0, 16, 0, 1, 0x80]);
+    let ipco = mk_box(b"ipco", &[ispe, av1c, nclx_tmap].concat());
+    // Note: item 1 has NO colr -> triggers bounded seq-header peek + PeekPrefixCache!
+    let ipma = mk_full(
+        b"ipma",
+        0,
+        [0; 3],
+        &[
+            0, 0, 0, 3, // 3 items
+            0, 1, 2, 0x81, 0x82, // item 1: ispe + av1C (no colr)
+            0, 2, 2, 0x81, 0x82, // item 2: ispe + av1C
+            0, 3, 2, 0x81, 0x03, // item 3: ispe + nclx_tmap
+        ],
+    );
+    let iprp = mk_box(b"iprp", &[ipco, ipma].concat());
+
+    let build_meta = |primary_off: u32, gm_off: u32, tmap_off: u32| -> Vec<u8> {
+        let mut iloc_p = Vec::new();
+        iloc_p.extend_from_slice(&[0x44, 0x00]);
+        iloc_p.extend_from_slice(&3u16.to_be_bytes());
+        for (id, off, len) in [
+            (1u16, primary_off, tile_payload.len() as u32),
+            (2u16, gm_off, gm_payload.len() as u32),
+            (3u16, tmap_off, tmap_payload.len() as u32),
+        ] {
+            iloc_p.extend_from_slice(&id.to_be_bytes());
+            iloc_p.extend_from_slice(&0u16.to_be_bytes());
+            iloc_p.extend_from_slice(&0u16.to_be_bytes());
+            iloc_p.extend_from_slice(&1u16.to_be_bytes());
+            iloc_p.extend_from_slice(&off.to_be_bytes());
+            iloc_p.extend_from_slice(&len.to_be_bytes());
+        }
+        let iloc = mk_full(b"iloc", 1, [0; 3], &iloc_p);
+        mk_full(
+            b"meta",
+            0,
+            [0; 3],
+            &[
+                hdlr.clone(),
+                pitm.clone(),
+                iloc,
+                iinf.clone(),
+                iref.clone(),
+                iprp.clone(),
+            ]
+            .concat(),
+        )
+    };
+    let dummy = build_meta(0, 0, 0);
+    let mdat_base = (ftyp.len() + dummy.len() + 8) as u32;
+    let primary_off = mdat_base;
+    let gm_off = primary_off + tile_payload.len() as u32;
+    let tmap_off = gm_off + gm_payload.len() as u32;
+    let meta = build_meta(primary_off, gm_off, tmap_off);
+    let mdat = mk_box(b"mdat", &[tile_payload, gm_payload, tmap_payload].concat());
+    [ftyp, meta, mdat].concat()
+}
+
+#[test]
+fn controlled_reconstruct_hdr_tight_budget_evicts_peek_cache() {
+    let data = build_tiny_gainmap_avif_with_untagged_primary(4096);
+    let sparse = parse_sparse_bytes(&data);
+    let gm_len: usize = sparse
+        .gain_map_extents()
+        .unwrap()
+        .extents()
+        .iter()
+        .map(|ext| match ext {
+            ExtentSource::FileRange { len, .. } => *len as usize,
+            _ => panic!("expected FileRange extent"),
+        })
+        .sum();
+    assert!(gm_len > 4096);
+
+    let run_gm_tight = |shortfall: usize| -> Result<(OutputInfo, usize), String> {
+        let total_budget = 512 * 1024usize;
+        let budget = StorageBudget::new(total_budget, 256);
+        let dec = AvifDecoderConfig::new()
+            .job()
+            .with_gain_map_render(GainMapRender::ReconstructHdr {
+                target_headroom: None,
+            })
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut src = SliceReadAt::new(&data);
+        let mut sink = CollectSink::new();
+        let mut stepper = ControlledStepper::new(dec, &mut sink);
+        let mut cursor = ReadAtCursor::new(DriveOptions::default());
+
+        let mut reserved_at_provisional = 0usize;
+        let final_boundary = loop {
+            match cursor.next(&mut src, &mut stepper, None).unwrap() {
+                Yield::Output(ControlledEvent::Suspended(b)) => match b.facts().state {
+                    InterpretationState::Provisional => {
+                        reserved_at_provisional = budget.reserved_bytes();
+                        stepper
+                            .resume(b.id(), BoundaryAction::ContinueReading, None)
+                            .unwrap();
+                    }
+                    InterpretationState::Final => break b,
+                    other => panic!("unexpected boundary state {other:?}"),
+                },
+                Yield::Output(ControlledEvent::Decode(_)) => continue,
+                other => panic!("unexpected event before Final: {other:?}"),
+            }
+        };
+
+        let reserved_at_final = budget.reserved_bytes();
+        let cache_bytes = reserved_at_final.saturating_sub(reserved_at_provisional);
+        assert!(
+            cache_bytes > 0,
+            "expected cached prefix > 0, got {cache_bytes}"
+        );
+        let res = {
+            let avail = total_budget - reserved_at_final;
+            let pin = budget.bytes(avail - (gm_len - shortfall)).unwrap();
+            stepper
+                .resume(
+                    final_boundary.id(),
+                    BoundaryAction::AdoptInterpretation,
+                    None,
+                )
+                .unwrap();
+            let res = loop {
+                match cursor.next(&mut src, &mut stepper, None) {
+                    Ok(Yield::Output(ControlledEvent::Decode(_))) => continue,
+                    Ok(Yield::Finished(ControlledEvent::Decode(Event::Done(info)))) => {
+                        break Ok((info, cache_bytes));
+                    }
+                    Ok(other) => panic!("unexpected event: {other:?}"),
+                    Err(e) => break Err(format!("{e:?}")),
+                }
+            };
+            drop(pin);
+            res
+        };
+        drop(stepper);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+        res
+    };
+
+    let (info, cache_bytes) =
+        run_gm_tight(20).expect("evicting peek_cache must satisfy gain_map admission");
+    assert_eq!((info.width, info.height), (5, 3));
+
+    let err =
+        run_gm_tight(cache_bytes + 1).expect_err("shortfall larger than evicted cache must fail");
+    assert!(err.contains("Storage(Bytes"), "got {err}");
+}
+
+#[test]
+fn grid_with_extra_dimg_tiles_rejected_across_all_paths() {
+    // 1x1 declared grid with 2 `dimg` tile references must fail uniformly on all paths.
+    let bad_grid = build_synthetic_grid_avif(1, 1, 5, 3, 2);
+
+    assert!(
+        AvifDecoderConfig::new()
+            .job()
+            .decoder(Cow::Borrowed(&bad_grid), &[])
+            .and_then(|d| d.decode())
+            .is_err(),
+        "Decode must reject 1x1 grid with 2 dimg tiles"
+    );
+
+    let stream_res = AvifDecoderConfig::new()
+        .job()
+        .streaming_decoder(Cow::Borrowed(&bad_grid), &[])
+        .and_then(|mut s| {
+            while s.next_batch()?.is_some() {}
+            Ok(())
+        });
+    assert!(
+        stream_res.is_err(),
+        "StreamingDecode must reject 1x1 grid with 2 dimg tiles"
+    );
+
+    let mut sink_p = CollectSink::new();
+    assert!(
+        AvifDecoderConfig::new()
+            .job()
+            .push_decoder(Cow::Borrowed(&bad_grid), &mut sink_p, &[])
+            .is_err(),
+        "PushDecode must reject 1x1 grid with 2 dimg tiles"
+    );
+
+    let mut shim = ReadAtShim(SliceReadAt::new(&bad_grid));
+    let mut sink_s = CollectSink::new();
+    assert!(
+        AvifDecoderConfig::new()
+            .job()
+            .push_decoder_from_source(&mut shim, &mut sink_s, &[])
+            .is_err(),
+        "push_decoder_from_source must reject 1x1 grid with 2 dimg tiles"
+    );
+
+    let mut inc = AvifDecoderConfig::new()
+        .job()
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut sink_i = CollectSink::new();
+    assert!(
+        drive_from_slice(&mut *inc, &bad_grid, &mut sink_i, None, 256).is_err(),
+        "IncrementalDecode must reject 1x1 grid with 2 dimg tiles"
+    );
+
+    let budget = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl = AvifDecoderConfig::new()
         .job()
         .dyn_controlled_decoder(&[], budget.clone())
         .unwrap();
-    let baseline_bytes = budget.reserved_bytes();
-    let mut src = SliceReadAt::new(&data);
-    let mut sink = CollectSink::new();
-    let mut stepper = ControlledStepper::new(dec, &mut sink);
-    let mut cursor = ReadAtCursor::new(DriveOptions::default());
-
-    let final_boundary = loop {
-        match cursor.next(&mut src, &mut stepper, None).unwrap() {
-            Yield::Output(ControlledEvent::Suspended(b)) => match b.facts().state {
-                InterpretationState::Provisional => {
-                    stepper
-                        .resume(b.id(), BoundaryAction::ContinueReading, None)
-                        .unwrap();
-                }
-                InterpretationState::Final => break b,
-                other => panic!("unexpected boundary state {other:?}"),
-            },
-            Yield::Output(ControlledEvent::Decode(_)) => continue,
-            other => panic!("unexpected event before Final: {other:?}"),
-        }
-    };
-
-    // Cached sequence-header prefix is currently held in `StorageBudget`.
-    let reserved_at_final = budget.reserved_bytes();
+    let mut pdec = PolicyDecoder::new(ctrl, PolicySet::new());
+    let mut src = SliceReadAt::new(&bad_grid);
+    let mut sink_c = CollectSink::new();
     assert!(
-        reserved_at_final > baseline_bytes,
-        "expected peek_cache bytes reserved in StorageBudget at Final"
-    );
-
-    // Pin the budget so only `primary_len` bytes remain free — NOT enough to
-    // hold both `peek_cache` and the primary item concurrently. Controlled decode
-    // must evict `peek_cache` before retrying admission and succeed cleanly.
-    let avail = total_budget - reserved_at_final;
-    let pin = budget.bytes(avail - primary_len).unwrap();
-    stepper
-        .resume(
-            final_boundary.id(),
-            BoundaryAction::AdoptInterpretation,
+        drive_from_read_at(
+            &mut pdec,
+            &mut src,
+            &mut sink_c,
             None,
+            DriveOptions::default()
         )
-        .unwrap();
-    let done_info = loop {
-        match cursor.next(&mut src, &mut stepper, None).unwrap() {
-            Yield::Output(ControlledEvent::Decode(_)) => continue,
-            Yield::Finished(ControlledEvent::Decode(Event::Done(info))) => break info,
-            other => panic!("unexpected event after AdoptInterpretation: {other:?}"),
-        }
-    };
-    assert!(done_info.width > 0 && done_info.height > 0);
-    assert!(!stepper.sink().bytes().is_empty());
-
-    drop(stepper);
-    drop(pin);
+        .is_err(),
+        "ControlledIncrementalDecode must reject 1x1 grid with 2 dimg tiles"
+    );
+    drop(pdec);
     assert_eq!(budget.reserved_bytes(), 0);
     assert_eq!(budget.reserved_objects(), 0);
+
+    let mut mdec =
+        zenavif::ManagedAvifDecoder::new(&bad_grid, &zenavif::DecoderConfig::default()).unwrap();
+    let mut sink_m = CollectSink::new();
+    assert!(
+        mdec.decode_to_sink(&zenavif::Unstoppable, &mut sink_m)
+            .is_err(),
+        "ManagedAvifDecoder::decode_to_sink must reject 1x1 grid with 2 dimg tiles"
+    );
 }

@@ -250,6 +250,74 @@ impl ManagedAvifDecoder {
         })
     }
 
+    /// Probe primary (single-frame or grid) metadata for the FFI decoder (`unsafe-asm`),
+    /// deriving bitstream fields from `primary_metadata()` or tile 0 for grids.
+    #[cfg(feature = "unsafe-asm")]
+    pub(crate) fn probe_ffi_info(parser: &zenavif_parse::AvifParser<'_>) -> Result<ImageInfo> {
+        let (width, height, metadata) = if let Some(grid) = parser.grid_config() {
+            let tile0 = parser.tile_data(0).map_err(|e| e.map_error(Error::Parse))?;
+            let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(&tile0)
+                .map_err(|e| e.map_error(Error::Parse))?;
+            (grid.output_width, grid.output_height, meta)
+        } else {
+            let meta = parser
+                .primary_metadata()
+                .map_err(|e| e.map_error(Error::Parse))?;
+            (
+                meta.max_frame_width.get(),
+                meta.max_frame_height.get(),
+                meta,
+            )
+        };
+
+        let cs = metadata.chroma_subsampling;
+        let chroma_sampling = if metadata.monochrome {
+            ChromaSampling::Monochrome
+        } else if cs.horizontal && cs.vertical {
+            ChromaSampling::Cs420
+        } else if cs.horizontal {
+            ChromaSampling::Cs422
+        } else {
+            ChromaSampling::Cs444
+        };
+
+        let (color_primaries, transfer_characteristics, icc_profile) = color_fields_from_container(
+            parser.nclx_color_info(),
+            parser.color_info(),
+            ColorPrimaries(metadata.color_primaries),
+            TransferCharacteristics(metadata.transfer_characteristics),
+        );
+
+        Ok(ImageInfo {
+            width,
+            height,
+            bit_depth: metadata.bit_depth,
+            has_alpha: parser.alpha_data().is_some(),
+            premultiplied_alpha: parser.premultiplied_alpha(),
+            monochrome: metadata.monochrome,
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients: MatrixCoefficients(metadata.matrix_coefficients),
+            color_range: if metadata.full_range {
+                ColorRange::Full
+            } else {
+                ColorRange::Limited
+            },
+            chroma_sampling,
+            icc_profile,
+            rotation: parser.rotation().cloned(),
+            mirror: parser.mirror().cloned(),
+            clean_aperture: parser.clean_aperture().cloned(),
+            pixel_aspect_ratio: parser.pixel_aspect_ratio().cloned(),
+            content_light_level: parser.content_light_level().cloned(),
+            mastering_display: parser.mastering_display().cloned(),
+            exif: parser.exif().and_then(|r| r.ok()).map(|c| c.into_owned()),
+            xmp: parser.xmp().and_then(|r| r.ok()).map(|c| c.into_owned()),
+            gain_map: extract_gain_map_from_parser(parser),
+            depth_map: extract_depth_map_from_parser(parser),
+        })
+    }
+
     /// Probe the animation color track independently of its optional poster.
     pub fn probe_animation_info(&self) -> Result<ImageInfo> {
         let source = MetadataSource::Animation;

@@ -99,8 +99,10 @@ pub struct ManagedAvifDecoder {
     /// honor `Fallible` / `Infallible` overrides. `CodecDefault` keeps each
     /// site's own default.
     pub(super) alloc_pref: crate::alloc_util::AllocPref,
-    /// Retained frame size limit (used by `AnimationDecoder` aom path).
-    #[cfg_attr(not(feature = "zenav1-aom"), allow(dead_code))]
+    /// Retained rav1d decoder settings (used by `decode_animation` when the
+    /// primary backend is `Zenav1Aom` and by `AnimationDecoder`).
+    pub(super) threads: u32,
+    pub(super) apply_grain: bool,
     pub(super) frame_size_limit: u32,
 }
 
@@ -185,8 +187,14 @@ impl ManagedAvifDecoder {
             prefer_8bit: config.prefer_8bit,
             native_gray: false,
             alloc_pref: config.alloc_pref,
+            threads: config.threads,
+            apply_grain: config.apply_grain,
             frame_size_limit: config.frame_size_limit,
         })
+    }
+
+    pub(crate) fn grid_tile_count(&self) -> usize {
+        self.parser.grid_tile_count()
     }
 
     pub(super) fn convert_opts(&self) -> FrameConvertOpts {

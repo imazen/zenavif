@@ -694,6 +694,11 @@ impl AvifDecodeJob {
                     msg: "grid_config missing after is_grid()",
                 })
             })?;
+            crate::decoder_managed::grid::check_grid_tile_count(
+                usize::from(grid.rows),
+                usize::from(grid.columns),
+                decoder.grid_tile_count(),
+            )?;
             let output_width = grid.output_width;
             let output_height = grid.output_height;
 

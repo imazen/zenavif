@@ -618,85 +618,19 @@ impl AvifDecoder {
         // error surface from the decode pipeline (carrying its whereat trace)
         // instead of as an eager container-parse rejection at construction.
         // See tests/whereat_trace_preservation.rs.
-        let info = match parser.primary_metadata() {
-            Ok(metadata) => {
-                let (width, height) = if let Some(grid) = parser.grid_config() {
-                    (grid.output_width, grid.output_height)
-                } else {
-                    (
-                        metadata.max_frame_width.get(),
-                        metadata.max_frame_height.get(),
-                    )
-                };
+        let info = match crate::decoder_managed::ManagedAvifDecoder::probe_ffi_info(&parser) {
+            Ok(info) => {
                 // Reject oversized frames up front when a limit is configured.
                 if config.frame_size_limit > 0 {
-                    let total_pixels = width.saturating_mul(height);
+                    let total_pixels = info.width.saturating_mul(info.height);
                     if total_pixels > config.frame_size_limit {
-                        return Err(at!(Error::ImageTooLarge { width, height }));
+                        return Err(at!(Error::ImageTooLarge {
+                            width: info.width,
+                            height: info.height,
+                        }));
                     }
                 }
-
-                let cs = metadata.chroma_subsampling;
-                let chroma_sampling = if metadata.monochrome {
-                    ChromaSampling::Monochrome
-                } else if cs.horizontal && cs.vertical {
-                    ChromaSampling::Cs420
-                } else if cs.horizontal {
-                    ChromaSampling::Cs422
-                } else {
-                    ChromaSampling::Cs444
-                };
-
-                let (color_primaries, transfer_characteristics) = match parser.nclx_color_info() {
-                    Some(zenavif_parse::ColorInformation::Nclx {
-                        color_primaries,
-                        transfer_characteristics,
-                        ..
-                    }) => (
-                        ColorPrimaries(*color_primaries as u8),
-                        TransferCharacteristics(*transfer_characteristics as u8),
-                    ),
-                    _ => (
-                        ColorPrimaries(metadata.color_primaries),
-                        TransferCharacteristics(metadata.transfer_characteristics),
-                    ),
-                };
-                let icc_profile = match parser.color_info() {
-                    Some(zenavif_parse::ColorInformation::IccProfile(icc)) => Some(icc.clone()),
-                    _ => None,
-                };
-                ImageInfo {
-                    width,
-                    height,
-                    bit_depth: metadata.bit_depth,
-                    has_alpha: parser.alpha_data().is_some(),
-                    premultiplied_alpha: parser.premultiplied_alpha(),
-                    monochrome: metadata.monochrome,
-                    color_primaries,
-                    transfer_characteristics,
-                    matrix_coefficients: MatrixCoefficients(metadata.matrix_coefficients),
-                    color_range: if metadata.full_range {
-                        ColorRange::Full
-                    } else {
-                        ColorRange::Limited
-                    },
-                    chroma_sampling,
-                    icc_profile,
-                    rotation: parser.rotation().cloned(),
-                    mirror: parser.mirror().cloned(),
-                    clean_aperture: parser.clean_aperture().cloned(),
-                    pixel_aspect_ratio: parser.pixel_aspect_ratio().cloned(),
-                    content_light_level: parser.content_light_level().cloned(),
-                    mastering_display: parser.mastering_display().cloned(),
-                    exif: parser.exif().and_then(|r| r.ok()).map(|c| c.into_owned()),
-                    xmp: parser.xmp().and_then(|r| r.ok()).map(|c| c.into_owned()),
-                    gain_map: crate::decoder_managed::metadata::extract_gain_map_from_parser(
-                        &parser,
-                    ),
-                    depth_map: crate::decoder_managed::metadata::extract_depth_map_from_parser(
-                        &parser,
-                    ),
-                }
+                info
             }
             // Corrupt/unreadable metadata: defer to decode(), which produces the
             // real decode-stage error (with its trace) when the payload is fed
@@ -735,31 +669,41 @@ impl AvifDecoder {
             {
                 return Err(at!(Error::ImageTooLarge { width, height }));
             }
-            let count = usize::from(grid.rows) * usize::from(grid.columns);
-            if count == 0 || count != self.parser.grid_tile_count() {
-                return Err(at!(Error::Malformed(
-                    "tile count does not match grid dimensions"
-                )));
-            }
+            let count = crate::decoder_managed::grid::check_grid_tile_count(
+                usize::from(grid.rows),
+                usize::from(grid.columns),
+                self.parser.grid_tile_count(),
+            )?;
             let mut tiles =
                 crate::alloc_util::vec_with_capacity(self.config.alloc_pref, true, count)?;
+            let mut first_tile_info: Option<ImageInfo> = None;
             for i in 0..count {
                 stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                 let data = self
                     .parser
                     .tile_data(i)
                     .map_err(|e| e.map_error(Error::Parse))?;
-                let (tile_px, _) = self.decode_coded_item(&data, stop)?;
+                let (tile_px, tile_info) = self.decode_coded_item(&data, stop)?;
+                if first_tile_info.is_none() {
+                    first_tile_info = Some(tile_info);
+                }
                 tiles.push(tile_px);
             }
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-            return crate::decoder_managed::grid::stitch_tile_images(
+            let stitched = crate::decoder_managed::grid::stitch_tile_images(
                 tiles,
                 usize::from(grid.columns),
                 width as usize,
                 height as usize,
                 self.config.alloc_pref,
-            );
+            )?;
+            if let Some(mut info) = first_tile_info {
+                info.width = width;
+                info.height = height;
+                info.has_alpha = false;
+                self.info = info;
+            }
+            return Ok(stitched);
         }
         let primary_data = self
             .parser
@@ -1442,20 +1386,155 @@ mod tests {
         assert!(decoder.decode(&[0x12, 0]).is_err());
     }
 
+    fn build_synthetic_2x1_grid_from_mono_5x3() -> Vec<u8> {
+        let base = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+        let parser = zenavif_parse::AvifParser::from_bytes(&base).unwrap();
+        let tile = parser.primary_data().unwrap();
+        let av1c_payload = [0x81u8, 0x00, 0x10, 0x00]; // 8-bit monochrome
+        fn mk_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn mk_full(fourcc: &[u8; 4], v: u8, f: [u8; 3], payload: &[u8]) -> Vec<u8> {
+            let mut p = Vec::with_capacity(4 + payload.len());
+            p.push(v);
+            p.extend_from_slice(&f);
+            p.extend_from_slice(payload);
+            mk_box(fourcc, &p)
+        }
+        let ftyp = mk_box(b"ftyp", b"avif\0\0\0\0avifmif1");
+        let hdlr = mk_full(
+            b"hdlr",
+            0,
+            [0; 3],
+            &[
+                0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        );
+        let pitm = mk_full(b"pitm", 0, [0; 3], &1u16.to_be_bytes());
+        let infe1 = mk_full(b"infe", 2, [0; 3], &[0, 1, 0, 0, b'g', b'r', b'i', b'd', 0]);
+        let infe2 = mk_full(b"infe", 2, [0; 3], &[0, 2, 0, 0, b'a', b'v', b'0', b'1', 0]);
+        let infe3 = mk_full(b"infe", 2, [0; 3], &[0, 3, 0, 0, b'a', b'v', b'0', b'1', 0]);
+        let mut iinf_p = Vec::new();
+        iinf_p.extend_from_slice(&3u16.to_be_bytes());
+        iinf_p.extend_from_slice(&infe1);
+        iinf_p.extend_from_slice(&infe2);
+        iinf_p.extend_from_slice(&infe3);
+        let iinf = mk_full(b"iinf", 0, [0; 3], &iinf_p);
+
+        let mut dimg_p = Vec::new();
+        dimg_p.extend_from_slice(&1u16.to_be_bytes());
+        dimg_p.extend_from_slice(&2u16.to_be_bytes());
+        dimg_p.extend_from_slice(&2u16.to_be_bytes());
+        dimg_p.extend_from_slice(&3u16.to_be_bytes());
+        let iref = mk_full(b"iref", 0, [0; 3], &mk_box(b"dimg", &dimg_p));
+
+        let ispe_grid = mk_full(b"ispe", 0, [0; 3], &[0, 0, 0, 10, 0, 0, 0, 3]);
+        let ispe_tile = mk_full(b"ispe", 0, [0; 3], &[0, 0, 0, 5, 0, 0, 0, 3]);
+        let av1c_box = mk_box(b"av1C", &av1c_payload);
+        let irot = mk_box(b"irot", &[1]); // 90 deg CCW
+        let clli = mk_box(b"clli", &[0x03, 0xe8, 0x01, 0x90]); // 1000, 400
+        let mdcv = mk_box(
+            b"mdcv",
+            &[
+                0x33, 0xc2, 0x86, 0xc4, 0x1d, 0x4c, 0x0b, 0xb8, // G, B
+                0x84, 0xd0, 0x3e, 0x80, 0x3d, 0x13, 0x40, 0x42, // R, W
+                0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x01, // max/min lum
+            ],
+        );
+        let mut ipco_p = Vec::new();
+        ipco_p.extend_from_slice(&ispe_grid); // 1
+        ipco_p.extend_from_slice(&ispe_tile); // 2
+        ipco_p.extend_from_slice(&av1c_box); // 3
+        ipco_p.extend_from_slice(&irot); // 4
+        ipco_p.extend_from_slice(&clli); // 5
+        ipco_p.extend_from_slice(&mdcv); // 6
+        let ipco = mk_box(b"ipco", &ipco_p);
+        let ipma = mk_full(
+            b"ipma",
+            0,
+            [0; 3],
+            &[
+                0, 0, 0, 3, // 3 items
+                0, 1, 4, 0x81, 0x04, 0x05, 0x06, // item 1: ispe_grid + irot + clli + mdcv
+                0, 2, 2, 0x82, 0x83, // item 2: ispe_tile + av1C
+                0, 3, 2, 0x82, 0x83, // item 3: ispe_tile + av1C
+            ],
+        );
+        let iprp = mk_box(b"iprp", &[ipco, ipma].concat());
+        let idat = mk_box(b"idat", &[0, 0, 0, 1, 0, 10, 0, 3]); // 1 row x 2 cols, 10x3
+
+        let build_meta = |mdat_off: u32| -> Vec<u8> {
+            let mut iloc_p = Vec::new();
+            iloc_p.extend_from_slice(&[0x44, 0x00]); // 4B off, 4B len
+            iloc_p.extend_from_slice(&3u16.to_be_bytes()); // 3 items
+            // item 1: idat (method = 1)
+            iloc_p.extend_from_slice(&1u16.to_be_bytes());
+            iloc_p.extend_from_slice(&1u16.to_be_bytes()); // method 1
+            iloc_p.extend_from_slice(&0u16.to_be_bytes()); // dref
+            iloc_p.extend_from_slice(&1u16.to_be_bytes()); // 1 extent
+            iloc_p.extend_from_slice(&0u32.to_be_bytes());
+            iloc_p.extend_from_slice(&8u32.to_be_bytes());
+            // item 2 & 3: file offset mdat_off
+            for id in [2u16, 3u16] {
+                iloc_p.extend_from_slice(&id.to_be_bytes());
+                iloc_p.extend_from_slice(&0u16.to_be_bytes()); // method 0
+                iloc_p.extend_from_slice(&0u16.to_be_bytes()); // dref
+                iloc_p.extend_from_slice(&1u16.to_be_bytes()); // 1 extent
+                iloc_p.extend_from_slice(&mdat_off.to_be_bytes());
+                iloc_p.extend_from_slice(&(tile.len() as u32).to_be_bytes());
+            }
+            let iloc = mk_full(b"iloc", 1, [0; 3], &iloc_p);
+            mk_full(
+                b"meta",
+                0,
+                [0; 3],
+                &[
+                    hdlr.clone(),
+                    pitm.clone(),
+                    iloc,
+                    iinf.clone(),
+                    iref.clone(),
+                    iprp.clone(),
+                    idat.clone(),
+                ]
+                .concat(),
+            )
+        };
+        let dummy = build_meta(0);
+        let mdat_off = (ftyp.len() + dummy.len() + 8) as u32;
+        let meta = build_meta(mdat_off);
+        let mdat = mk_box(b"mdat", &tile);
+        [ftyp, meta, mdat].concat()
+    }
+
     #[test]
     fn info_populates_container_metadata_and_hdr_fields() {
-        let paris = std::fs::read("tests/vectors/libavif/paris_icc_exif_xmp.avif").unwrap();
-        let managed = crate::ManagedAvifDecoder::new(&paris, &DecoderConfig::default()).unwrap();
+        // Every fixture here is git-tracked (clean checkout safe).
+        let sidecars =
+            std::fs::read("zenavif-parse/tests/colors-animated-8bpc-alpha-exif-xmp.avif").unwrap();
+        let managed = crate::ManagedAvifDecoder::new(&sidecars, &DecoderConfig::default()).unwrap();
         let managed_info = managed.probe_info().unwrap();
-        let mut ffi_dec = AvifDecoder::new(&paris, &DecoderConfig::default()).unwrap();
+        let mut ffi_dec = AvifDecoder::new(&sidecars, &DecoderConfig::default()).unwrap();
         assert_eq!(ffi_dec.info().exif, managed_info.exif);
         assert_eq!(ffi_dec.info().xmp, managed_info.xmp);
-        assert_eq!(ffi_dec.info().icc_profile, managed_info.icc_profile);
         assert!(ffi_dec.info().exif.is_some());
         assert!(ffi_dec.info().xmp.is_some());
         ffi_dec.decode(&enough::Unstoppable).unwrap();
         assert_eq!(ffi_dec.info().exif, managed_info.exif);
         assert_eq!(ffi_dec.info().xmp, managed_info.xmp);
+
+        let icc = std::fs::read("tests/vectors/zenavif/mono_gradient_8b_rgbicc.avif").unwrap();
+        let managed_icc = crate::ManagedAvifDecoder::new(&icc, &DecoderConfig::default()).unwrap();
+        let managed_icc_info = managed_icc.probe_info().unwrap();
+        let mut ffi_icc = AvifDecoder::new(&icc, &DecoderConfig::default()).unwrap();
+        assert_eq!(ffi_icc.info().icc_profile, managed_icc_info.icc_profile);
+        assert!(ffi_icc.info().icc_profile.is_some());
+        ffi_icc.decode(&enough::Unstoppable).unwrap();
+        assert_eq!(ffi_icc.info().icc_profile, managed_icc_info.icc_profile);
 
         let orient =
             std::fs::read("tests/vectors/libavif/clap_irot_imir_non_essential.avif").unwrap();
@@ -1470,26 +1549,34 @@ mod tests {
         assert_eq!(ffi_o.info().mirror, managed_o_info.mirror);
         assert_eq!(ffi_o.info().clean_aperture, managed_o_info.clean_aperture);
 
-        let hdr = std::fs::read("tests/vectors/libavif/cosmos1650_yuv444_10bpc_p3pq.avif").unwrap();
-        let managed_h = crate::ManagedAvifDecoder::new(&hdr, &DecoderConfig::default()).unwrap();
-        let managed_h_info = managed_h.probe_info().unwrap();
-        let mut ffi_h = AvifDecoder::new(&hdr, &DecoderConfig::default()).unwrap();
+        let grid = build_synthetic_2x1_grid_from_mono_5x3();
+        let managed_g = crate::ManagedAvifDecoder::new(&grid, &DecoderConfig::default()).unwrap();
+        let managed_g_info = managed_g.probe_info().unwrap();
+        let mut ffi_g = AvifDecoder::new(&grid, &DecoderConfig::default()).unwrap();
+        assert_eq!((ffi_g.info().width, ffi_g.info().height), (10, 3));
+        assert_eq!(ffi_g.info().rotation, managed_g_info.rotation);
+        assert!(ffi_g.info().content_light_level.is_some());
+        assert!(ffi_g.info().mastering_display.is_some());
         assert_eq!(
-            ffi_h.info().content_light_level,
-            managed_h_info.content_light_level
+            ffi_g.info().content_light_level,
+            managed_g_info.content_light_level
         );
         assert_eq!(
-            ffi_h.info().mastering_display,
-            managed_h_info.mastering_display
+            ffi_g.info().mastering_display,
+            managed_g_info.mastering_display
         );
-        ffi_h.decode(&enough::Unstoppable).unwrap();
+        assert_eq!(ffi_g.info().chroma_sampling, ChromaSampling::Monochrome);
+        let px_g = ffi_g.decode(&enough::Unstoppable).unwrap();
+        assert_eq!((px_g.width(), px_g.height()), (10, 3));
+        assert_eq!((ffi_g.info().width, ffi_g.info().height), (10, 3));
+        assert_eq!(ffi_g.info().rotation, managed_g_info.rotation);
         assert_eq!(
-            ffi_h.info().content_light_level,
-            managed_h_info.content_light_level
+            ffi_g.info().content_light_level,
+            managed_g_info.content_light_level
         );
         assert_eq!(
-            ffi_h.info().mastering_display,
-            managed_h_info.mastering_display
+            ffi_g.info().mastering_display,
+            managed_g_info.mastering_display
         );
     }
 }
