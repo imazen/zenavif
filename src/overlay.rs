@@ -528,6 +528,7 @@ pub(crate) fn check_iovl_finalize_budget(
     reconstruct_hdr: bool,
     mono_source: bool,
     preferred: &[PixelFormat],
+    verified_pixels: Option<&PixelBuf>,
     max_memory_bytes: Option<u64>,
 ) -> Result<()> {
     let canvas_bpp = canvas_fmt.layout().bytes_per_pixel() as u64;
@@ -563,12 +564,22 @@ pub(crate) fn check_iovl_finalize_budget(
             .saturating_mul(16);
         (post_bytes.saturating_add(hdr_bytes), 16)
     } else {
-        crate::codec::negotiate::negotiate_peak_bytes(
+        let is_neutral = match verified_pixels {
+            Some(px) => (mono_source && px.format().layout() == zenpixels::SampleLayout::RGB16)
+                .then(|| crate::codec::negotiate::can_collapse_neutral_rgb(px)),
+            // Pre-composite before layers exist: use optimistic 8 B/px so verified-neutral
+            // overlays pass preflight; post-composite checks actual pixels and rejects at 9 B/px
+            // if non-neutral.
+            None => (mono_source && canvas_fmt.layout() == zenpixels::SampleLayout::RGB16)
+                .then_some(true),
+        };
+        crate::codec::negotiate::negotiate_peak_bytes_with_neutral(
             canvas_fmt,
             post_w,
             post_h,
             preferred,
             mono_source,
+            is_neutral,
         )
     };
     let out_bytes = u64::from(post_w)

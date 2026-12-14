@@ -2187,7 +2187,16 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             finalized.reconstructed_cll,
             finalized.reconstructed_gm,
         );
-        let out_fmt = final_buf.format().clone();
+        let (final_buf, out_fmt) = if final_buf.format() != &adopted_format
+            && let Some(converted) =
+                super::negotiate::try_reduce(&final_buf, adopted_format.clone())
+        {
+            let fmt = converted.format().clone();
+            (converted, fmt)
+        } else {
+            let fmt = final_buf.format().clone();
+            (final_buf, fmt)
+        };
         let (w, h) = (final_buf.width(), final_buf.height());
         if S::CONTROLLED {
             if out_fmt != adopted_format || w != plan.output_width || h != plan.output_height {
@@ -2644,6 +2653,7 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
         reconstruct_hdr,
         mono_source,
         preferred,
+        None,
         limits.max_memory_bytes,
     )?;
 
@@ -2904,6 +2914,7 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
         reconstruct_hdr,
         mono_source,
         preferred,
+        Some(&pixels),
         limits.max_memory_bytes,
     )?;
     if !meta.pre_transforms().is_empty() {

@@ -147,7 +147,7 @@ pub(super) fn reduction_is_offered(native: &PixelFormat, pref: &PixelFormat) -> 
 /// `RowConverter::new(..).expect("RowConverter: no conversion path")` unwound
 /// the caller's thread. The descriptor that selects the arm is read out of the
 /// decoded file, so the panic was reachable from untrusted input.
-fn try_reduce(pixels: &PixelBuf, target: PixelFormat) -> Option<PixelBuf> {
+pub(super) fn try_reduce(pixels: &PixelBuf, target: PixelFormat) -> Option<PixelBuf> {
     // Adding opaque alpha is a storage operation even for an unknown ICC.
     if pixels.format().layout() == zenpixels::SampleLayout::RGB8
         && target.layout() == zenpixels::SampleLayout::RGBA8
@@ -398,6 +398,7 @@ pub(crate) fn can_collapse_neutral_rgb(pixels: &PixelBuf) -> bool {
 /// Accounts for intermediate allocations that descriptor-only probing misses —
 /// specifically the `Gray16` buffer allocated by `collapse_neutral_rgb` when a
 /// 10/12-bit monochrome `RGB16` image is negotiated to `Gray8`.
+#[cfg(test)]
 pub(crate) fn negotiate_peak_bytes(
     native: &PixelFormat,
     w: u32,
@@ -469,6 +470,33 @@ pub(crate) fn negotiate_peak_bytes_with_neutral(
         }
     }
     fallback_floor.unwrap_or((native_bytes, native_bpp))
+}
+
+/// Predict the exact output [`PixelFormat`] that [`negotiate_format`] will produce on
+/// a non-overlay whole-image path (including neutral monochrome collapse to `Gray8`).
+pub(crate) fn negotiate_whole_image_descriptor(
+    native: &PixelFormat,
+    source_color: &zencodec::SourceColor,
+    preferred: &[PixelFormat],
+    icc_allows_gray: bool,
+) -> Option<PixelFormat> {
+    if preferred.is_empty() || preferred.iter().any(|p| format_matches(p, native)) {
+        return None;
+    }
+    if icc_allows_gray
+        && preferred.iter().any(|p| {
+            p.layout().order() == zenpixels::ChannelOrder::Gray
+                && p.layout().sample() == SampleType::U8
+        })
+        && let Ok(probe) = PixelBuf::new(1, 1, native.clone())
+    {
+        let probe = probe.with_origin(source_color.color_origin());
+        let negotiated = negotiate_format(probe, preferred, true);
+        if negotiated.format() != native {
+            return Some(negotiated.format().clone());
+        }
+    }
+    negotiate_strip_descriptor(native, preferred)
 }
 
 /// Convert one strip to the descriptor [`negotiate_strip_descriptor`] chose.

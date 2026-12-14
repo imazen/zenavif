@@ -449,6 +449,9 @@ impl ManagedAvifDecoder {
 
             let h = strip_h.min(height as usize - y_offset);
             if strip_pixels.as_ref().is_none_or(|b| b.height() != h as u32) {
+                // Drop the previous strip before checking/allocating the shorter
+                // final strip so the two strip buffers never coexist.
+                drop(strip_pixels.take());
                 if let Some(limit) = self.max_memory_bytes {
                     let strip_bytes = u64::from(width)
                         .saturating_mul(u64::from(h as u32))

@@ -6181,4 +6181,333 @@ fn neutral_rgb16_with_gray8_rgb8_fallback_succeeds_at_8bpp() {
         streamed_rows += strip.height();
     }
     assert_eq!(streamed_rows, h);
+
+    let mut inc = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(8 * px))
+        .dyn_incremental_decoder(&pref)
+        .unwrap();
+    let mut src_inc = SpyReadAt::new(avif_neutral_grid.clone());
+    let mut sink_inc = CollectSink::new();
+    drive_from_read_at(
+        &mut *inc,
+        &mut src_inc,
+        &mut sink_inc,
+        None,
+        DriveOptions::default(),
+    )
+    .expect("incremental neutral RGB16 + [Gray8, RGB8] must succeed at 8 B/px");
+    assert_eq!(
+        sink_inc.pixel_format().unwrap().layout(),
+        PixelFormat::GRAY8_SRGB.layout()
+    );
+
+    let ctrl_budget = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(8 * px))
+        .dyn_controlled_decoder(&pref, ctrl_budget.clone())
+        .unwrap();
+    let mut pdec = PolicyDecoder::new(ctrl, PolicySet::new());
+    let mut src_ctrl = SliceReadAt::new(&avif_neutral_grid);
+    let mut sink_ctrl = CollectSink::new();
+    drive_from_read_at(
+        &mut pdec,
+        &mut src_ctrl,
+        &mut sink_ctrl,
+        None,
+        DriveOptions::default(),
+    )
+    .expect("controlled neutral RGB16 + [Gray8, RGB8] must succeed at 8 B/px");
+    assert_eq!(
+        sink_ctrl.pixel_format().unwrap().layout(),
+        PixelFormat::GRAY8_SRGB.layout()
+    );
+    drop(pdec);
+    assert_eq!(ctrl_budget.reserved_bytes(), 0);
+    assert_eq!(ctrl_budget.reserved_objects(), 0);
+}
+
+#[test]
+fn iden_wrapped_grid_shorter_final_strip_drops_previous_before_alloc() {
+    // 2x4 grid (`600x300` RGB8 = 540,000 B, stitched + 1 tile = 607,500 B) wrapped in `iden`
+    // (`irot(0)`). `strip_h = 64`, so rows 0..256 allocate `600x64x3 = 115,200 B` and the
+    // shorter final strip (`44` rows) needs `600x44x3 = 79,200 B`.
+    // Dropping the old strip BEFORE allocating the shorter final strip keeps peak at
+    // `540,000 + 115,200 = 655,200 B` (vs `540,000 + 115,200 + 79,200 = 734,400 B` if both coexisted).
+    let anim = std::fs::read("zenavif-parse/tests/colors-animated-8bpc.avif").unwrap();
+    let anim_p = AvifParser::from_bytes(&anim).unwrap();
+    let tile_bytes = anim_p.primary_data().unwrap().into_owned();
+    let av1c = anim_p.av1_config().cloned().unwrap();
+
+    let grid_desc = grid_descriptor(2, 4, 600, 300);
+    let avif_2x4_iden = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &grid_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(600, 300),
+                    prop_ispe(150, 150),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                    prop_irot(0),
+                ],
+                &[
+                    (1, &[(1, false), (4, false), (5, true)]),
+                    (2, &[(1, false), (4, false), (5, true)]),
+                    (3, &[(2, false), (3, true), (4, false)]),
+                    (4, &[(2, false), (3, true), (4, false)]),
+                    (5, &[(2, false), (3, true), (4, false)]),
+                    (6, &[(2, false), (3, true), (4, false)]),
+                    (7, &[(2, false), (3, true), (4, false)]),
+                    (8, &[(2, false), (3, true), (4, false)]),
+                    (9, &[(2, false), (3, true), (4, false)]),
+                    (10, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[
+                iref_single(b"dimg", 1, &[2]),
+                iref_single(b"dimg", 2, &[3, 4, 5, 6, 7, 8, 9, 10]),
+            ]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 1,
+                    extents: vec![(0, 0, grid_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 4,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 5,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 6,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 7,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 8,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 9,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 10,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"iden"),
+                    infe_v2(2, b"grid"),
+                    infe_v2(3, b"av01"),
+                    infe_v2(4, b"av01"),
+                    infe_v2(5, b"av01"),
+                    infe_v2(6, b"av01"),
+                    infe_v2(7, b"av01"),
+                    infe_v2(8, b"av01"),
+                    infe_v2(9, b"av01"),
+                    infe_v2(10, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_bytes,
+    );
+
+    let expected_cat = zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+        zencodec::errors::LimitKind::Memory,
+    ));
+    let mut sink_below = CollectSink::new();
+    let err = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(655_199))
+        .push_decoder(Cow::Borrowed(&avif_2x4_iden), &mut sink_below, &[])
+        .unwrap_err();
+    assert_eq!(err.error().category(), expected_cat);
+
+    let mut sink_ok = CollectSink::new();
+    let info = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(655_200))
+        .push_decoder(Cow::Borrowed(&avif_2x4_iden), &mut sink_ok, &[])
+        .expect("655,200 B fits retained raster + 1 strip across shorter final strip");
+    assert_eq!((info.width, info.height), (600, 300));
+    assert_eq!(sink_ok.bytes().len(), 600 * 300 * 3);
+}
+
+#[test]
+fn neutral_16bit_iovl_with_gray8_rgb8_fallback_succeeds_at_8bpp_seekable_and_coro() {
+    // Neutral 10-bit monochrome `iovl` (`192x128`, `px = 24,576`, composite fill `[0,0,0,MAX]`,
+    // two `96x64` mono layers -> `canvas + layer = 6.75 * px <= 8 * px`).
+    // Requested as `[GRAY8, RGB8]`: pre-composite optimistic check (`8 B/px`) admits compositing,
+    // post-composite checks actual neutrality (`true`) and negotiates `GRAY8` at `8 * px`!
+    let mono10 = std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").unwrap();
+    let p = AvifParser::from_bytes(&mono10).unwrap();
+    let tile_bytes = p.primary_data().unwrap().into_owned();
+    let av1c = p.av1_config().cloned().unwrap();
+    let ispe = p.spatial_extents().unwrap();
+    let (lw, lh) = (ispe.width, ispe.height);
+    let (w, h) = (lw * 2, lh * 2);
+    let iovl_desc = iovl_descriptor(
+        0,
+        [0, 0, 0, u16::MAX],
+        w,
+        h,
+        &[(0, 0), (lw as i32, lh as i32)],
+    );
+
+    let avif_iovl = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &iovl_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(w, h),
+                    prop_ispe(lw, lh),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                ],
+                &[
+                    (1, &[(1, false), (3, false), (4, false)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                    (3, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2, 3])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, iovl_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"iovl"),
+                    infe_v2(2, b"av01"),
+                    infe_v2(3, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_bytes,
+    );
+
+    let px = u64::from(w) * u64::from(h);
+    let pref = [PixelFormat::GRAY8_SRGB, PixelFormat::RGB8_SRGB];
+    let expected_cat = zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+        zencodec::errors::LimitKind::Memory,
+    ));
+
+    // At `8 * px - 1`, seekable MUST reject (`RGB16 + Gray16 = 8 * px`).
+    let mut shim_below = ReadAtShim(SpyReadAt::new(avif_iovl.clone()));
+    let mut sink_below = CollectSink::new();
+    let err_below = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(8 * px - 1))
+        .push_decoder_from_source(&mut shim_below, &mut sink_below, &pref)
+        .unwrap_err();
+    use zencodec::CodecErrorExt as _;
+    assert_eq!(err_below.error_category(), Some(expected_cat));
+
+    // At `8 * px`, seekable, incremental, and controlled MUST ALL succeed!
+    let mut shim_seek = ReadAtShim(SpyReadAt::new(avif_iovl.clone()));
+    let mut sink_seek = CollectSink::new();
+    let seek_info = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(8 * px))
+        .push_decoder_from_source(&mut shim_seek, &mut sink_seek, &pref)
+        .expect("seekable neutral RGB16 overlay + [Gray8, RGB8] must succeed at 8 B/px");
+    assert_eq!(
+        seek_info.native_format.layout(),
+        PixelFormat::GRAY8_SRGB.layout()
+    );
+
+    let mut inc = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(8 * px))
+        .dyn_incremental_decoder(&pref)
+        .unwrap();
+    let mut src_inc = SpyReadAt::new(avif_iovl.clone());
+    let mut sink_inc = CollectSink::new();
+    drive_from_read_at(
+        &mut *inc,
+        &mut src_inc,
+        &mut sink_inc,
+        None,
+        DriveOptions::default(),
+    )
+    .expect("incremental neutral RGB16 overlay + [Gray8, RGB8] must succeed at 8 B/px");
+
+    assert_eq!(
+        sink_inc.pixel_format().unwrap().layout(),
+        PixelFormat::GRAY8_SRGB.layout()
+    );
+
+    let ctrl_budget = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(8 * px))
+        .dyn_controlled_decoder(&pref, ctrl_budget.clone())
+        .unwrap();
+    let mut pdec = PolicyDecoder::new(ctrl, PolicySet::new());
+    let mut src_ctrl = SliceReadAt::new(&avif_iovl);
+    let mut sink_ctrl = CollectSink::new();
+    drive_from_read_at(
+        &mut pdec,
+        &mut src_ctrl,
+        &mut sink_ctrl,
+        None,
+        DriveOptions::default(),
+    )
+    .expect("controlled neutral RGB16 overlay + [Gray8, RGB8] must succeed at 8 B/px");
+    assert_eq!(
+        sink_ctrl.pixel_format().unwrap().layout(),
+        PixelFormat::GRAY8_SRGB.layout()
+    );
+    drop(pdec);
+    assert_eq!(ctrl_budget.reserved_bytes(), 0);
+    assert_eq!(ctrl_budget.reserved_objects(), 0);
 }

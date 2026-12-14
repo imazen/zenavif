@@ -25,12 +25,50 @@ use zensim::{RgbSlice, RgbaSlice, Zensim, ZensimProfile};
 mod regression;
 use regression::{RegressionReport, RegressionTolerance, check_regression};
 
+struct StrictClapExpectation {
+    filename: &'static str,
+    expected_unsupported_msg: &'static str,
+    expected_dims: (u32, u32),
+}
+
 /// Files with invalid MIAF fractional clean-aperture origin (`543/2 = 271.5`,
 /// plus odd 4:2:0 offset `39`), which `libavif`'s strict `avifdec` also rejects.
-const EXPECTED_STRICT_CLAP_REJECTIONS: &[&str] = &[
-    "kimono.crop.avif",
-    "kimono.mirror-vertical.rotate270.crop.avif",
+/// Permissive fallback (`apply_clean_aperture(false)`) recovers the stored frames
+/// at `722x1024` and `1024x722` (matching `avifdec --no-strict --info`).
+const EXPECTED_STRICT_CLAP_REJECTIONS: &[StrictClapExpectation] = &[
+    StrictClapExpectation {
+        filename: "kimono.crop.avif",
+        expected_unsupported_msg: "fractional clean aperture origin requires resampling",
+        expected_dims: (722, 1024),
+    },
+    StrictClapExpectation {
+        filename: "kimono.mirror-vertical.rotate270.crop.avif",
+        expected_unsupported_msg: "fractional clean aperture origin requires resampling",
+        expected_dims: (1024, 722),
+    },
 ];
+
+fn find_strict_clap_expectation(name: &str) -> Option<&'static StrictClapExpectation> {
+    EXPECTED_STRICT_CLAP_REJECTIONS
+        .iter()
+        .find(|e| e.filename == name)
+}
+
+fn has_non_constant_pixels(image: &PixelBuf) -> bool {
+    let view = image.as_view();
+    let row0 = view.row(0);
+    let bpp = image.format().layout().bytes_per_pixel();
+    if row0.len() < bpp || image.width() == 0 || image.height() == 0 {
+        return false;
+    }
+    let first = &row0[..bpp];
+    let row_bytes = image.width() as usize * bpp;
+    (0..image.height()).any(|y| {
+        view.row(y)[..row_bytes]
+            .chunks_exact(bpp)
+            .any(|px| px != first)
+    })
+}
 
 fn panic_payload_to_string(panic_info: &(dyn std::any::Any + Send)) -> String {
     panic_info
@@ -46,17 +84,29 @@ enum StrictClapOutcome {
     Panic(String),
 }
 
-fn decode_expected_strict_clap_file(data: &[u8], config: &DecoderConfig) -> StrictClapOutcome {
+fn decode_expected_strict_clap_file(
+    data: &[u8],
+    config: &DecoderConfig,
+    exp: &StrictClapExpectation,
+) -> StrictClapOutcome {
     let strict_cfg = config.clone();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         decode_with(data, &strict_cfg, &Unstoppable)
     })) {
-        Ok(Err(e)) if matches!(e.error(), zenavif::Error::Unsupported(_)) => {}
-        Ok(Err(e)) => {
-            return StrictClapOutcome::Error(format!(
-                "expected strict clap Unsupported error, got {e}"
-            ));
-        }
+        Ok(Err(e)) => match e.error() {
+            zenavif::Error::Unsupported(msg) if *msg == exp.expected_unsupported_msg => {}
+            zenavif::Error::Unsupported(msg) => {
+                return StrictClapOutcome::Error(format!(
+                    "expected Unsupported({:?}), got Unsupported({msg:?})",
+                    exp.expected_unsupported_msg
+                ));
+            }
+            other => {
+                return StrictClapOutcome::Error(format!(
+                    "expected strict clap Unsupported error, got {other}"
+                ));
+            }
+        },
         Ok(Ok(img)) => {
             return StrictClapOutcome::Error(format!(
                 "expected strict clap Unsupported rejection, but decoded {}x{}",
@@ -73,14 +123,21 @@ fn decode_expected_strict_clap_file(data: &[u8], config: &DecoderConfig) -> Stri
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         decode_with(data, &permissive_cfg, &Unstoppable)
     })) {
-        Ok(Ok(image)) if image.width() > 0 && image.height() > 0 => {
+        Ok(Ok(image)) => {
+            let actual_dims = (image.width(), image.height());
+            if actual_dims != exp.expected_dims {
+                return StrictClapOutcome::Error(format!(
+                    "apply_clean_aperture(false) decoded {}x{}, expected {}x{}",
+                    actual_dims.0, actual_dims.1, exp.expected_dims.0, exp.expected_dims.1
+                ));
+            }
+            if !has_non_constant_pixels(&image) {
+                return StrictClapOutcome::Error(
+                    "apply_clean_aperture(false) decoded constant/blank pixels".to_string(),
+                );
+            }
             StrictClapOutcome::Decoded(image)
         }
-        Ok(Ok(image)) => StrictClapOutcome::Error(format!(
-            "apply_clean_aperture(false) decoded empty image {}x{}",
-            image.width(),
-            image.height()
-        )),
         Ok(Err(e)) => StrictClapOutcome::Error(format!("apply_clean_aperture(false): {e}")),
         Err(panic_info) => StrictClapOutcome::Panic(panic_payload_to_string(&*panic_info)),
     }
@@ -438,8 +495,8 @@ fn linku_decode_all() {
             }
         };
 
-        if EXPECTED_STRICT_CLAP_REJECTIONS.contains(&name.as_ref()) {
-            match decode_expected_strict_clap_file(&data, &config) {
+        if let Some(exp) = find_strict_clap_expectation(&name) {
+            match decode_expected_strict_clap_file(&data, &config, exp) {
                 StrictClapOutcome::Decoded(image) => {
                     let desc = image.format();
                     eprintln!(
@@ -580,8 +637,8 @@ fn linku_pixel_parity() {
         };
 
         let result: std::result::Result<std::result::Result<PixelBuf, String>, String> =
-            if EXPECTED_STRICT_CLAP_REJECTIONS.contains(&name.as_ref()) {
-                match decode_expected_strict_clap_file(&data, &config) {
+            if let Some(exp) = find_strict_clap_expectation(&name) {
+                match decode_expected_strict_clap_file(&data, &config, exp) {
                     StrictClapOutcome::Decoded(image) => {
                         expected_strict_rejections += 1;
                         Ok(Ok(image))

@@ -1056,7 +1056,18 @@ pub(super) fn build_decode_plan(
             predict_reconstruct_hdr_format(native_info, tmap_meta, meta.gain_map_color_info())?;
         (None, hdr_fmt)
     } else {
-        let target = negotiate_strip_descriptor(&native_strip_format, preferred);
+        let is_whole_image_non_overlay =
+            !meta.is_overlay() && (will_bake || !meta.pre_transforms().is_empty());
+        let target = if is_whole_image_non_overlay && !native_gray && mono_source {
+            super::negotiate::negotiate_whole_image_descriptor(
+                &native_strip_format,
+                &source_color,
+                preferred,
+                icc_allows_native_gray(native_info),
+            )
+        } else {
+            negotiate_strip_descriptor(&native_strip_format, preferred)
+        };
         let out = target
             .clone()
             .unwrap_or_else(|| native_strip_format.clone());
@@ -2615,6 +2626,7 @@ fn decode_overlay_from_source(
         reconstruct_hdr,
         mono_source,
         preferred,
+        None,
         limits.max_memory_bytes,
     )?;
 
@@ -2855,6 +2867,7 @@ fn decode_overlay_from_source(
         reconstruct_hdr,
         mono_source,
         preferred,
+        Some(&pixels),
         limits.max_memory_bytes,
     )?;
     if !meta.pre_transforms().is_empty() {

@@ -3378,9 +3378,14 @@ impl<'data> AvifParser<'data> {
             .ok_or_else(|| at!(Error::InvalidData("EXIF offset exceeds item size")))?;
         match raw {
             Cow::Borrowed(slice) => Ok(Cow::Borrowed(&slice[start..])),
-            Cow::Owned(mut data) => {
-                data.drain(..start);
-                Ok(Cow::Owned(data))
+            Cow::Owned(data) => {
+                let payload = &data[start..];
+                let mut exact = std::vec::Vec::new();
+                exact
+                    .try_reserve_exact(payload.len())
+                    .map_err(|_| at!(Error::OutOfMemory))?;
+                exact.extend_from_slice(payload);
+                Ok(Cow::Owned(exact))
             }
         }
     }
@@ -4493,11 +4498,20 @@ fn extract_animation(
                     exif: anim.sidecars.exif.as_ref().map(|item| {
                         let raw = resolve_track_sidecar_eager(item, &anim.sidecars, mdats, tracker)?;
                         let raw_len = raw.len() as u64;
-                        let stripped = AvifParser::strip_exif(Cow::Owned(raw)).map(Cow::into_owned);
+                        let stripped = match AvifParser::strip_exif(Cow::Borrowed(raw.as_slice())) {
+                            Ok(slice) => {
+                                tracker.reserve(slice.len() as u64)?;
+                                let mut exact = std::vec::Vec::new();
+                                exact
+                                    .try_reserve_exact(slice.len())
+                                    .map_err(|_| at!(Error::OutOfMemory))?;
+                                exact.extend_from_slice(&slice);
+                                Ok(exact)
+                            }
+                            Err(e) => Err(e),
+                        };
+                        drop(raw);
                         tracker.release(raw_len);
-                        if let Ok(ref s) = stripped {
-                            tracker.reserve(s.len() as u64)?;
-                        }
                         stripped
                     }).transpose()?,
                     xmp: anim.sidecars.xmp.as_ref().map(|item|
@@ -4509,6 +4523,12 @@ fn extract_animation(
                     frames,
                 });
             }
+        }
+        Err(e)
+            if matches!(e.error(), Error::ResourceLimitExceeded(_) | Error::OutOfMemory)
+                || (context.primary_item.is_empty() && context.grid_config.is_none()) =>
+        {
+            return Err(e);
         }
         Err(e) => {
             log::warn!("Animation: failed to extract frames: {}", e);
@@ -5742,6 +5762,183 @@ mod sidecar_extent_tests {
         let ok = read_avif_with_config(&mut avif.as_slice(), &tight_ok, &Unstoppable)
             .expect("3 * tile_len + idat descriptor fits peak_memory_limit");
         assert_eq!(ok.grid_tiles.len(), 2);
+    }
+
+    #[cfg(feature = "eager")]
+    #[allow(deprecated)]
+    #[test]
+    fn eager_pure_moov_animation_propagates_peak_memory_limit() {
+        // Pure `moov`+`mdat` animation (no `meta` box): `read_avif_with_config` must
+        // propagate `ResourceLimitExceeded` instead of logging and returning `Ok(None)`.
+        let orig = include_bytes!("../tests/colors-animated-8bpc.avif");
+        let parsed = AvifParser::from_bytes(orig).unwrap();
+        let info = parsed.animation_info().unwrap();
+        let frame_count = info.frame_count;
+        let mut total_frame_bytes = 0u64;
+        for i in 0..frame_count {
+            total_frame_bytes += parsed.frame(i).unwrap().data.len() as u64;
+        }
+
+        // Replace any top-level `meta` box with a same-sized `free` box so `stco` offsets remain intact
+        // while producing a pure `moov`+`mdat` stream.
+        let mut pure_moov = orig.to_vec();
+        let mut pos = 0usize;
+        let mut mdat_payload_len = 0u64;
+        let mut replaced_meta = false;
+        while pos + 8 <= pure_moov.len() {
+            let size = u32::from_be_bytes(pure_moov[pos..pos + 4].try_into().unwrap()) as usize;
+            assert!(size >= 8 && pos + size <= pure_moov.len());
+            let tag = &pure_moov[pos + 4..pos + 8];
+            if tag == b"meta" {
+                pure_moov[pos + 4..pos + 8].copy_from_slice(b"free");
+                pure_moov[pos + 8..pos + size].fill(0);
+                replaced_meta = true;
+            } else if tag == b"mdat" {
+                mdat_payload_len += (size - 8) as u64;
+            }
+            pos += size;
+        }
+        assert!(replaced_meta, "expected a top-level meta box to neutralize");
+        assert!(total_frame_bytes > 0 && mdat_payload_len > 0);
+
+        // `mdat` alone fits, while `mdat` + extracted animation frames exceeds this cap.
+        let tight_limit = mdat_payload_len + total_frame_bytes - 1;
+        let cfg_fail = DecodeConfig::unlimited().with_peak_memory_limit(tight_limit);
+        let err = read_avif_with_config(&mut pure_moov.as_slice(), &cfg_fail, &Unstoppable)
+            .expect_err("pure moov animation exceeding peak_memory_limit must fail, not return Ok");
+        assert!(matches!(err.error(), Error::ResourceLimitExceeded(_)));
+
+        // Also verify `extract_animation` directly with shared-mdat multi-frame overage.
+        let mut mdat_data = TryVec::new();
+        mdat_data.extend_from_slice(&[0xAAu8; 64]).unwrap();
+        let mut mdats = TryVec::new();
+        mdats.push(MediaDataBox { offset: 100, data: mdat_data }).unwrap();
+        let mut sample_sizes = TryVec::new();
+        let mut sample_offsets = TryVec::new();
+        for _ in 0..4 {
+            sample_sizes.push(64).unwrap();
+            sample_offsets.push(100).unwrap();
+        }
+        let sample_table = SampleTable {
+            time_to_sample: TryVec::new(),
+            sample_sizes: SampleSizes::Variable(sample_sizes),
+            sample_offsets,
+            sync_samples: None,
+        };
+        let anim = ParsedAnimationData {
+            color_timescale: 1000,
+            color_sample_table: sample_table,
+            alpha_timescale: None,
+            alpha_sample_table: None,
+            loop_count: 0,
+            color_codec_config: TrackCodecConfig::default(),
+            premultiplied_alpha: false,
+            sidecars: TrackSidecars::default(),
+        };
+
+        // `mdat` (64 B) + 4 frame copies (256 B) = 320 B. Limit = 200 B must return Err!
+        let cfg_fail_direct = DecodeConfig::unlimited().with_peak_memory_limit(200);
+        let mut tracker = ResourceTracker::new(&cfg_fail_direct);
+        tracker.reserve(64).unwrap();
+        let mut context = AvifData::default();
+        let err = extract_animation(anim, &mut mdats, &mut tracker, &mut context)
+            .expect_err("pure moov animation exceeding peak_memory_limit must fail, not return Ok(None)");
+        assert!(matches!(err.error(), Error::ResourceLimitExceeded(_)));
+        assert!(context.animation.is_none());
+    }
+
+    #[cfg(feature = "eager")]
+    #[allow(deprecated)]
+    #[test]
+    fn eager_animation_exif_strip_and_xmp_enforce_exact_peak_memory() {
+        // Animation with an EXIF item (4-byte offset + 100-byte zero prefix + 12-byte TIFF = 116 B)
+        // + 40-byte XMP item (`mdat` = 220 B).
+        // Peak occurs while `raw` (116 B) + `stripped` (12 B) coexist (220 + 64 + 116 + 12 = 412 B),
+        // and then `raw` is released before XMP (220 + 64 + 12 + 40 = 336 B).
+        let mut mdat_bytes = TryVec::new();
+        mdat_bytes.extend_from_slice(&[0u8; 64]).unwrap(); // frame 0 at 100..164
+        mdat_bytes.extend_from_slice(&100u32.to_be_bytes()).unwrap(); // exif offset=100 at 164..280
+        mdat_bytes.extend_from_slice(&[0x11u8; 100]).unwrap();
+        mdat_bytes.extend_from_slice(b"MM\x00*\x00\x00\x00\x08\x00\x00\x00\x00").unwrap(); // 12 B TIFF (268..280)
+        mdat_bytes.extend_from_slice(&[0x22u8; 40]).unwrap(); // XMP at 280..320
+        assert_eq!(mdat_bytes.len(), 220);
+
+        let build_anim = || {
+            let mut mdat_data = TryVec::new();
+            mdat_data.extend_from_slice(&mdat_bytes).unwrap();
+            let mut mdats = TryVec::new();
+            mdats.push(MediaDataBox { offset: 100, data: mdat_data }).unwrap();
+            let mut sample_sizes = TryVec::new();
+            let mut sample_offsets = TryVec::new();
+            sample_sizes.push(64).unwrap();
+            sample_offsets.push(100).unwrap();
+            let sample_table = SampleTable {
+                time_to_sample: TryVec::new(),
+                sample_sizes: SampleSizes::Variable(sample_sizes),
+                sample_offsets,
+                sync_samples: None,
+            };
+
+            let mut exif_ext = TryVec::new();
+            exif_ext
+                .push(meta_graph::ResolvedExtent::File(ExtentRange::WithLength(164..280)))
+                .unwrap();
+            let mut xmp_ext = TryVec::new();
+            xmp_ext
+                .push(meta_graph::ResolvedExtent::File(ExtentRange::WithLength(280..320)))
+                .unwrap();
+            let mut sidecars = TrackSidecars::default();
+            sidecars.exif = Some(ItemExtents {
+                extents: exif_ext.as_slice().into(),
+                ..ItemExtents::default()
+            });
+            sidecars.xmp = Some(ItemExtents {
+                extents: xmp_ext.as_slice().into(),
+                ..ItemExtents::default()
+            });
+
+            let anim = ParsedAnimationData {
+                color_timescale: 1000,
+                color_sample_table: sample_table,
+                alpha_timescale: None,
+                alpha_sample_table: None,
+                loop_count: 0,
+                color_codec_config: TrackCodecConfig::default(),
+                premultiplied_alpha: false,
+                sidecars,
+            };
+            (anim, mdats)
+        };
+
+        // At 411 B, raw_exif(116) + stripped_exif(12) must reject BEFORE allocating stripped_exif!
+        let cfg_fail = DecodeConfig::unlimited().with_peak_memory_limit(411);
+        let (anim1, mut mdats1) = build_anim();
+        let mut tracker1 = ResourceTracker::new(&cfg_fail);
+        tracker1.reserve(220).unwrap();
+        let mut ctx1 = AvifData::default();
+        let err = extract_animation(anim1, &mut mdats1, &mut tracker1, &mut ctx1)
+            .expect_err("raw_exif + stripped_exif coexistence must fail at 411 B");
+        assert!(matches!(err.error(), Error::ResourceLimitExceeded(_)));
+
+        // At 412 B, exact peak succeeds and produces exact-capacity stripped EXIF (no retained raw capacity).
+        let cfg_ok = DecodeConfig::unlimited().with_peak_memory_limit(412);
+        let (anim2, mut mdats2) = build_anim();
+        let mut tracker2 = ResourceTracker::new(&cfg_ok);
+        tracker2.reserve(220).unwrap();
+        let mut ctx2 = AvifData::default();
+        extract_animation(anim2, &mut mdats2, &mut tracker2, &mut ctx2)
+            .expect("412 B fits exact peak and releases raw_exif before XMP");
+        let anim_out = ctx2.animation.unwrap();
+        assert_eq!(anim_out.exif.as_ref().unwrap().len(), 12);
+        assert_eq!(anim_out.exif.as_ref().unwrap().capacity(), 12);
+        assert_eq!(anim_out.xmp.as_ref().unwrap().len(), 40);
+
+        // Also verify `AvifParser::strip_exif(Cow::Owned(..))` sheds leading prefix capacity.
+        let stripped_owned = AvifParser::strip_exif(Cow::Owned(mdat_bytes[64..180].to_vec()))
+            .unwrap()
+            .into_owned();
+        assert_eq!(stripped_owned.len(), 12);
+        assert_eq!(stripped_owned.capacity(), 12);
     }
 
     #[test]
