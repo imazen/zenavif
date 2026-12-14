@@ -1723,7 +1723,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 None,
             )
         {
-            job.check_decode_limits(&provisional_native)?;
+            job.check_streaming_decode_limits(&provisional_native, cfg.prefer_8bit, None)?;
             let mut provisional_info = super::orientation::apply_reported_orientation(
                 super::info::convert_native_info(&provisional_native),
                 &provisional_native,

@@ -944,20 +944,8 @@ pub(super) fn build_decode_plan(
     native_info: &NativeImageInfo,
     preferred: &[PixelFormat],
 ) -> Result<DecodePlan> {
-    job.check_decode_limits(native_info)?;
-
     let cfg = job.effective_config();
-    if cfg.frame_size_limit > 0 {
-        let total = native_info.width.saturating_mul(native_info.height);
-        if total > cfg.frame_size_limit {
-            return Err(at!(Error::ImageTooLarge {
-                width: native_info.width,
-                height: native_info.height,
-            }));
-        }
-    }
-
-    let mono_source = native_info.monochrome && !native_info.has_alpha;
+    let will_bake = will_auto_orient(job.orientation);
     let reconstruct_headroom = match job.gain_map_render {
         GainMapRender::ReconstructHdr { target_headroom } if meta.has_gain_map() => {
             Some(target_headroom)
@@ -970,6 +958,19 @@ pub(super) fn build_decode_plan(
             )));
         }
     };
+    job.check_streaming_decode_limits(native_info, cfg.prefer_8bit, None)?;
+
+    if cfg.frame_size_limit > 0 {
+        let total = native_info.width.saturating_mul(native_info.height);
+        if total > cfg.frame_size_limit {
+            return Err(at!(Error::ImageTooLarge {
+                width: native_info.width,
+                height: native_info.height,
+            }));
+        }
+    }
+
+    let mono_source = native_info.monochrome && !native_info.has_alpha;
 
     let native_gray = mono_source
         && reconstruct_headroom.is_none()
@@ -977,7 +978,6 @@ pub(super) fn build_decode_plan(
         && icc_allows_native_gray(native_info)
         && wants_gray_output(preferred);
 
-    let will_bake = will_auto_orient(job.orientation);
     let (output_width, output_height, _) =
         reported_dims_and_orientation(native_info, job.orientation);
     let orientation_applied = if will_bake {

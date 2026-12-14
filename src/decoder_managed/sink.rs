@@ -403,7 +403,7 @@ impl ManagedAvifDecoder {
         stop: &(impl Stop + ?Sized),
         sink: &mut dyn zencodec::decode::DecodeRowSink,
     ) -> Result<ImageInfo> {
-        self.decode_to_sink_with_frame_info(stop, sink, |_, _| {}, |_| Ok(()))
+        self.decode_to_sink_with_frame_info(stop, sink, |_, _| {}, |_, _| Ok(()))
     }
 
     pub(crate) fn decode_to_sink_with_frame_info<S>(
@@ -411,7 +411,7 @@ impl ManagedAvifDecoder {
         stop: &(impl Stop + ?Sized),
         sink: &mut S,
         on_info: impl FnOnce(&mut S, &ImageInfo),
-        mut on_row_end: impl FnMut(&mut S) -> Result<()>,
+        mut on_row_end: impl FnMut(&mut S, &mut Option<PixelBuf>) -> Result<()>,
     ) -> Result<ImageInfo>
     where
         S: zencodec::decode::DecodeRowSink + ?Sized,
@@ -437,42 +437,54 @@ impl ManagedAvifDecoder {
         sink.begin(width, height, desc.clone())
             .map_err(|e| at!(Error::Io(e.to_string())))?;
 
-        // Reusable strip buffer for conversion
-        let mut strip_pixels = PixelBuf::new(width, strip_h as u32, desc.clone())
-            .map_err(|_| at!(Error::OutOfMemory))?;
+        // Reusable strip buffer for conversion (lazily allocated per strip height;
+        // dropped before `on_row_end` when `NegotiatingSink` needs conversion headroom).
+        let mut strip_pixels: Option<PixelBuf> = None;
 
         let mut y_offset = 0usize;
         while y_offset < height as usize {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
             let h = strip_h.min(height as usize - y_offset);
-
-            // Resize strip buffer for the last (possibly shorter) strip
-            if h < strip_h {
-                strip_pixels = PixelBuf::new(width, h as u32, desc.clone())
-                    .map_err(|_| at!(Error::OutOfMemory))?;
+            if strip_pixels.as_ref().is_none_or(|b| b.height() != h as u32) {
+                if let Some(limit) = self.max_memory_bytes {
+                    let strip_bytes = u64::from(width)
+                        .saturating_mul(u64::from(h as u32))
+                        .saturating_mul(bpp as u64);
+                    if strip_bytes > limit {
+                        return Err(at!(Error::ResourceLimit(format!(
+                            "push_decoder strip buffer requires {strip_bytes} bytes, exceeding max_memory_bytes {limit}"
+                        ))));
+                    }
+                }
+                strip_pixels = Some(
+                    PixelBuf::new(width, h as u32, desc.clone())
+                        .map_err(|_| at!(Error::OutOfMemory))?,
+                );
             }
 
-            converter.convert_strip(y_offset, h, &mut strip_pixels)?;
+            {
+                let strip_buf = strip_pixels.as_mut().expect("strip_pixels allocated");
+                converter.convert_strip(y_offset, h, strip_buf)?;
 
-            // Copy converted rows to sink buffer
-            let mut sink_buf = sink
-                .provide_next_buffer(
-                    zencodec::decode::RowStrip::new(y_offset as u32, width, h as u32),
-                    &desc,
-                )
-                .map_err(|e| at!(Error::Io(e.to_string())))?;
+                // Copy converted rows to sink buffer
+                let mut sink_buf = sink
+                    .provide_next_buffer(
+                        zencodec::decode::RowStrip::new(y_offset as u32, width, h as u32),
+                        &desc,
+                    )
+                    .map_err(|e| at!(Error::Io(e.to_string())))?;
 
-            let src = strip_pixels.as_view();
-            let row_bytes = width as usize * bpp;
-            for row in 0..h {
-                let dst_row = sink_buf.row_mut(row as u32);
-                let src_row = src.row(row as u32);
-                dst_row[..row_bytes].copy_from_slice(&src_row[..row_bytes]);
+                let src = strip_buf.as_view();
+                let row_bytes = width as usize * bpp;
+                for row in 0..h {
+                    let dst_row = sink_buf.row_mut(row as u32);
+                    let src_row = src.row(row as u32);
+                    dst_row[..row_bytes].copy_from_slice(&src_row[..row_bytes]);
+                }
             }
 
-            drop(sink_buf);
-            on_row_end(sink)?;
+            on_row_end(sink, &mut strip_pixels)?;
             y_offset += h;
         }
 
@@ -487,7 +499,7 @@ impl ManagedAvifDecoder {
         stop: &(impl Stop + ?Sized),
         sink: &mut S,
         on_info: impl FnOnce(&mut S, &ImageInfo),
-        mut on_row_end: impl FnMut(&mut S) -> Result<()>,
+        mut on_row_end: impl FnMut(&mut S, &mut Option<PixelBuf>) -> Result<()>,
     ) -> Result<ImageInfo>
     where
         S: zencodec::decode::DecodeRowSink + ?Sized,
@@ -707,7 +719,7 @@ impl ManagedAvifDecoder {
             }
 
             drop(sink_buf);
-            on_row_end(sink)?;
+            on_row_end(sink, &mut None)?;
             emitted_y += strip_h as u32;
         }
 

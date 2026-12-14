@@ -389,6 +389,7 @@ pub(crate) fn negotiate_peak_bytes(
     if preferred.is_empty() || preferred.iter().any(|p| format_matches(p, native)) {
         return (native_bytes, native_bpp);
     }
+    let mut fallback_floor: Option<(u64, u64)> = None;
     for pref in preferred {
         if pref.layout().sample().byte_size() > native.layout().sample().byte_size() {
             continue;
@@ -397,8 +398,15 @@ pub(crate) fn negotiate_peak_bytes(
             if source_is_gray && pref.layout().sample() == SampleType::U8 {
                 if native.layout() == zenpixels::SampleLayout::RGB16 {
                     // `collapse_neutral_rgb` allocates `Gray16` (2 bpp) while `RGB16` (6 bpp) is live,
-                    // then drops `RGB16` and downscales `Gray16 -> Gray8`.
-                    return (native_bytes.saturating_add(px_count.saturating_mul(2)), 1);
+                    // then drops `RGB16` and downscales `Gray16 -> Gray8`. If the image is actually
+                    // non-neutral (e.g. mixed-color `iovl`), `collapse_neutral_rgb` returns `None` and
+                    // negotiation falls through to the next matching preference (e.g. `RGB8` = 9 B/px).
+                    let peak = native_bytes.saturating_add(px_count.saturating_mul(2));
+                    fallback_floor = Some(match fallback_floor {
+                        Some((p, b)) => (p.max(peak), b.max(1)),
+                        None => (peak, 1),
+                    });
+                    continue;
                 }
                 if native.layout().order() == zenpixels::ChannelOrder::Gray {
                     return (native_bytes.saturating_add(px_count), 1);
@@ -413,10 +421,13 @@ pub(crate) fn negotiate_peak_bytes(
             } else {
                 native_bytes
             };
-            return (peak, out_bpp);
+            return match fallback_floor {
+                Some((fp, fb)) => (peak.max(fp), out_bpp.max(fb)),
+                None => (peak, out_bpp),
+            };
         }
     }
-    (native_bytes, native_bpp)
+    fallback_floor.unwrap_or((native_bytes, native_bpp))
 }
 
 /// Convert one strip to the descriptor [`negotiate_strip_descriptor`] chose.
@@ -807,6 +818,19 @@ mod tests {
             let buf = crate::pixel::from_pixels(px, w, h).unwrap();
             let out = negotiate_format(buf, &[PixelFormat::GRAY8_SRGB], true);
             assert_eq!(out.format().layout(), SampleLayout::GRAY8);
+
+            // When `[GRAY8, RGB8]` is requested with `source_is_gray = true`, a non-neutral
+            // image (such as a multi-layer `iovl` with color pixels) falls through to `RGB8`
+            // where `RGB16` (6 B/px) + `RGB8` (3 B/px) = `9 B/px` are live simultaneously.
+            let (fallthrough_peak, fallthrough_bpp) = super::super::negotiate_peak_bytes(
+                &PixelFormat::RGB16_SRGB,
+                w,
+                h,
+                &[PixelFormat::GRAY8_SRGB, PixelFormat::RGB8_SRGB],
+                true,
+            );
+            assert_eq!(fallthrough_bpp, 3);
+            assert_eq!(fallthrough_peak, px_count * 9);
         }
     }
 }

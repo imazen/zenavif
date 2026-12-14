@@ -3688,28 +3688,6 @@ impl MediaDataBox {
         }
     }
 
-    /// Check whether `extent` covers the `MediaDataBox` exactly.
-    fn matches_extent(&self, extent: &ExtentRange) -> bool {
-        if self.offset == extent.start() {
-            match extent {
-                ExtentRange::WithLength(range) => {
-                    if let Some(end) = self.offset.checked_add(self.data.len().to_u64()) {
-                        end == range.end
-                    } else {
-                        false
-                    }
-                },
-                ExtentRange::ToEnd(_) => true,
-                ExtentRange::ToEndBounded { source_start, max_len: None, .. } => {
-                    *source_start == self.offset
-                }
-                ExtentRange::ToEndBounded { .. } => false,
-            }
-        } else {
-            false
-        }
-    }
-
     /// Copy the range specified by `extent` to the end of `buf` or return an error if the range
     /// is not fully contained within `MediaDataBox`.
     fn read_extent(&self, extent: &ExtentRange, buf: &mut TryVec<u8>) -> Result<()> {
@@ -4385,15 +4363,8 @@ impl ItemDataExtractor<'_> {
 
     fn extract_single_mdat(&mut self, extent: &ExtentRange, buf: &mut TryVec<u8>) -> Result<()> {
         if let Some(idx) = find_enclosing_mdat_idx(self.mdats, extent.start()) {
-            let mdat = &mut self.mdats[idx];
-            if mdat.matches_extent(extent) {
-                if buf.is_empty() {
-                    *buf = core::mem::take(&mut mdat.data);
-                } else {
-                    buf.append(&mut mdat.data).map_err(|e| at!(Error::from(e)))?;
-                }
-                return Ok(());
-            } else if mdat.contains_extent(extent) {
+            let mdat = &self.mdats[idx];
+            if mdat.contains_extent(extent) {
                 mdat.read_extent(extent, buf)?;
                 return Ok(());
             }
@@ -5589,6 +5560,121 @@ mod sidecar_extent_tests {
                 .extract_single_mdat(&ExtentRange::WithLength(500..502), &mut missing)
                 .is_err()
         );
+    }
+
+    #[cfg(feature = "eager")]
+    #[test]
+    fn eager_shared_full_mdat_extent_does_not_drain_backing_mdat() {
+        let mut data = TryVec::new();
+        data.extend_from_slice(b"shared-av1-tile-payload").unwrap();
+        let mut mdats = TryVec::new();
+        mdats.push(MediaDataBox { offset: 256, data }).unwrap();
+
+        let full_extent = ExtentRange::WithLength(256..256 + b"shared-av1-tile-payload".len() as u64);
+        let mut extractor = ItemDataExtractor::new(&mut mdats, None);
+        let mut tile0 = TryVec::new();
+        let mut tile1 = TryVec::new();
+        extractor.extract_single_mdat(&full_extent, &mut tile0).unwrap();
+        extractor.extract_single_mdat(&full_extent, &mut tile1).unwrap();
+        assert_eq!(tile0.as_slice(), b"shared-av1-tile-payload");
+        assert_eq!(tile1.as_slice(), b"shared-av1-tile-payload");
+
+        let to_end = ExtentRange::ToEnd(256..);
+        let mut tile2 = TryVec::new();
+        let mut tile3 = TryVec::new();
+        extractor.extract_single_mdat(&to_end, &mut tile2).unwrap();
+        extractor.extract_single_mdat(&to_end, &mut tile3).unwrap();
+        assert_eq!(tile2.as_slice(), b"shared-av1-tile-payload");
+        assert_eq!(tile3.as_slice(), b"shared-av1-tile-payload");
+    }
+
+    #[cfg(feature = "eager")]
+    #[allow(deprecated)]
+    #[test]
+    fn eager_read_avif_decodes_grid_with_shared_full_mdat_extent() {
+        let orig = include_bytes!("../tests/colors-animated-8bpc.avif");
+        let parsed = AvifParser::from_bytes(orig).unwrap();
+        let tile = parsed.primary_data().unwrap().into_owned();
+        let tile_len = tile.len() as u32;
+
+        // Build a minimal 1x2 grid AVIF where BOTH tile items (2 and 3) reference the exact
+        // same full `mdat` extent.
+        let mut idat_body = [0u8; 8];
+        idat_body[0] = 0; // version
+        idat_body[1] = 0; // flags (16-bit)
+        idat_body[2] = 0; // rows_minus_one = 0 (1 row)
+        idat_body[3] = 1; // cols_minus_one = 1 (2 cols)
+        idat_body[4..6].copy_from_slice(&300u16.to_be_bytes());
+        idat_body[6..8].copy_from_slice(&150u16.to_be_bytes());
+
+        fn mk_box(tag: &[u8; 4], body: &[u8]) -> std::vec::Vec<u8> {
+            let mut v = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(tag);
+            v.extend_from_slice(body);
+            v
+        }
+        fn mk_full(tag: &[u8; 4], ver: u8, flags: u32, body: &[u8]) -> std::vec::Vec<u8> {
+            let mut b = std::vec::Vec::with_capacity(4 + body.len());
+            b.push(ver);
+            b.extend_from_slice(&flags.to_be_bytes()[1..4]);
+            b.extend_from_slice(body);
+            mk_box(tag, &b)
+        }
+        let ftyp = mk_box(b"ftyp", b"avif\0\0\0\0avifmiaf");
+        let hdlr = mk_full(b"hdlr", 0, 0, &[0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let pitm = mk_full(b"pitm", 0, 0, &1u16.to_be_bytes());
+        let infe1 = mk_full(b"infe", 2, 0, &[0, 1, 0, 0, b'g', b'r', b'i', b'd', 0]);
+        let infe2 = mk_full(b"infe", 2, 0, &[0, 2, 0, 0, b'a', b'v', b'0', b'1', 0]);
+        let infe3 = mk_full(b"infe", 2, 0, &[0, 3, 0, 0, b'a', b'v', b'0', b'1', 0]);
+        let mut iinf_body = 3u16.to_be_bytes().to_vec();
+        iinf_body.extend_from_slice(&infe1);
+        iinf_body.extend_from_slice(&infe2);
+        iinf_body.extend_from_slice(&infe3);
+        let iinf = mk_full(b"iinf", 0, 0, &iinf_body);
+        let dimg = mk_box(b"dimg", &[0, 1, 0, 2, 0, 2, 0, 3]);
+        let iref = mk_full(b"iref", 0, 0, &dimg);
+        let ispe_out = mk_full(b"ispe", 0, 0, &[&300u32.to_be_bytes()[..], &150u32.to_be_bytes()[..]].concat());
+        let ispe_tile = mk_full(b"ispe", 0, 0, &[&150u32.to_be_bytes()[..], &150u32.to_be_bytes()[..]].concat());
+        let av1c_box = mk_box(b"av1C", &[0x81, 0x04, 0x0C, 0x00]);
+        let ipco = mk_box(b"ipco", &[ispe_out, ispe_tile, av1c_box].concat());
+        let ipma = mk_full(b"ipma", 0, 0, &[0, 0, 0, 3, 0, 1, 1, 1, 0, 2, 2, 2, 0x83, 0, 3, 2, 2, 0x83]);
+        let iprp = mk_box(b"iprp", &[ipco, ipma].concat());
+        let idat = mk_box(b"idat", &idat_body);
+
+        // Compute mdat payload offset cleanly: ftyp + meta(iloc fixed size 42 + 12 = 54) + 8
+        let mk_iloc = |mdat_off: u32| {
+            let mut body = std::vec::Vec::new();
+            body.push(0x44); // offset_size=4, length_size=4
+            body.push(0x00); // base_offset=0
+            body.extend_from_slice(&3u16.to_be_bytes());
+            // item 1 (idat)
+            body.extend_from_slice(&1u16.to_be_bytes());
+            body.extend_from_slice(&1u16.to_be_bytes()); // construction_method = 1 (idat)
+            body.extend_from_slice(&0u16.to_be_bytes());
+            body.extend_from_slice(&1u16.to_be_bytes());
+            body.extend_from_slice(&0u32.to_be_bytes());
+            body.extend_from_slice(&(idat_body.len() as u32).to_be_bytes());
+            // item 2 & 3 (both full mdat!)
+            for id in [2u16, 3u16] {
+                body.extend_from_slice(&id.to_be_bytes());
+                body.extend_from_slice(&0u16.to_be_bytes());
+                body.extend_from_slice(&0u16.to_be_bytes());
+                body.extend_from_slice(&1u16.to_be_bytes());
+                body.extend_from_slice(&mdat_off.to_be_bytes());
+                body.extend_from_slice(&tile_len.to_be_bytes());
+            }
+            mk_full(b"iloc", 1, 0, &body)
+        };
+        let dummy_meta = mk_full(b"meta", 0, 0, &[hdlr.as_slice(), &pitm, &iinf, &iref, &mk_iloc(0), &iprp, &idat].concat());
+        let mdat_off = (ftyp.len() + dummy_meta.len() + 8) as u32;
+        let meta = mk_full(b"meta", 0, 0, &[hdlr.as_slice(), &pitm, &iinf, &iref, &mk_iloc(mdat_off), &iprp, &idat].concat());
+        let mdat = mk_box(b"mdat", &tile);
+        let avif = [ftyp, meta, mdat].concat();
+
+        let eager = read_avif(&mut avif.as_slice()).expect("eager read_avif must not drain shared mdat");
+        assert_eq!(eager.grid_tiles.len(), 2);
+        assert_eq!(eager.grid_tiles[0].as_slice(), tile.as_slice());
+        assert_eq!(eager.grid_tiles[1].as_slice(), tile.as_slice());
     }
 
     #[test]
