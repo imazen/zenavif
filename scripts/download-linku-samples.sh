@@ -15,6 +15,13 @@ if [ "${1:-}" = "--verify-only" ]; then
 fi
 
 VECTORS_DIR="${1:-tests/vectors/link-u}"
+while [ "$VECTORS_DIR" != "/" ] && [ "${VECTORS_DIR%/}" != "$VECTORS_DIR" ]; do
+    VECTORS_DIR="${VECTORS_DIR%/}"
+done
+if [ -L "$VECTORS_DIR" ]; then
+    echo "ERROR: refusing symlink destination $VECTORS_DIR" >&2
+    exit 1
+fi
 LINKU_REPO="${LINKU_REPO:-https://github.com/link-u/avif-sample-images.git}"
 
 sha256_cmd() {
@@ -114,9 +121,10 @@ echo "Downloading link-u/avif-sample-images..."
 mkdir -p "$VECTORS_DIR"
 
 TMPDIR=$(mktemp -d)
+tmp_file=""
 tmp_manifest=""
 tmp_complete=""
-trap 'rm -rf "$TMPDIR"; rm -f "${tmp_manifest:-}" "${tmp_complete:-}"' EXIT
+trap 'rm -rf "$TMPDIR"; rm -f "${tmp_file:-}" "${tmp_manifest:-}" "${tmp_complete:-}"' EXIT
 
 if [ -n "${LINKU_SHA:-}" ]; then
     git init -q "$TMPDIR/link-u"
@@ -140,10 +148,6 @@ if [ "${#src_files[@]}" -le 100 ]; then
 fi
 
 # Clear only our own marker files before copying; never delete $VECTORS_DIR or unrelated files.
-if [ -L "$VECTORS_DIR" ]; then
-    echo "ERROR: refusing to write into symlink destination $VECTORS_DIR" >&2
-    exit 1
-fi
 rm -f "$VECTORS_DIR/.complete" "$VECTORS_DIR/.manifest"
 
 manifest_names=()
@@ -154,7 +158,11 @@ for f in "${src_files[@]}"; do
         echo "ERROR: refusing to overwrite existing symlink or directory at $dest" >&2
         exit 1
     fi
-    cp -f -- "$f" "$dest"
+    # Copy to a fresh temp file and rename so pre-existing hardlinks are replaced, not modified in place.
+    tmp_file=$(mktemp "$VECTORS_DIR/.tmp.XXXXXX")
+    cp -- "$f" "$tmp_file"
+    mv -f -- "$tmp_file" "$dest"
+    tmp_file=""
     manifest_names+=("$name")
 done
 
