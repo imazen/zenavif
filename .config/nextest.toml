@@ -10,14 +10,15 @@
 [profile.coverage]
 fail-fast = false
 
+[[profile.default.overrides]]
+filter = 'test(cancel::native::tests)'
+threads-required = "num-cpus"
+
 [profile.ci]
 fail-fast = false
 status-level = "fail"
 final-status-level = "flaky"
 
-[test-groups.timing-sensitive]
-max-threads = 1
-
 [[profile.ci.overrides]]
 filter = 'test(cancel::native::tests)'
-test-group = "timing-sensitive"
+threads-required = "num-cpus"
