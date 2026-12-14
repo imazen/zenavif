@@ -15,7 +15,8 @@ if [ "${1:-}" = "--verify-only" ]; then
 fi
 
 normalize_dir_path() {
-    local p="$1"
+    local _outvar="$1"
+    local p="$2"
     while :; do
         case "$p" in
             /) break ;;
@@ -26,12 +27,12 @@ normalize_dir_path() {
         esac
         [ -n "$p" ] || { p="/"; break; }
     done
-    printf '%s\n' "$p"
+    printf -v "$_outvar" '%s' "$p"
 }
 
 reject_symlink_path() {
     local cur
-    cur=$(normalize_dir_path "$1")
+    normalize_dir_path cur "$1"
     while [ -n "$cur" ] && [ "$cur" != "." ] && [ "$cur" != "/" ]; do
         # Allow standard macOS/Unix top-level symlinks (/var -> /private/var, /tmp -> /private/tmp, /etc -> /private/etc)
         case "$cur" in
@@ -42,13 +43,13 @@ reject_symlink_path() {
             exit 1
         fi
         case "$cur" in
-            */*) cur=$(normalize_dir_path "${cur%/*}") ;;
+            */*) normalize_dir_path cur "${cur%/*}" ;;
             *) break ;;
         esac
     done
 }
 
-VECTORS_DIR=$(normalize_dir_path "${1:-tests/vectors/link-u}")
+normalize_dir_path VECTORS_DIR "${1:-tests/vectors/link-u}"
 reject_symlink_path "$VECTORS_DIR"
 LINKU_REPO="${LINKU_REPO:-https://github.com/link-u/avif-sample-images.git}"
 
