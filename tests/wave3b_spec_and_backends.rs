@@ -2695,3 +2695,669 @@ fn method2_open_ended_file_extent_cannot_escape_enclosing_mdat_end() {
         "coro decoder must reject method-2 slice escaping enclosing mdat end"
     );
 }
+
+// ============================================================================
+// Round-3 Hardening Regression Tests
+// ============================================================================
+
+#[test]
+fn iovl_12bit_prefer_8bit_and_irot_clap_enforces_peak_max_memory_bytes() {
+    let anim =
+        std::fs::read("zenavif-parse/tests/colors-animated-12bpc-keyframes-0-2-3.avif").unwrap();
+    let anim_p = AvifParser::from_bytes(&anim).unwrap();
+    let frame0 = anim_p.frame(0).unwrap().data.into_owned();
+    let av1_meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(&frame0).unwrap();
+    assert_eq!(av1_meta.bit_depth, 12);
+    assert_eq!(
+        (
+            av1_meta.max_frame_width.get(),
+            av1_meta.max_frame_height.get()
+        ),
+        (64, 64)
+    );
+    let av1c = zenavif_parse::AV1Config {
+        profile: av1_meta.seq_profile,
+        level: 0,
+        tier: 0,
+        bit_depth: av1_meta.bit_depth,
+        monochrome: av1_meta.monochrome,
+        chroma_subsampling_x: 1,
+        chroma_subsampling_y: 1,
+        chroma_sample_position: 0,
+    };
+
+    // 48x48 canvas + 64x64 12-bit layer with irot(90) + clap(48x48).
+    // With prefer_8bit = true:
+    //   canvas = 48*48*3 = 6,912 B
+    //   12-bit conversion allocates 16-bit (64*64*6 = 24,576 B) + 8-bit downscale (12,288 B)
+    //   live simultaneously with canvas -> peak = 43,776 B.
+    //   At cap = 35,000 B (> old 19,200 B / 31,488 B, < 43,776 B), MUST reject!
+    //   At cap = 48,000 B (>= 43,776 B), MUST succeed!
+    // With prefer_8bit = false (16-bit output):
+    //   canvas = 48*48*6 = 13,824 B, 16-bit layer = 24,576 B, irot duplicate = 24,576 B
+    //   -> peak = 62,976 B.
+    //   At cap = 45,000 B (> 13,824 + 24,576 = 38,400 B, < 62,976 B), MUST reject!
+    let iovl_desc = iovl_descriptor(0, [0, 0, 0, u16::MAX], 48, 48, &[(0, 0)]);
+    let avif = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &iovl_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(48, 48),                   // 1 (iovl)
+                    prop_ispe(64, 64),                   // 2 (layer)
+                    prop_av1c(&av1c),                    // 3
+                    prop_colr_nclx(1, 13, 6, true),      // 4
+                    prop_irot(90),                       // 5
+                    prop_clap(48, 1, 48, 1, 0, 1, 0, 1), // 6
+                ],
+                &[
+                    (1, &[(1, false), (4, false)]),
+                    (
+                        2,
+                        &[(2, false), (3, true), (4, false), (5, true), (6, true)],
+                    ),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, iovl_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, frame0.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[infe_v2(1, b"iovl"), infe_v2(2, b"av01")]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &frame0,
+    );
+
+    let expected_cat = zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+        zencodec::errors::LimitKind::Memory,
+    ));
+    let tight_8bit = zencodec::ResourceLimits::default().with_max_memory(35_000);
+    let roomy_8bit = zencodec::ResourceLimits::default().with_max_memory(48_000);
+    let tight_16bit = zencodec::ResourceLimits::default().with_max_memory(45_000);
+
+    let mut cfg_8bit = AvifDecoderConfig::new();
+    *cfg_8bit.inner_mut() = cfg_8bit.inner().clone().prefer_8bit(true);
+    let mut cfg_16bit = AvifDecoderConfig::new();
+    *cfg_16bit.inner_mut() = cfg_16bit.inner().clone().prefer_8bit(false);
+
+    // prefer_8bit = true at 180,000 B -> reject across all paths
+    let err_buf = cfg_8bit
+        .clone()
+        .job()
+        .with_limits(tight_8bit)
+        .decoder(Cow::Borrowed(&avif), &[])
+        .unwrap()
+        .decode()
+        .unwrap_err();
+    assert_eq!(err_buf.error().category(), expected_cat);
+
+    let err_stream = cfg_8bit
+        .clone()
+        .job()
+        .with_limits(tight_8bit)
+        .streaming_decoder(Cow::Borrowed(&avif), &[])
+        .err()
+        .expect("streaming prefer_8bit 12-bit iovl must reject below 16+8 peak");
+    assert_eq!(err_stream.error().category(), expected_cat);
+
+    use zencodec::CodecErrorExt as _;
+    let mut shim = ReadAtShim(SpyReadAt::new(avif.clone()));
+    let mut sink = CollectSink::new();
+    let err_seek = cfg_8bit
+        .clone()
+        .job()
+        .with_limits(tight_8bit)
+        .push_decoder_from_source(&mut shim, &mut sink, &[])
+        .unwrap_err();
+    assert_eq!(err_seek.error_category(), Some(expected_cat));
+
+    let mut inc = cfg_8bit
+        .clone()
+        .job()
+        .with_limits(tight_8bit)
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut src_inc = SpyReadAt::new(avif.clone());
+    let mut sink_inc = CollectSink::new();
+    let err_inc = drive_from_read_at(
+        &mut *inc,
+        &mut src_inc,
+        &mut sink_inc,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_inc.error_category(), Some(expected_cat));
+
+    // prefer_8bit = true at 250,000 B -> succeed
+    cfg_8bit
+        .job()
+        .with_limits(roomy_8bit)
+        .decoder(Cow::Borrowed(&avif), &[])
+        .unwrap()
+        .decode()
+        .unwrap();
+
+    // prefer_8bit = false at 220,000 B -> reject due to 16-bit + irot duplicate peak (330,000 B)
+    let err_16 = cfg_16bit
+        .clone()
+        .job()
+        .with_limits(tight_16bit)
+        .decoder(Cow::Borrowed(&avif), &[])
+        .unwrap()
+        .decode()
+        .unwrap_err();
+    assert_eq!(err_16.error().category(), expected_cat);
+
+    let mut shim16 = ReadAtShim(SpyReadAt::new(avif.clone()));
+    let mut sink16 = CollectSink::new();
+    let err_seek16 = cfg_16bit
+        .job()
+        .with_limits(tight_16bit)
+        .push_decoder_from_source(&mut shim16, &mut sink16, &[])
+        .unwrap_err();
+    assert_eq!(err_seek16.error_category(), Some(expected_cat));
+}
+
+#[test]
+fn grid_overlay_and_grid_precheck_decoded_tile_dimensions_before_converting() {
+    // 1x1 grid claiming 10x10 output/ispe, but coded tile 0 decodes to 150x150 (67,500 B).
+    // With max_memory_bytes = 10,000 B (> 10x10 300 B, < 150x150 67,500 B),
+    // precheck_decoded_tile must reject BEFORE converting tile 0 to RGB!
+    let anim = std::fs::read("zenavif-parse/tests/colors-animated-8bpc.avif").unwrap();
+    let anim_p = AvifParser::from_bytes(&anim).unwrap();
+    let tile_150 = anim_p.primary_data().unwrap().into_owned();
+    let av1c = anim_p.av1_config().cloned().unwrap();
+
+    let iovl_desc = iovl_descriptor(0, [0, 0, 0, u16::MAX], 10, 10, &[(0, 0)]);
+    let grid_desc = grid_descriptor(1, 1, 10, 10);
+    let mut idat_all = Vec::new();
+    idat_all.extend_from_slice(&iovl_desc);
+    let grid_off = idat_all.len() as u64;
+    idat_all.extend_from_slice(&grid_desc);
+
+    let avif_iovl_grid = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &idat_all);
+            let props = iprp_box(
+                &[
+                    prop_ispe(10, 10),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                ],
+                &[
+                    (1, &[(1, false), (3, false)]),
+                    (2, &[(1, false), (3, false)]),
+                    (3, &[(1, false), (2, true), (3, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2]), iref_single(b"dimg", 2, &[3])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, iovl_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 1,
+                    extents: vec![(0, grid_off, grid_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_150.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"iovl"),
+                    infe_v2(2, b"grid"),
+                    infe_v2(3, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_150,
+    );
+
+    let expected_cat = zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+        zencodec::errors::LimitKind::Memory,
+    ));
+    let cap = zencodec::ResourceLimits::default().with_max_memory(10_000);
+
+    let err_buf = AvifDecoderConfig::new()
+        .job()
+        .with_limits(cap)
+        .decoder(Cow::Borrowed(&avif_iovl_grid), &[])
+        .unwrap()
+        .decode()
+        .unwrap_err();
+    assert_eq!(err_buf.error().category(), expected_cat);
+
+    let err_stream = AvifDecoderConfig::new()
+        .job()
+        .with_limits(cap)
+        .streaming_decoder(Cow::Borrowed(&avif_iovl_grid), &[])
+        .err()
+        .expect("streaming overlay grid must reject oversized tile 0");
+    assert_eq!(err_stream.error().category(), expected_cat);
+
+    use zencodec::CodecErrorExt as _;
+    let mut shim = ReadAtShim(SpyReadAt::new(avif_iovl_grid.clone()));
+    let mut sink = CollectSink::new();
+    let err_seek = AvifDecoderConfig::new()
+        .job()
+        .with_limits(cap)
+        .push_decoder_from_source(&mut shim, &mut sink, &[])
+        .unwrap_err();
+    assert_eq!(err_seek.error_category(), Some(expected_cat));
+
+    let mut inc = AvifDecoderConfig::new()
+        .job()
+        .with_limits(cap)
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut src_inc = SpyReadAt::new(avif_iovl_grid);
+    let mut sink_inc = CollectSink::new();
+    let err_inc = drive_from_read_at(
+        &mut *inc,
+        &mut src_inc,
+        &mut sink_inc,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_inc.error_category(), Some(expected_cat));
+
+    // Also test standalone 1x1 grid with lying 10x10 ispe and 150x150 coded tile 0.
+    let avif_grid = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &grid_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(10, 10),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                ],
+                &[
+                    (1, &[(1, false), (3, false)]),
+                    (2, &[(1, false), (2, true), (3, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, grid_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_150.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[infe_v2(1, b"grid"), infe_v2(2, b"av01")]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_150,
+    );
+
+    let err_grid = AvifDecoderConfig::new()
+        .job()
+        .with_limits(cap)
+        .decoder(Cow::Borrowed(&avif_grid), &[])
+        .unwrap()
+        .decode()
+        .unwrap_err();
+    assert_eq!(err_grid.error().category(), expected_cat);
+}
+
+#[test]
+fn sparse_rejects_nested_method2_out_of_bounds_to_end_subslice() {
+    let base = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+    let base_p = AvifParser::from_bytes(&base).unwrap();
+    let primary = base_p.primary_data().unwrap().into_owned();
+    let av1c = base_p.av1_config().cloned().unwrap();
+
+    // mdat #1 holds `primary.len() - 1` bytes, followed by a `free` box.
+    // Item 3 (method=0) is open-ended ToEnd inside mdat #1.
+    // Item 2 (method=2) slices `0..primary.len()` from Item 3 (exceeds mdat #1 end!).
+    // Item 1 (`pitm`, method=2) narrows Item 2 to `0..16` (fits inside mdat #1 if Item 2's
+    // length were erased!). Both buffered and sparse/seekable/coro must reject!
+    let mdat1_body = primary[..primary.len() - 1].to_vec();
+    let trailing_free = plain_box(b"free", &[primary[primary.len() - 1]; 32]);
+
+    let mut avif = assemble_avif_with_mdat(
+        |mdat_off| {
+            let props = iprp_box(
+                &[
+                    prop_ispe(5, 3),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                ],
+                &[(1, &[(1, false), (2, true), (3, false)])],
+            );
+            let iref = iref_box(&[iref_single(b"iloc", 1, &[2]), iref_single(b"iloc", 2, &[3])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 2,
+                    extents: vec![(1, 0, 16)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 2,
+                    extents: vec![(1, 0, primary.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off, 0)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"av01"),
+                    infe_v2(2, b"av01"),
+                    infe_v2(3, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+            ]
+            .concat()
+        },
+        &mdat1_body,
+    );
+    avif.extend_from_slice(&trailing_free);
+
+    assert!(
+        AvifParser::from_bytes(&avif).is_err(),
+        "buffered parser must reject nested method-2 subslice escaping mdat #1"
+    );
+
+    let mut shim = ReadAtShim(SpyReadAt::new(avif.clone()));
+    let mut sink = CollectSink::new();
+    assert!(
+        AvifDecoderConfig::new()
+            .job()
+            .push_decoder_from_source(&mut shim, &mut sink, &[])
+            .is_err(),
+        "seekable decoder must reject nested method-2 subslice escaping mdat #1"
+    );
+
+    let mut inc = AvifDecoderConfig::new()
+        .job()
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut src_inc = SpyReadAt::new(avif);
+    let mut sink_inc = CollectSink::new();
+    assert!(
+        drive_from_read_at(
+            &mut *inc,
+            &mut src_inc,
+            &mut sink_inc,
+            None,
+            DriveOptions::default(),
+        )
+        .is_err(),
+        "coro decoder must reject nested method-2 subslice escaping mdat #1"
+    );
+}
+
+#[cfg(feature = "zenav1-aom")]
+#[test]
+fn zenav1_aom_operating_point_0_selects_higher_independent_spatial_layer() {
+    // Build a 2-layer AV1 payload using two real independent KEY_FRAMEs:
+    // - Layer 0 (spatial_id=0): TD + SeqHdr + Frame(mono_5x3, sid=0)
+    // - Layer 1 (spatial_id=1): Frame(colors-animated frame0 150x150, sid=1, with ext flag)
+    // No higher layer exists above spatial_id=1.
+    // With `a1op = 0`, `lsel = 1`, `a1lx = [layer0.len(), 0, 0]`:
+    // Zenav1Aom must prune layer 0 and decode layer 1 cleanly across all paths!
+    let base = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+    let base_p = AvifParser::from_bytes(&base).unwrap();
+    let layer0_raw = base_p.primary_data().unwrap().into_owned();
+
+    let anim = std::fs::read("zenavif-parse/tests/colors-animated-8bpc.avif").unwrap();
+    let anim_p = AvifParser::from_bytes(&anim).unwrap();
+    let anim0 = anim_p.primary_data().unwrap().into_owned();
+    let anim_av1c = anim_p.av1_config().cloned().unwrap();
+    let (_, _, _, expected_layer1) = assert_all_paths_identical(
+        &anim,
+        DecodeBackend::Zenav1Aom,
+        OrientationHint::Preserve,
+        "aom_lsel1_ref",
+    );
+
+    // Extract the Frame OBU from `anim0` and tag it with `obu_extension_flag=1, spatial_id=1`.
+    // In `anim0`, TD is [0x12, 0x00] (2 bytes), SeqHdr starts at byte 2 (len = 16: 0x0a, 0x0e, 14 bytes).
+    // Let's walk OBUs cleanly to split SeqHdr vs Frame OBU.
+    let mut pos = 0usize;
+    let mut seq_obu = Vec::new();
+    let mut frame1_obu = Vec::new();
+    while pos < anim0.len() {
+        let b0 = anim0[pos];
+        let obu_type = (b0 >> 3) & 0x0F;
+        let has_ext = (b0 & 0x04) != 0;
+        let has_size = (b0 & 0x02) != 0;
+        let mut cur = pos + 1 + usize::from(has_ext);
+        let end = if has_size {
+            let mut sz = 0usize;
+            for i in 0..8u32 {
+                let byte = anim0[cur];
+                cur += 1;
+                sz |= usize::from(byte & 0x7F) << (i * 7);
+                if (byte & 0x80) == 0 {
+                    break;
+                }
+            }
+            cur + sz
+        } else {
+            anim0.len()
+        };
+        if obu_type == 1 {
+            seq_obu.extend_from_slice(&anim0[pos..end]);
+        } else if obu_type == 6 {
+            // Re-encode Frame OBU with `obu_extension_flag=1, obu_has_size_field=1, spatial_id=1`
+            let payload = &anim0[cur..end];
+            frame1_obu.push((b0 & !0x04) | 0x06); // ext=1, size=1
+            frame1_obu.push(1 << 3); // temporal_id=0, spatial_id=1
+            let mut s = payload.len();
+            loop {
+                let mut byte = (s & 0x7F) as u8;
+                s >>= 7;
+                if s != 0 {
+                    byte |= 0x80;
+                }
+                frame1_obu.push(byte);
+                if s == 0 {
+                    break;
+                }
+            }
+            frame1_obu.extend_from_slice(payload);
+        }
+        pos = end;
+    }
+    assert!(!seq_obu.is_empty() && !frame1_obu.is_empty());
+
+    // Build Layer 0 with SeqHdr + a valid spatial_id=0 Frame OBU matching `seq_obu`.
+    let mut layer0 = vec![0x12, 0x00];
+    layer0.extend_from_slice(&seq_obu);
+    let mut p0 = 0usize;
+    while p0 < anim0.len() {
+        let b0 = anim0[p0];
+        let obu_type = (b0 >> 3) & 0x0F;
+        let has_ext = (b0 & 0x04) != 0;
+        let has_size = (b0 & 0x02) != 0;
+        let mut cur = p0 + 1 + usize::from(has_ext);
+        let end = if has_size {
+            let mut sz = 0usize;
+            for i in 0..8u32 {
+                let byte = anim0[cur];
+                cur += 1;
+                sz |= usize::from(byte & 0x7F) << (i * 7);
+                if (byte & 0x80) == 0 {
+                    break;
+                }
+            }
+            cur + sz
+        } else {
+            anim0.len()
+        };
+        if obu_type == 6 {
+            let payload = &anim0[cur..end];
+            layer0.push((b0 & !0x04) | 0x06);
+            layer0.push(0x00); // temporal_id=0, spatial_id=0
+            let mut s = payload.len();
+            loop {
+                let mut byte = (s & 0x7F) as u8;
+                s >>= 7;
+                if s != 0 {
+                    byte |= 0x80;
+                }
+                layer0.push(byte);
+                if s == 0 {
+                    break;
+                }
+            }
+            layer0.extend_from_slice(payload);
+        }
+        p0 = end;
+    }
+    let _ = layer0_raw;
+
+    let mut payload = layer0.clone();
+    payload.extend_from_slice(&frame1_obu);
+
+    let avif = assemble_avif_with_mdat(
+        |mdat_off| {
+            let props = iprp_box(
+                &[
+                    prop_ispe(150, 150),
+                    prop_av1c(&anim_av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                    prop_a1op(0),
+                    prop_lsel(1),
+                    prop_a1lx([layer0.len() as u32, 0, 0], false),
+                ],
+                &[(
+                    1,
+                    &[
+                        (1, false),
+                        (2, true),
+                        (3, false),
+                        (4, true),
+                        (5, true),
+                        (6, false),
+                    ],
+                )],
+            );
+            let iloc = iloc_v1_u32(&[IlocItemSpec {
+                item_id: 1,
+                method: 0,
+                extents: vec![(0, mdat_off, payload.len() as u64)],
+            }]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[infe_v2(1, b"av01")]),
+                iloc,
+                props,
+            ]
+            .concat()
+        },
+        &payload,
+    );
+
+    let (_, _, _, rav_px) = assert_all_paths_identical(
+        &avif,
+        DecodeBackend::Rav1dSafe,
+        OrientationHint::Preserve,
+        "rav_op0_lsel1",
+    );
+    assert_eq!(rav_px.as_slice(), expected_layer1.as_slice());
+
+    let (_, _, _, aom_px) = assert_all_paths_identical(
+        &avif,
+        DecodeBackend::Zenav1Aom,
+        OrientationHint::Preserve,
+        "aom_op0_lsel1",
+    );
+    assert_eq!(aom_px.as_slice(), expected_layer1.as_slice());
+}
+
+#[cfg(feature = "zenav1-aom")]
+#[test]
+fn zenav1_aom_animation_rejects_oversized_obu_instead_of_consuming_next_sample() {
+    let sample_valid: &[u8] = &[
+        0x12, 0, 0x0a, 0x0e, 0, 0, 0, 3, 0xbc, 0xac, 0xa9, 0xb5, 0xf2, 0x20, 0x21, 0xa0, 0xd0,
+        0x80, 0x32, 0x13, 0x10, 0, 0x83, 0x80, 0, 0, 0x80, 0, 0, 0, 0xeb, 0xc5, 0xa6, 0x2e, 0x0c,
+        0x0d, 0xd1, 0x51, 0x40,
+    ];
+    // Sample 0 has valid seq/frame followed by a trailing OBU declaring size=100
+    // (exceeding sample 0's end, so it would eat into sample 1 if appended raw).
+    let mut sample0_overrun = sample_valid.to_vec();
+    sample0_overrun.extend_from_slice(&[0x32, 100, 0xAA, 0xBB]);
+
+    use zenavif_serialize::animated::{AnimFrame, AnimatedImage};
+    let image = AnimatedImage::new();
+    let avif = image
+        .try_serialize(
+            150,
+            150,
+            &[
+                AnimFrame::new(&sample0_overrun, 10).with_sync(true),
+                AnimFrame::new(sample_valid, 10).with_sync(true),
+            ],
+            &sample_valid[2..18],
+            None,
+        )
+        .unwrap();
+
+    let err = AnimationDecoder::new(
+        &avif,
+        &DecoderConfig::new().decode_backend(DecodeBackend::Zenav1Aom),
+    )
+    .err()
+    .expect("Zenav1Aom AnimationDecoder must reject OBU exceeding sample 0 bounds");
+    assert!(
+        matches!(err.error(), zenavif::Error::Malformed(_)),
+        "expected Error::Malformed, got {:?}",
+        err.error()
+    );
+}

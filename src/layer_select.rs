@@ -31,6 +31,11 @@ pub(crate) struct ResolvedLayerData<'a> {
         allow(dead_code)
     )]
     pub(crate) has_a1lx_bound: bool,
+    #[cfg_attr(
+        not(any(feature = "zenav1-aom", feature = "unsafe-asm")),
+        allow(dead_code)
+    )]
+    pub(crate) target_is_independent_keyframe: bool,
 }
 
 const MAX_VISIBLE_SPATIAL_IDS: usize = 64;
@@ -293,6 +298,19 @@ fn is_frame_obu_visible(payload: &[u8], reduced_still_picture_header: bool) -> b
     show_existing_frame || show_frame
 }
 
+#[inline]
+fn is_independent_keyframe_header(payload: &[u8], reduced_still_picture_header: bool) -> bool {
+    if reduced_still_picture_header {
+        return true;
+    }
+    let Some(&b0) = payload.first() else {
+        return false;
+    };
+    let show_existing_frame = (b0 & 0x80) != 0;
+    let frame_type = (b0 >> 5) & 0x03;
+    !show_existing_frame && frame_type == 0
+}
+
 struct ScannedObus {
     /// Distinct `spatial_id`s across ALL coded frame/tile OBUs in appearance
     /// order, BEFORE `operating_point_idc` filtering (AVIF v1.2.0 `a1lx` order).
@@ -302,7 +320,14 @@ struct ScannedObus {
     op_spatial_mask: u8,
     visible_spatial_ids: VisibleSpatialIds,
     op_idc: u16,
-    has_obu_above_target: bool,
+    needs_pruning: bool,
+    kept_bytes: usize,
+    #[cfg_attr(
+        not(any(feature = "zenav1-aom", feature = "unsafe-asm")),
+        allow(dead_code)
+    )]
+    kept_target_only_bytes: usize,
+    target_is_independent_keyframe: bool,
 }
 
 impl ScannedObus {
@@ -332,7 +357,11 @@ fn scan_obus(
     let mut visible_spatial_ids = VisibleSpatialIds::new();
     let mut op_idc = 0u16;
     let mut reduced_still = false;
-    let mut has_obu_above_target = false;
+    let mut needs_pruning = false;
+    let mut kept_bytes = 0usize;
+    let mut kept_target_only_bytes = 0usize;
+    let mut target_frame_count = 0usize;
+    let mut target_all_keyframes = true;
 
     let mut pos = 0usize;
     while pos < data.len() {
@@ -362,14 +391,31 @@ fn scan_obus(
                 {
                     visible_spatial_ids.push(obu.spatial_id)?;
                 }
+                if let Some(target) = target_for_prune_check
+                    && obu.spatial_id == target
+                    && matches!(obu.obu_type, 3 | 6)
+                {
+                    target_frame_count += 1;
+                    if !is_independent_keyframe_header(
+                        &data[obu.payload_start..obu.end],
+                        reduced_still,
+                    ) {
+                        target_all_keyframes = false;
+                    }
+                }
             }
         }
-        if let Some(target) = target_for_prune_check
-            && in_op
-            && obu.spatial_id > target
-            && !matches!(obu.obu_type, 1 | 2)
-        {
-            has_obu_above_target = true;
+        let span_len = obu.end - obu.start;
+        let is_header = matches!(obu.obu_type, 1 | 2);
+        let keep =
+            is_header || (in_op && target_for_prune_check.is_none_or(|t| obu.spatial_id <= t));
+        if keep {
+            kept_bytes = kept_bytes.saturating_add(span_len);
+        } else {
+            needs_pruning = true;
+        }
+        if is_header || (in_op && target_for_prune_check == Some(obu.spatial_id)) {
+            kept_target_only_bytes = kept_target_only_bytes.saturating_add(span_len);
         }
         pos = obu.end;
     }
@@ -380,8 +426,68 @@ fn scan_obus(
         op_spatial_mask,
         visible_spatial_ids,
         op_idc,
-        has_obu_above_target,
+        needs_pruning,
+        kept_bytes,
+        kept_target_only_bytes,
+        target_is_independent_keyframe: target_for_prune_check.is_some()
+            && target_frame_count == 1
+            && target_all_keyframes,
     })
+}
+
+#[derive(Clone, Copy)]
+enum PruneMode {
+    #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
+    OperatingPointOnly,
+    UpTo(u8),
+    #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
+    Exact(u8),
+}
+
+fn prune_obus_budgeted(
+    sliced: &[u8],
+    op_index: u8,
+    initial_op_idc: u16,
+    kept_bytes: usize,
+    mode: PruneMode,
+    alloc_pref: crate::alloc_util::AllocPref,
+    max_memory_bytes: Option<u64>,
+) -> Result<Vec<u8>> {
+    if let Some(limit) = max_memory_bytes
+        && (kept_bytes as u64) > limit
+    {
+        return Err(at!(Error::ResourceLimit(format!(
+            "layer OBU pruning requires {kept_bytes} bytes, exceeding max_memory_bytes {limit}"
+        ))));
+    }
+    let mut filtered = crate::alloc_util::vec_with_capacity::<u8>(alloc_pref, true, kept_bytes)?;
+    let mut op_idc = initial_op_idc;
+    let mut pos = 0usize;
+    while pos < sliced.len() {
+        let Some(obu) = parse_obu_span(sliced, pos) else {
+            break;
+        };
+        if obu.obu_type == 1
+            && let Some((idc, _)) =
+                parse_seq_hdr_op_info(&sliced[obu.payload_start..obu.end], op_index)
+        {
+            op_idc = idc;
+        }
+        let in_op = obu_in_operating_point(obu, op_idc);
+        let spatial_ok = match mode {
+            #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
+            PruneMode::OperatingPointOnly => true,
+            PruneMode::UpTo(t) => obu.spatial_id <= t,
+            #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
+            PruneMode::Exact(t) => obu.spatial_id == t,
+        };
+        let keep = matches!(obu.obu_type, 1 | 2) || (in_op && spatial_ok);
+        if keep {
+            filtered.extend_from_slice(&sliced[obu.start..obu.end]);
+        }
+        pos = obu.end;
+    }
+    Ok(filtered)
 }
 
 impl LayerSelection {
@@ -555,11 +661,22 @@ impl LayerSelection {
     }
 
     /// Resolve the bitstream slice (applying `a1lx` byte budgets over present
-    /// layers and pruning OBUs above `target_layer` when needed) and compute
+    /// layers and pruning excluded / above-target OBUs when needed) and compute
     /// the expected `spatial_id` of each visible frame output by the decoder.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn resolve_data_for_layer<'a>(
         &self,
         data: &'a [u8],
+    ) -> Result<ResolvedLayerData<'a>> {
+        self.resolve_data_for_layer_with(data, crate::alloc_util::AllocPref::CodecDefault, None)
+    }
+
+    /// Budgeted, fallible variant of [`Self::resolve_data_for_layer`].
+    pub(crate) fn resolve_data_for_layer_with<'a>(
+        &self,
+        data: &'a [u8],
+        alloc_pref: crate::alloc_util::AllocPref,
+        max_memory_bytes: Option<u64>,
     ) -> Result<ResolvedLayerData<'a>> {
         let Some(target) = self.target_layer else {
             // Default / lsel=None/0xFFFF decodes never filter layers or index
@@ -568,6 +685,7 @@ impl LayerSelection {
                 bytes: Cow::Borrowed(data),
                 visible_spatial_ids: VisibleSpatialIds::new(),
                 has_a1lx_bound: true,
+                target_is_independent_keyframe: false,
             });
         };
 
@@ -629,47 +747,104 @@ impl LayerSelection {
             (data, false)
         };
 
-        // Re-scan if `a1lx` truncated `data`, and filter out any OBUs with
-        // `spatial_id > target` (when `a1lx` was absent or terminated early).
+        // Re-scan if `a1lx` truncated `data`, and prune any OBUs excluded by
+        // `op_idc` (`!in_op`) or above `target`.
         let final_scan = if sliced.len() == data.len() {
             scanned
         } else {
             scan_obus(sliced, self.op_index, Some(target), true)?
         };
-        if !final_scan.has_obu_above_target {
+        if !final_scan.needs_pruning {
             return Ok(ResolvedLayerData {
                 bytes: Cow::Borrowed(sliced),
                 visible_spatial_ids: final_scan.visible_spatial_ids,
                 has_a1lx_bound,
+                target_is_independent_keyframe: final_scan.target_is_independent_keyframe,
             });
         }
 
-        let mut filtered = Vec::with_capacity(sliced.len());
-        let mut op_idc = final_scan.op_idc;
-        let mut pos = 0usize;
-        while pos < sliced.len() {
-            let Some(obu) = parse_obu_span(sliced, pos) else {
-                break;
-            };
-            if obu.obu_type == 1
-                && let Some((idc, _)) =
-                    parse_seq_hdr_op_info(&sliced[obu.payload_start..obu.end], self.op_index)
-            {
-                op_idc = idc;
-            }
-            let keep = matches!(obu.obu_type, 1 | 2)
-                || (obu_in_operating_point(obu, op_idc) && obu.spatial_id <= target);
-            if keep {
-                filtered.extend_from_slice(&sliced[obu.start..obu.end]);
-            }
-            pos = obu.end;
-        }
-        let pruned_scan = scan_obus(&filtered, self.op_index, None, true)?;
+        let filtered = prune_obus_budgeted(
+            sliced,
+            self.op_index,
+            final_scan.op_idc,
+            final_scan.kept_bytes,
+            PruneMode::UpTo(target),
+            alloc_pref,
+            max_memory_bytes,
+        )?;
+        let pruned_scan = scan_obus(&filtered, self.op_index, Some(target), true)?;
         Ok(ResolvedLayerData {
             bytes: Cow::Owned(filtered),
             visible_spatial_ids: pruned_scan.visible_spatial_ids,
             has_a1lx_bound,
+            target_is_independent_keyframe: pruned_scan.target_is_independent_keyframe,
         })
+    }
+
+    /// Resolve a bitstream for a single-frame AV1 decoder (`Zenav1Aom` / `Rav1dFfi`):
+    /// prunes OBUs excluded by `operating_point[op_index]`, and when `lsel`
+    /// selects a higher independently-decodable `KEY_FRAME` layer, strips lower
+    /// non-selected layers so only the selected layer's OBU sequence remains.
+    #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
+    pub(crate) fn resolve_for_single_frame_decoder<'a>(
+        &self,
+        data: &'a [u8],
+        alloc_pref: crate::alloc_util::AllocPref,
+        max_memory_bytes: Option<u64>,
+    ) -> Result<ResolvedLayerData<'a>> {
+        if self.target_layer.is_none() {
+            let scanned = scan_obus(data, self.op_index, None, true)?;
+            if !scanned.needs_pruning {
+                return Ok(ResolvedLayerData {
+                    bytes: Cow::Borrowed(data),
+                    visible_spatial_ids: scanned.visible_spatial_ids,
+                    has_a1lx_bound: true,
+                    target_is_independent_keyframe: false,
+                });
+            }
+            let filtered = prune_obus_budgeted(
+                data,
+                self.op_index,
+                scanned.op_idc,
+                scanned.kept_bytes,
+                PruneMode::OperatingPointOnly,
+                alloc_pref,
+                max_memory_bytes,
+            )?;
+            let pruned_scan = scan_obus(&filtered, self.op_index, None, true)?;
+            return Ok(ResolvedLayerData {
+                bytes: Cow::Owned(filtered),
+                visible_spatial_ids: pruned_scan.visible_spatial_ids,
+                has_a1lx_bound: true,
+                target_is_independent_keyframe: false,
+            });
+        }
+
+        let resolved = self.resolve_data_for_layer_with(data, alloc_pref, max_memory_bytes)?;
+        if let Some(target) = self.target_layer
+            && resolved.target_is_independent_keyframe
+        {
+            let rescan = scan_obus(resolved.bytes.as_ref(), self.op_index, Some(target), true)?;
+            if rescan.kept_target_only_bytes < resolved.bytes.len() {
+                let filtered = prune_obus_budgeted(
+                    resolved.bytes.as_ref(),
+                    self.op_index,
+                    rescan.op_idc,
+                    rescan.kept_target_only_bytes,
+                    PruneMode::Exact(target),
+                    alloc_pref,
+                    max_memory_bytes,
+                )?;
+                let pruned_scan = scan_obus(&filtered, self.op_index, Some(target), true)?;
+                return Ok(ResolvedLayerData {
+                    bytes: Cow::Owned(filtered),
+                    visible_spatial_ids: pruned_scan.visible_spatial_ids,
+                    has_a1lx_bound: resolved.has_a1lx_bound,
+                    target_is_independent_keyframe: pruned_scan.target_is_independent_keyframe,
+                });
+            }
+        }
+        Ok(resolved)
     }
 }
 
@@ -733,24 +908,30 @@ mod tests {
 
         // `a1op = 1` excludes spatial_id 0, `lsel = 1` requests spatial_id 1.
         // The `a1lx` ordinal for spatial_id 1 MUST be 1 (layer0 + layer1), NOT 0!
+        // And pruning removes the excluded `spatial_id = 0` frame OBU.
+        let excluded_frame0_len = make_frame_obu(0, 8).len();
         let sel1 = LayerSelection {
             op_index: 1,
             target_layer: Some(1),
             a1lx: Some(a1lx),
         };
         let resolved1 = sel1.resolve_data_for_layer(&payload).unwrap();
-        assert_eq!(resolved1.bytes.len(), layer0.len() + layer1.len());
+        assert_eq!(
+            resolved1.bytes.len(),
+            layer0.len() + layer1.len() - excluded_frame0_len
+        );
         assert_eq!(resolved1.visible_spatial_ids.as_slice(), &[1]);
         assert!(resolved1.has_a1lx_bound);
 
-        // Requesting spatial_id 2 (final layer, a1lx[2] == 0) must keep all bytes.
+        // Requesting spatial_id 2 (final layer, a1lx[2] == 0) keeps TD + SeqHdr + layer1 + layer2
+        // (with excluded `spatial_id = 0` frame pruned).
         let sel2 = LayerSelection {
             op_index: 1,
             target_layer: Some(2),
             a1lx: Some(a1lx),
         };
         let resolved2 = sel2.resolve_data_for_layer(&payload).unwrap();
-        assert_eq!(resolved2.bytes.len(), payload.len());
+        assert_eq!(resolved2.bytes.len(), payload.len() - excluded_frame0_len);
         assert_eq!(resolved2.visible_spatial_ids.as_slice(), &[1, 2]);
         assert!(resolved2.has_a1lx_bound);
 
@@ -790,5 +971,78 @@ mod tests {
         let res = sel.resolve_data_for_layer(&payload).unwrap();
         assert_eq!(res.visible_spatial_ids.as_slice(), &[0]);
         assert!(!res.has_a1lx_bound);
+    }
+
+    #[test]
+    fn prune_budget_reserves_only_kept_bytes_and_enforces_max_memory() {
+        let mut payload = vec![0x12, 0x00];
+        payload.extend_from_slice(&make_2op_seq_obu());
+        let frame0 = make_frame_obu(0, 8);
+        payload.extend_from_slice(&frame0);
+        let kept_expected = payload.len();
+        // Large excluded higher layer (8 KiB).
+        payload.extend_from_slice(&make_frame_obu(1, 8192));
+
+        let sel = LayerSelection {
+            op_index: 0,
+            target_layer: Some(0),
+            a1lx: None,
+        };
+        // Limit is above kept_expected (~32B) but far below payload.len() (~8.2KB).
+        let res = sel
+            .resolve_data_for_layer_with(
+                &payload,
+                crate::alloc_util::AllocPref::Fallible,
+                Some(128),
+            )
+            .expect("pruning budget must check kept bytes, not full payload len");
+        let Cow::Owned(owned) = res.bytes else {
+            panic!("expected Owned pruned buffer");
+        };
+        assert_eq!(owned.len(), kept_expected);
+        assert_eq!(
+            owned.capacity(),
+            kept_expected,
+            "pruned buffer must reserve only kept_bytes, not payload.len()"
+        );
+
+        let err = sel
+            .resolve_data_for_layer_with(&payload, crate::alloc_util::AllocPref::Fallible, Some(8))
+            .err()
+            .expect("pruning must reject when kept_bytes exceeds max_memory_bytes");
+        assert!(matches!(err.error(), Error::ResourceLimit(_)));
+    }
+
+    #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
+    #[test]
+    fn single_frame_decoder_prunes_lower_layer_with_no_higher_obu() {
+        // Case A: op_idc=0 allows all layers, lsel=1 selects independently decodable
+        // KEY_FRAME at spatial_id=1 with NO higher OBU above spatial_id=1.
+        let mut payload = vec![0x12, 0x00];
+        payload.extend_from_slice(&make_2op_seq_obu());
+        let frame0 = make_frame_obu(0, 8);
+        let frame1 = make_frame_obu(1, 12);
+        payload.extend_from_slice(&frame0);
+        payload.extend_from_slice(&frame1);
+
+        let sel = LayerSelection {
+            op_index: 0,
+            target_layer: Some(1),
+            a1lx: Some(AV1LayeredImageIndexing {
+                layer_sizes: [frame0.len() as u32 + 20, frame1.len() as u32, 0],
+            }),
+        };
+        let resolved = sel
+            .resolve_for_single_frame_decoder(
+                &payload,
+                crate::alloc_util::AllocPref::Fallible,
+                None,
+            )
+            .unwrap();
+        assert_eq!(resolved.visible_spatial_ids.as_slice(), &[1]);
+        assert_eq!(
+            resolved.bytes.len(),
+            2 + make_2op_seq_obu().len() + frame1.len()
+        );
     }
 }

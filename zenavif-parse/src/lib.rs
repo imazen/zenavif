@@ -1804,6 +1804,7 @@ struct ParserOverlayLayer {
     tile_layerings: TryVec<ItemLayering>,
     spatial_extents: Option<ImageSpatialExtents>,
     av1_config: Option<AV1Config>,
+    first_tile_av1_config: Option<AV1Config>,
     color_info: Option<ColorInformation>,
     nclx_color_info: Option<ColorInformation>,
     rotation: Option<ImageRotation>,
@@ -1871,6 +1872,11 @@ impl<'parser, 'data> OverlayLayerRef<'parser, 'data> {
     /// AV1 codec configuration (`av1C`), if declared.
     pub fn av1_config(&self) -> Option<&AV1Config> {
         self.layer.av1_config.as_ref()
+    }
+
+    /// First grid tile's `av1C` codec configuration (for grid overlay layers).
+    pub fn tile_av1_config(&self) -> Option<&AV1Config> {
+        self.layer.first_tile_av1_config.as_ref()
     }
 
     /// Preferred color property (ICC > nclx).
@@ -2775,6 +2781,7 @@ impl<'data> AvifParser<'data> {
                         tile_layerings: layer.tile_layerings,
                         spatial_extents: layer.spatial_extents,
                         av1_config: layer.av1_config,
+                        first_tile_av1_config: layer.first_tile_av1_config,
                         color_info: layer.color_info,
                         nclx_color_info: layer.nclx_color_info,
                         rotation: layer.rotation,
@@ -2990,11 +2997,11 @@ impl<'data> AvifParser<'data> {
                 }
                 Ok((start, raw_len))
             }
-            ExtentRange::ToEndBounded { source_start, offset, max_len } => {
+            ExtentRange::ToEndBounded { source_start, offset, max_len, required_end } => {
                 for mdat in mdat_bounds {
                     let m_end = mdat.offset + mdat.length;
                     if *source_start >= mdat.offset && *source_start < m_end {
-                        if *offset < *source_start || *offset >= m_end {
+                        if *offset < *source_start || *offset >= m_end || *required_end > m_end {
                             return Err(at!(Error::InvalidData("iloc item_offset extent exceeds referenced item bounds")));
                         }
                         let end = match max_len {
@@ -3010,6 +3017,9 @@ impl<'data> AvifParser<'data> {
                         };
                         return Ok((start, end));
                     }
+                }
+                if *required_end > raw_len as u64 {
+                    return Err(at!(Error::InvalidData("iloc item_offset extent exceeds referenced item bounds")));
                 }
                 let end = match max_len {
                     Some(req) => {
@@ -3710,14 +3720,24 @@ impl MediaDataBox {
                 self.data.get(start_offset.try_into().map_err(|e| at!(Error::from(e)))?..end.try_into().map_err(|e| at!(Error::from(e)))?)
             },
             ExtentRange::ToEnd(_) => self.data.get(start_offset.try_into().map_err(|e| at!(Error::from(e)))?..),
-            ExtentRange::ToEndBounded { max_len: None, .. } => {
-                self.data.get(start_offset.try_into().map_err(|e| at!(Error::from(e)))?..)
+            ExtentRange::ToEndBounded { max_len: None, required_end, .. } => {
+                let m_end = self.offset.saturating_add(self.data.len().to_u64());
+                if *required_end > m_end {
+                    None
+                } else {
+                    self.data.get(start_offset.try_into().map_err(|e| at!(Error::from(e)))?..)
+                }
             }
-            ExtentRange::ToEndBounded { max_len: Some(len), .. } => {
-                let end = start_offset
-                    .checked_add(*len)
-                    .ok_or_else(|| at!(Error::InvalidData("extent end overflow")))?;
-                self.data.get(start_offset.try_into().map_err(|e| at!(Error::from(e)))?..end.try_into().map_err(|e| at!(Error::from(e)))?)
+            ExtentRange::ToEndBounded { max_len: Some(len), required_end, .. } => {
+                let m_end = self.offset.saturating_add(self.data.len().to_u64());
+                if *required_end > m_end {
+                    None
+                } else {
+                    let end = start_offset
+                        .checked_add(*len)
+                        .ok_or_else(|| at!(Error::InvalidData("extent end overflow")))?;
+                    self.data.get(start_offset.try_into().map_err(|e| at!(Error::from(e)))?..end.try_into().map_err(|e| at!(Error::from(e)))?)
+                }
             }
         };
         let slice = slice.ok_or_else(|| at!(Error::InvalidData("extent crosses box boundary")))?;
@@ -5486,14 +5506,14 @@ mod sidecar_extent_tests {
         let mut extents = TryVec::new();
         extents.push(ResolvedExtent::Idat(ExtentRange::WithLength(4..6))).unwrap();
         extents.push(ResolvedExtent::Idat(ExtentRange::WithLength(1..3))).unwrap();
-        let item = ItemExtents { extents: extents.as_slice().into() };
+        let item = ItemExtents { extents: extents.as_slice().into(), ..ItemExtents::default() };
         assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[]).unwrap(), b"efbc");
         let mut bytes = TryVec::new(); bytes.extend_from_slice(b"abcdefgh").unwrap();
         let mdat = MediaDataBox { offset: 100, data: bytes };
         let mut extents = TryVec::new();
         extents.push(ResolvedExtent::File(ExtentRange::WithLength(104..106))).unwrap();
         extents.push(ResolvedExtent::File(ExtentRange::ToEnd(106..))).unwrap();
-        let item = ItemExtents { extents: extents.as_slice().into() };
+        let item = ItemExtents { extents: extents.as_slice().into(), ..ItemExtents::default() };
         assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[mdat]).unwrap(), b"efgh");
         assert!(resolve_track_sidecar_eager(&item, &sidecars, &[]).is_err());
     }

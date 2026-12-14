@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif-parse.txt 450 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 48 lines (48 hidden + 0 excluded-feature)
+# files: zenavif-parse.txt 453 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 48 lines (48 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -14,7 +14,7 @@
 #   pub types (struct/enum/trait/alias)        43
 #   pub consts/statics                         14
 #   free functions                              3
-#   inherent methods                          194
+#   inherent methods                          197
 #   struct fields                             132
 #   enum variants                              14
 #   re-exports                                  3
@@ -23,9 +23,9 @@
 #   auto-trait exceptions                       2
 #
 # per-module pub lines:
-#   (root)                          404
+#   (root)                          407
 
-## items (404 lines)
+## items (407 lines)
 
 pub mod zenavif_parse
 pub use Stop
@@ -280,7 +280,9 @@ pub struct ItemLocation
 pub fn ItemLocation::extents(&self) -> &[ExtentSource]
 pub fn ItemLocation::has_idat_extents(&self) -> bool
 pub fn ItemLocation::is_empty(&self) -> bool
+pub fn ItemLocation::to_end_anchor_bounds(&self) -> &[(u64, u64)]
 pub fn ItemLocation::total_known_len(&self) -> core::option::Option<u64>
+pub fn ItemLocation::validate_to_end_bounds(&self, &[(u64, u64)], core::option::Option<u64>) -> Result<()>
 #[non_exhaustive] pub struct ItemTransform
 pub ItemTransform::clean_aperture: core::option::Option<CleanAperture>
 pub ItemTransform::mirror: core::option::Option<ImageMirror>
@@ -312,6 +314,7 @@ pub fn OverlayLayerRef<'parser, 'data>::premultiplied_alpha(&self) -> bool
 pub fn OverlayLayerRef<'parser, 'data>::primary_data(&self) -> Result<alloc::borrow::Cow<'parser, [u8]>>
 pub fn OverlayLayerRef<'parser, 'data>::rotation(&self) -> core::option::Option<&ImageRotation>
 pub fn OverlayLayerRef<'parser, 'data>::spatial_extents(&self) -> core::option::Option<&ImageSpatialExtents>
+pub fn OverlayLayerRef<'parser, 'data>::tile_av1_config(&self) -> core::option::Option<&AV1Config>
 pub fn OverlayLayerRef<'parser, 'data>::tile_data(&self, usize) -> Result<alloc::borrow::Cow<'parser, [u8]>>
 pub fn OverlayLayerRef<'parser, 'data>::tile_layer_selector(&self, usize) -> core::option::Option<&LayerSelector>
 pub fn OverlayLayerRef<'parser, 'data>::tile_layered_image_indexing(&self, usize) -> core::option::Option<&AV1LayeredImageIndexing>

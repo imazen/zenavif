@@ -202,6 +202,20 @@ pub(crate) struct FfiDecodedFrame {
     picture: DecodedPicture,
 }
 
+impl FfiDecodedFrame {
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        self.picture.dimensions()
+    }
+
+    pub(crate) fn bit_depth(&self) -> u8 {
+        self.picture.bit_depth()
+    }
+
+    pub(crate) fn is_monochrome(&self) -> bool {
+        self.picture.layout() == DAV1D_PIXEL_LAYOUT_I400
+    }
+}
+
 /// Safe `pub(crate)` FFI frame decoder handle.
 pub(crate) struct FfiFrameDecoder {
     config: DecoderConfig,

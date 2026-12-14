@@ -311,6 +311,51 @@ pub(super) fn plan_item_read_with_limit(
     }
 }
 
+fn check_location_to_end_bounds(
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    total_len: Option<u64>,
+) -> Result<()> {
+    for &(anchor, req_end) in loc.to_end_anchor_bounds() {
+        let mut found_end = None;
+        for mdat in mdat_ranges {
+            let end = mdat
+                .payload_offset
+                .checked_add(mdat.payload_len)
+                .ok_or_else(|| {
+                    at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                        "mdat end overflow"
+                    )))
+                })?;
+            if anchor >= mdat.payload_offset && anchor < end {
+                found_end = Some(end);
+                break;
+            }
+        }
+        if let Some(end) = found_end {
+            if let Some(total) = total_len
+                && end > total
+            {
+                return Err(at!(Error::UnexpectedEof("mdat extent extends past EOF")));
+            }
+            if req_end > end {
+                return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "iloc item_offset extent exceeds referenced item bounds"
+                ))));
+            }
+        } else {
+            let total = total_len
+                .ok_or_else(|| at!(Error::UnexpectedEof("unknown length for EOF-sized extent")))?;
+            if req_end > total {
+                return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "iloc item_offset extent exceeds referenced item bounds"
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate and plan all file slices for `loc` BEFORE allocating any buffer.
 pub(super) fn plan_item_read(
     loc: &ItemLocation,
@@ -319,6 +364,7 @@ pub(super) fn plan_item_read(
     total_len: Option<u64>,
     limits: &ResourceLimits,
 ) -> Result<PlannedItemRead> {
+    check_location_to_end_bounds(loc, mdat_ranges, total_len)?;
     let mut total_bytes = 0usize;
     let mut slices = Vec::with_capacity(loc.extents().len());
     for ext in loc.extents() {
@@ -358,6 +404,7 @@ pub(super) fn plan_bounded_prefix_read(
     limits: &ResourceLimits,
     max_bytes: usize,
 ) -> Result<PlannedItemRead> {
+    check_location_to_end_bounds(loc, mdat_ranges, total_len)?;
     let mut total_bytes = 0usize;
     let mut slices = Vec::new();
     for ext in loc.extents() {
@@ -390,14 +437,16 @@ pub(super) fn plan_bounded_prefix_read(
     })
 }
 
-/// Whether `location` contains any [`ExtentSource::FileRangeToEnd`] extent.
+/// Whether `location` contains any [`ExtentSource::FileRangeToEnd`] extent
+/// or inherited `ToEnd` anchor bounds.
 pub(super) fn location_needs_eof_bounds(loc: &ItemLocation) -> bool {
-    loc.extents().iter().any(|e| {
-        matches!(
-            e,
-            ExtentSource::FileRangeToEnd { .. } | ExtentSource::FileRangeToEndSlice { .. }
-        )
-    })
+    !loc.to_end_anchor_bounds().is_empty()
+        || loc.extents().iter().any(|e| {
+            matches!(
+                e,
+                ExtentSource::FileRangeToEnd { .. } | ExtentSource::FileRangeToEndSlice { .. }
+            )
+        })
 }
 
 /// Whether any item that may be read during this decode uses
@@ -2009,6 +2058,27 @@ fn push_decoder_from_source_inner(
                                 "Failed to decode grid tile",
                                 stop,
                             )?;
+                            let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+                            let ch = if tmono && tile_opts.native_gray {
+                                1u64
+                            } else {
+                                3
+                            };
+                            let conv_bpp = if tbd > 8 {
+                                if tile_opts.prefer_8bit {
+                                    ch * 3
+                                } else {
+                                    ch * 2
+                                }
+                            } else {
+                                ch
+                            };
+                            check_memory_limit(
+                                &job.limits,
+                                u64::from(tw)
+                                    .saturating_mul(u64::from(th))
+                                    .saturating_mul(conv_bpp),
+                            )?;
                             let (tile_px, _) =
                                 convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
                             check_grid_tile_uniformity(&mut expected_tile, &tile_px)?;
@@ -2059,6 +2129,27 @@ fn push_decoder_from_source_inner(
                             "Failed to decode grid tile",
                             stop,
                         )?;
+                        let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+                        let ch = if tmono && tile_opts.native_gray {
+                            1u64
+                        } else {
+                            3
+                        };
+                        let conv_bpp = if tbd > 8 {
+                            if tile_opts.prefer_8bit {
+                                ch * 3
+                            } else {
+                                ch * 2
+                            }
+                        } else {
+                            ch
+                        };
+                        check_memory_limit(
+                            &job.limits,
+                            u64::from(tw)
+                                .saturating_mul(u64::from(th))
+                                .saturating_mul(conv_bpp),
+                        )?;
                         let (tile_px, _) =
                             convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
                         tile_images.push(tile_px);
@@ -2095,6 +2186,27 @@ fn push_decoder_from_source_inner(
                         sel,
                         "Failed to decode grid tile",
                         stop,
+                    )?;
+                    let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+                    let ch = if tmono && tile_opts.native_gray {
+                        1u64
+                    } else {
+                        3
+                    };
+                    let conv_bpp = if tbd > 8 {
+                        if tile_opts.prefer_8bit {
+                            ch * 3
+                        } else {
+                            ch * 2
+                        }
+                    } else {
+                        ch
+                    };
+                    check_memory_limit(
+                        &job.limits,
+                        u64::from(tw)
+                            .saturating_mul(u64::from(th))
+                            .saturating_mul(conv_bpp),
                     )?;
                     let (tile_px, _) =
                         convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
@@ -2320,6 +2432,27 @@ fn push_decoder_from_source_inner(
                             "Failed to decode grid tile",
                             stop,
                         )?;
+                        let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+                        let ch = if tmono && tile_opts.native_gray {
+                            1u64
+                        } else {
+                            3
+                        };
+                        let conv_bpp = if tbd > 8 {
+                            if tile_opts.prefer_8bit {
+                                ch * 3
+                            } else {
+                                ch * 2
+                            }
+                        } else {
+                            ch
+                        };
+                        check_memory_limit(
+                            &job.limits,
+                            u64::from(tw)
+                                .saturating_mul(u64::from(th))
+                                .saturating_mul(conv_bpp),
+                        )?;
                         let (tile_px, _) =
                             convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
                         v.push(tile_px);
@@ -2366,6 +2499,27 @@ fn push_decoder_from_source_inner(
                         sel,
                         "Failed to decode grid tile",
                         stop,
+                    )?;
+                    let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+                    let ch = if tmono && tile_opts.native_gray {
+                        1u64
+                    } else {
+                        3
+                    };
+                    let conv_bpp = if tbd > 8 {
+                        if tile_opts.prefer_8bit {
+                            ch * 3
+                        } else {
+                            ch * 2
+                        }
+                    } else {
+                        ch
+                    };
+                    check_memory_limit(
+                        &job.limits,
+                        u64::from(tw)
+                            .saturating_mul(u64::from(th))
+                            .saturating_mul(conv_bpp),
                     )?;
                     let (tile_px, _) =
                         convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
@@ -2529,7 +2683,11 @@ fn decode_overlay_from_source(
         if layer.alpha_extents().is_some() {
             initial_has_alpha = true;
         }
-        if layer.av1_config().is_some_and(|c| c.bit_depth > 8) {
+        if layer
+            .av1_config()
+            .or_else(|| layer.tile_av1_config())
+            .is_some_and(|c| c.bit_depth > 8)
+        {
             initial_output_16 = true;
         }
     }
@@ -2596,7 +2754,10 @@ fn decode_overlay_from_source(
             overlay,
             i,
             raw_dims,
-            layer.av1_config(),
+            layer
+                .grid_config()
+                .map(|g| (u32::from(g.rows), u32::from(g.columns))),
+            layer.av1_config().or_else(|| layer.tile_av1_config()),
             layer.pre_transforms(),
             layer.clean_aperture().copied(),
             layer.rotation(),
@@ -2653,6 +2814,8 @@ fn decode_overlay_from_source(
                     "Failed to decode overlay grid tile",
                     stop,
                 )?;
+                let (tile_w, tile_h, tile_bd, _) = frame.dims_depth_mono();
+                stitcher.precheck_decoded_tile(tile_w, tile_h, tile_bd, cfg.prefer_8bit)?;
                 let (tile_px, tile_info) = Av1FrameBackend::convert_to_image(
                     frame,
                     None,
@@ -2696,6 +2859,16 @@ fn decode_overlay_from_source(
             } else {
                 None
             };
+            let (p_w, p_h, p_bd, _) = p_frame.dims_depth_mono();
+            crate::overlay::check_iovl_decoded_frame_budget(
+                p_w,
+                p_h,
+                p_bd,
+                a_frame.is_some(),
+                cfg.prefer_8bit,
+                canvas.byte_len(),
+                limits.max_memory_bytes,
+            )?;
             let (px, l_info) = Av1FrameBackend::convert_to_image(
                 p_frame,
                 a_frame,
@@ -2713,6 +2886,19 @@ fn decode_overlay_from_source(
         check_memory_limit(
             limits,
             canvas.byte_len().saturating_add(uncropped_layer_bytes),
+        )?;
+        crate::overlay::check_iovl_transform_budget(
+            layer_px.width(),
+            layer_px.height(),
+            layer_px.format().layout().bytes_per_pixel() as u64,
+            Some(layer_chroma),
+            layer.pre_transforms(),
+            layer.clean_aperture().copied(),
+            layer.rotation(),
+            layer.mirror(),
+            cfg.apply_clean_aperture,
+            canvas.byte_len(),
+            limits.max_memory_bytes,
         )?;
 
         let layer_px = crate::overlay::apply_pre_transforms(

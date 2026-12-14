@@ -952,6 +952,27 @@ async fn decode_grid_tile_row<S: DecodeBufStrategy>(
                 stop,
             )?;
             drop(tile_buf);
+            let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+            let ch = if tmono && tile_opts.native_gray {
+                1u64
+            } else {
+                3
+            };
+            let conv_bpp = if tbd > 8 {
+                if tile_opts.prefer_8bit {
+                    ch * 3
+                } else {
+                    ch * 2
+                }
+            } else {
+                ch
+            };
+            check_memory_limit(
+                limits,
+                u64::from(tw)
+                    .saturating_mul(u64::from(th))
+                    .saturating_mul(conv_bpp),
+            )?;
             let (tile_px, _) = convert_sparse_frame(meta, frame, None, tile_opts, None, stop)?;
             if let Some(ref mut expected) = expected_tile {
                 check_grid_tile_uniformity(expected, &tile_px)?;
@@ -992,6 +1013,27 @@ async fn decode_grid_tile_row<S: DecodeBufStrategy>(
                 stop,
             )?;
             drop(tile_buf);
+            let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+            let ch = if tmono && tile_opts.native_gray {
+                1u64
+            } else {
+                3
+            };
+            let conv_bpp = if tbd > 8 {
+                if tile_opts.prefer_8bit {
+                    ch * 3
+                } else {
+                    ch * 2
+                }
+            } else {
+                ch
+            };
+            check_memory_limit(
+                limits,
+                u64::from(tw)
+                    .saturating_mul(u64::from(th))
+                    .saturating_mul(conv_bpp),
+            )?;
             let (tile_px, _) = convert_sparse_frame(meta, frame, None, tile_opts, None, stop)?;
             if let Some(ref mut expected) = expected_tile {
                 check_grid_tile_uniformity(expected, &tile_px)?;
@@ -2480,7 +2522,11 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
         if layer.alpha_extents().is_some() {
             initial_has_alpha = true;
         }
-        if layer.av1_config().is_some_and(|c| c.bit_depth > 8) {
+        if layer
+            .av1_config()
+            .or_else(|| layer.tile_av1_config())
+            .is_some_and(|c| c.bit_depth > 8)
+        {
             initial_output_16 = true;
         }
     }
@@ -2548,7 +2594,10 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
             overlay,
             i,
             raw_dims,
-            layer.av1_config(),
+            layer
+                .grid_config()
+                .map(|g| (u32::from(g.rows), u32::from(g.columns))),
+            layer.av1_config().or_else(|| layer.tile_av1_config()),
             layer.pre_transforms(),
             layer.clean_aperture().copied(),
             layer.rotation(),
@@ -2607,6 +2656,8 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
                     stop,
                 )?;
                 drop(tile_buf);
+                let (tile_w, tile_h, tile_bd, _) = frame.dims_depth_mono();
+                stitcher.precheck_decoded_tile(tile_w, tile_h, tile_bd, cfg.prefer_8bit)?;
                 let (tile_px, tile_info) = Av1FrameBackend::convert_to_image(
                     frame,
                     None,
@@ -2665,6 +2716,16 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
             } else {
                 None
             };
+            let (p_w, p_h, p_bd, _) = p_frame.dims_depth_mono();
+            crate::overlay::check_iovl_decoded_frame_budget(
+                p_w,
+                p_h,
+                p_bd,
+                a_frame.is_some(),
+                cfg.prefer_8bit,
+                canvas.byte_len(),
+                limits.max_memory_bytes,
+            )?;
             let (px, l_info) = Av1FrameBackend::convert_to_image(
                 p_frame,
                 a_frame,
@@ -2682,6 +2743,19 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
         check_memory_limit(
             limits,
             canvas.byte_len().saturating_add(uncropped_layer_bytes),
+        )?;
+        crate::overlay::check_iovl_transform_budget(
+            layer_px.width(),
+            layer_px.height(),
+            layer_px.format().layout().bytes_per_pixel() as u64,
+            Some(layer_chroma),
+            layer.pre_transforms(),
+            layer.clean_aperture().copied(),
+            layer.rotation(),
+            layer.mirror(),
+            cfg.apply_clean_aperture,
+            canvas.byte_len(),
+            limits.max_memory_bytes,
         )?;
 
         let layer_px = crate::overlay::apply_pre_transforms(

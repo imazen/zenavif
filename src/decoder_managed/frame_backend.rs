@@ -36,6 +36,32 @@ pub(crate) enum DecodedAv1Frame {
     Rav1dFfi(crate::decoder::FfiDecodedFrame),
 }
 
+impl DecodedAv1Frame {
+    /// Decoded `(width, height, bit_depth, is_monochrome)` of this frame prior to RGB(A) conversion.
+    pub(crate) fn dims_depth_mono(&self) -> (u32, u32, u8, bool) {
+        match self {
+            Self::Rav1dSafe(f) => (
+                f.width(),
+                f.height(),
+                f.bit_depth(),
+                matches!(f.pixel_layout(), rav1d_safe::PixelLayout::I400),
+            ),
+            #[cfg(feature = "zenav1-aom")]
+            Self::Zenav1Aom(fd) => (
+                fd.width as u32,
+                fd.height as u32,
+                fd.bit_depth as u8,
+                fd.monochrome,
+            ),
+            #[cfg(feature = "unsafe-asm")]
+            Self::Rav1dFfi(f) => {
+                let (w, h) = f.dimensions();
+                (w, h, f.bit_depth(), f.is_monochrome())
+            }
+        }
+    }
+}
+
 /// Internal AV1 still-item frame decoder backend.
 pub(crate) enum Av1FrameBackend {
     Rav1dSafe {
@@ -43,14 +69,21 @@ pub(crate) enum Av1FrameBackend {
         threads: u32,
         apply_grain: bool,
         frame_size_limit: u32,
+        alloc_pref: crate::alloc_util::AllocPref,
+        max_memory_bytes: Option<u64>,
     },
     #[cfg(feature = "zenav1-aom")]
     Zenav1Aom {
         frame_size_limit: u32,
         alloc_pref: crate::alloc_util::AllocPref,
+        max_memory_bytes: Option<u64>,
     },
     #[cfg(feature = "unsafe-asm")]
-    Rav1dFfi(crate::decoder::FfiFrameDecoder),
+    Rav1dFfi {
+        ffi: crate::decoder::FfiFrameDecoder,
+        alloc_pref: crate::alloc_util::AllocPref,
+        max_memory_bytes: Option<u64>,
+    },
 }
 
 impl Av1FrameBackend {
@@ -70,6 +103,8 @@ impl Av1FrameBackend {
             threads: config.threads,
             apply_grain: config.apply_grain,
             frame_size_limit: config.frame_size_limit,
+            alloc_pref: config.alloc_pref,
+            max_memory_bytes: config.max_memory_bytes,
         })
     }
 
@@ -81,6 +116,7 @@ impl Av1FrameBackend {
             return Ok(Self::Zenav1Aom {
                 frame_size_limit: config.frame_size_limit,
                 alloc_pref: config.alloc_pref,
+                max_memory_bytes: config.max_memory_bytes,
             });
         }
         let _ = DecodeBackend::Rav1dSafe;
@@ -91,7 +127,11 @@ impl Av1FrameBackend {
     #[cfg(feature = "unsafe-asm")]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_ffi(config: &DecoderConfig) -> Self {
-        Self::Rav1dFfi(crate::decoder::FfiFrameDecoder::new(config))
+        Self::Rav1dFfi {
+            ffi: crate::decoder::FfiFrameDecoder::new(config),
+            alloc_pref: config.alloc_pref,
+            max_memory_bytes: config.max_memory_bytes,
+        }
     }
 
     pub(crate) fn rav1d_mut(&mut self) -> Option<&mut ManagedRav1d> {
@@ -122,30 +162,23 @@ impl Av1FrameBackend {
         stop: &(impl Stop + ?Sized),
     ) -> Result<DecodedAv1Frame> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-        if sel.is_default() {
-            return match self {
-                Self::Rav1dSafe { rav1d, .. } => rav1d
-                    .decode_frame(data, context, stop)
-                    .map(DecodedAv1Frame::Rav1dSafe),
-                #[cfg(feature = "zenav1-aom")]
-                Self::Zenav1Aom {
-                    frame_size_limit,
-                    alloc_pref,
-                } => super::aom::decode_item_aom(data, *frame_size_limit, *alloc_pref, stop)
-                    .map(DecodedAv1Frame::Zenav1Aom),
-                #[cfg(feature = "unsafe-asm")]
-                Self::Rav1dFfi(ffi) => ffi.decode_frame(data).map(DecodedAv1Frame::Rav1dFfi),
-            };
-        }
-        let resolved = sel.resolve_data_for_layer(data)?;
-        let data = resolved.bytes.as_ref();
         match self {
             Self::Rav1dSafe {
-                rav1d: _,
+                rav1d,
                 threads,
                 apply_grain,
                 frame_size_limit,
+                alloc_pref,
+                max_memory_bytes,
             } => {
+                if sel.is_default() {
+                    return rav1d
+                        .decode_frame(data, context, stop)
+                        .map(DecodedAv1Frame::Rav1dSafe);
+                }
+                let resolved =
+                    sel.resolve_data_for_layer_with(data, *alloc_pref, *max_memory_bytes)?;
+                let data = resolved.bytes.as_ref();
                 let mut settings = Settings::default();
                 settings.threads = *threads;
                 settings.apply_grain = *apply_grain;
@@ -171,29 +204,49 @@ impl Av1FrameBackend {
             Self::Zenav1Aom {
                 frame_size_limit,
                 alloc_pref,
+                max_memory_bytes,
             } => {
                 if sel.op_index > 0 {
                     return Err(at!(Error::Unsupported(
                         "a1op operating point > 0 is not supported on Zenav1Aom backend"
                     )));
                 }
-                if sel.target_layer.is_some() && !resolved.has_a1lx_bound {
+                let resolved =
+                    sel.resolve_for_single_frame_decoder(data, *alloc_pref, *max_memory_bytes)?;
+                if resolved.visible_spatial_ids.as_slice().len() > 1 {
                     return Err(at!(Error::Unsupported(
-                        "lsel layer selection without a1lx indexing requires Rav1dSafe backend"
+                        "multi-layer dependent stream requires Rav1dSafe backend"
                     )));
                 }
-                super::aom::decode_item_aom(data, *frame_size_limit, *alloc_pref, stop)
-                    .map(DecodedAv1Frame::Zenav1Aom)
+                super::aom::decode_item_aom(
+                    resolved.bytes.as_ref(),
+                    *frame_size_limit,
+                    *alloc_pref,
+                    stop,
+                )
+                .map(DecodedAv1Frame::Zenav1Aom)
             }
             #[cfg(feature = "unsafe-asm")]
-            Self::Rav1dFfi(ffi) => {
-                if sel.op_index > 0 || (sel.target_layer.is_some() && !resolved.has_a1lx_bound) {
+            Self::Rav1dFfi {
+                ffi,
+                alloc_pref,
+                max_memory_bytes,
+            } => {
+                if sel.op_index > 0 {
                     return Err(at!(Error::Unsupported(
-                        "a1op/lsel layered selection without a1lx requires safe Rav1dSafe backend"
+                        "a1op operating point > 0 requires safe Rav1dSafe backend"
+                    )));
+                }
+                let resolved =
+                    sel.resolve_for_single_frame_decoder(data, *alloc_pref, *max_memory_bytes)?;
+                if resolved.visible_spatial_ids.as_slice().len() > 1 {
+                    return Err(at!(Error::Unsupported(
+                        "multi-layer dependent stream requires safe Rav1dSafe backend"
                     )));
                 }
                 stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-                ffi.decode_frame(data).map(DecodedAv1Frame::Rav1dFfi)
+                ffi.decode_frame(resolved.bytes.as_ref())
+                    .map(DecodedAv1Frame::Rav1dFfi)
             }
         }
     }

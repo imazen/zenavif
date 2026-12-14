@@ -417,7 +417,11 @@ impl ManagedAvifDecoder {
             if layer.alpha_data().is_some() {
                 initial_has_alpha = true;
             }
-            if layer.av1_config().is_some_and(|c| c.bit_depth > 8) {
+            if layer
+                .av1_config()
+                .or_else(|| layer.tile_av1_config())
+                .is_some_and(|c| c.bit_depth > 8)
+            {
                 initial_output_16 = true;
             }
         }
@@ -476,7 +480,10 @@ impl ManagedAvifDecoder {
                 &overlay,
                 idx,
                 raw_dims,
-                layer.av1_config(),
+                layer
+                    .grid_config()
+                    .map(|g| (u32::from(g.rows), u32::from(g.columns))),
+                layer.av1_config().or_else(|| layer.tile_av1_config()),
                 layer.pre_transforms(),
                 layer.clean_aperture().copied(),
                 layer.rotation(),
@@ -518,6 +525,8 @@ impl ManagedAvifDecoder {
                         "Failed to decode overlay grid tile",
                         stop,
                     )?;
+                    let (tile_w, tile_h, tile_bd, _) = frame.dims_depth_mono();
+                    stitcher.precheck_decoded_tile(tile_w, tile_h, tile_bd, self.prefer_8bit)?;
                     let (tile_px, tile_info) = Av1FrameBackend::convert_to_image(
                         frame,
                         None,
@@ -550,6 +559,16 @@ impl ManagedAvifDecoder {
                 } else {
                     None
                 };
+                let (p_w, p_h, p_bd, _) = p_frame.dims_depth_mono();
+                crate::overlay::check_iovl_decoded_frame_budget(
+                    p_w,
+                    p_h,
+                    p_bd,
+                    a_frame.is_some(),
+                    self.prefer_8bit,
+                    canvas.byte_len(),
+                    self.max_memory_bytes,
+                )?;
                 let (px, l_info) = Av1FrameBackend::convert_to_image(
                     p_frame,
                     a_frame,
@@ -567,6 +586,19 @@ impl ManagedAvifDecoder {
             crate::overlay::check_iovl_memory_budget(
                 self.max_memory_bytes,
                 canvas.byte_len().saturating_add(uncropped_layer_bytes),
+            )?;
+            crate::overlay::check_iovl_transform_budget(
+                layer_px.width(),
+                layer_px.height(),
+                layer_px.format().layout().bytes_per_pixel() as u64,
+                Some(layer_chroma),
+                layer.pre_transforms(),
+                layer.clean_aperture().copied(),
+                layer.rotation(),
+                layer.mirror(),
+                self.apply_clean_aperture,
+                canvas.byte_len(),
+                self.max_memory_bytes,
             )?;
 
             let layer_px = crate::overlay::apply_pre_transforms(

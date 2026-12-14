@@ -272,7 +272,8 @@ pub enum ExtentSource {
 /// Ordered list of extents for one ISOBMFF item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemLocation {
-    extents: std::vec::Vec<ExtentSource>,
+    extents: std::sync::Arc<[ExtentSource]>,
+    to_end_bounds: std::sync::Arc<[(u64, u64)]>,
 }
 
 impl ItemLocation {
@@ -280,6 +281,52 @@ impl ItemLocation {
     #[inline]
     pub fn extents(&self) -> &[ExtentSource] {
         &self.extents
+    }
+
+    /// Minimum required end file offsets `(anchor_offset, required_end)` for
+    /// open-ended `ToEnd` slices (including any narrowed or skipped intermediate
+    /// method-2 slices).
+    #[inline]
+    pub fn to_end_anchor_bounds(&self) -> &[(u64, u64)] {
+        &self.to_end_bounds
+    }
+
+    /// Validate all `to_end_anchor_bounds` against resolved `(payload_start, payload_end)`
+    /// `mdat` ranges and optional total file length.
+    pub fn validate_to_end_bounds(
+        &self,
+        mdat_ranges: &[(u64, u64)],
+        total_len: Option<u64>,
+    ) -> Result<()> {
+        for &(anchor, req_end) in self.to_end_bounds.iter() {
+            let mut found_mdat = None;
+            for &(start, end) in mdat_ranges {
+                if anchor >= start && anchor < end {
+                    found_mdat = Some(end);
+                    break;
+                }
+            }
+            if let Some(end) = found_mdat {
+                if let Some(total) = total_len
+                    && end > total
+                {
+                    return Err(at!(Error::UnexpectedEOF));
+                }
+                if req_end > end {
+                    return Err(at!(Error::InvalidData(
+                        "iloc item_offset extent exceeds referenced item bounds",
+                    )));
+                }
+            } else {
+                let total = total_len.ok_or_else(|| at!(Error::UnexpectedEOF))?;
+                if req_end > total {
+                    return Err(at!(Error::InvalidData(
+                        "iloc item_offset extent exceeds referenced item bounds",
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `true` if the item has no extents.
@@ -300,7 +347,7 @@ impl ItemLocation {
     /// [`ExtentSource::FileRangeToEnd`] or the sum overflows `u64`.
     pub fn total_known_len(&self) -> Option<u64> {
         let mut total = 0u64;
-        for ext in &self.extents {
+        for ext in self.extents.iter() {
             let len = match ext {
                 ExtentSource::FileRange { len, .. } | ExtentSource::IdatRange { len, .. } => *len,
                 ExtentSource::FileRangeToEnd { .. } | ExtentSource::FileRangeToEndSlice { .. } => {
@@ -331,7 +378,25 @@ fn find_idat_range_in_meta(meta_payload: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn item_extents_to_location(item: &ItemExtents, idat_len: Option<u64>) -> Result<ItemLocation> {
+#[derive(Default)]
+struct LocationCache {
+    by_item: std::collections::BTreeMap<(usize, usize, usize, usize), ItemLocation>,
+}
+
+fn item_extents_to_location(
+    cache: &mut LocationCache,
+    item: &ItemExtents,
+    idat_len: Option<u64>,
+) -> Result<ItemLocation> {
+    let key = (
+        std::sync::Arc::as_ptr(&item.extents) as *const ResolvedExtent as usize,
+        item.extents.len(),
+        std::sync::Arc::as_ptr(&item.to_end_bounds) as *const (u64, u64) as usize,
+        item.to_end_bounds.len(),
+    );
+    if let Some(cached) = cache.by_item.get(&key) {
+        return Ok(cached.clone());
+    }
     let mut extents = std::vec::Vec::new();
     extents
         .try_reserve(item.extents.len())
@@ -355,6 +420,7 @@ fn item_extents_to_location(item: &ItemExtents, idat_len: Option<u64>) -> Result
                 source_start,
                 offset,
                 max_len,
+                ..
             }) => {
                 extents.push(ExtentSource::FileRangeToEndSlice {
                     anchor_offset: *source_start,
@@ -395,13 +461,19 @@ fn item_extents_to_location(item: &ItemExtents, idat_len: Option<u64>) -> Result
                 });
             }
             ResolvedExtent::Idat(ExtentRange::ToEndBounded {
-                offset, max_len, ..
+                offset,
+                max_len,
+                required_end,
+                ..
             }) => {
                 let idat_total = idat_len.ok_or_else(|| {
                     at!(Error::InvalidData(
                         "idat box missing for idat extent"
                     ))
                 })?;
+                if *required_end > idat_total {
+                    return Err(at!(Error::InvalidData("idat extent out of bounds")));
+                }
                 let avail = idat_total
                     .checked_sub(*offset)
                     .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?;
@@ -421,7 +493,12 @@ fn item_extents_to_location(item: &ItemExtents, idat_len: Option<u64>) -> Result
             }
         }
     }
-    Ok(ItemLocation { extents })
+    let loc = ItemLocation {
+        extents: extents.into(),
+        to_end_bounds: item.to_end_bounds.clone(),
+    };
+    cache.by_item.insert(key, loc.clone());
+    Ok(loc)
 }
 
 /// Resolve a tiny metadata item (such as `tmap`, `iovl`, or a `grid` descriptor)
@@ -848,36 +925,37 @@ impl SparseAvifMeta {
             },
         )?;
 
-        let primary = item_extents_to_location(&extracted.primary, idat_len)?;
+        let mut loc_cache = LocationCache::default();
+        let primary = item_extents_to_location(&mut loc_cache, &extracted.primary, idat_len)?;
         let alpha = extracted
             .alpha
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
         let exif_item = extracted
             .exif_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
         let xmp_item = extracted
             .xmp_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
         let tmap_item = extracted
             .tmap_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
         let gain_map = extracted
             .gain_map
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
         let depth_item = extracted
             .depth_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
 
         let mut tiles = std::vec::Vec::new();
@@ -885,7 +963,7 @@ impl SparseAvifMeta {
             .try_reserve(extracted.tiles.len())
             .map_err(|_| at!(Error::OutOfMemory))?;
         for tile in extracted.tiles.iter() {
-            tiles.push(item_extents_to_location(tile, idat_len)?);
+            tiles.push(item_extents_to_location(&mut loc_cache, tile, idat_len)?);
         }
 
         let mut alpha_tiles = std::vec::Vec::new();
@@ -893,7 +971,7 @@ impl SparseAvifMeta {
             .try_reserve(extracted.alpha_tiles.len())
             .map_err(|_| at!(Error::OutOfMemory))?;
         for tile in extracted.alpha_tiles.iter() {
-            alpha_tiles.push(item_extents_to_location(tile, idat_len)?);
+            alpha_tiles.push(item_extents_to_location(&mut loc_cache, tile, idat_len)?);
         }
 
         let mut tile_layerings = std::vec::Vec::new();
@@ -907,25 +985,25 @@ impl SparseAvifMeta {
             .try_reserve(extracted.overlay_layers.len())
             .map_err(|_| at!(Error::OutOfMemory))?;
         for layer in &extracted.overlay_layers {
-            let l_primary = item_extents_to_location(&layer.primary, idat_len)?;
+            let l_primary = item_extents_to_location(&mut loc_cache, &layer.primary, idat_len)?;
             let l_alpha = layer
                 .alpha
                 .as_ref()
-                .map(|e| item_extents_to_location(e, idat_len))
+                .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
                 .transpose()?;
             let mut l_tiles = std::vec::Vec::new();
             l_tiles
                 .try_reserve(layer.tiles.len())
                 .map_err(|_| at!(Error::OutOfMemory))?;
             for tile in layer.tiles.iter() {
-                l_tiles.push(item_extents_to_location(tile, idat_len)?);
+                l_tiles.push(item_extents_to_location(&mut loc_cache, tile, idat_len)?);
             }
             let mut l_alpha_tiles = std::vec::Vec::new();
             l_alpha_tiles
                 .try_reserve(layer.alpha_tiles.len())
                 .map_err(|_| at!(Error::OutOfMemory))?;
             for tile in layer.alpha_tiles.iter() {
-                l_alpha_tiles.push(item_extents_to_location(tile, idat_len)?);
+                l_alpha_tiles.push(item_extents_to_location(&mut loc_cache, tile, idat_len)?);
             }
             let mut l_tile_layerings = std::vec::Vec::new();
             l_tile_layerings
@@ -1965,5 +2043,119 @@ mod tests {
         huge_desc.extend_from_slice(&4096u32.to_be_bytes());
         huge_desc.extend_from_slice(&4096u32.to_be_bytes());
         assert!(gsparse.resolve_grid(&huge_desc).is_err());
+    }
+
+    #[test]
+    fn sparse_grid_shares_multi_extent_tile_locations_via_arc() {
+        // Build a synthetic meta box with 1 grid item (id=1) referencing 256 placements
+        // of ONE shared 1,000-extent tile item (id=2). Sparse parsing must share a single
+        // Arc<[ExtentSource]> across all 256 placements instead of cloning 256 Vecs.
+        let mut meta_children = std::vec::Vec::new();
+        let push_box = |dst: &mut std::vec::Vec<u8>, fourcc: &[u8; 4], body: &[u8]| {
+            let len = (8 + body.len()) as u32;
+            dst.extend_from_slice(&len.to_be_bytes());
+            dst.extend_from_slice(fourcc);
+            dst.extend_from_slice(body);
+        };
+        let push_fullbox = |dst: &mut std::vec::Vec<u8>, fourcc: &[u8; 4], ver: u8, body: &[u8]| {
+            let mut full = std::vec![ver, 0, 0, 0];
+            full.extend_from_slice(body);
+            push_box(dst, fourcc, &full);
+        };
+
+        push_fullbox(&mut meta_children, b"hdlr", 0, &[0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        push_fullbox(&mut meta_children, b"pitm", 0, &1u16.to_be_bytes());
+
+        // iinf: 2 items (1=grid, 2=av01)
+        let mut infe1 = std::vec::Vec::new();
+        infe1.extend_from_slice(&1u16.to_be_bytes());
+        infe1.extend_from_slice(&0u16.to_be_bytes());
+        infe1.extend_from_slice(b"grid");
+        infe1.push(0);
+        let mut infe2 = std::vec::Vec::new();
+        infe2.extend_from_slice(&2u16.to_be_bytes());
+        infe2.extend_from_slice(&0u16.to_be_bytes());
+        infe2.extend_from_slice(b"av01");
+        infe2.push(0);
+        let mut iinf_body = std::vec::Vec::new();
+        iinf_body.extend_from_slice(&2u16.to_be_bytes());
+        push_fullbox(&mut iinf_body, b"infe", 2, &infe1);
+        push_fullbox(&mut iinf_body, b"infe", 2, &infe2);
+        push_fullbox(&mut meta_children, b"iinf", 0, &iinf_body);
+
+        // iref: dimg from 1 -> 2 repeated 256 times
+        let mut dimg_body = std::vec::Vec::new();
+        dimg_body.extend_from_slice(&1u16.to_be_bytes());
+        dimg_body.extend_from_slice(&256u16.to_be_bytes());
+        for _ in 0..256 {
+            dimg_body.extend_from_slice(&2u16.to_be_bytes());
+        }
+        let mut iref_body = std::vec::Vec::new();
+        push_box(&mut iref_body, b"dimg", &dimg_body);
+        push_fullbox(&mut meta_children, b"iref", 0, &iref_body);
+
+        // iloc v1: item 1 (cm=1 idat 0..8), item 2 (cm=0, 1000 extents)
+        let mut iloc_body = std::vec::Vec::new();
+        iloc_body.extend_from_slice(&[0x44, 0x00]);
+        iloc_body.extend_from_slice(&2u16.to_be_bytes());
+        // item 1
+        iloc_body.extend_from_slice(&1u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0u32.to_be_bytes());
+        iloc_body.extend_from_slice(&8u32.to_be_bytes());
+        // item 2
+        iloc_body.extend_from_slice(&2u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1000u16.to_be_bytes());
+        for i in 0..1000u32 {
+            iloc_body.extend_from_slice(&(1000 + i * 4).to_be_bytes());
+            iloc_body.extend_from_slice(&4u32.to_be_bytes());
+        }
+        push_fullbox(&mut meta_children, b"iloc", 1, &iloc_body);
+
+        // iprp minimal
+        let mut ipco_body = std::vec::Vec::new();
+        let mut ispe_body = std::vec::Vec::new();
+        ispe_body.extend_from_slice(&64u32.to_be_bytes());
+        ispe_body.extend_from_slice(&64u32.to_be_bytes());
+        push_fullbox(&mut ipco_body, b"ispe", 0, &ispe_body);
+        let mut ipma_body = std::vec::Vec::new();
+        ipma_body.extend_from_slice(&1u32.to_be_bytes());
+        ipma_body.extend_from_slice(&1u16.to_be_bytes());
+        ipma_body.push(1);
+        ipma_body.push(1);
+        let mut iprp_body = std::vec::Vec::new();
+        push_box(&mut iprp_body, b"ipco", &ipco_body);
+        push_fullbox(&mut iprp_body, b"ipma", 0, &ipma_body);
+        push_box(&mut meta_children, b"iprp", &iprp_body);
+
+        // idat: 16x16 grid -> 64x64 (version=0, flags=0, rows-1=15, cols-1=15, w=64, h=64)
+        push_box(&mut meta_children, b"idat", &[0, 0, 15, 15, 0, 64, 0, 64]);
+
+        let mut meta_payload = std::vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&meta_children);
+
+        let ftyp_payload = b"avif\x00\x00\x00\x00avifmif1miaf";
+        let sparse = SparseAvifMeta::parse(
+            ftyp_payload,
+            &meta_payload,
+            32,
+            &DecodeConfig::default(),
+            &Unstoppable,
+        )
+        .unwrap();
+        assert_eq!(sparse.grid_tile_count(), 256);
+        let t0 = sparse.tile_extents(0).unwrap();
+        assert_eq!(t0.extents().len(), 1000);
+        for idx in 1..256 {
+            let ti = sparse.tile_extents(idx).unwrap();
+            assert!(
+                std::ptr::eq(t0.extents().as_ptr(), ti.extents().as_ptr()),
+                "tile {idx} must share the exact same Arc<[ExtentSource]> allocation as tile 0"
+            );
+        }
     }
 }

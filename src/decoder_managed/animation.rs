@@ -365,17 +365,19 @@ fn append_normalized_obu(
 }
 
 #[cfg(feature = "zenav1-aom")]
-fn append_normalized_obus(out: &mut Vec<u8>, data: &[u8]) {
+fn append_normalized_obus(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
     let mut cur = 0usize;
     while cur < data.len() {
         let Some((_, has_ext, has_size, hdr_end, len)) = parse_obu_header_detail(&data[cur..])
         else {
-            out.extend_from_slice(&data[cur..]);
-            break;
+            return Err(at!(Error::Malformed(
+                "truncated or out-of-bounds OBU inside animation sample",
+            )));
         };
         append_normalized_obu(out, &data[cur..cur + len], has_ext, has_size, hdr_end);
         cur += len;
     }
+    Ok(())
 }
 
 #[cfg(feature = "zenav1-aom")]
@@ -383,7 +385,7 @@ fn prepare_keyframe_obus_with_seq<'a>(
     data: &'a [u8],
     cached_seq: &mut Option<Vec<u8>>,
     scratch: &'a mut Vec<u8>,
-) -> &'a [u8] {
+) -> Result<&'a [u8]> {
     let mut pos = 0usize;
     let mut has_seq = false;
     let mut needs_size_patch = false;
@@ -391,7 +393,9 @@ fn prepare_keyframe_obus_with_seq<'a>(
         let Some((obu_type, has_ext, has_size, hdr_end, len)) =
             parse_obu_header_detail(&data[pos..])
         else {
-            break;
+            return Err(at!(Error::Malformed(
+                "truncated or out-of-bounds OBU inside animation sample",
+            )));
         };
         if !has_size {
             needs_size_patch = true;
@@ -408,18 +412,18 @@ fn prepare_keyframe_obus_with_seq<'a>(
     }
 
     if has_seq && !needs_size_patch {
-        return data;
+        return Ok(data);
     }
     if !has_seq && cached_seq.is_none() && !needs_size_patch {
-        return data;
+        return Ok(data);
     }
 
     scratch.clear();
     if !has_seq && let Some(seq) = cached_seq.as_ref() {
         scratch.extend_from_slice(seq);
     }
-    append_normalized_obus(scratch, data);
-    scratch.as_slice()
+    append_normalized_obus(scratch, data)?;
+    Ok(scratch.as_slice())
 }
 
 fn is_aom_backend(backend: crate::DecodeBackend) -> bool {
@@ -741,9 +745,9 @@ impl AnimationDecoder {
                 .parser
                 .frame(i)
                 .map_err(|e| e.map_error(Error::Parse))?;
-            append_normalized_obus(&mut color_stream, &fr.data);
+            append_normalized_obus(&mut color_stream, &fr.data)?;
             if let (Some(buf), Some(ad)) = (alpha_stream.as_mut(), fr.alpha_data.as_ref()) {
-                append_normalized_obus(buf, ad);
+                append_normalized_obus(buf, ad)?;
             }
         }
         let color = aom_decode::frame::decode_frames_with(&color_stream, &aom_config)
@@ -932,7 +936,7 @@ impl AnimationDecoder {
                             &frame.data,
                             cached_seq_obu,
                             &mut scratch,
-                        );
+                        )?;
                         let p = super::aom::decode_item_aom(
                             color_obus,
                             *frame_size_limit,
@@ -955,7 +959,7 @@ impl AnimationDecoder {
                                 alpha_bytes,
                                 cached_alpha_seq_obu,
                                 &mut a_scratch,
-                            );
+                            )?;
                             Some(
                                 super::aom::decode_item_aom(
                                     a_obus,
@@ -1086,4 +1090,25 @@ fn animation_fallback_preserves_threads_and_apply_grain_settings() {
         let anim = aom_dec.decode_animation(&enough::Unstoppable).unwrap();
         assert!(!anim.frames.is_empty());
     }
+}
+
+#[cfg(all(test, feature = "zenav1-aom"))]
+#[test]
+fn aom_animation_obu_normalizer_rejects_oversized_obu_past_sample_boundary() {
+    // Sample 0 has an OBU header with obu_has_size_field=1 and obu_size=50,
+    // extending far past sample0.len() (5 bytes). Must return Error::Malformed
+    // rather than appending raw bytes before concatenating sample 1.
+    let sample0 = [0x32, 50, 0xAA, 0xBB, 0xCC];
+    let mut out = Vec::new();
+    let err = append_normalized_obus(&mut out, &sample0).unwrap_err();
+    assert!(
+        matches!(err.error(), Error::Malformed(_)),
+        "expected Malformed for truncated/oversized OBU in sample, got {err}"
+    );
+    assert!(out.is_empty());
+
+    let mut cached_seq = None;
+    let mut scratch = Vec::new();
+    let err2 = prepare_keyframe_obus_with_seq(&sample0, &mut cached_seq, &mut scratch).unwrap_err();
+    assert!(matches!(err2.error(), Error::Malformed(_)));
 }

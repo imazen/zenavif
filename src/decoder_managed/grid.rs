@@ -34,6 +34,8 @@ impl ManagedAvifDecoder {
         // Decode and convert one tile at a time so each tile's decoded YUV
         // planes are released before decoding the next tile.
         let mut tile_images = Vec::with_capacity(tile_count);
+        let mut expected_tile_dims: Option<(u32, u32)> = None;
+        let mut accumulated_tiles_bytes = 0u64;
         for i in 0..tile_count {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
@@ -48,7 +50,28 @@ impl ManagedAvifDecoder {
                 "Failed to decode grid tile",
                 stop,
             )?;
+            let (tile_w, tile_h, tile_bd, tile_mono) = frame.dims_depth_mono();
+            precheck_decoded_grid_tile(
+                &mut expected_tile_dims,
+                rows,
+                cols,
+                grid_config.output_width as usize,
+                grid_config.output_height as usize,
+                tile_w,
+                tile_h,
+                tile_bd,
+                tile_mono,
+                self.prefer_8bit,
+                self.native_gray,
+                accumulated_tiles_bytes,
+                self.max_memory_bytes,
+            )?;
             let img = self.convert_tile_frame(frame, stop)?;
+            accumulated_tiles_bytes = accumulated_tiles_bytes.saturating_add(
+                u64::from(img.width())
+                    .saturating_mul(u64::from(img.height()))
+                    .saturating_mul(img.format().layout().bytes_per_pixel() as u64),
+            );
             tile_images.push(img);
         }
 
@@ -250,6 +273,100 @@ impl GridOverlayStitcher {
             first_chroma: crate::image::ChromaSampling::Cs420,
             tile_idx: 0,
         }
+    }
+
+    /// Validate decoded AV1 tile dimensions, grid coverage, uniformity, and
+    /// `max_memory_bytes` BEFORE converting YUV planes to an RGB(A) `PixelBuf`.
+    pub(crate) fn precheck_decoded_tile(
+        &self,
+        tile_w: u32,
+        tile_h: u32,
+        bit_depth: u8,
+        prefer_8bit: bool,
+    ) -> Result<()> {
+        let tile_w_us = tile_w as usize;
+        let tile_h_us = tile_h as usize;
+        if tile_w_us == 0 || tile_h_us == 0 {
+            return Err(at!(Error::Malformed("grid tile has zero dimensions")));
+        }
+        let bpp_8 = 3u64;
+        let bpp_16 = 6u64;
+        let out_bpp = if bit_depth > 8 && !prefer_8bit {
+            bpp_16
+        } else {
+            bpp_8
+        };
+        let conv_peak_bpp = if bit_depth > 8 {
+            if prefer_8bit { bpp_16 + bpp_8 } else { bpp_16 }
+        } else {
+            bpp_8
+        };
+        let tile_conv_peak = u64::from(tile_w)
+            .saturating_mul(u64::from(tile_h))
+            .saturating_mul(conv_peak_bpp);
+        let tile_out_bytes = u64::from(tile_w)
+            .saturating_mul(u64::from(tile_h))
+            .saturating_mul(out_bpp);
+
+        if let Some((exp_w, exp_h, _)) = &self.expected_tile {
+            if tile_w != *exp_w || tile_h != *exp_h {
+                return Err(at!(Error::Malformed(
+                    "Grid tiles have different dimensions"
+                )));
+            }
+            let existing_out_bytes = self.output.as_ref().map_or(0, |o| {
+                u64::from(o.width())
+                    .saturating_mul(u64::from(o.height()))
+                    .saturating_mul(o.format().layout().bytes_per_pixel() as u64)
+            });
+            return crate::overlay::check_iovl_memory_budget(
+                self.max_memory_bytes,
+                self.canvas_bytes
+                    .saturating_add(existing_out_bytes)
+                    .saturating_add(tile_conv_peak),
+            );
+        }
+
+        let out_w = if self.declared_out_w > 0 {
+            self.declared_out_w
+        } else {
+            tile_w_us
+                .checked_mul(self.cols)
+                .ok_or_else(|| at!(Error::OutOfMemory))?
+        };
+        let out_h = if self.declared_out_h > 0 {
+            self.declared_out_h
+        } else {
+            tile_h_us
+                .checked_mul(self.rows)
+                .ok_or_else(|| at!(Error::OutOfMemory))?
+        };
+        if tile_w_us.checked_mul(self.cols).is_none_or(|w| w < out_w)
+            || tile_h_us.checked_mul(self.rows).is_none_or(|h| h < out_h)
+        {
+            return Err(at!(Error::Malformed(
+                "grid tiles do not cover the declared output dimensions"
+            )));
+        }
+
+        crate::overlay::check_iovl_memory_budget(
+            self.max_memory_bytes,
+            self.canvas_bytes.saturating_add(tile_conv_peak),
+        )?;
+
+        if !(self.rows == 1 && self.cols == 1 && out_w == tile_w_us && out_h == tile_h_us) {
+            let alloc_size = (out_w as u64)
+                .checked_mul(out_h as u64)
+                .and_then(|n| n.checked_mul(out_bpp))
+                .ok_or_else(|| at!(Error::OutOfMemory))?;
+            crate::overlay::check_iovl_memory_budget(
+                self.max_memory_bytes,
+                self.canvas_bytes
+                    .saturating_add(tile_out_bytes)
+                    .saturating_add(alloc_size),
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn push_tile(
@@ -457,6 +574,115 @@ pub(crate) fn stitch_tile_row_into_view(
             x_offset += tile_w;
         }
     }
+}
+
+/// Validate decoded AV1 tile dimensions, grid coverage, uniformity, and
+/// `max_memory_bytes` BEFORE converting YUV planes to an RGB(A) `PixelBuf`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn precheck_decoded_grid_tile(
+    expected_tile_dims: &mut Option<(u32, u32)>,
+    rows: usize,
+    cols: usize,
+    declared_out_w: usize,
+    declared_out_h: usize,
+    tile_w: u32,
+    tile_h: u32,
+    bit_depth: u8,
+    is_monochrome: bool,
+    prefer_8bit: bool,
+    native_gray: bool,
+    accumulated_tiles_bytes: u64,
+    max_memory_bytes: Option<u64>,
+) -> Result<()> {
+    let tile_w_us = tile_w as usize;
+    let tile_h_us = tile_h as usize;
+    if tile_w_us == 0 || tile_h_us == 0 {
+        return Err(at!(Error::Malformed("grid tile has zero dimensions")));
+    }
+    if let Some(&(exp_w, exp_h)) = expected_tile_dims.as_ref() {
+        if tile_w != exp_w || tile_h != exp_h {
+            return Err(at!(Error::Malformed(
+                "Grid tiles have different dimensions"
+            )));
+        }
+    } else {
+        let out_w = if declared_out_w > 0 {
+            declared_out_w
+        } else {
+            tile_w_us
+                .checked_mul(cols)
+                .ok_or_else(|| at!(Error::OutOfMemory))?
+        };
+        let out_h = if declared_out_h > 0 {
+            declared_out_h
+        } else {
+            tile_h_us
+                .checked_mul(rows)
+                .ok_or_else(|| at!(Error::OutOfMemory))?
+        };
+        if tile_w_us.checked_mul(cols).is_none_or(|w| w < out_w)
+            || tile_h_us.checked_mul(rows).is_none_or(|h| h < out_h)
+        {
+            return Err(at!(Error::Malformed(
+                "grid tiles do not cover the declared output dimensions"
+            )));
+        }
+        *expected_tile_dims = Some((tile_w, tile_h));
+    }
+
+    let channels = if is_monochrome && native_gray {
+        1u64
+    } else {
+        3u64
+    };
+    let bpp_8 = channels;
+    let bpp_16 = channels * 2;
+    let out_bpp = if bit_depth > 8 && !prefer_8bit {
+        bpp_16
+    } else {
+        bpp_8
+    };
+    let conv_peak_bpp = if bit_depth > 8 {
+        if prefer_8bit { bpp_16 + bpp_8 } else { bpp_16 }
+    } else {
+        bpp_8
+    };
+    let tile_conv_peak = u64::from(tile_w)
+        .saturating_mul(u64::from(tile_h))
+        .saturating_mul(conv_peak_bpp);
+
+    if let Some(limit) = max_memory_bytes {
+        let peak = accumulated_tiles_bytes.saturating_add(tile_conv_peak);
+        if peak > limit {
+            return Err(at!(Error::ResourceLimit(format!(
+                "grid tile conversion requires {peak} bytes, exceeding max_memory_bytes {limit}"
+            ))));
+        }
+        let tile_count = (rows as u64).saturating_mul(cols as u64);
+        let tile_out_bytes = u64::from(tile_w)
+            .saturating_mul(u64::from(tile_h))
+            .saturating_mul(out_bpp);
+        let out_w = if declared_out_w > 0 {
+            declared_out_w as u64
+        } else {
+            u64::from(tile_w).saturating_mul(cols as u64)
+        };
+        let out_h = if declared_out_h > 0 {
+            declared_out_h as u64
+        } else {
+            u64::from(tile_h).saturating_mul(rows as u64)
+        };
+        let stitched_bytes = out_w.saturating_mul(out_h).saturating_mul(out_bpp);
+        let stitch_peak = tile_count
+            .saturating_mul(tile_out_bytes)
+            .saturating_add(stitched_bytes);
+        if stitch_peak > limit {
+            return Err(at!(Error::ResourceLimit(format!(
+                "grid stitch requires {stitch_peak} bytes, exceeding max_memory_bytes {limit}"
+            ))));
+        }
+    }
+    Ok(())
 }
 
 /// Validate that `rows * cols` is non-zero and matches `tile_count` (`dimg` entries).

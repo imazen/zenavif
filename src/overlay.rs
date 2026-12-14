@@ -203,6 +203,128 @@ pub(crate) fn is_iovl_rect_off_canvas(
     dst_x0 >= dst_x1 || dst_y0 >= dst_y1
 }
 
+fn av1c_chroma(
+    av1c: Option<&zenavif_parse::AV1Config>,
+    pre_transforms: &[ItemTransform],
+    outer_clap: Option<zenavif_parse::CleanAperture>,
+    apply_clap: bool,
+) -> Option<ChromaSampling> {
+    let has_any_clap = apply_clap
+        && (outer_clap.is_some() || pre_transforms.iter().any(|t| t.clean_aperture.is_some()));
+    if let Some(c) = av1c {
+        Some(if c.monochrome {
+            ChromaSampling::Monochrome
+        } else if c.chroma_subsampling_x != 0 && c.chroma_subsampling_y != 0 {
+            ChromaSampling::Cs420
+        } else if c.chroma_subsampling_x != 0 {
+            ChromaSampling::Cs422
+        } else {
+            ChromaSampling::Cs444
+        })
+    } else if !has_any_clap {
+        Some(ChromaSampling::Cs444)
+    } else {
+        None
+    }
+}
+
+struct TransformPeakAcc {
+    cur_w: u32,
+    cur_h: u32,
+    cur_bytes: u64,
+    peak_bytes: u64,
+    out_bpp: u64,
+    chroma: Option<ChromaSampling>,
+}
+
+impl TransformPeakAcc {
+    fn account_clap(
+        &mut self,
+        clap: Option<zenavif_parse::CleanAperture>,
+        apply_clap: bool,
+    ) -> Result<()> {
+        if !apply_clap {
+            return Ok(());
+        }
+        let Some(clap_val) = clap else {
+            return Ok(());
+        };
+        if let Some(ch) = self.chroma {
+            let (nw, nh, crop) =
+                CleanApertureCrop::resolve_dims(self.cur_w, self.cur_h, Some(clap_val), ch, true)?;
+            if crop.is_some_and(|c| {
+                c.x != 0 || c.y != 0 || c.width != self.cur_w || c.height != self.cur_h
+            }) {
+                let next_bytes = u64::from(nw)
+                    .saturating_mul(u64::from(nh))
+                    .saturating_mul(self.out_bpp);
+                self.peak_bytes = self
+                    .peak_bytes
+                    .max(self.cur_bytes.saturating_add(next_bytes));
+                self.cur_w = nw;
+                self.cur_h = nh;
+                self.cur_bytes = next_bytes;
+            }
+        } else {
+            self.peak_bytes = self.peak_bytes.max(self.cur_bytes.saturating_mul(2));
+        }
+        Ok(())
+    }
+
+    fn account_orient(
+        &mut self,
+        rot: Option<&zenavif_parse::ImageRotation>,
+        mir: Option<&zenavif_parse::ImageMirror>,
+    ) {
+        let ori = avif_to_orientation(rot, mir);
+        if !ori.is_identity() {
+            let (nw, nh) = ori.output_dimensions(self.cur_w, self.cur_h);
+            let next_bytes = u64::from(nw)
+                .saturating_mul(u64::from(nh))
+                .saturating_mul(self.out_bpp);
+            self.peak_bytes = self
+                .peak_bytes
+                .max(self.cur_bytes.saturating_add(next_bytes));
+            self.cur_w = nw;
+            self.cur_h = nh;
+            self.cur_bytes = next_bytes;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_transform_peak_bytes(
+    rw: u32,
+    rh: u32,
+    out_bpp: u64,
+    chroma: Option<ChromaSampling>,
+    pre_transforms: &[ItemTransform],
+    outer_clap: Option<zenavif_parse::CleanAperture>,
+    outer_rot: Option<&zenavif_parse::ImageRotation>,
+    outer_mir: Option<&zenavif_parse::ImageMirror>,
+    apply_clap: bool,
+) -> Result<u64> {
+    let cur_bytes = u64::from(rw)
+        .saturating_mul(u64::from(rh))
+        .saturating_mul(out_bpp);
+    let mut acc = TransformPeakAcc {
+        cur_w: rw,
+        cur_h: rh,
+        cur_bytes,
+        peak_bytes: cur_bytes,
+        out_bpp,
+        chroma,
+    };
+
+    for tx in pre_transforms {
+        acc.account_clap(tx.clean_aperture, apply_clap)?;
+        acc.account_orient(tx.rotation.as_ref(), tx.mirror.as_ref());
+    }
+    acc.account_clap(outer_clap, apply_clap)?;
+    acc.account_orient(outer_rot, outer_mir);
+    Ok(acc.peak_bytes)
+}
+
 /// Compute an overlay layer's post-transform dimensions `(w, h)` from container metadata,
 /// validating all `clap` properties along the transform chain.
 ///
@@ -221,21 +343,7 @@ pub(crate) fn overlay_layer_post_transform_dims(
     let Some((rw, rh)) = raw_dims.filter(|&(w, h)| w > 0 && h > 0) else {
         return Ok(None);
     };
-    let has_any_clap = apply_clap
-        && (outer_clap.is_some() || pre_transforms.iter().any(|t| t.clean_aperture.is_some()));
-    let chroma = if let Some(c) = av1c {
-        if c.monochrome {
-            ChromaSampling::Monochrome
-        } else if c.chroma_subsampling_x != 0 && c.chroma_subsampling_y != 0 {
-            ChromaSampling::Cs420
-        } else if c.chroma_subsampling_x != 0 {
-            ChromaSampling::Cs422
-        } else {
-            ChromaSampling::Cs444
-        }
-    } else if !has_any_clap {
-        ChromaSampling::Cs444
-    } else {
+    let Some(chroma) = av1c_chroma(av1c, pre_transforms, outer_clap, apply_clap) else {
         return Ok(None);
     };
     let (w, h) = apply_transforms_to_dims(rw, rh, pre_transforms, chroma, apply_clap)?;
@@ -257,12 +365,14 @@ pub(crate) fn check_iovl_memory_budget(max_memory_bytes: Option<u64>, bytes: u64
 
 /// Validate post-transform `iovl` layer placement (returning `true` when the
 /// layer lies completely off-canvas and can be skipped) and enforce
-/// `max_memory_bytes` against the uncropped layer raster before decoding.
+/// `max_memory_bytes` against peak live layer bytes (conversion + downscale +
+/// transforms) before decoding.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_iovl_layer_preflight(
     overlay: &ImageOverlay,
     layer_idx: usize,
     raw_dims: Option<(u32, u32)>,
+    grid_dims: Option<(u32, u32)>,
     av1c: Option<&zenavif_parse::AV1Config>,
     pre_transforms: &[ItemTransform],
     outer_clap: Option<zenavif_parse::CleanAperture>,
@@ -291,19 +401,113 @@ pub(crate) fn check_iovl_layer_preflight(
     }
     if let Some((rw, rh)) = raw_dims.filter(|&(w, h)| w > 0 && h > 0) {
         let layer_bd = av1c.map_or(fallback_bit_depth, |c| c.bit_depth);
-        let layer_bpp = if layer_bd > 8 && !prefer_8bit {
-            if has_alpha { 8u64 } else { 6 }
-        } else if has_alpha {
-            4
+        let bpp_8 = if has_alpha { 4u64 } else { 3 };
+        let bpp_16 = if has_alpha { 8u64 } else { 6 };
+        let out_bpp = if layer_bd > 8 && !prefer_8bit {
+            bpp_16
         } else {
-            3
+            bpp_8
         };
-        let est_raw_bytes = u64::from(rw)
-            .saturating_mul(u64::from(rh))
-            .saturating_mul(layer_bpp);
-        check_iovl_memory_budget(max_memory_bytes, canvas_bytes.saturating_add(est_raw_bytes))?;
+        // 10/12-bit conversion always allocates the 16-bit raster first, then
+        // `downscale_to_8bit` allocates the 8-bit raster while 16-bit is live.
+        let conv_peak_bpp = if layer_bd > 8 {
+            if prefer_8bit { bpp_16 + bpp_8 } else { bpp_16 }
+        } else {
+            bpp_8
+        };
+        let conv_peak_bytes = match grid_dims.filter(|&(r, c)| r > 0 && c > 0 && r * c > 1) {
+            Some((rows, cols)) => {
+                let stitched = u64::from(rw)
+                    .saturating_mul(u64::from(rh))
+                    .saturating_mul(out_bpp);
+                let tile_w = u64::from(rw.div_ceil(cols));
+                let tile_h = u64::from(rh.div_ceil(rows));
+                stitched.saturating_add(tile_w.saturating_mul(tile_h).saturating_mul(conv_peak_bpp))
+            }
+            None => u64::from(rw)
+                .saturating_mul(u64::from(rh))
+                .saturating_mul(conv_peak_bpp),
+        };
+        let chroma = av1c_chroma(av1c, pre_transforms, outer_clap, apply_clap);
+        let transform_peak_bytes = compute_transform_peak_bytes(
+            rw,
+            rh,
+            out_bpp,
+            chroma,
+            pre_transforms,
+            outer_clap,
+            outer_rot,
+            outer_mir,
+            apply_clap,
+        )?;
+        let layer_peak_bytes = conv_peak_bytes.max(transform_peak_bytes);
+        check_iovl_memory_budget(
+            max_memory_bytes,
+            canvas_bytes.saturating_add(layer_peak_bytes),
+        )?;
     }
     Ok(false)
+}
+
+/// Enforce `max_memory_bytes` against the decoded AV1 frame dimensions before
+/// converting YUV planes to RGB(A) (protecting against missing/mismatched `ispe`/`av1C`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_iovl_decoded_frame_budget(
+    frame_w: u32,
+    frame_h: u32,
+    bit_depth: u8,
+    has_alpha: bool,
+    prefer_8bit: bool,
+    canvas_bytes: u64,
+    max_memory_bytes: Option<u64>,
+) -> Result<()> {
+    let bpp_8 = if has_alpha { 4u64 } else { 3 };
+    let bpp_16 = if has_alpha { 8u64 } else { 6 };
+    let conv_peak_bpp = if bit_depth > 8 {
+        if prefer_8bit { bpp_16 + bpp_8 } else { bpp_16 }
+    } else {
+        bpp_8
+    };
+    let conv_peak_bytes = u64::from(frame_w)
+        .saturating_mul(u64::from(frame_h))
+        .saturating_mul(conv_peak_bpp);
+    check_iovl_memory_budget(
+        max_memory_bytes,
+        canvas_bytes.saturating_add(conv_peak_bytes),
+    )
+}
+
+/// Enforce `max_memory_bytes` before running `apply_pre_transforms` and
+/// `apply_outer_transform` while `canvas` and source `layer_px` are both live.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_iovl_transform_budget(
+    layer_w: u32,
+    layer_h: u32,
+    out_bpp: u64,
+    chroma: Option<ChromaSampling>,
+    pre_transforms: &[ItemTransform],
+    outer_clap: Option<zenavif_parse::CleanAperture>,
+    outer_rot: Option<&zenavif_parse::ImageRotation>,
+    outer_mir: Option<&zenavif_parse::ImageMirror>,
+    apply_clap: bool,
+    canvas_bytes: u64,
+    max_memory_bytes: Option<u64>,
+) -> Result<()> {
+    let transform_peak = compute_transform_peak_bytes(
+        layer_w,
+        layer_h,
+        out_bpp,
+        chroma,
+        pre_transforms,
+        outer_clap,
+        outer_rot,
+        outer_mir,
+        apply_clap,
+    )?;
+    check_iovl_memory_budget(
+        max_memory_bytes,
+        canvas_bytes.saturating_add(transform_peak),
+    )
 }
 
 fn compute_canvas_format(
@@ -450,9 +654,14 @@ impl IovlCanvas {
         let new_total = ch
             .checked_mul(new_stride)
             .ok_or_else(|| at!(Error::OutOfMemory))?;
+        let layer_bytes = u64::from(layer.width())
+            .saturating_mul(u64::from(layer.height()))
+            .saturating_mul(layer.format().layout().bytes_per_pixel() as u64);
         check_iovl_memory_budget(
             max_memory_bytes,
-            (self.canvas.len() as u64).saturating_add(new_total as u64),
+            (self.canvas.len() as u64)
+                .saturating_add(new_total as u64)
+                .saturating_add(layer_bytes),
         )?;
         let mut upgraded = crate::alloc_util::alloc_zeroed::<u8>(self.alloc_pref, true, new_total)?;
         for (src_px, dst_px) in self
