@@ -1,77 +1,84 @@
 name: Release
 
-# Crate-prefixed tags route the publish to the right workspace member:
-#   zenavif-vX.Y.Z / vX.Y.Z  → zenavif        (repo root)
-#   zenavif-parse-vX.Y.Z     → zenavif-parse/
-#   zenavif-serialize-vX.Y.Z → zenavif-serialize/
-# Historical imported tags (mp4parse-v*, avif-parse-v*, and the pre-merge
-# zenavif-parse-v* / zenavif-serialize-v* releases) never fire this workflow:
-# tag pushes run the workflow file at the tag's commit, and those rewritten
-# trees carry no root .github/.
+# Manual release dispatch (publishes run from dev hosts before tagging/releasing).
 on:
-  push:
-    tags:
-      - 'v*'
-      - 'zenavif-v*'
-      - 'zenavif-parse-v*'
-      - 'zenavif-serialize-v*'
+  workflow_dispatch:
+    inputs:
+      crate:
+        description: Crate to verify and publish
+        required: true
+        type: choice
+        default: zenavif
+        options:
+          - zenavif
+          - zenravif
+          - zenavif-parse
+          - zenavif-serialize
+      version:
+        description: SemVer version matching the crate Cargo.toml (e.g. 0.2.0)
+        required: true
+        type: string
 
 jobs:
   publish:
     name: Publish to crates.io
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v6
       with:
         submodules: recursive
-    - uses: ./.github/actions/clone-siblings
 
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
 
-    - name: Route tag to crate
+    - name: Route crate to directory and tag
       id: route
+      env:
+        CRATE: ${{ inputs.crate }}
+        VERSION: ${{ inputs.version }}
       run: |
-        TAG=${GITHUB_REF#refs/tags/}
-        case "$TAG" in
-          zenavif-parse-v*)     CRATE=zenavif-parse;     DIR=zenavif-parse;     VERSION=${TAG#zenavif-parse-v} ;;
-          zenavif-serialize-v*) CRATE=zenavif-serialize; DIR=zenavif-serialize; VERSION=${TAG#zenavif-serialize-v} ;;
-          zenavif-v*)           CRATE=zenavif;           DIR=.;                 VERSION=${TAG#zenavif-v} ;;
-          v*)                   CRATE=zenavif;           DIR=.;                 VERSION=${TAG#v} ;;
-          *) echo "unroutable tag: $TAG"; exit 1 ;;
+        case "$CRATE" in
+          zenavif)           DIR=.;                 TAG="v${VERSION}" ;;
+          zenravif)          DIR=crates/zenravif;   TAG="zenravif-v${VERSION}" ;;
+          zenavif-parse)     DIR=zenavif-parse;     TAG="zenavif-parse-v${VERSION}" ;;
+          zenavif-serialize) DIR=zenavif-serialize; TAG="zenavif-serialize-v${VERSION}" ;;
+          *) echo "unsupported crate: $CRATE"; exit 1 ;;
         esac
         {
           echo "crate=$CRATE"
           echo "dir=$DIR"
           echo "version=$VERSION"
+          echo "tag=$TAG"
         } >> "$GITHUB_OUTPUT"
 
-    - name: Verify version matches tag
+    - name: Verify version matches Cargo.toml
       env:
         CRATE: ${{ steps.route.outputs.crate }}
         DIR: ${{ steps.route.outputs.dir }}
-        TAG_VERSION: ${{ steps.route.outputs.version }}
+        INPUT_VERSION: ${{ steps.route.outputs.version }}
       run: |
         VERSION=$(grep '^version = ' "$DIR/Cargo.toml" | head -1 | sed 's/.*= "\(.*\)"/\1/')
-        if [ "$TAG_VERSION" != "$VERSION" ]; then
-          echo "Tag version $TAG_VERSION does not match $CRATE Cargo.toml version $VERSION"
+        if [ "$INPUT_VERSION" != "$VERSION" ]; then
+          echo "Input version $INPUT_VERSION does not match $CRATE Cargo.toml version $VERSION"
           exit 1
         fi
 
     - name: Run tests
       env:
         CRATE: ${{ steps.route.outputs.crate }}
-      run: cargo test -p "$CRATE" --all-features
+      run: cargo test --locked -p "$CRATE" --all-features
 
     - name: Publish
       env:
         CRATE: ${{ steps.route.outputs.crate }}
         CRATES_TOKEN: ${{ secrets.CRATES_TOKEN }}
-      run: cargo publish -p "$CRATE" --token "$CRATES_TOKEN"
+      run: cargo publish --locked -p "$CRATE" --token "$CRATES_TOKEN"
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v2
       with:
+        tag_name: ${{ steps.route.outputs.tag }}
         generate_release_notes: true
         draft: false
         prerelease: false

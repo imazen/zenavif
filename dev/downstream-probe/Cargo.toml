@@ -18,7 +18,7 @@
 # The `[patch.crates-io]` table below is NOT optional and is NOT new in 0.2.0:
 # `[patch]` tables in a dependency's own manifest are ignored, so the parent's
 # root patch table does not reach a consumer. Any consumer of zenavif needs
-# these entries until zenavif-serialize 0.2.0 publishes (zencodec 0.2,
+# these entries until zenavif-serialize 0.2.1 publishes (zencodec 0.2,
 # zencodec-media 0.1, zenpixels 0.6 and zenanalyze-api 0.1.1 are published).
 [package]
 name = "zenavif-downstream-probe"
@@ -53,7 +53,7 @@ zencodec-media = { version = "0.1.0", optional = true }
 zenpixels = { version = ">=0.6.0, <0.7.0", optional = true }
 zenpixels-convert = { version = ">=0.6.0, <0.7.0", default-features = false, optional = true }
 zenavif-serialize = { path = "../../zenavif-serialize", optional = true }
-zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "7302935a9ca83f9ccdd82419008f2174a792bd83", default-features = false, optional = true }
+zenrav1e = { version = "0.2.0", default-features = false, optional = true }
 zenavif = { path = "../..", features = ["encode"] }
 imgref = "1.12.3"
 rgb = "0.8.53"

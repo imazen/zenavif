@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased: native animation sample contract
+## [Unreleased]
+
+## [0.2.0] - 2026-12-14
+
+### Native animation sample contract and Pulse wiring
 
 - Wire `Encoder::with_pulse(SharedPulse)` behind the `stop` feature (`how-far`) for cooperative progress reporting and cancellation on color tracks alongside `CancellationToken` and timeouts, preserving cancellation-only stop on parallel alpha tracks.
-- Update `zenrav1e` dependency to `0.2.0` (`7302935a`).
+- Update `zenrav1e` dependency to published crates.io `0.2.0` and `zenavif-serialize` to `0.2.1`.
 - Honor explicit 12-bit animation for color and alpha, including profile-2
   container configuration. U16 animation samples are low-bit codes, validated
   before encoding; incompatible word type/depth combinations are rejected.
@@ -90,7 +94,7 @@
   cells (~6.5x those cells, ~0.3->2.0 s at 256px). `from_my_preset` now
   takes the frame long edge (internal signature).
 
-## [0.2.0] - 2026-06-16
+## [0.2.0] (2026-06-16 initial prep) — API error migration (carried into 0.2.0)
 
 ### Changed (BREAKING)
 - The public encode API now returns `At<Error>` instead of `Error`. Every encode

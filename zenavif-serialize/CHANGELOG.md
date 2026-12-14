@@ -2,12 +2,17 @@
 
 ## [Unreleased]
 
-**Next release is 0.2.0** — the breaking changes below are already on main
-(the `At<SerializeError>` write-path migration landed), so the manifest
-version is pre-bumped to prevent an accidental semver-violating 0.1.5.
+## [0.2.1] - 2026-12-14
 
-### QUEUED BREAKING CHANGES
-<!-- Batch these into the next minor (0.x) release. -->
+### Fixed
+- Parse the gain-map payload's `OBU_SEQUENCE_HEADER` in `add_gain_map` so `pixi` channel count/depth, `av1C`, and the `tmap` item's `colr` box agree with the bitstream.
+
+### Changed
+- Update workspace repository and `whereat` links to `imazen/zenavif`, and bump dev-dependencies (`zenrav1e` `0.2.0`, `zenavif-parse` `0.7.1`).
+
+## [0.2.0] - 2026-12-10
+
+### Changed (Breaking)
 - The `io::Write` muxing entry points (`serialize`, `Aviffy::write`,
   `Aviffy::write_slice`) now return `Result<(), whereat::At<SerializeError>>`
   instead of `io::Result<()>`, so failures carry a `file:line` source location
