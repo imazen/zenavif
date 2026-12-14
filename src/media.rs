@@ -112,8 +112,9 @@ fn decode_err_standalone(e: whereat::At<rav1d_safe::Error>) -> SessionError<Av1S
 
 fn resolve_cancel_reason_from(
     installed_reason: &AtomicU8,
-    prior_session_reason: &mut Option<enough::StopReason>,
+    prior_cancel_reason: &mut Option<enough::StopReason>,
     call_pulse: Option<&dyn zencodec::Pulse>,
+    session_control: Option<&crate::cancel::SessionControl>,
     owned_stop: Option<&Arc<dyn Stop>>,
     owned_pulse: Option<&zencodec::SharedPulse>,
 ) -> enough::StopReason {
@@ -125,13 +126,19 @@ fn resolve_cancel_reason_from(
     if let Some(Err(reason)) = call_pulse.map(Stop::check) {
         return reason;
     }
-    if let Some(Err(reason)) = owned_stop.map(|s| s.check()) {
-        return reason;
+    if let Some(sc) = session_control {
+        if let Err(reason) = sc.check_session_stops() {
+            return reason;
+        }
+    } else {
+        if let Some(Err(reason)) = owned_stop.map(|s| s.check()) {
+            return reason;
+        }
+        if let Some(Err(reason)) = owned_pulse.map(Stop::check) {
+            return reason;
+        }
     }
-    if let Some(Err(reason)) = owned_pulse.map(Stop::check) {
-        return reason;
-    }
-    if let Some(reason) = prior_session_reason.take() {
+    if let Some(reason) = prior_cancel_reason.take() {
         return reason;
     }
     enough::StopReason::Cancelled
@@ -216,7 +223,7 @@ pub struct Av1VideoDecoder {
     owned_pulse: Option<zencodec::SharedPulse>,
     session_control: Option<crate::cancel::SessionControl>,
     installed_reason: Arc<AtomicU8>,
-    prior_session_reason: Option<enough::StopReason>,
+    prior_cancel_reason: Option<enough::StopReason>,
     config: Option<Arc<CodecConfig>>,
     max_extent: Option<(u32, u32)>,
     expected_av1c: Option<(u8, Subsampling, ChromaSiting)>,
@@ -335,22 +342,21 @@ impl zencodec::Pulse for RecordingPulse {
 }
 
 fn combine_call_pulse_with_owned_stop(
-    owned_stop: Option<&Arc<dyn Stop>>,
+    session_control: Option<&crate::cancel::SessionControl>,
     call_shared: zencodec::SharedPulse,
     reason_slot: &Arc<AtomicU8>,
 ) -> zencodec::SharedPulse {
-    use enough::Stop as _;
     use zencodec::how_far::{Pulse as _, WithStop};
 
     let with_call_reason =
         zencodec::SharedPulse::new(RecordingPulse(call_shared, Arc::clone(reason_slot)));
 
-    if let Some(session_stop) = owned_stop
-        && session_stop.may_stop()
+    if let Some(sc) = session_control
+        && sc.may_stop()
     {
         let shared = WithStop::new(
             &with_call_reason,
-            ReasonRecordingStop(Arc::clone(session_stop), Arc::clone(reason_slot)),
+            ReasonRecordingStop(sc.session_stop(), Arc::clone(reason_slot)),
         )
         .share();
         return shared.unwrap_or(with_call_reason);
@@ -388,7 +394,7 @@ impl Av1VideoDecoder {
             owned_pulse: None,
             session_control: None,
             installed_reason: Arc::new(AtomicU8::new(0)),
-            prior_session_reason: None,
+            prior_cancel_reason: None,
             config: None,
             max_extent: None,
             expected_av1c: None,
@@ -450,11 +456,11 @@ impl Av1VideoDecoder {
     fn rebuild_session_control(&mut self) {
         self.session_control =
             crate::cancel::SessionControl::new(self.owned_pulse.clone(), self.owned_stop.clone());
-        self.prior_session_reason = None;
-        self.restore_session_control();
+        self.prior_cancel_reason = None;
+        self.restore_session_control_clean();
     }
 
-    fn check_owned_cancel(&self) -> Res<()> {
+    fn check_live_owned_cancel(&self) -> Res<()> {
         if let Some(owned) = &self.owned_stop {
             owned.check()?;
         }
@@ -462,6 +468,16 @@ impl Av1VideoDecoder {
             owned.check()?;
         }
         Ok(())
+    }
+
+    fn check_owned_cancel(&self) -> Res<()> {
+        if let Some(sc) = &self.session_control
+            && !self.needs_reset
+        {
+            sc.check_session_stops()?;
+            return Ok(());
+        }
+        self.check_live_owned_cancel()
     }
 
     fn control_may_stop(&self) -> bool {
@@ -486,8 +502,9 @@ impl Av1VideoDecoder {
     ) -> enough::StopReason {
         resolve_cancel_reason_from(
             &self.installed_reason,
-            &mut self.prior_session_reason,
+            &mut self.prior_cancel_reason,
             call_pulse,
+            self.session_control.as_ref(),
             self.owned_stop.as_ref(),
             self.owned_pulse.as_ref(),
         )
@@ -506,17 +523,30 @@ impl Av1VideoDecoder {
         }
     }
 
-    fn snapshot_session_reason_before_swap(&mut self) {
-        if self.session_control.is_some()
-            && self.prior_session_reason.is_none()
-            && let Some(r) =
-                crate::cancel::decode_stop_reason(self.installed_reason.load(Ordering::Acquire))
+    fn record_prior_reason(&mut self, prev_reason: &Arc<AtomicU8>) {
+        if self.prior_cancel_reason.is_none()
+            && let Some(r) = crate::cancel::decode_stop_reason(prev_reason.load(Ordering::Acquire))
         {
-            self.prior_session_reason = Some(r);
+            self.prior_cancel_reason = Some(r);
         }
     }
 
-    fn restore_session_control(&mut self) {
+    fn install_call_pulse(&mut self, pulse: zencodec::SharedPulse, new_reason: Arc<AtomicU8>) {
+        let prev_reason = std::mem::replace(&mut self.installed_reason, new_reason);
+        self.dec.set_pulse(Some(pulse));
+        // Read prev_reason strictly AFTER set_pulse bumps rav1d's pulse_gen so any
+        // worker still holding the previous generation has either already written its
+        // reason or will have its latch rejected.
+        self.record_prior_reason(&prev_reason);
+    }
+
+    fn install_call_stop(&mut self, stop: Arc<dyn Stop>, new_reason: Arc<AtomicU8>) {
+        let prev_reason = std::mem::replace(&mut self.installed_reason, new_reason);
+        self.dec.set_stop(Some(stop));
+        self.record_prior_reason(&prev_reason);
+    }
+
+    fn restore_session_control_clean(&mut self) {
         if let Some(sc) = &self.session_control {
             let (view, reason) = sc.mint_session_view();
             self.installed_reason = reason;
@@ -525,6 +555,19 @@ impl Av1VideoDecoder {
             self.installed_reason = Arc::new(AtomicU8::new(0));
             self.dec.set_pulse(None);
         }
+    }
+
+    fn restore_session_control_after_call(&mut self) {
+        let prev_reason = std::mem::replace(&mut self.installed_reason, Arc::new(AtomicU8::new(0)));
+        if let Some(sc) = &self.session_control {
+            let (view, reason) = sc.mint_session_view();
+            self.installed_reason = reason;
+            self.dec.set_pulse(Some(view));
+        } else {
+            self.dec.set_pulse(None);
+        }
+        // Snapshot strictly AFTER set_pulse bumps pulse_gen / parks prior gen.
+        self.record_prior_reason(&prev_reason);
     }
 
     fn with_call_pulse<T>(
@@ -540,7 +583,7 @@ impl Av1VideoDecoder {
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 if self.installed {
-                    self.dec.restore_session_control();
+                    self.dec.restore_session_control_after_call();
                 }
             }
         }
@@ -556,9 +599,7 @@ impl Av1VideoDecoder {
         {
             return sc.with_call_view(pulse, |view| {
                 if let Some((call_view, call_reason)) = view {
-                    self.snapshot_session_reason_before_swap();
-                    self.installed_reason = call_reason;
-                    self.dec.set_pulse(Some(call_view));
+                    self.install_call_pulse(call_view, call_reason);
                     let guard = Guard {
                         dec: self,
                         installed: true,
@@ -575,13 +616,11 @@ impl Av1VideoDecoder {
         if let Ok(call_shared) = cp.share() {
             let call_reason = Arc::new(AtomicU8::new(0));
             let combined = combine_call_pulse_with_owned_stop(
-                self.owned_stop.as_ref(),
+                self.session_control.as_ref(),
                 call_shared,
                 &call_reason,
             );
-            self.snapshot_session_reason_before_swap();
-            self.installed_reason = call_reason;
-            self.dec.set_pulse(Some(combined));
+            self.install_call_pulse(combined, call_reason);
             let guard = Guard {
                 dec: self,
                 installed: true,
@@ -591,9 +630,7 @@ impl Av1VideoDecoder {
         if let Some(sc) = self.session_control.clone() {
             return sc.with_call_view(Some(cp), |view| {
                 if let Some((call_view, call_reason)) = view {
-                    self.snapshot_session_reason_before_swap();
-                    self.installed_reason = call_reason;
-                    self.dec.set_pulse(Some(call_view));
+                    self.install_call_pulse(call_view, call_reason);
                     let guard = Guard {
                         dec: self,
                         installed: true,
@@ -609,9 +646,7 @@ impl Av1VideoDecoder {
                 let call_reason = Arc::new(AtomicU8::new(0));
                 let recorded: Arc<dyn Stop> =
                     Arc::new(ReasonRecordingStop(t, Arc::clone(&call_reason)));
-                self.snapshot_session_reason_before_swap();
-                self.installed_reason = call_reason;
-                self.dec.set_stop(Some(recorded));
+                self.install_call_stop(recorded, call_reason);
                 true
             } else {
                 false
@@ -985,12 +1020,17 @@ impl VideoDecoder for Av1VideoDecoder {
         if let Some(p) = pulse {
             p.check()?;
         }
-        self.check_owned_cancel()?;
+        // Check live owned tokens directly so a pre-reset latched one-shot stop
+        // does not block recovering via `reset`.
+        self.check_live_owned_cancel()?;
         self.dec.reset();
         self.needs_reset = false;
         self.may_have_native_cancel_latch = false;
-        self.prior_session_reason = None;
-        self.restore_session_control();
+        self.prior_cancel_reason = None;
+        if let Some(sc) = &self.session_control {
+            sc.clear_session_latch();
+        }
+        self.restore_session_control_clean();
         self.stash = None;
         self.ended = false;
         self.told_end = false;
@@ -1956,7 +1996,7 @@ mod encode {
         owned_pulse: Option<zencodec::SharedPulse>,
         session_control: Option<crate::cancel::SessionControl>,
         installed_reason: Arc<AtomicU8>,
-        prior_session_reason: Option<enough::StopReason>,
+        prior_cancel_reason: Option<enough::StopReason>,
         /// Timing of frames sent and not yet out, by input frame number.
         queued: BTreeMap<u64, (Timestamp, Option<u64>)>,
         submitted: u64,
@@ -2141,7 +2181,7 @@ mod encode {
                 owned_pulse: None,
                 session_control: None,
                 installed_reason: Arc::new(AtomicU8::new(0)),
-                prior_session_reason: None,
+                prior_cancel_reason: None,
                 queued: BTreeMap::new(),
                 submitted: 0,
                 emitted: 0,
@@ -2186,8 +2226,8 @@ mod encode {
                 self.owned_pulse.clone(),
                 self.owned_stop.clone(),
             );
-            self.prior_session_reason = None;
-            self.restore_session_control();
+            self.prior_cancel_reason = None;
+            self.restore_session_control_clean();
         }
 
         fn install_pulse(&mut self, pulse: &zencodec::SharedPulse) {
@@ -2200,39 +2240,71 @@ mod encode {
             }
         }
 
-        fn restore_session_control(&mut self) {
+        fn record_prior_reason(&mut self, prev_reason: &Arc<AtomicU8>) {
+            if self.prior_cancel_reason.is_none()
+                && let Some(r) =
+                    crate::cancel::decode_stop_reason(prev_reason.load(Ordering::Acquire))
+            {
+                self.prior_cancel_reason = Some(r);
+            }
+        }
+
+        fn install_call_pulse(&mut self, pulse: &zencodec::SharedPulse, new_reason: Arc<AtomicU8>) {
+            let prev_reason = std::mem::replace(&mut self.installed_reason, new_reason);
+            self.install_pulse(pulse);
+            self.record_prior_reason(&prev_reason);
+        }
+
+        fn install_call_stop(&mut self, stop: Arc<dyn Stop>, new_reason: Arc<AtomicU8>) {
+            let prev_reason = std::mem::replace(&mut self.installed_reason, new_reason);
+            self.install_stop(stop);
+            self.record_prior_reason(&prev_reason);
+        }
+
+        fn clear_backend_pulse(&mut self) {
+            match &mut self.backend {
+                Backend::U8(c) => c.set_pulse(zencodec::how_far::SharedPulse::default()),
+                Backend::U16(c) => c.set_pulse(zencodec::how_far::SharedPulse::default()),
+                Backend::Svt(svt) => {
+                    svt.pipeline.stop = almost_enough::StopToken::new(enough::Unstoppable);
+                }
+            }
+        }
+
+        fn restore_session_control_clean(&mut self) {
             if let Some(sc) = &self.session_control {
                 let (view, reason) = sc.mint_session_view();
                 self.installed_reason = reason;
                 self.install_pulse(&view);
             } else {
                 self.installed_reason = Arc::new(AtomicU8::new(0));
-                match &mut self.backend {
-                    Backend::U8(c) => c.set_pulse(zencodec::how_far::SharedPulse::default()),
-                    Backend::U16(c) => c.set_pulse(zencodec::how_far::SharedPulse::default()),
-                    Backend::Svt(svt) => {
-                        svt.pipeline.stop = almost_enough::StopToken::new(enough::Unstoppable);
-                    }
-                }
+                self.clear_backend_pulse();
             }
         }
 
-        fn snapshot_session_reason_before_swap(&mut self) {
-            if self.session_control.is_some()
-                && self.prior_session_reason.is_none()
-                && let Some(r) =
-                    crate::cancel::decode_stop_reason(self.installed_reason.load(Ordering::Acquire))
-            {
-                self.prior_session_reason = Some(r);
+        fn restore_session_control_after_call(&mut self) {
+            let prev_reason =
+                std::mem::replace(&mut self.installed_reason, Arc::new(AtomicU8::new(0)));
+            if let Some(sc) = &self.session_control {
+                let (view, reason) = sc.mint_session_view();
+                self.installed_reason = reason;
+                self.install_pulse(&view);
+            } else {
+                self.clear_backend_pulse();
             }
+            self.record_prior_reason(&prev_reason);
         }
 
         fn check_owned_cancel(&self) -> Res<()> {
-            if let Some(owned) = &self.owned_stop {
-                owned.check()?;
-            }
-            if let Some(owned) = &self.owned_pulse {
-                owned.check()?;
+            if let Some(sc) = &self.session_control {
+                sc.check_session_stops()?;
+            } else {
+                if let Some(owned) = &self.owned_stop {
+                    owned.check()?;
+                }
+                if let Some(owned) = &self.owned_pulse {
+                    owned.check()?;
+                }
             }
             Ok(())
         }
@@ -2243,8 +2315,9 @@ mod encode {
         ) -> enough::StopReason {
             super::resolve_cancel_reason_from(
                 &self.installed_reason,
-                &mut self.prior_session_reason,
+                &mut self.prior_cancel_reason,
                 call_pulse,
+                self.session_control.as_ref(),
                 self.owned_stop.as_ref(),
                 self.owned_pulse.as_ref(),
             )
@@ -2263,7 +2336,7 @@ mod encode {
             impl Drop for Guard<'_> {
                 fn drop(&mut self) {
                     if self.installed {
-                        self.enc.restore_session_control();
+                        self.enc.restore_session_control_after_call();
                     }
                 }
             }
@@ -2276,9 +2349,7 @@ mod encode {
             {
                 return sc.with_call_view(pulse, |view| {
                     if let Some((call_view, call_reason)) = view {
-                        self.snapshot_session_reason_before_swap();
-                        self.installed_reason = call_reason;
-                        self.install_pulse(&call_view);
+                        self.install_call_pulse(&call_view, call_reason);
                         let guard = Guard {
                             enc: self,
                             installed: true,
@@ -2295,13 +2366,11 @@ mod encode {
             if let Ok(call_shared) = cp.share() {
                 let call_reason = Arc::new(AtomicU8::new(0));
                 let combined = super::combine_call_pulse_with_owned_stop(
-                    self.owned_stop.as_ref(),
+                    self.session_control.as_ref(),
                     call_shared,
                     &call_reason,
                 );
-                self.snapshot_session_reason_before_swap();
-                self.installed_reason = call_reason;
-                self.install_pulse(&combined);
+                self.install_call_pulse(&combined, call_reason);
                 let guard = Guard {
                     enc: self,
                     installed: true,
@@ -2311,9 +2380,7 @@ mod encode {
             if let Some(sc) = self.session_control.clone() {
                 return sc.with_call_view(Some(cp), |view| {
                     if let Some((call_view, call_reason)) = view {
-                        self.snapshot_session_reason_before_swap();
-                        self.installed_reason = call_reason;
-                        self.install_pulse(&call_view);
+                        self.install_call_pulse(&call_view, call_reason);
                         let guard = Guard {
                             enc: self,
                             installed: true,
@@ -2329,9 +2396,7 @@ mod encode {
                     let call_reason = Arc::new(AtomicU8::new(0));
                     let recorded: Arc<dyn Stop> =
                         Arc::new(super::ReasonRecordingStop(t, Arc::clone(&call_reason)));
-                    self.snapshot_session_reason_before_swap();
-                    self.installed_reason = call_reason;
-                    self.install_stop(recorded);
+                    self.install_call_stop(recorded, call_reason);
                     true
                 } else {
                     false

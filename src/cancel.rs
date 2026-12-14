@@ -129,24 +129,63 @@ impl enough::Stop for SessionControl {
     }
 
     fn may_stop(&self) -> bool {
-        self.inner
-            .owned_pulse
-            .as_ref()
-            .is_some_and(enough::Stop::may_stop)
-            || self
-                .inner
-                .owned_stop
-                .as_ref()
-                .is_some_and(enough::Stop::may_stop)
+        SessionControl::may_stop(self)
     }
 }
 
 struct SessionControlInner {
     owned_pulse: Option<zencodec::SharedPulse>,
     owned_stop: Option<std::sync::Arc<dyn enough::Stop>>,
+    session_latched_stop: std::sync::atomic::AtomicU8,
     cumulative_total: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     last_call_view: std::sync::Mutex<Option<zencodec::SharedPulse>>,
+}
+
+fn check_session_stops_inner(inner: &SessionControlInner) -> Result<(), enough::StopReason> {
+    use enough::Stop as _;
+    use std::sync::atomic::Ordering;
+
+    if let Some(r) = decode_stop_reason(inner.session_latched_stop.load(Ordering::Acquire)) {
+        return Err(r);
+    }
+    if let Some(ref p) = inner.owned_pulse
+        && let Err(reason) = p.check()
+    {
+        record_first_stop_reason(&inner.session_latched_stop, reason);
+        return Err(reason);
+    }
+    if let Some(ref s) = inner.owned_stop
+        && let Err(reason) = s.check()
+    {
+        record_first_stop_reason(&inner.session_latched_stop, reason);
+        return Err(reason);
+    }
+    Ok(())
+}
+
+fn inner_may_stop(inner: &SessionControlInner) -> bool {
+    inner
+        .owned_pulse
+        .as_ref()
+        .is_some_and(enough::Stop::may_stop)
+        || inner
+            .owned_stop
+            .as_ref()
+            .is_some_and(enough::Stop::may_stop)
+}
+
+struct SessionOnlyStop(std::sync::Arc<SessionControlInner>);
+
+impl enough::Stop for SessionOnlyStop {
+    #[track_caller]
+    fn check(&self) -> Result<(), enough::StopReason> {
+        check_session_stops_inner(&self.0)
+    }
+
+    fn may_stop(&self) -> bool {
+        inner_may_stop(&self.0)
+    }
 }
 
 #[derive(Clone)]
@@ -173,15 +212,7 @@ impl enough::Stop for SessionViewStop {
 impl enough::Stop for SessionView {
     #[track_caller]
     fn check(&self) -> Result<(), enough::StopReason> {
-        if let Some(ref p) = self.inner.owned_pulse
-            && let Err(reason) = p.check()
-        {
-            record_first_stop_reason(&self.reason_slot, reason);
-            return Err(reason);
-        }
-        if let Some(ref s) = self.inner.owned_stop
-            && let Err(reason) = s.check()
-        {
+        if let Err(reason) = check_session_stops_inner(&self.inner) {
             record_first_stop_reason(&self.reason_slot, reason);
             return Err(reason);
         }
@@ -195,16 +226,7 @@ impl enough::Stop for SessionView {
     }
 
     fn may_stop(&self) -> bool {
-        self.inner
-            .owned_pulse
-            .as_ref()
-            .is_some_and(enough::Stop::may_stop)
-            || self
-                .inner
-                .owned_stop
-                .as_ref()
-                .is_some_and(enough::Stop::may_stop)
-            || self.call_stop.as_ref().is_some_and(|s| s.may_stop())
+        inner_may_stop(&self.inner) || self.call_stop.as_ref().is_some_and(|s| s.may_stop())
     }
 }
 
@@ -420,6 +442,7 @@ impl SessionControl {
         let inner = std::sync::Arc::new(SessionControlInner {
             owned_pulse,
             owned_stop,
+            session_latched_stop: std::sync::atomic::AtomicU8::new(0),
             cumulative_total: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             last_call_view: std::sync::Mutex::new(None),
@@ -492,15 +515,21 @@ impl SessionControl {
     }
 
     pub(crate) fn check_session_stops(&self) -> Result<(), enough::StopReason> {
-        use enough::Stop as _;
+        check_session_stops_inner(&self.inner)
+    }
 
-        if let Some(ref p) = self.inner.owned_pulse {
-            p.check()?;
-        }
-        if let Some(ref s) = self.inner.owned_stop {
-            s.check()?;
-        }
-        Ok(())
+    pub(crate) fn clear_session_latch(&self) {
+        self.inner
+            .session_latched_stop
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn may_stop(&self) -> bool {
+        inner_may_stop(&self.inner)
+    }
+
+    pub(crate) fn session_stop(&self) -> std::sync::Arc<dyn enough::Stop> {
+        std::sync::Arc::new(SessionOnlyStop(std::sync::Arc::clone(&self.inner)))
     }
 
     #[cfg(test)]
@@ -707,6 +736,75 @@ mod stops_tests {
             super::decode_stop_reason(slot.load(std::sync::atomic::Ordering::Acquire)),
             Some(enough::StopReason::TimedOut)
         );
+    }
+
+    #[test]
+    fn session_control_latches_owned_oneshot_across_views_until_cleared_and_isolates_call_stop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct OneShotStop {
+            tripped: AtomicBool,
+            reason: enough::StopReason,
+        }
+        impl enough::Stop for OneShotStop {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if !self.tripped.swap(true, Ordering::AcqRel) {
+                    return Err(self.reason);
+                }
+                Ok(())
+            }
+        }
+
+        let sc = super::SessionControl::new(
+            None,
+            Some(Arc::new(OneShotStop {
+                tripped: AtomicBool::new(false),
+                reason: enough::StopReason::TimedOut,
+            })),
+        )
+        .expect("session control");
+
+        // Per-call stop cancellation on view_0 must NOT latch into session_latched_stop.
+        let noop_sc = super::SessionControl::new(None, Some(Arc::new(enough::Unstoppable)));
+        assert!(noop_sc.is_none());
+
+        // Trigger the owned one-shot via view_0.
+        let (view_0, r0) = sc.mint_session_view();
+        assert_eq!(view_0.check(), Err(enough::StopReason::TimedOut));
+        assert_eq!(
+            super::decode_stop_reason(r0.load(Ordering::Acquire)),
+            Some(enough::StopReason::TimedOut)
+        );
+
+        // Fresh view_1 immediately surfaces TimedOut even though OneShotStop::check() now returns Ok(()).
+        let (view_1, r1) = sc.mint_session_view();
+        assert_eq!(view_1.check(), Err(enough::StopReason::TimedOut));
+        assert_eq!(
+            super::decode_stop_reason(r1.load(Ordering::Acquire)),
+            Some(enough::StopReason::TimedOut)
+        );
+        assert_eq!(sc.session_stop().check(), Err(enough::StopReason::TimedOut));
+
+        // Clearing the latch restores Ok(()) on view_1 and newly minted views.
+        sc.clear_session_latch();
+        assert_eq!(view_1.check(), Ok(()));
+        let (view_2, _) = sc.mint_session_view();
+        assert_eq!(view_2.check(), Ok(()));
+
+        // Now verify per-call stop cancellation on call_view does NOT latch onto subsequent session views.
+        let call_oneshot: Arc<dyn enough::Stop> = Arc::new(OneShotStop {
+            tripped: AtomicBool::new(false),
+            reason: enough::StopReason::Cancelled,
+        });
+        let (call_view, call_r) = sc.mint_call_view(call_oneshot);
+        assert_eq!(call_view.check(), Err(enough::StopReason::Cancelled));
+        assert_eq!(
+            super::decode_stop_reason(call_r.load(Ordering::Acquire)),
+            Some(enough::StopReason::Cancelled)
+        );
+        let (after_call, _) = sc.mint_session_view();
+        assert_eq!(after_call.check(), Ok(()));
     }
 }
 
