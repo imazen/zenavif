@@ -122,41 +122,50 @@ impl Av1FrameBackend {
         stop: &(impl Stop + ?Sized),
     ) -> Result<DecodedAv1Frame> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        if sel.is_default() {
+            return match self {
+                Self::Rav1dSafe { rav1d, .. } => rav1d
+                    .decode_frame(data, context, stop)
+                    .map(DecodedAv1Frame::Rav1dSafe),
+                #[cfg(feature = "zenav1-aom")]
+                Self::Zenav1Aom {
+                    frame_size_limit,
+                    alloc_pref,
+                } => super::aom::decode_item_aom(data, *frame_size_limit, *alloc_pref, stop)
+                    .map(DecodedAv1Frame::Zenav1Aom),
+                #[cfg(feature = "unsafe-asm")]
+                Self::Rav1dFfi(ffi) => ffi.decode_frame(data).map(DecodedAv1Frame::Rav1dFfi),
+            };
+        }
         let resolved = sel.resolve_data_for_layer(data)?;
         let data = resolved.bytes.as_ref();
         match self {
             Self::Rav1dSafe {
-                rav1d,
+                rav1d: _,
                 threads,
                 apply_grain,
                 frame_size_limit,
             } => {
-                if sel.is_default() {
-                    rav1d
-                        .decode_frame(data, context, stop)
-                        .map(DecodedAv1Frame::Rav1dSafe)
-                } else {
-                    let mut settings = Settings::default();
-                    settings.threads = *threads;
-                    settings.apply_grain = *apply_grain;
-                    settings.frame_size_limit = *frame_size_limit;
-                    settings.operating_point = sel.op_index;
-                    settings.all_layers = sel.target_layer.is_some();
+                let mut settings = Settings::default();
+                settings.threads = *threads;
+                settings.apply_grain = *apply_grain;
+                settings.frame_size_limit = *frame_size_limit;
+                settings.operating_point = sel.op_index;
+                settings.all_layers = sel.target_layer.is_some();
 
-                    let decoder = Rav1dDecoder::with_settings(settings).map_err(|e| {
-                        e.map_error(|re| error_from_rav1d(re, "Failed to create layered decoder"))
-                            .at()
-                    })?;
-                    let mut temp = ManagedRav1d::new(decoder);
-                    temp.decode_layered_frame(
-                        data,
-                        sel.target_layer,
-                        &resolved.visible_spatial_ids,
-                        context,
-                        stop,
-                    )
-                    .map(DecodedAv1Frame::Rav1dSafe)
-                }
+                let decoder = Rav1dDecoder::with_settings(settings).map_err(|e| {
+                    e.map_error(|re| error_from_rav1d(re, "Failed to create layered decoder"))
+                        .at()
+                })?;
+                let mut temp = ManagedRav1d::new(decoder);
+                temp.decode_layered_frame(
+                    data,
+                    sel.target_layer,
+                    resolved.visible_spatial_ids.as_slice(),
+                    context,
+                    stop,
+                )
+                .map(DecodedAv1Frame::Rav1dSafe)
             }
             #[cfg(feature = "zenav1-aom")]
             Self::Zenav1Aom {

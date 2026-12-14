@@ -25,12 +25,93 @@ pub(crate) struct LayerSelection {
 /// Bitstream data and spatial metadata resolved for a [`LayerSelection`].
 pub(crate) struct ResolvedLayerData<'a> {
     pub(crate) bytes: Cow<'a, [u8]>,
-    pub(crate) visible_spatial_ids: Vec<u8>,
+    pub(crate) visible_spatial_ids: VisibleSpatialIds,
     #[cfg_attr(
         not(any(feature = "zenav1-aom", feature = "unsafe-asm")),
         allow(dead_code)
     )]
     pub(crate) has_a1lx_bound: bool,
+}
+
+const MAX_VISIBLE_SPATIAL_IDS: usize = 64;
+
+/// Fixed-capacity stack buffer of visible frame `spatial_id`s in decode order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VisibleSpatialIds {
+    ids: [u8; MAX_VISIBLE_SPATIAL_IDS],
+    len: u8,
+}
+
+impl Default for VisibleSpatialIds {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VisibleSpatialIds {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            ids: [0; MAX_VISIBLE_SPATIAL_IDS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, sid: u8) -> Result<()> {
+        let idx = usize::from(self.len);
+        if idx >= MAX_VISIBLE_SPATIAL_IDS {
+            return Err(at!(Error::Malformed(
+                "layered AV1 item exceeds maximum visible frames per temporal unit",
+            )));
+        }
+        self.ids[idx] = sid;
+        self.len += 1;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.ids[..usize::from(self.len)]
+    }
+}
+
+/// Fixed-capacity stack buffer of cumulative `a1lx` byte prefix candidates (<= 3).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PrefixCandidates {
+    offsets: [u64; 3],
+    len: u8,
+}
+
+impl PrefixCandidates {
+    #[inline]
+    fn push(&mut self, offset: u64) {
+        let idx = usize::from(self.len);
+        if idx < self.offsets.len() {
+            self.offsets[idx] = offset;
+            self.len += 1;
+        }
+    }
+}
+
+impl std::ops::Deref for PrefixCandidates {
+    type Target = [u64];
+
+    #[inline]
+    fn deref(&self) -> &[u64] {
+        &self.offsets[..usize::from(self.len)]
+    }
+}
+
+impl<'a> IntoIterator for &'a PrefixCandidates {
+    type Item = &'a u64;
+    type IntoIter = std::slice::Iter<'a, u64>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.offsets[..usize::from(self.len)].iter()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -213,18 +294,45 @@ fn is_frame_obu_visible(payload: &[u8], reduced_still_picture_header: bool) -> b
 }
 
 struct ScannedObus {
-    obus: Vec<ObuSpan>,
-    present_spatial_ids: Vec<u8>,
-    visible_spatial_ids: Vec<u8>,
+    /// Distinct `spatial_id`s across ALL coded frame/tile OBUs in appearance
+    /// order, BEFORE `operating_point_idc` filtering (AVIF v1.2.0 `a1lx` order).
+    all_spatial_ids: [u8; 4],
+    all_spatial_len: u8,
+    /// Bitmask of `spatial_id`s (`0..=3`) present in the selected operating point.
+    op_spatial_mask: u8,
+    visible_spatial_ids: VisibleSpatialIds,
     op_idc: u16,
+    has_obu_above_target: bool,
 }
 
-fn scan_obus(data: &[u8], op_index: u8) -> ScannedObus {
-    let mut obus = Vec::new();
-    let mut present_spatial_ids = Vec::with_capacity(4);
-    let mut visible_spatial_ids = Vec::new();
+impl ScannedObus {
+    #[inline]
+    fn all_spatial_slice(&self) -> &[u8] {
+        &self.all_spatial_ids[..usize::from(self.all_spatial_len)]
+    }
+
+    #[inline]
+    fn all_spatial_ordinal(&self, target: u8) -> Option<usize> {
+        self.all_spatial_slice()
+            .iter()
+            .position(|&sid| sid == target)
+    }
+}
+
+fn scan_obus(
+    data: &[u8],
+    op_index: u8,
+    target_for_prune_check: Option<u8>,
+    collect_visible: bool,
+) -> Result<ScannedObus> {
+    let mut all_spatial_ids = [0u8; 4];
+    let mut all_spatial_len = 0u8;
+    let mut all_spatial_mask = 0u8;
+    let mut op_spatial_mask = 0u8;
+    let mut visible_spatial_ids = VisibleSpatialIds::new();
     let mut op_idc = 0u16;
     let mut reduced_still = false;
+    let mut has_obu_above_target = false;
 
     let mut pos = 0usize;
     while pos < data.len() {
@@ -238,30 +346,42 @@ fn scan_obus(data: &[u8], op_index: u8) -> ScannedObus {
             op_idc = idc;
             reduced_still = red;
         }
-        if obu_in_operating_point(obu, op_idc) {
-            if matches!(obu.obu_type, 3 | 6) {
-                if !present_spatial_ids.contains(&obu.spatial_id) {
-                    present_spatial_ids.push(obu.spatial_id);
+        let in_op = obu_in_operating_point(obu, op_idc);
+        if matches!(obu.obu_type, 3 | 4 | 6 | 7) {
+            let bit = 1u8 << obu.spatial_id;
+            if (all_spatial_mask & bit) == 0 {
+                all_spatial_mask |= bit;
+                all_spatial_ids[usize::from(all_spatial_len)] = obu.spatial_id;
+                all_spatial_len += 1;
+            }
+            if in_op {
+                op_spatial_mask |= bit;
+                if collect_visible
+                    && matches!(obu.obu_type, 3 | 6)
+                    && is_frame_obu_visible(&data[obu.payload_start..obu.end], reduced_still)
+                {
+                    visible_spatial_ids.push(obu.spatial_id)?;
                 }
-                if is_frame_obu_visible(&data[obu.payload_start..obu.end], reduced_still) {
-                    visible_spatial_ids.push(obu.spatial_id);
-                }
-            } else if matches!(obu.obu_type, 4 | 7)
-                && !present_spatial_ids.contains(&obu.spatial_id)
-            {
-                present_spatial_ids.push(obu.spatial_id);
             }
         }
-        obus.push(obu);
+        if let Some(target) = target_for_prune_check
+            && in_op
+            && obu.spatial_id > target
+            && !matches!(obu.obu_type, 1 | 2)
+        {
+            has_obu_above_target = true;
+        }
         pos = obu.end;
     }
 
-    ScannedObus {
-        obus,
-        present_spatial_ids,
+    Ok(ScannedObus {
+        all_spatial_ids,
+        all_spatial_len,
+        op_spatial_mask,
         visible_spatial_ids,
         op_idc,
-    }
+        has_obu_above_target,
+    })
 }
 
 impl LayerSelection {
@@ -400,8 +520,8 @@ impl LayerSelection {
     /// `0..=min(target, 2)`. Callers read the smallest candidate first and stop
     /// as soon as [`Self::prefix_satisfies_target`] confirms the target
     /// `spatial_id` is already contained in that prefix.
-    pub(crate) fn a1lx_prefix_candidates(&self) -> Result<Vec<u64>> {
-        let mut out = Vec::new();
+    pub(crate) fn a1lx_prefix_candidates(&self) -> Result<PrefixCandidates> {
+        let mut out = PrefixCandidates::default();
         let (Some(target), Some(idx)) = (self.target_layer, self.a1lx) else {
             return Ok(out);
         };
@@ -428,8 +548,10 @@ impl LayerSelection {
         let Some(target) = self.target_layer else {
             return true;
         };
-        let scanned = scan_obus(prefix, self.op_index);
-        scanned.present_spatial_ids.iter().any(|&sid| sid >= target)
+        let Ok(scanned) = scan_obus(prefix, self.op_index, None, false) else {
+            return false;
+        };
+        scanned.all_spatial_slice().iter().any(|&sid| sid >= target)
     }
 
     /// Resolve the bitstream slice (applying `a1lx` byte budgets over present
@@ -440,25 +562,29 @@ impl LayerSelection {
         data: &'a [u8],
     ) -> Result<ResolvedLayerData<'a>> {
         let Some(target) = self.target_layer else {
-            let scanned = scan_obus(data, self.op_index);
+            // Default / lsel=None/0xFFFF decodes never filter layers or index
+            // `visible_spatial_ids`, so bypass OBU scanning completely.
             return Ok(ResolvedLayerData {
                 bytes: Cow::Borrowed(data),
-                visible_spatial_ids: scanned.visible_spatial_ids,
+                visible_spatial_ids: VisibleSpatialIds::new(),
                 has_a1lx_bound: true,
             });
         };
 
-        let scanned = scan_obus(data, self.op_index);
-        let Some(ord) = scanned
-            .present_spatial_ids
-            .iter()
-            .position(|&sid| sid == target)
-        else {
+        let scanned = scan_obus(data, self.op_index, Some(target), true)?;
+        if (scanned.op_spatial_mask & (1u8 << target)) == 0 {
+            return Err(at!(Error::Decode {
+                code: -1,
+                msg: "lsel target spatial layer not present in bitstream",
+            }));
+        }
+        let Some(ord) = scanned.all_spatial_ordinal(target) else {
             return Err(at!(Error::Decode {
                 code: -1,
                 msg: "lsel target spatial layer not present in bitstream",
             }));
         };
+        let total_layers = usize::from(scanned.all_spatial_len);
 
         let (sliced, has_a1lx_bound) = if let Some(idx) = self.a1lx {
             if ord < 3 {
@@ -487,17 +613,14 @@ impl LayerSelection {
                         ))));
                     }
                     (&data[..n], true)
-                } else if idx.layer_sizes[ord] == 0 && ord + 1 == scanned.present_spatial_ids.len()
-                {
+                } else if idx.layer_sizes[ord] == 0 && ord + 1 == total_layers {
                     // `target` is the final present layer in `data` and its
                     // `a1lx` entry is 0 (extends to EOF / end of item).
                     (data, true)
                 } else {
                     (data, false)
                 }
-            } else if idx.layer_sizes.iter().all(|&sz| sz > 0)
-                && ord + 1 == scanned.present_spatial_ids.len()
-            {
+            } else if idx.layer_sizes.iter().all(|&sz| sz > 0) && ord + 1 == total_layers {
                 (data, true)
             } else {
                 (data, false)
@@ -511,14 +634,9 @@ impl LayerSelection {
         let final_scan = if sliced.len() == data.len() {
             scanned
         } else {
-            scan_obus(sliced, self.op_index)
+            scan_obus(sliced, self.op_index, Some(target), true)?
         };
-        let needs_obu_prune = final_scan.obus.iter().any(|obu| {
-            obu_in_operating_point(*obu, final_scan.op_idc)
-                && obu.spatial_id > target
-                && !matches!(obu.obu_type, 1 | 2)
-        });
-        if !needs_obu_prune {
+        if !final_scan.has_obu_above_target {
             return Ok(ResolvedLayerData {
                 bytes: Cow::Borrowed(sliced),
                 visible_spatial_ids: final_scan.visible_spatial_ids,
@@ -527,18 +645,150 @@ impl LayerSelection {
         }
 
         let mut filtered = Vec::with_capacity(sliced.len());
-        for obu in &final_scan.obus {
+        let mut op_idc = final_scan.op_idc;
+        let mut pos = 0usize;
+        while pos < sliced.len() {
+            let Some(obu) = parse_obu_span(sliced, pos) else {
+                break;
+            };
+            if obu.obu_type == 1
+                && let Some((idc, _)) =
+                    parse_seq_hdr_op_info(&sliced[obu.payload_start..obu.end], self.op_index)
+            {
+                op_idc = idc;
+            }
             let keep = matches!(obu.obu_type, 1 | 2)
-                || (obu_in_operating_point(*obu, final_scan.op_idc) && obu.spatial_id <= target);
+                || (obu_in_operating_point(obu, op_idc) && obu.spatial_id <= target);
             if keep {
                 filtered.extend_from_slice(&sliced[obu.start..obu.end]);
             }
+            pos = obu.end;
         }
-        let pruned_scan = scan_obus(&filtered, self.op_index);
+        let pruned_scan = scan_obus(&filtered, self.op_index, None, true)?;
         Ok(ResolvedLayerData {
             bytes: Cow::Owned(filtered),
             visible_spatial_ids: pruned_scan.visible_spatial_ids,
             has_a1lx_bound,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_2op_seq_obu() -> Vec<u8> {
+        // Sequence Header with 2 operating points:
+        //   op 0: idc=0x0000 (all layers)
+        //   op 1: idc=0x0601 (temporal 0, spatial 1 & 2 ONLY — excludes spatial 0)
+        vec![
+            0x0A, 0x10, 0x00, 0x10, 0x00, 0x03, 0x00, 0x81, 0xDE, 0x56, 0x54, 0xDA, 0xF9, 0x10,
+            0x10, 0xD0, 0x68, 0x40,
+        ]
+    }
+
+    fn make_frame_obu(spatial_id: u8, payload_byte_len: usize) -> Vec<u8> {
+        // Frame OBU (type=6) with obu_extension_flag=1, obu_has_size_field=1.
+        // Payload starts with 0x10 (show_existing_frame=0, frame_type=0, show_frame=1).
+        let mut out = Vec::with_capacity(2 + 2 + payload_byte_len);
+        out.push(0x36); // obu_type=6 (0b0011_0000) | ext (0x04) | size (0x02)
+        out.push((spatial_id & 0x03) << 3);
+        let mut sz = payload_byte_len;
+        loop {
+            let mut b = (sz & 0x7F) as u8;
+            sz >>= 7;
+            if sz != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if sz == 0 {
+                break;
+            }
+        }
+        out.push(0x10);
+        out.resize(out.len() + payload_byte_len.saturating_sub(1), 0xAA);
+        out
+    }
+
+    #[test]
+    fn a1lx_ordinal_counts_excluded_spatial_layer_before_a1op_filtering() {
+        // Layer 0 (spatial_id = 0): TD + SeqHdr + Frame(sid=0)
+        let mut layer0 = vec![0x12, 0x00];
+        layer0.extend_from_slice(&make_2op_seq_obu());
+        layer0.extend_from_slice(&make_frame_obu(0, 8));
+
+        // Layer 1 (spatial_id = 1): Frame(sid=1)
+        let layer1 = make_frame_obu(1, 12);
+        // Layer 2 (spatial_id = 2): Frame(sid=2)
+        let layer2 = make_frame_obu(2, 16);
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&layer0);
+        payload.extend_from_slice(&layer1);
+        payload.extend_from_slice(&layer2);
+
+        let a1lx = AV1LayeredImageIndexing {
+            layer_sizes: [layer0.len() as u32, layer1.len() as u32, 0],
+        };
+
+        // `a1op = 1` excludes spatial_id 0, `lsel = 1` requests spatial_id 1.
+        // The `a1lx` ordinal for spatial_id 1 MUST be 1 (layer0 + layer1), NOT 0!
+        let sel1 = LayerSelection {
+            op_index: 1,
+            target_layer: Some(1),
+            a1lx: Some(a1lx),
+        };
+        let resolved1 = sel1.resolve_data_for_layer(&payload).unwrap();
+        assert_eq!(resolved1.bytes.len(), layer0.len() + layer1.len());
+        assert_eq!(resolved1.visible_spatial_ids.as_slice(), &[1]);
+        assert!(resolved1.has_a1lx_bound);
+
+        // Requesting spatial_id 2 (final layer, a1lx[2] == 0) must keep all bytes.
+        let sel2 = LayerSelection {
+            op_index: 1,
+            target_layer: Some(2),
+            a1lx: Some(a1lx),
+        };
+        let resolved2 = sel2.resolve_data_for_layer(&payload).unwrap();
+        assert_eq!(resolved2.bytes.len(), payload.len());
+        assert_eq!(resolved2.visible_spatial_ids.as_slice(), &[1, 2]);
+        assert!(resolved2.has_a1lx_bound);
+
+        // Requesting excluded spatial_id 0 must error cleanly.
+        let sel0 = LayerSelection {
+            op_index: 1,
+            target_layer: Some(0),
+            a1lx: Some(a1lx),
+        };
+        assert!(sel0.resolve_data_for_layer(&payload).is_err());
+    }
+
+    #[test]
+    fn obu_scanner_handles_thousands_of_padding_obus_in_constant_space() {
+        let mut payload = vec![0x12, 0x00];
+        payload.extend_from_slice(&make_2op_seq_obu());
+        payload.extend_from_slice(&make_frame_obu(0, 6));
+        for _ in 0..10_000 {
+            // OBU_PADDING (type = 15) with size = 0: [0x7A, 0x00]
+            payload.extend_from_slice(&[0x7A, 0x00]);
+        }
+        payload.extend_from_slice(&make_frame_obu(1, 6));
+
+        // Default selection skips OBU scanning completely and borrows directly.
+        let def = LayerSelection::default();
+        let res_def = def.resolve_data_for_layer(&payload).unwrap();
+        assert!(matches!(res_def.bytes, Cow::Borrowed(_)));
+        assert_eq!(res_def.bytes.len(), payload.len());
+        assert!(res_def.visible_spatial_ids.as_slice().is_empty());
+
+        // Layered selection without a1lx streams all 10,000 padding OBUs in O(1) space.
+        let sel = LayerSelection {
+            op_index: 0,
+            target_layer: Some(0),
+            a1lx: None,
+        };
+        let res = sel.resolve_data_for_layer(&payload).unwrap();
+        assert_eq!(res.visible_spatial_ids.as_slice(), &[0]);
+        assert!(!res.has_a1lx_bound);
     }
 }

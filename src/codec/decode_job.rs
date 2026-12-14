@@ -70,9 +70,10 @@ impl AvifDecodeJob {
             let threads = policy_to_threads(self.limits.threading());
             cfg = cfg.threads(threads);
         }
-        // Forward resource limits to the container parser.
+        // Forward resource limits to the container parser and overlay compositing.
         if let Some(mem) = self.limits.max_memory_bytes {
             cfg.parser_peak_memory_limit = Some(mem);
+            cfg.max_memory_bytes = Some(mem);
         }
         if let Some(px) = self.limits.max_pixels {
             // Convert pixels to megapixels (round up to avoid zero).

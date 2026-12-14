@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif-parse.txt 446 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 48 lines (48 hidden + 0 excluded-feature)
+# files: zenavif-parse.txt 450 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 48 lines (48 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -15,17 +15,17 @@
 #   pub consts/statics                         14
 #   free functions                              3
 #   inherent methods                          194
-#   struct fields                             129
-#   enum variants                              13
+#   struct fields                             132
+#   enum variants                              14
 #   re-exports                                  3
 #   trait roster entries (type × trait)       178
 #   auto-trait-complete types                  40
 #   auto-trait exceptions                       2
 #
 # per-module pub lines:
-#   (root)                          400
+#   (root)                          404
 
-## items (400 lines)
+## items (404 lines)
 
 pub mod zenavif_parse
 pub use Stop
@@ -53,6 +53,10 @@ pub ExtentSource::FileRange::len: u64
 pub ExtentSource::FileRange::offset: u64
 pub ExtentSource::FileRangeToEnd
 pub ExtentSource::FileRangeToEnd::offset: u64
+pub ExtentSource::FileRangeToEndSlice
+pub ExtentSource::FileRangeToEndSlice::anchor_offset: u64
+pub ExtentSource::FileRangeToEndSlice::max_len: core::option::Option<u64>
+pub ExtentSource::FileRangeToEndSlice::offset: u64
 pub ExtentSource::IdatRange
 pub ExtentSource::IdatRange::len: u64
 pub ExtentSource::IdatRange::offset: u64

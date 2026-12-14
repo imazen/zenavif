@@ -9,8 +9,9 @@
 
 use crate::boxes::{BoxType, FourCC};
 use crate::meta_graph::{
-    ExtentRange, ItemExtents, ItemLayering, ResolvedExtent, extract_meta_items,
-    parse_iovl_descriptor, parse_tone_map_image, resolve_grid_layout,
+    ExtentBounds, ExtentRange, ItemExtents, ItemLayering, ResolvedExtent,
+    extract_meta_items_with_bounds, parse_iovl_descriptor, parse_tone_map_image,
+    resolve_grid_layout,
 };
 use crate::{
     AV1Config, AV1LayeredImageIndexing, AmbientViewingEnvironment, BMFFBox, BoxRead,
@@ -244,6 +245,19 @@ pub enum ExtentSource {
         /// Absolute byte offset from the start of the container file.
         offset: u64,
     },
+    /// Byte range sliced via `iloc` `construction_method == 2` from an
+    /// open-ended (`extent_length == 0`) file extent starting at `anchor_offset`,
+    /// bounded by the end of the `mdat` box enclosing `anchor_offset` (or EOF).
+    FileRangeToEndSlice {
+        /// Start offset of the referenced open-ended extent (used to locate
+        /// its enclosing `mdat` box).
+        anchor_offset: u64,
+        /// Absolute byte offset where this slice begins (`>= anchor_offset`).
+        offset: u64,
+        /// Requested byte length (`Some(n)` for fixed-length slices, `None`
+        /// for open-ended slices).
+        max_len: Option<u64>,
+    },
     /// Byte range inside the `meta` box's `idat` payload
     /// (`construction_method == 1`), stored without copying coded bytes during
     /// metadata parsing so callers can admit the read through their own budget.
@@ -289,7 +303,9 @@ impl ItemLocation {
         for ext in &self.extents {
             let len = match ext {
                 ExtentSource::FileRange { len, .. } | ExtentSource::IdatRange { len, .. } => *len,
-                ExtentSource::FileRangeToEnd { .. } => return None,
+                ExtentSource::FileRangeToEnd { .. } | ExtentSource::FileRangeToEndSlice { .. } => {
+                    return None;
+                }
             };
             total = total.checked_add(len)?;
         }
@@ -320,7 +336,7 @@ fn item_extents_to_location(item: &ItemExtents, idat_len: Option<u64>) -> Result
     extents
         .try_reserve(item.extents.len())
         .map_err(|_| at!(Error::OutOfMemory))?;
-    for ext in &item.extents {
+    for ext in item.extents.iter() {
         match ext {
             ResolvedExtent::File(ExtentRange::WithLength(range)) => {
                 let len = range
@@ -334,6 +350,17 @@ fn item_extents_to_location(item: &ItemExtents, idat_len: Option<u64>) -> Result
             }
             ResolvedExtent::File(ExtentRange::ToEnd(rf)) => {
                 extents.push(ExtentSource::FileRangeToEnd { offset: rf.start });
+            }
+            ResolvedExtent::File(ExtentRange::ToEndBounded {
+                source_start,
+                offset,
+                max_len,
+            }) => {
+                extents.push(ExtentSource::FileRangeToEndSlice {
+                    anchor_offset: *source_start,
+                    offset: *offset,
+                    max_len: *max_len,
+                });
             }
             ResolvedExtent::Idat(ExtentRange::WithLength(range)) => {
                 let idat_total = idat_len.ok_or_else(|| {
@@ -364,6 +391,31 @@ fn item_extents_to_location(item: &ItemExtents, idat_len: Option<u64>) -> Result
                     .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?;
                 extents.push(ExtentSource::IdatRange {
                     offset: rf.start,
+                    len,
+                });
+            }
+            ResolvedExtent::Idat(ExtentRange::ToEndBounded {
+                offset, max_len, ..
+            }) => {
+                let idat_total = idat_len.ok_or_else(|| {
+                    at!(Error::InvalidData(
+                        "idat box missing for idat extent"
+                    ))
+                })?;
+                let avail = idat_total
+                    .checked_sub(*offset)
+                    .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?;
+                let len = match max_len {
+                    Some(req) => {
+                        if *req > avail {
+                            return Err(at!(Error::InvalidData("idat extent out of bounds")));
+                        }
+                        *req
+                    }
+                    None => avail,
+                };
+                extents.push(ExtentSource::IdatRange {
+                    offset: *offset,
                     len,
                 });
             }
@@ -787,7 +839,14 @@ impl SparseAvifMeta {
         let idat_len = idat_slice.map(|s| s.len() as u64);
 
         let tracker = ResourceTracker::new(config);
-        let extracted = extract_meta_items(&meta, &tracker)?;
+        let extracted = extract_meta_items_with_bounds(
+            &meta,
+            &tracker,
+            ExtentBounds {
+                mdat_ranges: None,
+                idat_len,
+            },
+        )?;
 
         let primary = item_extents_to_location(&extracted.primary, idat_len)?;
         let alpha = extracted
@@ -1525,6 +1584,15 @@ mod tests {
                 }
                 ExtentSource::FileRangeToEnd { offset } => {
                     out.extend_from_slice(&data[*offset as usize..]);
+                }
+                ExtentSource::FileRangeToEndSlice {
+                    offset, max_len, ..
+                } => {
+                    let s = *offset as usize;
+                    match max_len {
+                        Some(len) => out.extend_from_slice(&data[s..s + *len as usize]),
+                        None => out.extend_from_slice(&data[s..]),
+                    }
                 }
                 ExtentSource::IdatRange { offset, len } => {
                     let base = idat_file_offset.expect("idat_file_offset required for IdatRange");

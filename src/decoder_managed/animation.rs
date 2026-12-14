@@ -365,6 +365,20 @@ fn append_normalized_obu(
 }
 
 #[cfg(feature = "zenav1-aom")]
+fn append_normalized_obus(out: &mut Vec<u8>, data: &[u8]) {
+    let mut cur = 0usize;
+    while cur < data.len() {
+        let Some((_, has_ext, has_size, hdr_end, len)) = parse_obu_header_detail(&data[cur..])
+        else {
+            out.extend_from_slice(&data[cur..]);
+            break;
+        };
+        append_normalized_obu(out, &data[cur..cur + len], has_ext, has_size, hdr_end);
+        cur += len;
+    }
+}
+
+#[cfg(feature = "zenav1-aom")]
 fn prepare_keyframe_obus_with_seq<'a>(
     data: &'a [u8],
     cached_seq: &mut Option<Vec<u8>>,
@@ -404,16 +418,7 @@ fn prepare_keyframe_obus_with_seq<'a>(
     if !has_seq && let Some(seq) = cached_seq.as_ref() {
         scratch.extend_from_slice(seq);
     }
-    let mut cur = 0usize;
-    while cur < data.len() {
-        let Some((_, has_ext, has_size, hdr_end, len)) = parse_obu_header_detail(&data[cur..])
-        else {
-            scratch.extend_from_slice(&data[cur..]);
-            break;
-        };
-        append_normalized_obu(scratch, &data[cur..cur + len], has_ext, has_size, hdr_end);
-        cur += len;
-    }
+    append_normalized_obus(scratch, data);
     scratch.as_slice()
 }
 
@@ -736,9 +741,9 @@ impl AnimationDecoder {
                 .parser
                 .frame(i)
                 .map_err(|e| e.map_error(Error::Parse))?;
-            color_stream.extend_from_slice(&fr.data);
+            append_normalized_obus(&mut color_stream, &fr.data);
             if let (Some(buf), Some(ad)) = (alpha_stream.as_mut(), fr.alpha_data.as_ref()) {
-                buf.extend_from_slice(ad);
+                append_normalized_obus(buf, ad);
             }
         }
         let color = aom_decode::frame::decode_frames_with(&color_stream, &aom_config)

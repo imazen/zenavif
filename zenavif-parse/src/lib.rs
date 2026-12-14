@@ -30,8 +30,8 @@ use std::ops::Range;
 
 mod meta_graph;
 use meta_graph::{
-    AvifInternalMeta, ExtentRange, InternalItemTransform, ItemExtents, ItemLayering,
-    ResolvedExtent, extract_meta_items, get_item_extents, parse_grid_descriptor,
+    AvifInternalMeta, ExtentBounds, ExtentRange, InternalItemTransform, ItemExtents, ItemLayering,
+    ResolvedExtent, extract_meta_items_with_bounds, get_item_extents, parse_grid_descriptor,
     parse_iovl_descriptor, parse_tone_map_image, read_amve, read_av1c, read_avif_meta,
     read_avif_meta_scoped, read_avif_meta_sparse, read_cclv, read_clap, read_clli, read_colr,
     read_hdlr, read_imir, read_irot, read_mdcv, read_pasp, resolve_grid_layout,
@@ -299,9 +299,13 @@ impl zencodec::errors::CategorizedError for Error {
                 // Reader-side cap on raw bytes read from an untrusted input
                 // stream before any container parsing happens — bounds the
                 // size of the encoded input, not decoded pixel memory.
-                "input exceeds peak_memory_limit" => L::InputSize.into(),
+                "input exceeds peak_memory_limit" | "input size exceeds max_input_bytes" => {
+                    L::InputSize.into()
+                }
                 // Tracked peak allocation during eager box/sample parsing.
-                "peak memory limit exceeded" => L::Memory.into(),
+                "peak memory limit exceeded" | "box payload exceeds peak_memory_limit" => {
+                    L::Memory.into()
+                }
                 "total megapixels limit exceeded" => L::TotalPixels.into(),
                 "animation frame count limit exceeded" => L::Frames.into(),
                 // Grid tile count doesn't have its own `LimitKind`; it bounds
@@ -381,7 +385,15 @@ mod error_category_tests {
             C::Resource(ResourceError::Limits(L::InputSize))
         );
         assert_eq!(
+            Error::ResourceLimitExceeded("input size exceeds max_input_bytes").category(),
+            C::Resource(ResourceError::Limits(L::InputSize))
+        );
+        assert_eq!(
             Error::ResourceLimitExceeded("peak memory limit exceeded").category(),
+            C::Resource(ResourceError::Limits(L::Memory))
+        );
+        assert_eq!(
+            Error::ResourceLimitExceeded("box payload exceeds peak_memory_limit").category(),
             C::Resource(ResourceError::Limits(L::Memory))
         );
         assert_eq!(
@@ -2383,7 +2395,7 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
 
     fn read_track_sidecar_item(&mut self, item: &ItemExtents) -> Result<std::vec::Vec<u8>> {
         let mut out = std::vec::Vec::new();
-        for ext in &item.extents {
+        for ext in item.extents.iter() {
             match ext {
                 ResolvedExtent::Idat(r) => {
                     let slice =
@@ -2408,14 +2420,7 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
 
     /// Read color-track EXIF (with 4-byte AVIF prefix stripped), if present.
     pub fn animation_exif(&mut self) -> Option<Result<std::vec::Vec<u8>>> {
-        let mut item_clone = TryVec::new();
-        let item = self.animation_data.sidecars.exif.as_ref()?;
-        for e in &item.extents {
-            if item_clone.push(e.clone()).is_err() {
-                return Some(Err(at!(Error::OutOfMemory)));
-            }
-        }
-        let cloned = ItemExtents { extents: item_clone };
+        let cloned = self.animation_data.sidecars.exif.as_ref()?.clone();
         Some(self.read_track_sidecar_item(&cloned).and_then(|raw| {
             match AvifParser::strip_exif(Cow::Owned(raw))? {
                 Cow::Owned(v) => Ok(v),
@@ -2426,14 +2431,7 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
 
     /// Read color-track XMP, if present.
     pub fn animation_xmp(&mut self) -> Option<Result<std::vec::Vec<u8>>> {
-        let mut item_clone = TryVec::new();
-        let item = self.animation_data.sidecars.xmp.as_ref()?;
-        for e in &item.extents {
-            if item_clone.push(e.clone()).is_err() {
-                return Some(Err(at!(Error::OutOfMemory)));
-            }
-        }
-        let cloned = ItemExtents { extents: item_clone };
+        let cloned = self.animation_data.sidecars.xmp.as_ref()?.clone();
         Some(self.read_track_sidecar_item(&cloned))
     }
 }
@@ -2659,7 +2657,24 @@ impl<'data> AvifParser<'data> {
             });
         };
 
-        let extracted = extract_meta_items(&meta, &tracker)?;
+        let mut mdat_pairs = TryVec::with_capacity(parsed.mdat_bounds.len())
+            .map_err(|e| at!(Error::from(e)))?;
+        for m in &parsed.mdat_bounds {
+            if let Some(end) = m.offset.checked_add(m.length) {
+                mdat_pairs
+                    .push((m.offset, end))
+                    .map_err(|e| at!(Error::from(e)))?;
+            }
+        }
+        let idat_len = meta.idat.as_ref().map(|d| d.len() as u64);
+        let extracted = extract_meta_items_with_bounds(
+            &meta,
+            &tracker,
+            ExtentBounds {
+                mdat_ranges: Some(&mdat_pairs),
+                idat_len,
+            },
+        )?;
         let primary = extracted.primary;
         let alpha = extracted.alpha;
         let premultiplied_alpha = extracted.premultiplied_alpha;
@@ -2874,7 +2889,7 @@ impl<'data> AvifParser<'data> {
         item: &ItemExtents,
     ) -> Result<std::vec::Vec<u8>> {
         let mut data = std::vec::Vec::new();
-        for ext in &item.extents {
+        for ext in item.extents.iter() {
             let slice = match ext {
                 ResolvedExtent::File(extent) => {
                     let (start, end) = Self::extent_byte_range_with(raw.len(), mdat_bounds, extent)?;
@@ -2885,18 +2900,7 @@ impl<'data> AvifParser<'data> {
                     let idat_data = idat.ok_or_else(|| {
                         at!(Error::InvalidData("idat box missing for idat extent"))
                     })?;
-                    let start = usize::try_from(extent.start()).map_err(|e| at!(Error::from(e)))?;
-                    match extent {
-                        ExtentRange::WithLength(range) => {
-                            let end = usize::try_from(range.end).map_err(|e| at!(Error::from(e)))?;
-                            idat_data
-                                .get(start..end)
-                                .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?
-                        }
-                        ExtentRange::ToEnd(_) => idat_data
-                            .get(start..)
-                            .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?,
-                    }
+                    Self::resolve_idat_extent_slice(Some(idat_data), extent)?
                 }
             };
             data.extend_from_slice(slice);
@@ -2924,7 +2928,7 @@ impl<'data> AvifParser<'data> {
         }
 
         let mut data = TryVec::new();
-        for ext in &item.extents {
+        for ext in item.extents.iter() {
             let slice = match ext {
                 ResolvedExtent::File(extent) => {
                     let (start, end) = self.extent_byte_range(extent)?;
@@ -2948,8 +2952,14 @@ impl<'data> AvifParser<'data> {
                 idat_data.get(start..end)
                     .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))
             }
-            ExtentRange::ToEnd(_) => {
+            ExtentRange::ToEnd(_) | ExtentRange::ToEndBounded { max_len: None, .. } => {
                 idat_data.get(start..)
+                    .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))
+            }
+            ExtentRange::ToEndBounded { max_len: Some(len), .. } => {
+                let len = usize::try_from(*len).map_err(|e| at!(Error::from(e)))?;
+                let end = start.checked_add(len).ok_or_else(|| at!(Error::InvalidData("idat extent end overflow")))?;
+                idat_data.get(start..end)
                     .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))
             }
         }
@@ -2979,6 +2989,36 @@ impl<'data> AvifParser<'data> {
                     }
                 }
                 Ok((start, raw_len))
+            }
+            ExtentRange::ToEndBounded { source_start, offset, max_len } => {
+                for mdat in mdat_bounds {
+                    let m_end = mdat.offset + mdat.length;
+                    if *source_start >= mdat.offset && *source_start < m_end {
+                        if *offset < *source_start || *offset >= m_end {
+                            return Err(at!(Error::InvalidData("iloc item_offset extent exceeds referenced item bounds")));
+                        }
+                        let end = match max_len {
+                            Some(req) => {
+                                let clamped_end = offset.checked_add(*req)
+                                    .ok_or_else(|| at!(Error::InvalidData("extent end overflow")))?;
+                                if clamped_end > m_end {
+                                    return Err(at!(Error::InvalidData("iloc item_offset extent exceeds referenced item bounds")));
+                                }
+                                usize::try_from(clamped_end).map_err(|e| at!(Error::from(e)))?
+                            }
+                            None => usize::try_from(m_end).map_err(|e| at!(Error::from(e)))?,
+                        };
+                        return Ok((start, end));
+                    }
+                }
+                let end = match max_len {
+                    Some(req) => {
+                        let len = usize::try_from(*req).map_err(|e| at!(Error::from(e)))?;
+                        start.checked_add(len).ok_or_else(|| at!(Error::InvalidData("extent end overflow")))?
+                    }
+                    None => raw_len,
+                };
+                Ok((start, end))
             }
         }
     }
@@ -3616,7 +3656,14 @@ impl MediaDataBox {
     fn contains_extent(&self, extent: &ExtentRange) -> bool {
         if self.offset <= extent.start() {
             let start_offset = extent.start() - self.offset;
-            start_offset < self.data.len().to_u64()
+            let anchor_ok = match extent {
+                ExtentRange::ToEndBounded { source_start, .. } => {
+                    self.offset <= *source_start
+                        && (*source_start - self.offset) < self.data.len().to_u64()
+                }
+                _ => true,
+            };
+            anchor_ok && start_offset < self.data.len().to_u64()
         } else {
             false
         }
@@ -3634,6 +3681,10 @@ impl MediaDataBox {
                     }
                 },
                 ExtentRange::ToEnd(_) => true,
+                ExtentRange::ToEndBounded { source_start, max_len: None, .. } => {
+                    *source_start == self.offset
+                }
+                ExtentRange::ToEndBounded { .. } => false,
             }
         } else {
             false
@@ -3659,6 +3710,15 @@ impl MediaDataBox {
                 self.data.get(start_offset.try_into().map_err(|e| at!(Error::from(e)))?..end.try_into().map_err(|e| at!(Error::from(e)))?)
             },
             ExtentRange::ToEnd(_) => self.data.get(start_offset.try_into().map_err(|e| at!(Error::from(e)))?..),
+            ExtentRange::ToEndBounded { max_len: None, .. } => {
+                self.data.get(start_offset.try_into().map_err(|e| at!(Error::from(e)))?..)
+            }
+            ExtentRange::ToEndBounded { max_len: Some(len), .. } => {
+                let end = start_offset
+                    .checked_add(*len)
+                    .ok_or_else(|| at!(Error::InvalidData("extent end overflow")))?;
+                self.data.get(start_offset.try_into().map_err(|e| at!(Error::from(e)))?..end.try_into().map_err(|e| at!(Error::from(e)))?)
+            }
         };
         let slice = slice.ok_or_else(|| at!(Error::InvalidData("extent crosses box boundary")))?;
         buf.extend_from_slice(slice).map_err(|e| at!(Error::from(e)))?;
@@ -4117,7 +4177,23 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
         return Ok(context);
     };
 
-    let extracted = extract_meta_items(&meta, &tracker)?;
+    let mut mdat_pairs = TryVec::with_capacity(mdats.len()).map_err(|e| at!(Error::from(e)))?;
+    for m in &mdats {
+        if let Some(end) = m.offset.checked_add(m.data.len().to_u64()) {
+            mdat_pairs
+                .push((m.offset, end))
+                .map_err(|e| at!(Error::from(e)))?;
+        }
+    }
+    let idat_len = meta.idat.as_ref().map(|d| d.len() as u64);
+    let extracted = extract_meta_items_with_bounds(
+        &meta,
+        &tracker,
+        ExtentBounds {
+            mdat_ranges: Some(&mdat_pairs),
+            idat_len,
+        },
+    )?;
 
     let mut context = AvifData {
         premultiplied_alpha: extracted.premultiplied_alpha,
@@ -4244,7 +4320,7 @@ struct ItemDataExtractor<'a> {
 #[cfg(feature = "eager")]
 impl ItemDataExtractor<'_> {
     fn extract_extents(&mut self, item: &ItemExtents, buf: &mut TryVec<u8>) -> Result<()> {
-        for ext in &item.extents {
+        for ext in item.extents.iter() {
             match ext {
                 ResolvedExtent::File(extent) => self.extract_single_mdat(extent, buf)?,
                 ResolvedExtent::Idat(extent) => self.extract_single_idat(extent, buf)?,
@@ -4294,6 +4370,22 @@ impl ItemDataExtractor<'_> {
                 }
                 buf.extend_from_slice(&idat_data[start..]).map_err(|_| at!(Error::OutOfMemory))?;
             },
+            ExtentRange::ToEndBounded { offset, max_len: None, .. } => {
+                let start = usize::try_from(*offset).map_err(|_| at!(Error::InvalidData("extent start too large")))?;
+                if start >= idat_data.len() {
+                    return Err(at!(Error::InvalidData("extent start exceeds idat size")));
+                }
+                buf.extend_from_slice(&idat_data[start..]).map_err(|_| at!(Error::OutOfMemory))?;
+            },
+            ExtentRange::ToEndBounded { offset, max_len: Some(len), .. } => {
+                let start = usize::try_from(*offset).map_err(|_| at!(Error::InvalidData("extent start too large")))?;
+                let len = usize::try_from(*len).map_err(|_| at!(Error::InvalidData("extent len too large")))?;
+                let end = start.checked_add(len).ok_or_else(|| at!(Error::InvalidData("extent end overflow")))?;
+                if end > idat_data.len() {
+                    return Err(at!(Error::InvalidData("extent exceeds idat size")));
+                }
+                buf.extend_from_slice(&idat_data[start..end]).map_err(|_| at!(Error::OutOfMemory))?;
+            },
         }
         Ok(())
     }
@@ -4302,7 +4394,7 @@ impl ItemDataExtractor<'_> {
 #[cfg(feature = "eager")]
 fn resolve_track_sidecar_eager(item: &ItemExtents, sidecars: &TrackSidecars, mdats: &[MediaDataBox]) -> Result<std::vec::Vec<u8>> {
     let mut bytes = TryVec::new();
-    for ext in &item.extents {
+    for ext in item.extents.iter() {
         match ext {
             ResolvedExtent::Idat(extent) => {
                 let slice = AvifParser::resolve_idat_extent_slice(sidecars.idat.as_deref(), extent)?;
@@ -5394,14 +5486,14 @@ mod sidecar_extent_tests {
         let mut extents = TryVec::new();
         extents.push(ResolvedExtent::Idat(ExtentRange::WithLength(4..6))).unwrap();
         extents.push(ResolvedExtent::Idat(ExtentRange::WithLength(1..3))).unwrap();
-        let item = ItemExtents { extents };
+        let item = ItemExtents { extents: extents.as_slice().into() };
         assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[]).unwrap(), b"efbc");
         let mut bytes = TryVec::new(); bytes.extend_from_slice(b"abcdefgh").unwrap();
         let mdat = MediaDataBox { offset: 100, data: bytes };
         let mut extents = TryVec::new();
         extents.push(ResolvedExtent::File(ExtentRange::WithLength(104..106))).unwrap();
         extents.push(ResolvedExtent::File(ExtentRange::ToEnd(106..))).unwrap();
-        let item = ItemExtents { extents };
+        let item = ItemExtents { extents: extents.as_slice().into() };
         assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[mdat]).unwrap(), b"efgh");
         assert!(resolve_track_sidecar_eager(&item, &sidecars, &[]).is_err());
     }

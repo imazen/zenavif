@@ -118,6 +118,7 @@ pub struct ManagedAvifDecoder {
     pub(super) apply_grain: bool,
     pub(super) frame_size_limit: u32,
     pub(super) apply_clean_aperture: bool,
+    pub(super) max_memory_bytes: Option<u64>,
 }
 
 impl ManagedAvifDecoder {
@@ -207,6 +208,7 @@ impl ManagedAvifDecoder {
             apply_grain: config.apply_grain,
             frame_size_limit: config.frame_size_limit,
             apply_clean_aperture: config.apply_clean_aperture,
+            max_memory_bytes: config.max_memory_bytes,
         })
     }
 
@@ -428,7 +430,7 @@ impl ManagedAvifDecoder {
             initial_output_16,
             self.prefer_8bit,
             self.alloc_pref,
-            None,
+            self.max_memory_bytes,
         )?;
 
         let props_fallback = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
@@ -470,7 +472,9 @@ impl ManagedAvifDecoder {
                 .filter(|g| g.output_width > 0 && g.output_height > 0)
                 .map(|g| (g.output_width, g.output_height))
                 .or_else(|| layer.spatial_extents().map(|s| (s.width, s.height)));
-            let post_dims = crate::overlay::overlay_layer_post_transform_dims(
+            if crate::overlay::check_iovl_layer_preflight(
+                &overlay,
+                idx,
                 raw_dims,
                 layer.av1_config(),
                 layer.pre_transforms(),
@@ -478,10 +482,12 @@ impl ManagedAvifDecoder {
                 layer.rotation(),
                 layer.mirror(),
                 self.apply_clean_aperture,
-            )?;
-            if let Some((lw, lh)) = post_dims
-                && crate::overlay::is_iovl_rect_off_canvas(&overlay, idx, lw, lh)
-            {
+                layer.alpha_data().is_some(),
+                info.bit_depth,
+                self.prefer_8bit,
+                canvas.byte_len(),
+                self.max_memory_bytes,
+            )? {
                 continue;
             }
 
@@ -492,8 +498,15 @@ impl ManagedAvifDecoder {
                 let cols = grid.columns as usize;
                 let tile_count =
                     super::grid::check_grid_tile_count(rows, cols, layer.grid_tile_count())?;
-                let mut tile_images = Vec::with_capacity(tile_count);
-                let mut first_chroma = crate::image::ChromaSampling::Cs420;
+                let mut stitcher = super::grid::GridOverlayStitcher::new(
+                    rows,
+                    cols,
+                    grid.output_width as usize,
+                    grid.output_height as usize,
+                    self.alloc_pref,
+                    self.max_memory_bytes,
+                    canvas.byte_len(),
+                );
                 for t in 0..tile_count {
                     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                     let tile_data = layer.tile_data(t).map_err(|e| e.map_error(Error::Parse))?;
@@ -513,25 +526,9 @@ impl ManagedAvifDecoder {
                         base_opts,
                         stop,
                     )?;
-                    if t == 0 {
-                        first_chroma = tile_info.chroma_sampling;
-                    }
-                    tile_images.push(tile_px);
+                    stitcher.push_tile(tile_px, tile_info.chroma_sampling)?;
                 }
-                let tile_w = tile_images[0].width() as usize;
-                let tile_h = tile_images[0].height() as usize;
-                let out_w = if grid.output_width > 0 {
-                    grid.output_width as usize
-                } else {
-                    tile_w * cols
-                };
-                let out_h = if grid.output_height > 0 {
-                    grid.output_height as usize
-                } else {
-                    tile_h * rows
-                };
-                let stitched = self.stitch_tile_images(tile_images, cols, out_w, out_h)?;
-                (stitched, first_chroma)
+                stitcher.finish()?
             } else {
                 let sel = crate::layer_select::LayerSelection::from_parser_overlay_layer(&layer)?;
                 let data = layer
@@ -564,6 +561,14 @@ impl ManagedAvifDecoder {
                 (px, l_info.chroma_sampling)
             };
 
+            let uncropped_layer_bytes = u64::from(layer_px.width())
+                .saturating_mul(u64::from(layer_px.height()))
+                .saturating_mul(layer_px.format().layout().bytes_per_pixel() as u64);
+            crate::overlay::check_iovl_memory_budget(
+                self.max_memory_bytes,
+                canvas.byte_len().saturating_add(uncropped_layer_bytes),
+            )?;
+
             let layer_px = crate::overlay::apply_pre_transforms(
                 layer_px,
                 layer.pre_transforms(),
@@ -582,7 +587,14 @@ impl ManagedAvifDecoder {
                 self.alloc_pref,
                 stop,
             )?;
-            canvas.composite_layer(idx, &layer_px, None, stop)?;
+            let actual_layer_bytes = u64::from(layer_px.width())
+                .saturating_mul(u64::from(layer_px.height()))
+                .saturating_mul(layer_px.format().layout().bytes_per_pixel() as u64);
+            crate::overlay::check_iovl_memory_budget(
+                self.max_memory_bytes,
+                canvas.byte_len().saturating_add(actual_layer_bytes),
+            )?;
+            canvas.composite_layer(idx, &layer_px, self.max_memory_bytes, stop)?;
         }
 
         let mut pixels = canvas.into_pixel_buf()?;

@@ -1773,8 +1773,6 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 probe_native.chroma_sampling,
                 cfg.apply_clean_aperture,
                 job.crop_hint,
-                plan.orientation_applied,
-                plan.will_bake,
             )?;
             let mut stitched = if job.crop_hint.is_some() || crop_plan.has_any_crop {
                 let (tile_w, tile_h) = if let Some(ispe) = meta
@@ -2121,8 +2119,6 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             probe_native.chroma_sampling,
             cfg.apply_clean_aperture,
             job.crop_hint,
-            plan.orientation_applied,
-            false,
         )?;
         let (out_w, out_h) = (crop_plan.stored_w, crop_plan.stored_h);
         let win_x = crop_plan.clap_crop.map_or(0, |c| c.x);
@@ -2548,7 +2544,9 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
                 })
             })?;
         }
-        let post_dims = crate::overlay::overlay_layer_post_transform_dims(
+        if crate::overlay::check_iovl_layer_preflight(
+            overlay,
+            i,
             raw_dims,
             layer.av1_config(),
             layer.pre_transforms(),
@@ -2556,26 +2554,13 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
             layer.rotation(),
             layer.mirror(),
             cfg.apply_clean_aperture,
-        )?;
-        if let Some((lw, lh)) = post_dims {
-            if crate::overlay::is_iovl_rect_off_canvas(overlay, i, lw, lh) {
-                continue;
-            }
-            let layer_has_alpha = layer.alpha_extents().is_some();
-            let layer_bd = layer
-                .av1_config()
-                .map_or(probe_native.bit_depth, |c| c.bit_depth);
-            let layer_bpp = if layer_bd > 8 && !cfg.prefer_8bit {
-                if layer_has_alpha { 8u64 } else { 6 }
-            } else if layer_has_alpha {
-                4
-            } else {
-                3
-            };
-            let est_layer_bytes = u64::from(lw)
-                .saturating_mul(u64::from(lh))
-                .saturating_mul(layer_bpp);
-            check_memory_limit(limits, canvas.byte_len().saturating_add(est_layer_bytes))?;
+            layer.alpha_extents().is_some(),
+            probe_native.bit_depth,
+            cfg.prefer_8bit,
+            canvas.byte_len(),
+            limits.max_memory_bytes,
+        )? {
+            continue;
         }
 
         let layer_props = ContainerProps::from_sparse_overlay_layer(layer, props_fallback);
@@ -2584,8 +2569,15 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
             let rows = grid.rows as usize;
             let cols = grid.columns as usize;
             let tile_count = check_grid_tile_count(rows, cols, layer.grid_tile_count())?;
-            let mut tile_images = Vec::with_capacity(tile_count);
-            let mut first_chroma = crate::image::ChromaSampling::Cs420;
+            let mut stitcher = crate::decoder_managed::grid::GridOverlayStitcher::new(
+                rows,
+                cols,
+                grid.output_width as usize,
+                grid.output_height as usize,
+                cfg.alloc_pref,
+                limits.max_memory_bytes,
+                canvas.byte_len(),
+            );
             for t in 0..tile_count {
                 check_job_pulse(job_pulse)?;
                 let tile_sel =
@@ -2623,31 +2615,9 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
                     base_opts,
                     stop,
                 )?;
-                if t == 0 {
-                    first_chroma = tile_info.chroma_sampling;
-                }
-                tile_images.push(tile_px);
+                stitcher.push_tile(tile_px, tile_info.chroma_sampling)?;
             }
-            let tile_w = tile_images[0].width() as usize;
-            let tile_h = tile_images[0].height() as usize;
-            let out_w = if grid.output_width > 0 {
-                grid.output_width as usize
-            } else {
-                tile_w * cols
-            };
-            let out_h = if grid.output_height > 0 {
-                grid.output_height as usize
-            } else {
-                tile_h * rows
-            };
-            let stitched = crate::decoder_managed::grid::stitch_tile_images(
-                tile_images,
-                cols,
-                out_w,
-                out_h,
-                cfg.alloc_pref,
-            )?;
-            (stitched, first_chroma)
+            stitcher.finish()?
         } else {
             let sel = crate::layer_select::LayerSelection::from_sparse_overlay_layer(layer)?;
             let primary_buf = read_item_coro_for_layer(
@@ -2705,6 +2675,14 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
             )?;
             (px, l_info.chroma_sampling)
         };
+
+        let uncropped_layer_bytes = u64::from(layer_px.width())
+            .saturating_mul(u64::from(layer_px.height()))
+            .saturating_mul(layer_px.format().layout().bytes_per_pixel() as u64);
+        check_memory_limit(
+            limits,
+            canvas.byte_len().saturating_add(uncropped_layer_bytes),
+        )?;
 
         let layer_px = crate::overlay::apply_pre_transforms(
             layer_px,

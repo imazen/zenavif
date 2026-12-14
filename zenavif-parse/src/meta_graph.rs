@@ -49,9 +49,9 @@ pub(crate) enum ResolvedExtent {
 }
 
 /// Where an item's data lives: flattened list of `File` / `Idat` extent ranges.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ItemExtents {
-    pub(crate) extents: TryVec<ResolvedExtent>,
+    pub(crate) extents: std::sync::Arc<[ResolvedExtent]>,
 }
 
 /// Parsed `meta` box contents prior to item-graph extraction.
@@ -163,6 +163,14 @@ pub(crate) struct ItemLocationBoxExtent {
 pub(crate) enum ExtentRange {
     WithLength(Range<u64>),
     ToEnd(RangeFrom<u64>),
+    /// Slice of an open-ended (`extent_length == 0`) file extent starting at
+    /// `source_start`, whose end is clamped by the `mdat` box enclosing
+    /// `source_start` (or EOF if outside any `mdat`).
+    ToEndBounded {
+        source_start: u64,
+        offset: u64,
+        max_len: Option<u64>,
+    },
 }
 
 impl ExtentRange {
@@ -170,6 +178,7 @@ impl ExtentRange {
         match self {
             Self::WithLength(r) => r.start,
             Self::ToEnd(r) => r.start,
+            Self::ToEndBounded { offset, .. } => *offset,
         }
     }
 }
@@ -391,19 +400,60 @@ const MAX_ILOC_WORK_BUDGET: usize = 65_536;
 const MAX_ITEM_GRAPH_DEPTH: usize = 16;
 const MAX_ITEM_GRAPH_NODES: usize = 4096;
 
-fn clone_item_extents(src: &ItemExtents) -> Result<ItemExtents> {
-    let mut extents = TryVec::with_capacity(src.extents.len()).map_err(|e| at!(Error::from(e)))?;
-    for ext in &src.extents {
-        extents.push(ext.clone()).map_err(|e| at!(Error::from(e)))?;
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExtentBounds<'a> {
+    /// `(payload_start, payload_end)` pairs for top-level `mdat` boxes, when known.
+    pub(crate) mdat_ranges: Option<&'a [(u64, u64)]>,
+    /// Length of the `meta` box's `idat` payload, when known.
+    pub(crate) idat_len: Option<u64>,
+}
+
+impl ExtentBounds<'_> {
+    fn enclosing_mdat_end(&self, offset: u64) -> Option<u64> {
+        let ranges = self.mdat_ranges?;
+        for &(start, end) in ranges {
+            if offset >= start && offset < end {
+                return Some(end);
+            }
+        }
+        None
     }
-    Ok(ItemExtents { extents })
+}
+
+struct IlocResolveState<'a> {
+    cache: std::collections::BTreeMap<u32, Option<ItemExtents>>,
+    dag_nodes: usize,
+    remaining_work: usize,
+    bounds: ExtentBounds<'a>,
+}
+
+impl<'a> IlocResolveState<'a> {
+    fn new(bounds: ExtentBounds<'a>) -> Self {
+        Self {
+            cache: std::collections::BTreeMap::new(),
+            dag_nodes: 0,
+            remaining_work: MAX_ILOC_WORK_BUDGET,
+            bounds,
+        }
+    }
+
+    #[inline]
+    fn charge_work(&mut self) -> Result<()> {
+        if self.remaining_work == 0 {
+            return Err(at!(Error::InvalidData(
+                "iloc construction_method=2 resolved work budget exceeded",
+            )));
+        }
+        self.remaining_work -= 1;
+        Ok(())
+    }
 }
 
 fn slice_resolved_extents(
     source: &[ResolvedExtent],
     slice: &ExtentRange,
     out: &mut TryVec<ResolvedExtent>,
-    remaining_work: &mut usize,
+    state: &mut IlocResolveState<'_>,
 ) -> Result<()> {
     let req_start = slice.start();
     let req_len = match slice {
@@ -413,74 +463,110 @@ fn slice_resolved_extents(
                 .ok_or_else(|| at!(Error::InvalidData("iloc extent range start > end")))?,
         ),
         ExtentRange::ToEnd(_) => None,
+        ExtentRange::ToEndBounded { max_len, .. } => *max_len,
     };
 
     let mut skip = req_start;
     let mut remaining = req_len;
 
     for src_ext in source {
+        state.charge_work()?;
         let (is_idat, range) = match src_ext {
             ResolvedExtent::File(r) => (false, r),
             ResolvedExtent::Idat(r) => (true, r),
         };
-        let mut push_ext = |ext: ExtentRange, out: &mut TryVec<ResolvedExtent>| -> Result<()> {
-            if *remaining_work == 0 {
-                return Err(at!(Error::InvalidData(
-                    "iloc construction_method=2 resolved work budget exceeded",
-                )));
-            }
-            *remaining_work -= 1;
-            if out.len() >= MAX_RESOLVED_EXTENTS {
-                return Err(at!(Error::InvalidData(
-                    "iloc item_offset resolved extent count exceeds limit",
-                )));
-            }
-            let wrapped = if is_idat {
-                ResolvedExtent::Idat(ext)
-            } else {
-                ResolvedExtent::File(ext)
+        let push_ext =
+            |ext: ExtentRange, out: &mut TryVec<ResolvedExtent>, state: &mut IlocResolveState<'_>| -> Result<()> {
+                state.charge_work()?;
+                if out.len() >= MAX_RESOLVED_EXTENTS {
+                    return Err(at!(Error::InvalidData(
+                        "iloc item_offset resolved extent count exceeds limit",
+                    )));
+                }
+                let wrapped = if is_idat {
+                    ResolvedExtent::Idat(ext)
+                } else {
+                    ResolvedExtent::File(ext)
+                };
+                out.push(wrapped).map_err(|e| at!(Error::from(e)))
             };
-            out.push(wrapped).map_err(|e| at!(Error::from(e)))
+
+        let known_end = match range {
+            ExtentRange::WithLength(r) => Some(r.end),
+            ExtentRange::ToEnd(rf) => {
+                if is_idat {
+                    state.bounds.idat_len.filter(|&len| rf.start <= len)
+                } else {
+                    state.bounds.enclosing_mdat_end(rf.start)
+                }
+            }
+            ExtentRange::ToEndBounded {
+                source_start,
+                offset,
+                max_len,
+            } => {
+                if is_idat {
+                    state
+                        .bounds
+                        .idat_len
+                        .filter(|&len| *offset <= len)
+                        .map(|len| match max_len {
+                            Some(m) => offset.saturating_add(*m).min(len),
+                            None => len,
+                        })
+                } else {
+                    state
+                        .bounds
+                        .enclosing_mdat_end(*source_start)
+                        .filter(|&end| *offset <= end)
+                        .map(|end| match max_len {
+                            Some(m) => offset.saturating_add(*m).min(end),
+                            None => end,
+                        })
+                }
+            }
         };
 
-        match range {
-            ExtentRange::WithLength(r) => {
-                let seg_len = r
-                    .end
-                    .checked_sub(r.start)
-                    .ok_or_else(|| at!(Error::InvalidData("iloc extent range start > end")))?;
-                if skip >= seg_len {
-                    skip -= seg_len;
-                    continue;
-                }
-                let avail = seg_len - skip;
-                let take_start = r
-                    .start
-                    .checked_add(skip)
-                    .ok_or_else(|| at!(Error::InvalidData("iloc offset overflow")))?;
-                skip = 0;
+        if let Some(seg_end) = known_end {
+            let seg_start = range.start();
+            let seg_len = seg_end
+                .checked_sub(seg_start)
+                .ok_or_else(|| at!(Error::InvalidData("iloc extent range start > end")))?;
+            if skip >= seg_len {
+                skip -= seg_len;
+                continue;
+            }
+            let avail = seg_len - skip;
+            let take_start = seg_start
+                .checked_add(skip)
+                .ok_or_else(|| at!(Error::InvalidData("iloc offset overflow")))?;
+            skip = 0;
 
-                match remaining {
-                    Some(rem) => {
-                        let take = rem.min(avail);
-                        if take > 0 {
-                            let take_end = take_start
-                                .checked_add(take)
-                                .ok_or_else(|| at!(Error::InvalidData("iloc end overflow")))?;
-                            push_ext(ExtentRange::WithLength(take_start..take_end), out)?;
-                        }
-                        remaining = Some(rem - take);
-                        if remaining == Some(0) {
-                            break;
-                        }
+            match remaining {
+                Some(rem) => {
+                    let take = rem.min(avail);
+                    if take > 0 {
+                        let take_end = take_start
+                            .checked_add(take)
+                            .ok_or_else(|| at!(Error::InvalidData("iloc end overflow")))?;
+                        push_ext(ExtentRange::WithLength(take_start..take_end), out, state)?;
                     }
-                    None => {
-                        if avail > 0 {
-                            push_ext(ExtentRange::WithLength(take_start..r.end), out)?;
-                        }
+                    remaining = Some(rem - take);
+                    if remaining == Some(0) {
+                        break;
+                    }
+                }
+                None => {
+                    if avail > 0 {
+                        push_ext(ExtentRange::WithLength(take_start..seg_end), out, state)?;
                     }
                 }
             }
+            continue;
+        }
+
+        match range {
+            ExtentRange::WithLength(_) => unreachable!("WithLength always has known_end"),
             ExtentRange::ToEnd(rf) => {
                 let take_start = rf
                     .start
@@ -490,17 +576,122 @@ fn slice_resolved_extents(
                 match remaining {
                     Some(rem) => {
                         if rem > 0 {
-                            let take_end = take_start
-                                .checked_add(rem)
-                                .ok_or_else(|| at!(Error::InvalidData("iloc end overflow")))?;
-                            push_ext(ExtentRange::WithLength(take_start..take_end), out)?;
+                            let ext = if is_idat {
+                                let take_end = take_start
+                                    .checked_add(rem)
+                                    .ok_or_else(|| at!(Error::InvalidData("iloc end overflow")))?;
+                                ExtentRange::WithLength(take_start..take_end)
+                            } else {
+                                ExtentRange::ToEndBounded {
+                                    source_start: rf.start,
+                                    offset: take_start,
+                                    max_len: Some(rem),
+                                }
+                            };
+                            push_ext(ext, out, state)?;
                         }
                         remaining = Some(0);
                         break;
                     }
                     None => {
-                        push_ext(ExtentRange::ToEnd(take_start..), out)?;
+                        let ext = if is_idat {
+                            ExtentRange::ToEnd(take_start..)
+                        } else {
+                            ExtentRange::ToEndBounded {
+                                source_start: rf.start,
+                                offset: take_start,
+                                max_len: None,
+                            }
+                        };
+                        push_ext(ext, out, state)?;
                         break;
+                    }
+                }
+            }
+            ExtentRange::ToEndBounded {
+                source_start,
+                offset,
+                max_len: None,
+            } => {
+                let take_start = offset
+                    .checked_add(skip)
+                    .ok_or_else(|| at!(Error::InvalidData("iloc offset overflow")))?;
+                skip = 0;
+                match remaining {
+                    Some(rem) => {
+                        if rem > 0 {
+                            push_ext(
+                                ExtentRange::ToEndBounded {
+                                    source_start: *source_start,
+                                    offset: take_start,
+                                    max_len: Some(rem),
+                                },
+                                out,
+                                state,
+                            )?;
+                        }
+                        remaining = Some(0);
+                        break;
+                    }
+                    None => {
+                        push_ext(
+                            ExtentRange::ToEndBounded {
+                                source_start: *source_start,
+                                offset: take_start,
+                                max_len: None,
+                            },
+                            out,
+                            state,
+                        )?;
+                        break;
+                    }
+                }
+            }
+            ExtentRange::ToEndBounded {
+                source_start,
+                offset,
+                max_len: Some(src_len),
+            } => {
+                if skip >= *src_len {
+                    skip -= *src_len;
+                    continue;
+                }
+                let avail = *src_len - skip;
+                let take_start = offset
+                    .checked_add(skip)
+                    .ok_or_else(|| at!(Error::InvalidData("iloc offset overflow")))?;
+                skip = 0;
+                match remaining {
+                    Some(rem) => {
+                        let take = rem.min(avail);
+                        if take > 0 {
+                            push_ext(
+                                ExtentRange::ToEndBounded {
+                                    source_start: *source_start,
+                                    offset: take_start,
+                                    max_len: Some(take),
+                                },
+                                out,
+                                state,
+                            )?;
+                        }
+                        remaining = Some(rem - take);
+                        if remaining == Some(0) {
+                            break;
+                        }
+                    }
+                    None => {
+                        if avail > 0 {
+                            push_ext(
+                                ExtentRange::ToEndBounded {
+                                    source_start: *source_start,
+                                    offset: take_start,
+                                    max_len: Some(avail),
+                                },
+                                out,
+                                state,
+                            )?;
+                        }
                     }
                 }
             }
@@ -519,31 +710,32 @@ fn try_get_item_extents_depth(
     meta: &AvifInternalMeta,
     item_id: u32,
     visiting: &mut ArrayVec<u32, MAX_ILOC_DEPTH>,
-    cache: &mut std::collections::BTreeMap<u32, Option<ItemExtents>>,
-    remaining_work: &mut usize,
+    state: &mut IlocResolveState<'_>,
 ) -> Result<Option<ItemExtents>> {
     if visiting.contains(&item_id) {
         return Err(at!(Error::InvalidData(
             "iloc construction_method=2 reference cycle",
         )));
     }
-    if let Some(cached) = cache.get(&item_id) {
-        if *remaining_work == 0 {
-            return Err(at!(Error::InvalidData(
-                "iloc construction_method=2 resolved work budget exceeded",
-            )));
-        }
-        *remaining_work -= 1;
-        return cached.as_ref().map(clone_item_extents).transpose();
+    if let Some(cached) = state.cache.get(&item_id) {
+        let out = cached.clone();
+        state.charge_work()?;
+        return Ok(out);
     }
     let Some(item) = meta.iloc_items.iter().find(|item| item.item_id == item_id) else {
-        cache.insert(item_id, None);
+        if state.cache.len() < MAX_ITEM_GRAPH_NODES {
+            state.cache.insert(item_id, None);
+        }
         return Ok(None);
     };
-    if cache.len() >= MAX_ITEM_GRAPH_NODES {
-        return Err(at!(Error::InvalidData(
-            "iloc construction_method=2 node count exceeds limit",
-        )));
+    let in_dag = !visiting.is_empty() || item.construction_method == ConstructionMethod::Item;
+    if in_dag {
+        if state.dag_nodes >= MAX_ITEM_GRAPH_NODES {
+            return Err(at!(Error::InvalidData(
+                "iloc construction_method=2 node count exceeds limit",
+            )));
+        }
+        state.dag_nodes += 1;
     }
     visiting
         .try_push(item_id)
@@ -554,12 +746,7 @@ fn try_get_item_extents_depth(
         match item.construction_method {
             ConstructionMethod::File => {
                 for ext in &item.extents {
-                    if *remaining_work == 0 {
-                        return Err(at!(Error::InvalidData(
-                            "iloc construction_method=2 resolved work budget exceeded",
-                        )));
-                    }
-                    *remaining_work -= 1;
+                    state.charge_work()?;
                     if extents.len() >= MAX_RESOLVED_EXTENTS {
                         return Err(at!(Error::InvalidData(
                             "iloc item_offset resolved extent count exceeds limit",
@@ -572,12 +759,7 @@ fn try_get_item_extents_depth(
             }
             ConstructionMethod::Idat => {
                 for ext in &item.extents {
-                    if *remaining_work == 0 {
-                        return Err(at!(Error::InvalidData(
-                            "iloc construction_method=2 resolved work budget exceeded",
-                        )));
-                    }
-                    *remaining_work -= 1;
+                    state.charge_work()?;
                     if extents.len() >= MAX_RESOLVED_EXTENTS {
                         return Err(at!(Error::InvalidData(
                             "iloc item_offset resolved extent count exceeds limit",
@@ -614,39 +796,66 @@ fn try_get_item_extents_depth(
                             "iloc extent_index references missing iref 'iloc' target",
                         ))
                     })?;
-                    let target = try_get_item_extents_depth(
-                        meta,
-                        target_id,
-                        visiting,
-                        cache,
-                        remaining_work,
-                    )?
-                    .ok_or_else(|| {
-                        at!(Error::InvalidData(
-                            "iloc construction_method=2 target item not found in iloc",
-                        ))
-                    })?;
+                    let target = try_get_item_extents_depth(meta, target_id, visiting, state)?
+                        .ok_or_else(|| {
+                            at!(Error::InvalidData(
+                                "iloc construction_method=2 target item not found in iloc",
+                            ))
+                        })?;
                     slice_resolved_extents(
                         &target.extents,
                         &ext.extent_range,
                         &mut extents,
-                        remaining_work,
+                        state,
                     )?;
                 }
             }
         }
-        Ok(ItemExtents { extents })
+        let arc: std::sync::Arc<[ResolvedExtent]> = extents.as_slice().into();
+        Ok(ItemExtents { extents: arc })
     })();
 
     let _ = visiting.pop();
     match result {
         Ok(resolved) => {
-            let cached = clone_item_extents(&resolved)?;
-            cache.insert(item_id, Some(cached));
+            if in_dag || state.cache.len() < MAX_ITEM_GRAPH_NODES {
+                state.cache.insert(item_id, Some(resolved.clone()));
+            }
             Ok(Some(resolved))
         }
         Err(e) => Err(e),
     }
+}
+
+fn try_get_item_extents_with_state(
+    meta: &AvifInternalMeta,
+    item_id: u32,
+    state: &mut IlocResolveState<'_>,
+) -> Result<Option<ItemExtents>> {
+    let mut visiting = ArrayVec::new();
+    try_get_item_extents_depth(meta, item_id, &mut visiting, state)
+}
+
+fn get_item_extents_with_state(
+    meta: &AvifInternalMeta,
+    item_id: u32,
+    state: &mut IlocResolveState<'_>,
+) -> Result<ItemExtents> {
+    try_get_item_extents_with_state(meta, item_id, state)?
+        .ok_or_else(|| at!(Error::InvalidData("item not found in iloc")))
+}
+
+/// Try to get flattened item extents (`File` / `Idat`) from parsed `iloc` items,
+/// recursively resolving `construction_method == 2` (`item_offset`).
+/// Returns `Ok(None)` when `item_id` has no `iloc` entry.
+#[cfg(test)]
+pub(crate) fn try_get_item_extents_with_bounds(
+    meta: &AvifInternalMeta,
+    item_id: u32,
+    bounds: ExtentBounds<'_>,
+) -> Result<Option<ItemExtents>> {
+    let mut state = IlocResolveState::new(bounds);
+    try_get_item_extents_with_state(meta, item_id, &mut state)
 }
 
 /// Try to get flattened item extents (`File` / `Idat`) from parsed `iloc` items,
@@ -656,10 +865,8 @@ pub(crate) fn try_get_item_extents(
     meta: &AvifInternalMeta,
     item_id: u32,
 ) -> Result<Option<ItemExtents>> {
-    let mut visiting = ArrayVec::new();
-    let mut cache = std::collections::BTreeMap::new();
-    let mut remaining_work = MAX_ILOC_WORK_BUDGET;
-    try_get_item_extents_depth(meta, item_id, &mut visiting, &mut cache, &mut remaining_work)
+    let mut state = IlocResolveState::new(ExtentBounds::default());
+    try_get_item_extents_with_state(meta, item_id, &mut state)
 }
 
 /// Get flattened item extents from parsed `iloc` items.
@@ -938,6 +1145,7 @@ fn extract_source_unit(
     meta: &AvifInternalMeta,
     chain_outer_to_inner: &[u32],
     tracker: &ResourceTracker<'_>,
+    state: &mut IlocResolveState<'_>,
 ) -> Result<ExtractedSourceUnit> {
     let target_id = *chain_outer_to_inner
         .last()
@@ -963,9 +1171,9 @@ fn extract_source_unit(
     };
 
     let primary = if is_grid && explicit_grid_prop.is_some() {
-        try_get_item_extents(meta, target_id)?.unwrap_or_default()
+        try_get_item_extents_with_state(meta, target_id, state)?.unwrap_or_default()
     } else {
-        get_item_extents(meta, target_id)?
+        get_item_extents_with_state(meta, target_id, state)?
     };
 
     let alpha_item_id = find_chain_auxl(meta, chain_outer_to_inner, |urn| {
@@ -974,7 +1182,10 @@ fn extract_source_unit(
     let (alpha, alpha_target_id) = if let Some(aid) = alpha_item_id {
         let a_chain = unwrap_iden_chain(meta, aid)?;
         let a_target = *a_chain.last().unwrap_or(&aid);
-        (Some(get_item_extents(meta, a_target)?), Some(a_target))
+        (
+            Some(get_item_extents_with_state(meta, a_target, state)?),
+            Some(a_target),
+        )
     } else {
         (None, None)
     };
@@ -1010,7 +1221,7 @@ fn extract_source_unit(
 
         for (tile_id, _) in tiles_with_index.iter() {
             tiles
-                .push(get_item_extents(meta, *tile_id)?)
+                .push(get_item_extents_with_state(meta, *tile_id, state)?)
                 .map_err(|e| at!(Error::from(e)))?;
             tile_ids.push(*tile_id).map_err(|e| at!(Error::from(e)))?;
             tile_layerings
@@ -1033,7 +1244,7 @@ fn extract_source_unit(
             alpha_with_idx.sort_by_key(|&(_, idx)| idx);
             for (a_tile_id, _) in alpha_with_idx.iter() {
                 alpha_tiles
-                    .push(get_item_extents(meta, *a_tile_id)?)
+                    .push(get_item_extents_with_state(meta, *a_tile_id, state)?)
                     .map_err(|e| at!(Error::from(e)))?;
             }
         } else if !tile_ids.is_empty() {
@@ -1045,7 +1256,7 @@ fn extract_source_unit(
                 });
                 if let Some(aid) = tile_alpha_id {
                     per_tile
-                        .push(get_item_extents(meta, aid)?)
+                        .push(get_item_extents_with_state(meta, aid, state)?)
                         .map_err(|e| at!(Error::from(e)))?;
                 } else {
                     all_present = false;
@@ -1171,10 +1382,22 @@ fn extract_source_unit(
 
 /// Extract all item extents and properties from an already-parsed `meta` box
 /// without touching any `mdat` bytes.
+#[cfg(test)]
 pub(crate) fn extract_meta_items(
     meta: &AvifInternalMeta,
     tracker: &ResourceTracker<'_>,
 ) -> Result<ExtractedMeta> {
+    extract_meta_items_with_bounds(meta, tracker, ExtentBounds::default())
+}
+
+/// Extract all item extents and properties from an already-parsed `meta` box
+/// with optional known `mdat` / `idat` payload bounds for clamping open-ended extents.
+pub(crate) fn extract_meta_items_with_bounds(
+    meta: &AvifInternalMeta,
+    tracker: &ResourceTracker<'_>,
+    bounds: ExtentBounds<'_>,
+) -> Result<ExtractedMeta> {
+    let mut state = IlocResolveState::new(bounds);
     let primary_chain = unwrap_iden_chain(meta, meta.primary_item_id)?;
     let target_id = *primary_chain
         .last()
@@ -1207,13 +1430,17 @@ pub(crate) fn extract_meta_items(
         pre_transforms,
         layering,
     ) = if is_overlay {
-        let primary = get_item_extents(meta, target_id)?;
+        let primary = get_item_extents_with_state(meta, target_id, &mut state)?;
         let alpha_item_id = find_chain_auxl(meta, &primary_chain, |urn| {
             urn == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
         });
         let alpha = if let Some(aid) = alpha_item_id {
             let a_chain = unwrap_iden_chain(meta, aid)?;
-            Some(get_item_extents(meta, *a_chain.last().unwrap_or(&aid))?)
+            Some(get_item_extents_with_state(
+                meta,
+                *a_chain.last().unwrap_or(&aid),
+                &mut state,
+            )?)
         } else {
             None
         };
@@ -1255,7 +1482,7 @@ pub(crate) fn extract_meta_items(
                     "iovl layer must be an av01, grid, or iden item",
                 )));
             }
-            let unit = extract_source_unit(meta, &layer_chain, tracker)?;
+            let unit = extract_source_unit(meta, &layer_chain, tracker, &mut state)?;
             overlay_layers
                 .push(ExtractedOverlayLayer {
                     primary: unit.primary,
@@ -1345,7 +1572,7 @@ pub(crate) fn extract_meta_items(
             find_item_layering(meta, meta.primary_item_id),
         )
     } else if target_type == b"av01" || target_type == b"grid" {
-        let unit = extract_source_unit(meta, &primary_chain, tracker)?;
+        let unit = extract_source_unit(meta, &primary_chain, tracker, &mut state)?;
         (
             unit.primary,
             unit.alpha,
@@ -1382,7 +1609,7 @@ pub(crate) fn extract_meta_items(
             if alpha_item_id == Some(depth_id) {
                 (None, 0, 0, None, None)
             } else {
-                let extents = get_item_extents(meta, depth_id)?;
+                let extents = get_item_extents_with_state(meta, depth_id, &mut state)?;
                 let dims = meta.properties.iter().find_map(|p| {
                     if p.item_id == depth_id
                         && let ItemProperty::ImageSpatialExtents(e) = &p.property
@@ -1429,9 +1656,9 @@ pub(crate) fn extract_meta_items(
             continue;
         };
         if info.item_type == b"Exif" && exif_item.is_none() {
-            exif_item = try_get_item_extents(meta, desc_item_id)?;
+            exif_item = try_get_item_extents_with_state(meta, desc_item_id, &mut state)?;
         } else if info.is_xmp && xmp_item.is_none() {
-            xmp_item = try_get_item_extents(meta, desc_item_id)?;
+            xmp_item = try_get_item_extents_with_state(meta, desc_item_id, &mut state)?;
         }
     }
 
@@ -1456,8 +1683,8 @@ pub(crate) fn extract_meta_items(
 
             if inputs.len() >= 2 && primary_chain.contains(&inputs[0].0) {
                 let gmap_item_id = inputs[1].0;
-                let tmap_extents = get_item_extents(meta, tmap_id)?;
-                let gmap_extents = get_item_extents(meta, gmap_item_id)?;
+                let tmap_extents = get_item_extents_with_state(meta, tmap_id, &mut state)?;
+                let gmap_extents = get_item_extents_with_state(meta, gmap_item_id, &mut state)?;
                 let alt_color = meta.properties.iter().find_map(|p| {
                     if p.item_id == tmap_id
                         && let ItemProperty::ColorInformation(c) = &p.property
@@ -2993,7 +3220,7 @@ mod tests {
 
         let resolved = get_item_extents(&meta, 15).expect("DAG iloc resolves cleanly");
         assert_eq!(resolved.extents.len(), 4);
-        for ext in &resolved.extents {
+        for ext in resolved.extents.iter() {
             assert_eq!(*ext, ResolvedExtent::File(ExtentRange::WithLength(0..16)));
         }
     }
@@ -3050,6 +3277,208 @@ mod tests {
         assert!(
             matches!(err.error(), Error::InvalidData(_)),
             "expected InvalidData extent cap, got {err}"
+        );
+    }
+
+    #[test]
+    fn iloc_method2_shared_budget_across_grid_tiles_rejects_amplification() {
+        // 64 grid tiles each slicing the tail of a shared 1200-extent base item.
+        // Per-tile work (~1202) would fit in MAX_ILOC_WORK_BUDGET (65,536) if reset
+        // per tile, but the shared budget across the grid (64 * 1200 = 76,800) must trip.
+        let mut meta = make_empty_meta();
+
+        let mut base_extents = TryVec::new();
+        for i in 0..1200u64 {
+            base_extents
+                .push(ItemLocationBoxExtent {
+                    extent_index: None,
+                    extent_range: ExtentRange::WithLength(i * 4..i * 4 + 4),
+                })
+                .unwrap();
+        }
+        meta.iloc_items
+            .push(ItemLocationBoxItem {
+                item_id: 1,
+                construction_method: ConstructionMethod::File,
+                extents: base_extents,
+            })
+            .unwrap();
+        meta.item_infos
+            .push(ItemInfoEntry {
+                item_id: 1,
+                item_type: FourCC { value: *b"av01" },
+                is_xmp: false,
+            })
+            .unwrap();
+
+        // Primary item 2 is a `grid` referencing 64 tiles (item IDs 10..74).
+        meta.primary_item_id = 2;
+        meta.item_infos
+            .push(ItemInfoEntry {
+                item_id: 2,
+                item_type: FourCC { value: *b"grid" },
+                is_xmp: false,
+            })
+            .unwrap();
+        meta.properties
+            .push(AssociatedProperty {
+                item_id: 2,
+                property: ItemProperty::ImageGrid(GridConfig {
+                    rows: 8,
+                    columns: 8,
+                    output_width: 64,
+                    output_height: 64,
+                }),
+                essential: false,
+            })
+            .unwrap();
+
+        for t in 0..64u32 {
+            let tile_id = 10 + t;
+            meta.item_infos
+                .push(ItemInfoEntry {
+                    item_id: tile_id,
+                    item_type: FourCC { value: *b"av01" },
+                    is_xmp: false,
+                })
+                .unwrap();
+            meta.item_references
+                .push(SingleItemTypeReferenceBox {
+                    item_type: FourCC { value: *b"dimg" },
+                    from_item_id: 2,
+                    to_item_id: tile_id,
+                    reference_index: t as u16,
+                })
+                .unwrap();
+            meta.item_references
+                .push(SingleItemTypeReferenceBox {
+                    item_type: FourCC { value: *b"iloc" },
+                    from_item_id: tile_id,
+                    to_item_id: 1,
+                    reference_index: 0,
+                })
+                .unwrap();
+            let mut exts = TryVec::new();
+            exts.push(ItemLocationBoxExtent {
+                extent_index: Some(1),
+                extent_range: ExtentRange::WithLength(1199 * 4..1200 * 4),
+            })
+            .unwrap();
+            meta.iloc_items
+                .push(ItemLocationBoxItem {
+                    item_id: tile_id,
+                    construction_method: ConstructionMethod::Item,
+                    extents: exts,
+                })
+                .unwrap();
+        }
+
+        let cfg = crate::DecodeConfig::default();
+        let tracker = ResourceTracker::new(&cfg);
+        let err = extract_meta_items(&meta, &tracker)
+            .err()
+            .expect("shared grid budget must reject >65536 skipped extents across tiles");
+        assert!(
+            matches!(err.error(), Error::InvalidData(_)),
+            "expected InvalidData shared budget cap, got {err}"
+        );
+    }
+
+    #[test]
+    fn iloc_method2_open_ended_file_extent_clamps_to_enclosing_mdat_end() {
+        let mut meta = make_empty_meta();
+
+        // Item 1: open-ended file extent starting at offset 120 inside mdat [100..200).
+        let mut base_extents = TryVec::new();
+        base_extents
+            .push(ItemLocationBoxExtent {
+                extent_index: None,
+                extent_range: ExtentRange::ToEnd(120..),
+            })
+            .unwrap();
+        meta.iloc_items
+            .push(ItemLocationBoxItem {
+                item_id: 1,
+                construction_method: ConstructionMethod::File,
+                extents: base_extents,
+            })
+            .unwrap();
+
+        // Item 2: method-2 open-ended slice at offset 10 of Item 1.
+        meta.item_references
+            .push(SingleItemTypeReferenceBox {
+                item_type: FourCC { value: *b"iloc" },
+                from_item_id: 2,
+                to_item_id: 1,
+                reference_index: 0,
+            })
+            .unwrap();
+        let mut exts2 = TryVec::new();
+        exts2
+            .push(ItemLocationBoxExtent {
+                extent_index: Some(1),
+                extent_range: ExtentRange::ToEnd(10..),
+            })
+            .unwrap();
+        meta.iloc_items
+            .push(ItemLocationBoxItem {
+                item_id: 2,
+                construction_method: ConstructionMethod::Item,
+                extents: exts2,
+            })
+            .unwrap();
+
+        // Item 3: method-2 bounded slice requesting 200 bytes (would escape mdat end 200!).
+        meta.item_references
+            .push(SingleItemTypeReferenceBox {
+                item_type: FourCC { value: *b"iloc" },
+                from_item_id: 3,
+                to_item_id: 1,
+                reference_index: 0,
+            })
+            .unwrap();
+        let mut exts3 = TryVec::new();
+        exts3
+            .push(ItemLocationBoxExtent {
+                extent_index: Some(1),
+                extent_range: ExtentRange::WithLength(0..200),
+            })
+            .unwrap();
+        meta.iloc_items
+            .push(ItemLocationBoxItem {
+                item_id: 3,
+                construction_method: ConstructionMethod::Item,
+                extents: exts3,
+            })
+            .unwrap();
+
+        let bounds = ExtentBounds {
+            mdat_ranges: Some(&[(100, 200), (208, 400)]),
+            idat_len: None,
+        };
+        let resolved2 = try_get_item_extents_with_bounds(&meta, 2, bounds)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolved2.extents.as_ref(),
+            &[ResolvedExtent::File(ExtentRange::WithLength(130..200))]
+        );
+
+        let err3 = try_get_item_extents_with_bounds(&meta, 3, bounds).unwrap_err();
+        assert!(
+            matches!(err3.error(), Error::InvalidData(_)),
+            "expected InvalidData when method-2 slice exceeds enclosing mdat end, got {err3}"
+        );
+
+        // Without mdat_ranges (sparse parse before scanning mdats), open-ended anchor is preserved.
+        let sparse3 = try_get_item_extents(&meta, 3).unwrap().unwrap();
+        assert_eq!(
+            sparse3.extents.as_ref(),
+            &[ResolvedExtent::File(ExtentRange::ToEndBounded {
+                source_start: 120,
+                offset: 120,
+                max_len: Some(200),
+            })]
         );
     }
 }

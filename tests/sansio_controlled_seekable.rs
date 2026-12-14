@@ -2468,15 +2468,19 @@ fn crop_hint_grid_culls_tiles_and_preserves_canvas_parity() {
         // clap: crop 2000x1200 shifted by (+52, +68) -> x = (2304-2000)/2 + 52 = 204, y = (1536-1200)/2 + 68 = 236
         Some((2000, 1200, 52, 68)),
     );
-    // Test both OrientationHint::Preserve (2000x1200) and Correct (transverse/transpose -> 1200x2000)
-    for (orientation, rect) in [
+    // Test both OrientationHint::Preserve (stored 2000x1200) and Correct (baked Transverse -> 1200x2000).
+    // `with_crop_hint` is always in source coordinates (2000x1200); under `Correct`,
+    // source [1500..1700) x [800..1050) lands at display [150..400) x [300..500).
+    for (orientation, rect, out_rect) in [
         (
             OrientationHint::Preserve,
+            zenpixels::PixelRect::new(100, 100, 200, 150),
             zenpixels::PixelRect::new(100, 100, 200, 150),
         ),
         (
             OrientationHint::Correct,
-            zenpixels::PixelRect::new(800, 1500, 200, 250),
+            zenpixels::PixelRect::new(1500, 800, 200, 250),
+            zenpixels::PixelRect::new(150, 300, 250, 200),
         ),
     ] {
         // Full reference decode (no crop_hint)
@@ -2525,12 +2529,12 @@ fn crop_hint_grid_culls_tiles_and_preserves_canvas_parity() {
         let bpp = full.format().layout().bytes_per_pixel();
         let culled_bytes = sink_culled.bytes();
         let full_view = full.as_view();
-        for y in rect.y..rect.y + rect.height {
+        for y in out_rect.y..out_rect.y + out_rect.height {
             let full_row = full_view.row(y);
             let off = y as usize * full_w as usize * bpp;
             let row_slice = &culled_bytes[off..off + full_w as usize * bpp];
-            let x0 = rect.x as usize * bpp;
-            let x1 = (rect.x + rect.width) as usize * bpp;
+            let x0 = out_rect.x as usize * bpp;
+            let x1 = (out_rect.x + out_rect.width) as usize * bpp;
             assert_eq!(
                 &row_slice[x0..x1],
                 &full_row[x0..x1],

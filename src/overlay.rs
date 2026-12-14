@@ -244,7 +244,7 @@ pub(crate) fn overlay_layer_post_transform_dims(
     Ok(Some(ori.output_dimensions(w, h)))
 }
 
-fn check_iovl_memory_budget(max_memory_bytes: Option<u64>, bytes: u64) -> Result<()> {
+pub(crate) fn check_iovl_memory_budget(max_memory_bytes: Option<u64>, bytes: u64) -> Result<()> {
     if let Some(limit) = max_memory_bytes
         && bytes > limit
     {
@@ -253,6 +253,57 @@ fn check_iovl_memory_budget(max_memory_bytes: Option<u64>, bytes: u64) -> Result
         ))));
     }
     Ok(())
+}
+
+/// Validate post-transform `iovl` layer placement (returning `true` when the
+/// layer lies completely off-canvas and can be skipped) and enforce
+/// `max_memory_bytes` against the uncropped layer raster before decoding.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_iovl_layer_preflight(
+    overlay: &ImageOverlay,
+    layer_idx: usize,
+    raw_dims: Option<(u32, u32)>,
+    av1c: Option<&zenavif_parse::AV1Config>,
+    pre_transforms: &[ItemTransform],
+    outer_clap: Option<zenavif_parse::CleanAperture>,
+    outer_rot: Option<&zenavif_parse::ImageRotation>,
+    outer_mir: Option<&zenavif_parse::ImageMirror>,
+    apply_clap: bool,
+    has_alpha: bool,
+    fallback_bit_depth: u8,
+    prefer_8bit: bool,
+    canvas_bytes: u64,
+    max_memory_bytes: Option<u64>,
+) -> Result<bool> {
+    let post_dims = overlay_layer_post_transform_dims(
+        raw_dims,
+        av1c,
+        pre_transforms,
+        outer_clap,
+        outer_rot,
+        outer_mir,
+        apply_clap,
+    )?;
+    if let Some((lw, lh)) = post_dims
+        && is_iovl_rect_off_canvas(overlay, layer_idx, lw, lh)
+    {
+        return Ok(true);
+    }
+    if let Some((rw, rh)) = raw_dims.filter(|&(w, h)| w > 0 && h > 0) {
+        let layer_bd = av1c.map_or(fallback_bit_depth, |c| c.bit_depth);
+        let layer_bpp = if layer_bd > 8 && !prefer_8bit {
+            if has_alpha { 8u64 } else { 6 }
+        } else if has_alpha {
+            4
+        } else {
+            3
+        };
+        let est_raw_bytes = u64::from(rw)
+            .saturating_mul(u64::from(rh))
+            .saturating_mul(layer_bpp);
+        check_iovl_memory_budget(max_memory_bytes, canvas_bytes.saturating_add(est_raw_bytes))?;
+    }
+    Ok(false)
 }
 
 fn compute_canvas_format(

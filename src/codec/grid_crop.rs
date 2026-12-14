@@ -1,7 +1,7 @@
-//! Shared `with_crop_hint` + `clap` + `OrientationHint` grid tile culling.
+//! Shared `with_crop_hint` + `clap` + `iden` grid tile culling.
 //!
-//! Maps an output-space `crop_hint` rectangle backwards through baked EXIF
-//! orientation (`irot`/`imir`) and `clap` offset into pre-transform coded grid
+//! Maps a source-space `crop_hint` rectangle backwards through `clap` offset
+//! and any container `iden` pre-transforms into pre-transform coded grid
 //! coordinates, computes the intersecting `(col, row)` tile rectangle, and
 //! keeps un-decoded canvas areas zero-filled while preserving exact full canvas
 //! dimensions.
@@ -84,8 +84,6 @@ impl GridCropPlan {
         chroma: ChromaSampling,
         apply_clean_aperture: bool,
         crop_hint: Option<PixelRect>,
-        orientation_applied: Orientation,
-        will_bake: bool,
     ) -> Result<Self> {
         Self::new_with_transforms(
             coded_w,
@@ -95,8 +93,6 @@ impl GridCropPlan {
             chroma,
             apply_clean_aperture,
             crop_hint,
-            orientation_applied,
-            will_bake,
         )
     }
 
@@ -109,8 +105,6 @@ impl GridCropPlan {
         chroma: ChromaSampling,
         apply_clean_aperture: bool,
         crop_hint: Option<PixelRect>,
-        orientation_applied: Orientation,
-        will_bake: bool,
     ) -> Result<Self> {
         let mut stages: Vec<(u32, u32, u32, u32, Orientation)> =
             Vec::with_capacity(pre_transforms.len());
@@ -146,31 +140,15 @@ impl GridCropPlan {
         let post_pre_rect = match crop_hint {
             None => Some((clap_x, clap_y, clap_x + stored_w, clap_y + stored_h)),
             Some(rect) => {
-                let (out_w, out_h) = if will_bake {
-                    orientation_applied.output_dimensions(stored_w, stored_h)
-                } else {
-                    (stored_w, stored_h)
-                };
-                let ox0 = rect.x.min(out_w);
-                let oy0 = rect.y.min(out_h);
-                let ox1 = rect.x.saturating_add(rect.width).min(out_w);
-                let oy1 = rect.y.saturating_add(rect.height).min(out_h);
-                if ox0 >= ox1 || oy0 >= oy1 {
+                // `with_crop_hint` is specified in source (stored, post-`clap`,
+                // pre-`OrientationHint` baking) coordinates.
+                let sx0 = rect.x.min(stored_w);
+                let sy0 = rect.y.min(stored_h);
+                let sx1 = rect.x.saturating_add(rect.width).min(stored_w);
+                let sy1 = rect.y.saturating_add(rect.height).min(stored_h);
+                if sx0 >= sx1 || sy0 >= sy1 {
                     None
                 } else {
-                    let (sx0, sy0, sx1, sy1) = if will_bake {
-                        invert_orientation_rect(
-                            ox0,
-                            oy0,
-                            ox1,
-                            oy1,
-                            stored_w,
-                            stored_h,
-                            orientation_applied,
-                        )
-                    } else {
-                        (ox0, oy0, ox1, oy1)
-                    };
                     Some((sx0 + clap_x, sy0 + clap_y, sx1 + clap_x, sy1 + clap_y))
                 }
             }

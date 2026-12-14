@@ -46,6 +46,8 @@ pub struct DecoderConfig {
     pub(crate) apply_clean_aperture: bool,
     /// Optional total input byte limit enforced by seekable parsers before scanning boxes.
     pub(crate) max_input_bytes: Option<u64>,
+    /// Optional decoded-pixel memory budget enforced across multi-layer `iovl` compositing.
+    pub(crate) max_memory_bytes: Option<u64>,
 }
 
 impl Default for DecoderConfig {
@@ -75,6 +77,7 @@ impl Default for DecoderConfig {
             alloc_pref: crate::alloc_util::AllocPref::CodecDefault,
             apply_clean_aperture: true,
             max_input_bytes: None,
+            max_memory_bytes: None,
         }
     }
 }
