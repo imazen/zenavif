@@ -698,8 +698,8 @@ dependencies = [
 
 [[package]]
 name = "rav1d-disjoint-mut"
-version = "0.4.0"
-source = "git+https://github.com/imazen/rav1d-safe?rev=08bc6548ebd68d0852d39e71b7904cf39006918d#08bc6548ebd68d0852d39e71b7904cf39006918d"
+version = "0.4.1"
+source = "git+https://github.com/imazen/rav1d-safe?rev=95f219b9619691d5c18c3cb8c969c349753922ae#95f219b9619691d5c18c3cb8c969c349753922ae"
 dependencies = [
  "aligned",
  "loom",
@@ -709,8 +709,8 @@ dependencies = [
 
 [[package]]
 name = "rav1d-safe"
-version = "0.7.0"
-source = "git+https://github.com/imazen/rav1d-safe?rev=08bc6548ebd68d0852d39e71b7904cf39006918d#08bc6548ebd68d0852d39e71b7904cf39006918d"
+version = "0.8.0"
+source = "git+https://github.com/imazen/rav1d-safe?rev=95f219b9619691d5c18c3cb8c969c349753922ae#95f219b9619691d5c18c3cb8c969c349753922ae"
 dependencies = [
  "aligned",
  "archmage",
@@ -1099,8 +1099,8 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "zenav1-svt"
-version = "0.1.0"
-source = "git+https://github.com/imazen/zenav1-svt?rev=00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1#00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1"
+version = "0.1.1"
+source = "git+https://github.com/imazen/zenav1-svt?rev=9fd4828241509c50cb749ded42c65800a4b6c08a#9fd4828241509c50cb749ded42c65800a4b6c08a"
 dependencies = [
  "almost-enough",
  "enough",
@@ -1115,7 +1115,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-dsp"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zenav1-svt?rev=00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1#00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1"
+source = "git+https://github.com/imazen/zenav1-svt?rev=9fd4828241509c50cb749ded42c65800a4b6c08a#9fd4828241509c50cb749ded42c65800a4b6c08a"
 dependencies = [
  "archmage",
  "magetypes",
@@ -1124,8 +1124,8 @@ dependencies = [
 
 [[package]]
 name = "zenav1-svt-encoder"
-version = "0.1.0"
-source = "git+https://github.com/imazen/zenav1-svt?rev=00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1#00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1"
+version = "0.1.1"
+source = "git+https://github.com/imazen/zenav1-svt?rev=9fd4828241509c50cb749ded42c65800a4b6c08a#9fd4828241509c50cb749ded42c65800a4b6c08a"
 dependencies = [
  "almost-enough",
  "archmage",
@@ -1142,7 +1142,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-types"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zenav1-svt?rev=00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1#00bb9d8a82acfcfaa834ae7b39b7e51c8a91b9b1"
+source = "git+https://github.com/imazen/zenav1-svt?rev=9fd4828241509c50cb749ded42c65800a4b6c08a#9fd4828241509c50cb749ded42c65800a4b6c08a"
 dependencies = [
  "enough",
  "whereat",
@@ -1327,7 +1327,7 @@ dependencies = [
 [[package]]
 name = "zenrav1e"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zenrav1e?rev=17898a59c50d23ce20c501b1dace40db9fe6b659#17898a59c50d23ce20c501b1dace40db9fe6b659"
+source = "git+https://github.com/imazen/zenrav1e?rev=7302935a9ca83f9ccdd82419008f2174a792bd83#7302935a9ca83f9ccdd82419008f2174a792bd83"
 dependencies = [
  "aligned-vec",
  "arbitrary",

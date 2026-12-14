@@ -37,7 +37,7 @@ imgref = "1.12.3"
 # partition/split-cost RD fixes, so encoded BYTES move vs 0.1.4 across the
 # board. Anything fitted against 0.1.4 must be re-measured. Return to a
 # registry dep at the release past 0.1.4.
-zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "17898a59c50d23ce20c501b1dace40db9fe6b659", default-features = false }
+zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "7302935a9ca83f9ccdd82419008f2174a792bd83", default-features = false }
 rayon = { version = "1.11.0", optional = true }
 rgb = { version = "0.8.53", default-features = false }
 loop9 = "0.1.5"
@@ -47,7 +47,7 @@ almost-enough = { version = "0.4.5", optional = true, default-features = false, 
 how-far = { version = "0.1.0", optional = true, default-features = false }
 
 [target.'cfg(target = "wasm32-unknown-unknown")'.dependencies]
-zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "17898a59c50d23ce20c501b1dace40db9fe6b659", default-features = false, features = ["wasm"] }
+zenrav1e = { version = "0.2.0", git = "https://github.com/imazen/zenrav1e", rev = "7302935a9ca83f9ccdd82419008f2174a792bd83", default-features = false, features = ["wasm"] }
 
 [features]
 # Library default is pure-Rust and toolchain-free (matching zenrav1e 0.2):

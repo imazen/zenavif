@@ -50,7 +50,7 @@ println!("{}x{}", image.width(), image.height());
 - Encodes AVIF with optional gain map embedding via `GainMapConfig` (requires `encode` feature)
 - Encodes AVIF with [zenravif](https://lib.rs/crates/zenravif) or the pure-Rust SVT-AV1 port [zenav1-svt](https://github.com/imazen/zenav1-svt) (optional `encode` feature)
 - 100% safe Rust by default. Zero `unsafe` in the decode path.
-- Cooperative cancellation via the [`enough`](https://crates.io/crates/enough) crate
+- Cooperative cancellation and progress reporting via the [`enough`](https://crates.io/crates/enough) and [`how-far`](https://crates.io/crates/how-far) crates (`zencodec` `Pulse` / `SharedPulse`)
 
 Container inventory is opt-in with `inventory`; see the [metadata integration report](docs/METADATA_INTEGRATION.md) for the feature boundary and validation.
 
@@ -62,7 +62,7 @@ the source's channel order, subsampling, or bit depth), normalize with
 
 ```toml
 # Cargo.toml — add alongside zenavif
-zenpixels-convert = { version = "0.2.13", features = ["rgb"] }
+zenpixels-convert = { version = "0.6", features = ["rgb"] }
 ```
 
 ```rust
@@ -130,6 +130,12 @@ Cancellation differs by direction, by design:
 - **Encode** takes an `almost_enough::StopToken` (the encoder's backend uses the
   `almost_enough` crate) — build one with `StopToken::new(enough::Unstoppable)`
   for the no-op case, as the encode examples below show.
+- **zencodec `Pulse` & video sessions** — `AvifDecodeJob` / `AvifEncodeJob`, the
+  animation decoders, and AV1 video sessions (`Av1VideoDecoder::with_pulse`,
+  `Av1VideoEncoder::with_pulse` behind `media` / `media-encode`) forward
+  cooperative progress and cancellation into `rav1d-safe`, `zenrav1e`,
+  `zenav1-svt`, and `zenav1-aom`. Native decode cancellation preserves the
+  triggered `enough::StopReason` (`Cancelled`, `TimedOut`, etc.).
 
 ### Animation
 
@@ -340,6 +346,8 @@ let image = decode_with(&avif_data, &config, &Unstoppable).unwrap();
 | `zenav1-svt` | Synonym of `encode` (zenav1-svt is always built with it); kept for existing manifests |
 | `zenav1-aom` | EXPERIMENTAL second AV1 KEY-frame **decode** backend via zenav1-aom (`DecodeBackend::Zenav1Aom`; git-rev pinned). `zenav1-aom-decode` is an additive synonym. |
 | `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`; git-rev pinned). KEY-frame / still scope only: RGB/RGBA → 4:2:0 or 4:4:4 at 8, 10 or 12 bits, GBR identity at 4:4:4, alpha, and grayscale → monochrome. Animation and 4:2:2 are refused by name. |
+| `media` | `zencodec-media` `Av1VideoDecoder` session over `rav1d-safe` |
+| `media-encode` | Implies `media` and `encode`; adds `Av1VideoEncoder` over `zenrav1e` and `zenav1-svt` |
 | `unsafe-asm` | Decoding with hand-written assembly via C FFI (fastest, uses unsafe) |
 
 ## Building
@@ -440,15 +448,16 @@ The crates a production build pulls in, by feature. The `*-asm` features additio
 |---|---|---|
 | `rav1d-safe` | always | AV1 decoding (safe-Rust port of dav1d) |
 | `zenavif-parse`, `zencodec`, `zenpixels`, `zenpixels-convert`, `linear-srgb` | always | Imazen: AVIF container parsing, codec interfaces, pixel buffers and color conversion |
-| `enough`, `almost-enough`, `whereat` | always | Imazen: cooperative cancellation and error locations |
+| `enough`, `almost-enough`, `how-far`, `whereat` | always / `zencodec` | Imazen: cooperative cancellation, progress reporting, and error locations |
 | `archmage`, `magetypes`, `safe_unaligned_simd` | always (internal) | Imazen: safe SIMD dispatch; not part of the public API |
 | `imgref`, `rgb`, `bytemuck`, `thiserror`, `log` | always | image views, pixel types, safe casts, error types, logging |
 | `zenav1-svt`, `zenravif`, `zenavif-serialize`, `zenmeta` | `encode` | Imazen: the two AV1 encoders, AVIF writing, metadata |
+| `zencodec-media` | `media` / `media-encode` | Imazen: AV1 video decoder/encoder session traits (`Av1VideoDecoder`, `Av1VideoEncoder`) |
 | `zenav1-aom` | `zenav1-aom*` | Imazen: experimental AOM decode/encode backend |
 
 ## Workspace & release tags
 
-This repository is a Cargo workspace hosting [zenavif](https://crates.io/crates/zenavif) (repo root), [zenavif-parse](https://crates.io/crates/zenavif-parse) (`zenavif-parse/`), and [zenavif-serialize](https://crates.io/crates/zenavif-serialize) (`zenavif-serialize/`). The container crates were absorbed with full histories on 2026-07-16; release tags are crate-prefixed (`zenavif-vX.Y.Z`, `zenavif-parse-vX.Y.Z`, `zenavif-serialize-vX.Y.Z`), and historical tags retain their `avif-parse-v*` / `mp4parse-v*` lineage prefixes. Run `git submodule update --init` once per checkout for `zenavif-parse`'s corpus tests.
+This repository is a Cargo workspace hosting [zenavif](https://crates.io/crates/zenavif) (repo root), [zenravif](https://crates.io/crates/zenravif) (`crates/zenravif/`), [zenavif-parse](https://crates.io/crates/zenavif-parse) (`zenavif-parse/`), [zenavif-serialize](https://crates.io/crates/zenavif-serialize) (`zenavif-serialize/`), and `zenmp4` (`zenmp4/`). The container crates were absorbed with full histories on 2026-07-16; release tags are crate-prefixed (`zenavif-vX.Y.Z`, `zenavif-parse-vX.Y.Z`, `zenavif-serialize-vX.Y.Z`), and historical tags retain their `avif-parse-v*` / `mp4parse-v*` lineage prefixes. Run `git submodule update --init` once per checkout for `zenavif-parse`'s corpus tests.
 
 ## Credits
 

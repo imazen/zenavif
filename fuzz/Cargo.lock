@@ -458,9 +458,8 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rav1d-disjoint-mut"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cbd2760c57ac46ac60694819d029ab8c909698b8b3a43905e77f366680339a7"
+version = "0.4.1"
+source = "git+https://github.com/imazen/rav1d-safe?rev=95f219b9619691d5c18c3cb8c969c349753922ae#95f219b9619691d5c18c3cb8c969c349753922ae"
 dependencies = [
  "aligned",
  "loom",
@@ -470,9 +469,8 @@ dependencies = [
 
 [[package]]
 name = "rav1d-safe"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b43cdfd13a50bd907cc346a1d619cc7c17f8e213ed4c34c69626611837e00c60"
+version = "0.8.0"
+source = "git+https://github.com/imazen/rav1d-safe?rev=95f219b9619691d5c18c3cb8c969c349753922ae#95f219b9619691d5c18c3cb8c969c349753922ae"
 dependencies = [
  "aligned",
  "archmage",
@@ -482,6 +480,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "enough",
+ "how-far",
  "likely_stable",
  "nasm-rs",
  "parking_lot",
@@ -855,6 +854,7 @@ dependencies = [
  "whereat",
  "zenavif-parse",
  "zencodec",
+ "zencodec-coroutine",
  "zenpixels",
  "zenpixels-convert",
 ]
@@ -896,6 +896,18 @@ dependencies = [
  "how-far",
  "spin",
  "whereat",
+ "zenpixels",
+]
+
+[[package]]
+name = "zencodec-coroutine"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bcbf9ff2659ff4fef4867952c4471ef1c6b0e6580b88d99353df3b627feb01f"
+dependencies = [
+ "enough",
+ "spin",
+ "zencodec",
  "zenpixels",
 ]
 

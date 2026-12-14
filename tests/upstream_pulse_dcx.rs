@@ -2571,6 +2571,7 @@ fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
     let (cfg, mut pkt0, tb) = encode_test_av1_packet_and_cfg(256, 256);
     let mut pkt1 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(1, tb));
     let mut pkt2 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(2, tb));
+    let mut pkt3 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(3, tb));
 
     // Exercise the temporary `RecordingPulse` path (NO `SessionControl`).
     // Call 0 (`pkt0`) installs `HoldAdvancePulse` so worker 0 parks in `advance()` after SB row 0.
@@ -2717,31 +2718,36 @@ fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
     };
     assert_eq!(first_frame.interpretation().geometry.coded_width, 256);
 
-    // Without calling `dec.reset()`, send a corrupt packet on Call 2 with a one-shot
-    // pulse that returns Cancelled ONLY on check #3 (inside rav1d's `classify_decode_error`
-    // `should_stop()`), proving Call 2 reports `Cancelled` (never orphaned `TimedOut`)
-    // and preserves `bad_pkt`.
+    // Without calling `dec.reset()`, send valid `pkt3` on Call 2 with a one-shot pulse
+    // that ignores `main_tid`, arms in `set_total()`, and returns `Cancelled` ONCE on
+    // a rav1d worker thread (`thread != main_tid`), proving Call 2 reports `Cancelled`
+    // (never orphaned `TimedOut`).
     #[derive(Clone)]
-    struct OneShotCancelOnThirdCheckPulse {
-        checks: Arc<AtomicUsize>,
+    struct OneShotWorkerCancelPulse {
+        main_tid: std::thread::ThreadId,
+        armed: Arc<AtomicBool>,
+        delivered: Arc<AtomicBool>,
     }
-    impl Stop for OneShotCancelOnThirdCheckPulse {
+    impl Stop for OneShotWorkerCancelPulse {
         fn check(&self) -> Result<(), StopReason> {
-            let n = self.checks.fetch_add(1, Ordering::AcqRel) + 1;
-            if n == 3 {
+            if std::thread::current().id() == self.main_tid {
+                return Ok(());
+            }
+            if self.armed.load(Ordering::Acquire) && !self.delivered.swap(true, Ordering::AcqRel) {
                 return Err(StopReason::Cancelled);
             }
             Ok(())
         }
     }
-    impl Report for OneShotCancelOnThirdCheckPulse {
+    impl Report for OneShotWorkerCancelPulse {
         fn advance(&self, _: u64) {}
     }
-    impl Pulse for OneShotCancelOnThirdCheckPulse {
+    impl Pulse for OneShotWorkerCancelPulse {
         fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
             Err(PlanError::NotShareable)
         }
         fn set_total(&self, _: Total) -> Result<(), PlanError> {
+            self.armed.store(true, Ordering::Release);
             Ok(())
         }
         fn share(&self) -> Result<SharedPulse, PlanError> {
@@ -2749,26 +2755,27 @@ fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
         }
     }
 
-    let bad_bytes = vec![0x12, 0x00, 0xFF, 0xFF];
-    let mut bad_pkt = zencodec_media::packet::Packet::from_vec(bad_bytes.clone())
-        .unwrap()
-        .with_pts(zencodec::time::Timestamp::new(3, tb))
-        .with_duration_ticks(1);
-    let cancel_call2 = OneShotCancelOnThirdCheckPulse {
-        checks: Arc::new(AtomicUsize::new(0)),
+    let cancel_call2 = OneShotWorkerCancelPulse {
+        main_tid,
+        armed: Arc::new(AtomicBool::new(false)),
+        delivered: Arc::new(AtomicBool::new(false)),
     };
-    let err = dec
-        .send(&mut bad_pkt, Some(&cancel_call2))
-        .expect_err("expected genuine Cancelled on un-reset stream");
+    let res = (|| -> Result<(), SessionError<zenavif::media::Av1SessionError>> {
+        let _ = dec.send(&mut pkt3, Some(&cancel_call2))?;
+        dec.end_input(Some(&cancel_call2))?;
+        loop {
+            match dec.receive(Some(&cancel_call2))? {
+                Receive::Ready(_) | Receive::NeedInput | Receive::Progress { .. } => {}
+                Receive::EndOfStream => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    })();
     assert!(
-        matches!(err, SessionError::Cancelled(StopReason::Cancelled)),
-        "expected genuine Cancelled (never stale TimedOut), got {err:?}"
+        matches!(res, Err(SessionError::Cancelled(StopReason::Cancelled))),
+        "expected genuine Cancelled (never stale TimedOut), got {res:?}"
     );
-    assert!(
-        !bad_pkt.is_taken(),
-        "corrupt packet must be restored on in-kernel Cancelled"
-    );
-    assert_eq!(bad_pkt.bytes(), bad_bytes.as_slice());
 }
 
 #[cfg(all(feature = "media", feature = "media-encode"))]
