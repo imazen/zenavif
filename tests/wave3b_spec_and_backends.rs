@@ -7294,3 +7294,117 @@ fn controlled_gray8_opaque_mono_covering_outer_clap_over_colored_fill_1bpp() {
     drop(pdec);
     assert_eq!(ctrl_budget.reserved_bytes(), 0);
 }
+
+#[test]
+fn controlled_gray8_1000_nested_opaque_mono_layers_and_non_gray_pref_fast() {
+    let mono10 = std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").unwrap();
+    let p = AvifParser::from_bytes(&mono10).unwrap();
+    let tile_bytes = p.primary_data().unwrap().into_owned();
+    let av1c = p.av1_config().cloned().unwrap();
+    let ispe = p.spatial_extents().unwrap();
+    let (lw, lh) = (ispe.width, ispe.height);
+    let px = u64::from(lw) * u64::from(lh);
+
+    // 1,000 nested `[0..lw, 0..lh]` opaque 10-bit monochrome layers over a colored `canvas_fill_value`:
+    // top-down DSU sweep exits on the topmost layer per band, finishing header adoption rapidly
+    // and passing controlled `[Gray8]` under `.with_max_output(1 * px)`.
+    let n_layers = 1000usize;
+    let offsets = vec![(0i32, 0i32); n_layers];
+    let iovl_desc = iovl_descriptor(0, [u16::MAX, 0, 0, u16::MAX], lw, lh, &offsets);
+    let avif = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &iovl_desc);
+            let mut assocs = vec![(1u16, [(1u8, false), (2, false), (3, false)].as_slice())];
+            let mut layer_entries = Vec::with_capacity(n_layers + 1);
+            layer_entries.push(infe_v2(1, b"iovl"));
+            let mut dimg_targets = Vec::with_capacity(n_layers);
+            let mut iloc_specs = Vec::with_capacity(n_layers + 1);
+            iloc_specs.push(IlocItemSpec {
+                item_id: 1,
+                method: 1,
+                extents: vec![(0, 0, iovl_desc.len() as u64)],
+            });
+            for k in 0..n_layers {
+                let id = (k + 2) as u16;
+                layer_entries.push(infe_v2(id, b"av01"));
+                dimg_targets.push(id);
+                assocs.push((id, &[(1u8, false), (2, true), (3, false)]));
+                iloc_specs.push(IlocItemSpec {
+                    item_id: id,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                });
+            }
+            let props = iprp_box(
+                &[
+                    prop_ispe(lw, lh),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                ],
+                &assocs,
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &dimg_targets)]);
+            let iloc = iloc_v1_u32(&iloc_specs);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&layer_entries),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_bytes,
+    );
+
+    // 1. Gray8 preference adopts Gray8 quickly and passes 1 B/px output cap.
+    let budget_gray = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl_gray = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_output(px))
+        .dyn_controlled_decoder(&[PixelFormat::GRAY8_SRGB], budget_gray.clone())
+        .unwrap();
+    let mut pdec_gray = PolicyDecoder::new(ctrl_gray, PolicySet::new());
+    let mut src_gray = SliceReadAt::new(&avif);
+    let mut sink_gray = CollectSink::new();
+    drive_from_read_at(
+        &mut pdec_gray,
+        &mut src_gray,
+        &mut sink_gray,
+        None,
+        DriveOptions::default(),
+    )
+    .expect("1000 nested mono layers with [Gray8] must succeed quickly under 1 B/px cap");
+    assert_eq!(
+        sink_gray.pixel_format().unwrap().layout(),
+        PixelFormat::GRAY8_SRGB.layout()
+    );
+    drop(pdec_gray);
+    assert_eq!(budget_gray.reserved_bytes(), 0);
+
+    // 2. Non-gray preference (`[RGB16]`) skips the overlay coverage sweep cleanly and outputs `RGB16`.
+    let budget_rgb = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl_rgb = AvifDecoderConfig::new()
+        .job()
+        .dyn_controlled_decoder(&[PixelFormat::RGB16_SRGB], budget_rgb.clone())
+        .unwrap();
+    let mut pdec_rgb = PolicyDecoder::new(ctrl_rgb, PolicySet::new());
+    let mut src_rgb = SliceReadAt::new(&avif);
+    let mut sink_rgb = CollectSink::new();
+    drive_from_read_at(
+        &mut pdec_rgb,
+        &mut src_rgb,
+        &mut sink_rgb,
+        None,
+        DriveOptions::default(),
+    )
+    .expect("1000 nested mono layers with [RGB16] must decode RGB16");
+    assert_eq!(
+        sink_rgb.pixel_format().unwrap().layout(),
+        PixelFormat::RGB16_SRGB.layout()
+    );
+    drop(pdec_rgb);
+    assert_eq!(budget_rgb.reserved_bytes(), 0);
+}

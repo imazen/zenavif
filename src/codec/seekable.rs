@@ -957,6 +957,7 @@ pub(super) fn build_decode_plan(
     meta: &SparseAvifMeta,
     native_info: &NativeImageInfo,
     preferred: &[PixelFormat],
+    stop: &(impl Stop + ?Sized),
 ) -> Result<DecodePlan> {
     let cfg = job.effective_config();
     let will_bake = will_auto_orient(job.orientation);
@@ -1074,8 +1075,20 @@ pub(super) fn build_decode_plan(
     } else {
         let is_whole_image_non_overlay =
             !meta.is_overlay() && (will_bake || !meta.pre_transforms().is_empty());
+        let requests_gray8 = super::negotiate::wants_whole_image_gray8_collapse(
+            &native_strip_format,
+            preferred,
+            icc_allows_native_gray(native_info),
+        );
         let overlay_neutral_candidate = meta.is_overlay()
-            && crate::overlay::overlay_opaque_mono_covers_canvas(meta, cfg.apply_clean_aperture);
+            && !native_gray
+            && mono_source
+            && requests_gray8
+            && crate::overlay::overlay_opaque_mono_covers_canvas(
+                meta,
+                cfg.apply_clean_aperture,
+                stop,
+            )?;
         let target = if (is_whole_image_non_overlay || overlay_neutral_candidate)
             && !native_gray
             && mono_source
@@ -2024,7 +2037,7 @@ fn push_decoder_from_source_inner(
         None,
         None,
     )?;
-    let plan = build_decode_plan(&job, &meta, &probe_native, preferred)?;
+    let plan = build_decode_plan(&job, &meta, &probe_native, preferred, stop)?;
     let mut av1 = Av1FrameBackend::new_for_managed(&cfg)?;
     let tile_opts = FrameConvertOpts {
         prefer_8bit: cfg.prefer_8bit,

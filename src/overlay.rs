@@ -117,23 +117,36 @@ fn overlay_visible_canvas_rect(meta: &SparseAvifMeta, apply_clap: bool) -> (i64,
     )
 }
 
+#[inline]
+fn dsu_find(next: &mut [usize], mut i: usize) -> usize {
+    while next[i] != i {
+        next[i] = next[next[i]];
+        i = next[i];
+    }
+    i
+}
+
 /// Returns `true` when an `iovl`'s visible post-`clap` canvas pixels are guaranteed
-/// neutral if every monochrome layer decodes neutral (using a Y-band 1D sweep
-/// across all layers in z-order with no fixed layer-count cap).
-pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_clap: bool) -> bool {
+/// neutral if every monochrome layer decodes neutral (using top-down DSU interval
+/// jumping per Y-band with cooperative `stop` cancellation and no fixed layer cap).
+pub(crate) fn overlay_opaque_mono_covers_canvas(
+    meta: &SparseAvifMeta,
+    apply_clap: bool,
+    stop: &(impl Stop + ?Sized),
+) -> Result<bool> {
     let Some(ovl) = meta.overlay_config() else {
-        return false;
+        return Ok(false);
     };
     let fill_neutral = ovl.canvas_fill_value[0] == ovl.canvas_fill_value[1]
         && ovl.canvas_fill_value[1] == ovl.canvas_fill_value[2];
     let layer_count = meta.overlay_layer_count();
     if fill_neutral && layer_count == 0 {
-        return true;
+        return Ok(true);
     }
 
     let (vx0, vy0, vx1, vy1) = overlay_visible_canvas_rect(meta, apply_clap);
     if vx1 <= vx0 || vy1 <= vy0 {
-        return false;
+        return Ok(false);
     }
 
     // Fast path: when canvas fill is neutral and every layer is monochrome, the
@@ -145,7 +158,7 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
                 .is_some_and(|c| c.monochrome)
         })
     {
-        return true;
+        return Ok(true);
     }
 
     struct LayerRect {
@@ -163,11 +176,14 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
     ys.push(vy1);
 
     for i in 0..layer_count {
+        if i % 64 == 0 {
+            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        }
         let Some(layer) = meta.overlay_layer(i) else {
-            return false;
+            return Ok(false);
         };
         let Some(av1c) = layer.av1_config().or_else(|| layer.tile_av1_config()) else {
-            return false;
+            return Ok(false);
         };
         let raw_dims = layer
             .grid_config()
@@ -183,7 +199,7 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
             layer.mirror(),
             apply_clap,
         ) else {
-            return false;
+            return Ok(false);
         };
         let (ox, oy) = ovl.layer_offsets.get(i).copied().unwrap_or((0, 0));
         let x0 = i64::from(ox).clamp(vx0, vx1);
@@ -205,14 +221,15 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
     }
 
     if fill_neutral && rects.iter().all(|r| r.monochrome) {
-        return true;
+        return Ok(true);
     }
 
     ys.sort_unstable();
     ys.dedup();
     let mut xs = Vec::new();
-    let mut row = Vec::new();
+    let mut next = Vec::new();
     for band in ys.windows(2) {
+        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
         let (by0, by1) = (band[0], band[1]);
         if by1 <= by0 {
             continue;
@@ -232,25 +249,41 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
         if nx == 0 {
             continue;
         }
-        row.clear();
-        row.resize(nx, fill_neutral);
-        for r in &rects {
+        next.clear();
+        next.extend(0..=nx);
+        let mut remaining = nx;
+
+        // Top-down DSU interval jumping: each horizontal cell in a Y-band is
+        // visited at most once, and covering layers exit immediately.
+        for r in rects.iter().rev() {
             if r.y0 > by0 || r.y1 < by1 {
                 continue;
             }
             let ix0 = xs.partition_point(|&x| x < r.x0);
             let ix1 = xs.partition_point(|&x| x < r.x1);
             if !r.monochrome {
-                row[ix0..ix1].fill(false);
+                if dsu_find(&mut next, ix0) < ix1 {
+                    return Ok(false);
+                }
             } else if !r.has_alpha {
-                row[ix0..ix1].fill(true);
+                let target = dsu_find(&mut next, ix1);
+                let mut idx = dsu_find(&mut next, ix0);
+                while idx < ix1 {
+                    let nxt = dsu_find(&mut next, idx + 1);
+                    next[idx] = target;
+                    remaining -= 1;
+                    idx = nxt;
+                }
+                if remaining == 0 {
+                    break;
+                }
             }
         }
-        if row.iter().any(|&c| !c) {
-            return false;
+        if remaining > 0 && !fill_neutral {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// Apply a single container transform step (`clap` -> `irot` -> `imir`) to pixels.

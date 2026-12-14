@@ -3869,7 +3869,11 @@ impl BMFFBox<'_, '_> {
         if limit <= prealloc_cap {
             let mut tmp = [0u8; 64 * 1024];
             loop {
-                let n = self.content.read(&mut tmp)?;
+                let n = match self.content.read(&mut tmp) {
+                    Ok(n) => n,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
                 if n == 0 {
                     break;
                 }
@@ -6446,6 +6450,41 @@ mod sidecar_extent_tests {
         let buf = src.read_into_vec_with_prealloc(1024).unwrap();
         assert_eq!(buf.len(), 1024);
         assert_eq!(buf.capacity(), 1024);
+    }
+
+    #[test]
+    fn read_into_vec_with_prealloc_retries_eintr() {
+        struct InterruptedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            reads: usize,
+        }
+        impl Read for InterruptedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                if self.reads % 2 == 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "transient eintr",
+                    ));
+                }
+                let rem = &self.data[self.pos..];
+                let n = rem.len().min(buf.len()).min(128);
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let payload: std::vec::Vec<u8> = (0..1024).map(|i| (i & 0xFF) as u8).collect();
+        let mut inner = InterruptedReader { data: &payload, pos: 0, reads: 0 };
+        let tmp = &mut OffsetReader::new(&mut inner);
+        let mut src = BMFFBox {
+            head: RawBoxHeader { name: BoxType::ItemDataBox, size: 1024, offset: 0, uuid: None },
+            content: <_ as Read>::take(tmp as &mut dyn BoxRead, 1024),
+        };
+        let out = src.read_into_vec_with_prealloc(1024).unwrap();
+        assert_eq!(out, payload);
+        assert_eq!(out.capacity(), 1024);
     }
 
     #[test]

@@ -472,6 +472,23 @@ pub(crate) fn negotiate_peak_bytes_with_neutral(
     fallback_floor.unwrap_or((native_bytes, native_bpp))
 }
 
+/// Returns `true` when `preferred` could trigger whole-image neutral `Gray8`
+/// collapse from `native`. Used to avoid running overlay coverage sweeps when
+/// no grayscale output format can be selected.
+pub(super) fn wants_whole_image_gray8_collapse(
+    native: &PixelFormat,
+    preferred: &[PixelFormat],
+    icc_allows_gray: bool,
+) -> bool {
+    icc_allows_gray
+        && !preferred.is_empty()
+        && !preferred.iter().any(|p| format_matches(p, native))
+        && preferred.iter().any(|p| {
+            p.layout().order() == zenpixels::ChannelOrder::Gray
+                && p.layout().sample() == SampleType::U8
+        })
+}
+
 /// Predict the exact output [`PixelFormat`] that [`negotiate_format`] will produce on
 /// a non-overlay whole-image path (including neutral monochrome collapse to `Gray8`).
 pub(crate) fn negotiate_whole_image_descriptor(
@@ -483,11 +500,7 @@ pub(crate) fn negotiate_whole_image_descriptor(
     if preferred.is_empty() || preferred.iter().any(|p| format_matches(p, native)) {
         return None;
     }
-    if icc_allows_gray
-        && preferred.iter().any(|p| {
-            p.layout().order() == zenpixels::ChannelOrder::Gray
-                && p.layout().sample() == SampleType::U8
-        })
+    if wants_whole_image_gray8_collapse(native, preferred, icc_allows_gray)
         && let Ok(probe) = PixelBuf::new(1, 1, native.clone())
     {
         let probe = probe.with_origin(source_color.color_origin());

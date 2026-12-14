@@ -1808,7 +1808,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         None,
         None,
     )?;
-    let plan = build_decode_plan(&job, &meta, &probe_native, &preferred)?;
+    let plan = build_decode_plan(&job, &meta, &probe_native, &preferred, stop)?;
 
     if S::CONTROLLED {
         let output_bytes = u64::from(plan.output_width)
