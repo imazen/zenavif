@@ -2572,6 +2572,8 @@ fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
     let mut pkt1 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(1, tb));
     let mut pkt2 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(2, tb));
     let mut pkt3 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(3, tb));
+    let mut pkt4 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(4, tb));
+    let mut pkt5 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(5, tb));
 
     // Exercise the temporary `RecordingPulse` path (NO `SessionControl`).
     // Call 0 (`pkt0`) installs `HoldAdvancePulse` so worker 0 parks in `advance()` after SB row 0.
@@ -2718,24 +2720,71 @@ fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
     };
     assert_eq!(first_frame.interpretation().geometry.coded_width, 256);
 
-    // Without calling `dec.reset()`, send valid `pkt3` on Call 2 with a pulse that
-    // ignores `main_tid`, arms in `set_total()`, and persistently returns `Cancelled`
-    // on rav1d worker threads (`thread != main_tid`) while `armed` is true, proving
-    // Call 2 reports `Cancelled` (never orphaned `TimedOut`).
+    // Without calling `dec.reset()`, synchronize a worker inside `rav1d` so Call 2 stays
+    // installed on `dec` until the worker polls cancellation:
+    //  - `pkt3` goes to `fc[1]` and parks in `HoldAdvance2::advance()` waiting on `call2_live`.
+    //    Draining `receive(None)` collects `pkt1`.
+    //  - `pkt4` goes to `fc[0]`, leaving `next == 1` (`fc[1]`). Draining `receive(None)` collects `pkt2`.
+    //  - `send(&mut pkt5, Some(&cancel_call2))` installs `cancel_call2`, wakes `HoldAdvance2`
+    //    on main_tid check #2, and blocks in `rav1d_submit_frame` waiting on `fc[1]` while
+    //    `cancel_call2` stays live, so `pkt3` MUST poll and latch `StopReason::Cancelled`.
+    let call2_live: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_cancelled = Arc::new(AtomicBool::new(false));
+
+    #[derive(Clone)]
+    struct HoldAdvance2 {
+        call2_live: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl Stop for HoldAdvance2 {
+        fn check(&self) -> Result<(), StopReason> {
+            Ok(())
+        }
+    }
+    impl Report for HoldAdvance2 {
+        fn advance(&self, _: u64) {
+            let (lock, cv) = &*self.call2_live;
+            let guard = lock.lock().unwrap();
+            if *guard {
+                return;
+            }
+            let (after, _) = cv
+                .wait_timeout_while(guard, std::time::Duration::from_secs(2), |ready| !*ready)
+                .unwrap();
+            assert!(*after, "Call 2 cancel_call2 never became active");
+        }
+    }
+    impl Pulse for HoldAdvance2 {
+        fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
+            Err(PlanError::NotShareable)
+        }
+        fn set_total(&self, _: Total) -> Result<(), PlanError> {
+            Ok(())
+        }
+        fn share(&self) -> Result<SharedPulse, PlanError> {
+            Ok(SharedPulse::new(self.clone()))
+        }
+    }
+
     #[derive(Clone)]
     struct WorkerCancelPulse {
         main_tid: std::thread::ThreadId,
-        armed: Arc<AtomicBool>,
+        main_checks: Arc<AtomicUsize>,
+        call2_live: Arc<(Mutex<bool>, Condvar)>,
+        worker_cancelled: Arc<AtomicBool>,
     }
     impl Stop for WorkerCancelPulse {
         fn check(&self) -> Result<(), StopReason> {
             if std::thread::current().id() == self.main_tid {
+                if self.main_checks.fetch_add(1, Ordering::AcqRel) + 1 == 2 {
+                    let (lock, cv) = &*self.call2_live;
+                    let mut g = lock.lock().unwrap();
+                    *g = true;
+                    cv.notify_all();
+                }
                 return Ok(());
             }
-            if self.armed.load(Ordering::Acquire) {
-                return Err(StopReason::Cancelled);
-            }
-            Ok(())
+            self.worker_cancelled.store(true, Ordering::Release);
+            Err(StopReason::Cancelled)
         }
     }
     impl Report for WorkerCancelPulse {
@@ -2746,7 +2795,6 @@ fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
             Err(PlanError::NotShareable)
         }
         fn set_total(&self, _: Total) -> Result<(), PlanError> {
-            self.armed.store(true, Ordering::Release);
             Ok(())
         }
         fn share(&self) -> Result<SharedPulse, PlanError> {
@@ -2754,24 +2802,46 @@ fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
         }
     }
 
-    let armed_call2 = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        dec.send(
+            &mut pkt3,
+            Some(&HoldAdvance2 {
+                call2_live: Arc::clone(&call2_live),
+            })
+        )
+        .unwrap(),
+        SendStatus::Accepted
+    );
+    assert!(matches!(dec.receive(None).unwrap(), Receive::Ready(_)));
+
+    assert_eq!(dec.send(&mut pkt4, None).unwrap(), SendStatus::Accepted);
+    assert!(matches!(dec.receive(None).unwrap(), Receive::Ready(_)));
+
     let cancel_call2 = WorkerCancelPulse {
         main_tid,
-        armed: Arc::clone(&armed_call2),
+        main_checks: Arc::new(AtomicUsize::new(0)),
+        call2_live: Arc::clone(&call2_live),
+        worker_cancelled: Arc::clone(&worker_cancelled),
     };
-    let res = (|| -> Result<(), SessionError<zenavif::media::Av1SessionError>> {
-        let _ = dec.send(&mut pkt3, Some(&cancel_call2))?;
-        dec.end_input(Some(&cancel_call2))?;
-        loop {
-            match dec.receive(Some(&cancel_call2))? {
-                Receive::Ready(_) | Receive::NeedInput | Receive::Progress { .. } => {}
-                Receive::EndOfStream => break,
-                _ => {}
+    let send5 = dec.send(&mut pkt5, Some(&cancel_call2));
+    assert!(
+        worker_cancelled.load(Ordering::Acquire),
+        "worker must observe Call 2 cancellation while send(&mut pkt5) holds pulse active"
+    );
+    let res = match send5 {
+        Ok(SendStatus::Accepted | SendStatus::ReceivePending) => (|| {
+            dec.end_input(Some(&cancel_call2))?;
+            loop {
+                match dec.receive(Some(&cancel_call2))? {
+                    Receive::Ready(_) | Receive::NeedInput | Receive::Progress { .. } => {}
+                    Receive::EndOfStream => break Ok(()),
+                    _ => {}
+                }
             }
-        }
-        Ok(())
-    })();
-    armed_call2.store(false, Ordering::Release);
+        })(),
+        Ok(other) => panic!("unexpected {other:?}"),
+        Err(e) => Err(e),
+    };
     assert!(
         matches!(res, Err(SessionError::Cancelled(StopReason::Cancelled))),
         "expected genuine Cancelled (never stale TimedOut), got {res:?}"
