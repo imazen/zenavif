@@ -320,13 +320,15 @@ pub(crate) struct ExtractedMeta {
 // Shared meta-box and item-graph helpers
 // ============================================================================
 
-/// Get item extents (construction method + ranges) from parsed `iloc` items.
-pub(crate) fn get_item_extents(meta: &AvifInternalMeta, item_id: u32) -> Result<ItemExtents> {
-    let item = meta
-        .iloc_items
-        .iter()
-        .find(|item| item.item_id == item_id)
-        .ok_or_else(|| at!(Error::InvalidData("item not found in iloc")))?;
+/// Try to get item extents (construction method + ranges) from parsed `iloc` items.
+/// Returns `Ok(None)` when `item_id` has no `iloc` entry.
+pub(crate) fn try_get_item_extents(
+    meta: &AvifInternalMeta,
+    item_id: u32,
+) -> Result<Option<ItemExtents>> {
+    let Some(item) = meta.iloc_items.iter().find(|item| item.item_id == item_id) else {
+        return Ok(None);
+    };
 
     let mut extents = TryVec::new();
     for extent in &item.extents {
@@ -334,10 +336,16 @@ pub(crate) fn get_item_extents(meta: &AvifInternalMeta, item_id: u32) -> Result<
             .push(extent.extent_range.clone())
             .map_err(|e| at!(Error::from(e)))?;
     }
-    Ok(ItemExtents {
+    Ok(Some(ItemExtents {
         construction_method: item.construction_method,
         extents,
-    })
+    }))
+}
+
+/// Get item extents (construction method + ranges) from parsed `iloc` items.
+pub(crate) fn get_item_extents(meta: &AvifInternalMeta, item_id: u32) -> Result<ItemExtents> {
+    try_get_item_extents(meta, item_id)?
+        .ok_or_else(|| at!(Error::InvalidData("item not found in iloc")))
 }
 
 /// Check if an auxiliary type URN identifies a depth auxiliary image.
@@ -544,9 +552,9 @@ pub(crate) fn extract_meta_items(
             continue;
         };
         if info.item_type == b"Exif" && exif_item.is_none() {
-            exif_item = Some(get_item_extents(meta, desc_item_id)?);
+            exif_item = try_get_item_extents(meta, desc_item_id)?;
         } else if info.is_xmp && xmp_item.is_none() {
-            xmp_item = Some(get_item_extents(meta, desc_item_id)?);
+            xmp_item = try_get_item_extents(meta, desc_item_id)?;
         }
     }
 

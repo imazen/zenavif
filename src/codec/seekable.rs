@@ -43,7 +43,9 @@ use crate::convert::descriptor_with_cicp;
 use crate::decoder_managed::cicp_map::color_fields_from_container;
 use crate::decoder_managed::frame_backend::{Av1FrameBackend, DecodedAv1Frame};
 use crate::decoder_managed::frame_convert::{ContainerProps, FrameConvertOpts, FrameSupplements};
-pub(super) use crate::decoder_managed::grid::{check_grid_tile_uniformity, stitch_tile_row};
+pub(super) use crate::decoder_managed::grid::{
+    check_grid_tile_uniformity, stitch_tile_row, validate_grid_row_coverage,
+};
 use crate::error::{Error, Result};
 use crate::image::{
     AvifDepthMap, AvifGainMap, ChromaSampling, ColorPrimaries, ColorRange,
@@ -1768,9 +1770,17 @@ fn push_decoder_from_source_inner(
                 let frame =
                     av1.decode_rav1d_frame(&tile_bytes, "Failed to decode grid tile", stop)?;
                 let (tile_px, _) = convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
-                check_grid_tile_uniformity(&mut expected_tile, &tile_px)?;
                 row_tiles.push(tile_px);
             }
+
+            validate_grid_row_coverage(
+                &row_tiles,
+                &mut expected_tile,
+                grid_rows,
+                cols,
+                out_w as usize,
+                out_h as usize,
+            )?;
 
             let tile_h = row_tiles[0].height();
             let strip_h = tile_h.min(out_h.saturating_sub(y_offset));

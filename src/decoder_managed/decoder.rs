@@ -206,6 +206,36 @@ impl ManagedAvifDecoder {
         })
     }
 
+    pub(super) fn supplements_lenient_xmp(&self, source: MetadataSource) -> FrameSupplements {
+        let xmp = match source {
+            MetadataSource::Primary => self.parser.xmp(),
+            MetadataSource::Animation => self.parser.animation_xmp(),
+        };
+        FrameSupplements {
+            exif: self.exif_for(source),
+            xmp: xmp.and_then(|r| r.ok()).map(|v| v.into_owned()),
+            gain_map: self.extract_gain_map(),
+            depth_map: self.extract_depth_map(),
+        }
+    }
+
+    pub(super) fn convert_tile_frame(
+        &self,
+        tile: DecodedAv1Frame,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<PixelBuf> {
+        let props = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
+        let (pixels, _info) = Av1FrameBackend::convert_to_image(
+            tile,
+            None,
+            props,
+            FrameSupplements::default(),
+            self.convert_opts(),
+            stop,
+        )?;
+        Ok(pixels)
+    }
+
     pub(super) fn convert_backend_frame_from(
         &self,
         primary: DecodedAv1Frame,

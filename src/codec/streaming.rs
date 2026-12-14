@@ -49,6 +49,7 @@ pub struct AvifStreamingDecoder {
     pub(super) grid_rows: u32,
     pub(super) grid_cols: u32,
     pub(super) current_grid_row: u32,
+    pub(super) expected_tile: Option<(u32, u32, PixelFormat)>,
     /// Pixel descriptor with CICP metadata for strip buffers.
     pub(super) strip_descriptor: PixelFormat,
     /// Reusable strip buffer for the current tile-row or strip conversion.
@@ -190,6 +191,11 @@ impl AvifStreamingDecoder {
         if self.decoder.is_some() {
             // Grid path: decode one tile-row per call.
             if self.current_grid_row >= self.grid_rows {
+                if self.y_offset < self.output_height {
+                    return Err(at!(Error::Malformed(
+                        "grid tiles do not cover the declared output dimensions"
+                    )));
+                }
                 return Ok(None);
             }
 
@@ -203,9 +209,14 @@ impl AvifStreamingDecoder {
                     &self.pulse,
                 )?;
 
-            if tiles.is_empty() {
-                return Ok(None);
-            }
+            crate::decoder_managed::grid::validate_grid_row_coverage(
+                &tiles,
+                &mut self.expected_tile,
+                self.grid_rows as usize,
+                self.grid_cols as usize,
+                self.output_width as usize,
+                self.output_height as usize,
+            )?;
 
             let tile_h = tiles[0].height();
             let strip_h = tile_h.min(self.output_height.saturating_sub(self.y_offset));
@@ -268,6 +279,7 @@ mod tests {
             grid_rows: 1,
             grid_cols: 2,
             current_grid_row: 0,
+            expected_tile: None,
             strip_descriptor: PixelFormat::RGB16_SRGB,
             strip_buffer: None,
             strip_converter: None,

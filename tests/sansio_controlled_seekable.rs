@@ -754,6 +754,21 @@ fn six_path_parity_matrix_across_formats_layouts_and_options() {
             .push_decoder_from_source(&mut shim, &mut sink3, &[])
             .is_err()
     );
+    assert!(
+        AvifDecoderConfig::new()
+            .job()
+            .streaming_decoder(Cow::Borrowed(&alpha_grid), &[])
+            .is_err(),
+        "pull StreamingDecode must also reject grid+alpha"
+    );
+    let mut sink4 = CollectSink::new();
+    assert!(
+        AvifDecoderConfig::new()
+            .job()
+            .push_decoder(Cow::Borrowed(&alpha_grid), &mut sink4, &[])
+            .is_err(),
+        "PushDecode must also reject grid+alpha"
+    );
 }
 
 #[test]
@@ -3281,4 +3296,245 @@ fn controlled_incremental_seekable_reconstruct_hdr_rotation_bake_budget() {
         })
         .push_decoder_from_source(&mut shim_ok, &mut sink_s_ok, &[])
         .unwrap();
+}
+
+fn parse_sparse_bytes(data: &[u8]) -> SparseAvifMeta {
+    let boxes = scan_top_boxes(data);
+    let ftyp = boxes.iter().find(|b| b.fourcc() == *b"ftyp").unwrap();
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
+    SparseAvifMeta::parse(
+        &data[ftyp.payload_offset() as usize..ftyp.end_offset().unwrap() as usize],
+        &data[meta.payload_offset() as usize..meta.end_offset().unwrap() as usize],
+        meta.offset(),
+        &zenavif_parse::DecodeConfig::default(),
+        &enough::Unstoppable,
+    )
+    .unwrap()
+}
+
+#[test]
+fn underfilling_grid_rejected_across_all_decode_paths() {
+    let orig = std::fs::read(
+        "zenavif-parse/av1-avif/testFiles/Microsoft/Summer_in_Tomsk_720p_5x4_grid.avif",
+    )
+    .unwrap();
+    let sparse = parse_sparse_bytes(&orig);
+    let boxes = scan_top_boxes(&orig);
+    let meta = boxes.iter().find(|b| b.fourcc() == *b"meta").unwrap();
+    let desc_loc = sparse.grid_descriptor_extents().unwrap();
+    let desc_off = match desc_loc.extents()[0] {
+        ExtentSource::FileRange { offset, .. } => offset as usize,
+        ExtentSource::IdatRange { offset, .. } => {
+            let (idat_start, _) = sparse.idat_range_in_meta().unwrap();
+            meta.payload_offset() as usize + idat_start + offset as usize
+        }
+        _ => panic!("unexpected grid descriptor extent"),
+    };
+    let long_dims = (orig[desc_off + 1] & 1) != 0;
+    let (cur_w, cur_h) = if long_dims {
+        (
+            u32::from_be_bytes(orig[desc_off + 4..desc_off + 8].try_into().unwrap()),
+            u32::from_be_bytes(orig[desc_off + 8..desc_off + 12].try_into().unwrap()),
+        )
+    } else {
+        (
+            u32::from(u16::from_be_bytes(
+                orig[desc_off + 4..desc_off + 6].try_into().unwrap(),
+            )),
+            u32::from(u16::from_be_bytes(
+                orig[desc_off + 6..desc_off + 8].try_into().unwrap(),
+            )),
+        )
+    };
+    assert!(cur_w > 0 && cur_h > 0);
+
+    let patch_grid = |new_w: u32, new_h: u32| -> Vec<u8> {
+        let mut out = orig.clone();
+        if long_dims {
+            out[desc_off + 4..desc_off + 8].copy_from_slice(&new_w.to_be_bytes());
+            out[desc_off + 8..desc_off + 12].copy_from_slice(&new_h.to_be_bytes());
+        } else {
+            out[desc_off + 4..desc_off + 6].copy_from_slice(&(new_w as u16).to_be_bytes());
+            out[desc_off + 6..desc_off + 8].copy_from_slice(&(new_h as u16).to_be_bytes());
+        }
+        out
+    };
+
+    for (label, bad_avif) in [
+        ("horizontal_underfill", patch_grid(cur_w + 100, cur_h)),
+        ("vertical_underfill", patch_grid(cur_w, cur_h + 100)),
+    ] {
+        // 1. Decode
+        assert!(
+            AvifDecoderConfig::new()
+                .job()
+                .decoder(Cow::Borrowed(&bad_avif), &[])
+                .and_then(|d| d.decode())
+                .is_err(),
+            "{label}: Decode must reject underfilling grid"
+        );
+
+        // 2. StreamingDecode
+        let stream_res = AvifDecoderConfig::new()
+            .job()
+            .streaming_decoder(Cow::Borrowed(&bad_avif), &[])
+            .and_then(|mut s| {
+                while s.next_batch()?.is_some() {}
+                Ok(())
+            });
+        assert!(
+            stream_res.is_err(),
+            "{label}: StreamingDecode must reject underfilling grid"
+        );
+
+        // 3. PushDecode
+        let mut sink_p = CollectSink::new();
+        assert!(
+            AvifDecoderConfig::new()
+                .job()
+                .push_decoder(Cow::Borrowed(&bad_avif), &mut sink_p, &[])
+                .is_err(),
+            "{label}: PushDecode must reject underfilling grid"
+        );
+
+        // 4. push_decoder_from_source
+        let mut shim = ReadAtShim(SliceReadAt::new(&bad_avif));
+        let mut sink_s = CollectSink::new();
+        assert!(
+            AvifDecoderConfig::new()
+                .job()
+                .push_decoder_from_source(&mut shim, &mut sink_s, &[])
+                .is_err(),
+            "{label}: push_decoder_from_source must reject underfilling grid"
+        );
+
+        // 5. IncrementalDecode
+        let mut inc = AvifDecoderConfig::new()
+            .job()
+            .dyn_incremental_decoder(&[])
+            .unwrap();
+        let mut sink_i = CollectSink::new();
+        assert!(
+            drive_from_slice(&mut *inc, &bad_avif, &mut sink_i, None, 1024).is_err(),
+            "{label}: IncrementalDecode must reject underfilling grid"
+        );
+
+        // 6. ControlledIncrementalDecode
+        let budget = StorageBudget::new(16 * 1024 * 1024, 1024);
+        let ctrl = AvifDecoderConfig::new()
+            .job()
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut pdec = PolicyDecoder::new(ctrl, PolicySet::new());
+        let mut src = SliceReadAt::new(&bad_avif);
+        let mut sink_c = CollectSink::new();
+        assert!(
+            drive_from_read_at(
+                &mut pdec,
+                &mut src,
+                &mut sink_c,
+                None,
+                DriveOptions::default()
+            )
+            .is_err(),
+            "{label}: ControlledIncrementalDecode must reject underfilling grid"
+        );
+        drop(pdec);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+
+        // 7. ManagedAvifDecoder::decode_to_sink
+        let mut mdec =
+            zenavif::ManagedAvifDecoder::new(&bad_avif, &zenavif::DecoderConfig::default())
+                .unwrap();
+        let mut sink_m = CollectSink::new();
+        assert!(
+            mdec.decode_to_sink(&zenavif::Unstoppable, &mut sink_m)
+                .is_err(),
+            "{label}: decode_to_sink must reject underfilling grid"
+        );
+    }
+}
+
+#[test]
+fn controlled_tight_budget_admits_primary_after_evicting_peek_cache() {
+    let base = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+    // Pad the AV1 OBU payload so `primary_len` exceeds both the 64B prefix cache
+    // and the decoded 5x3 strip output (~45 bytes), ensuring the tight budget
+    // succeeds iff `peek_cache` is evicted before admitting `primary_len`.
+    let data = build_padded_obu_avif(&base, 2048);
+
+    let sparse = parse_sparse_bytes(&data);
+    let primary_len: usize = sparse
+        .primary_extents()
+        .extents()
+        .iter()
+        .map(|ext| match ext {
+            ExtentSource::FileRange { len, .. } => *len as usize,
+            _ => panic!("expected FileRange extent"),
+        })
+        .sum();
+    assert!(primary_len > 64, "primary item must exceed peek prefix");
+
+    let total_budget = 512 * 1024usize;
+    let budget = StorageBudget::new(total_budget, 256);
+    let dec = AvifDecoderConfig::new()
+        .job()
+        .dyn_controlled_decoder(&[], budget.clone())
+        .unwrap();
+    let baseline_bytes = budget.reserved_bytes();
+    let mut src = SliceReadAt::new(&data);
+    let mut sink = CollectSink::new();
+    let mut stepper = ControlledStepper::new(dec, &mut sink);
+    let mut cursor = ReadAtCursor::new(DriveOptions::default());
+
+    let final_boundary = loop {
+        match cursor.next(&mut src, &mut stepper, None).unwrap() {
+            Yield::Output(ControlledEvent::Suspended(b)) => match b.facts().state {
+                InterpretationState::Provisional => {
+                    stepper
+                        .resume(b.id(), BoundaryAction::ContinueReading, None)
+                        .unwrap();
+                }
+                InterpretationState::Final => break b,
+                other => panic!("unexpected boundary state {other:?}"),
+            },
+            Yield::Output(ControlledEvent::Decode(_)) => continue,
+            other => panic!("unexpected event before Final: {other:?}"),
+        }
+    };
+
+    // Cached sequence-header prefix is currently held in `StorageBudget`.
+    let reserved_at_final = budget.reserved_bytes();
+    assert!(
+        reserved_at_final > baseline_bytes,
+        "expected peek_cache bytes reserved in StorageBudget at Final"
+    );
+
+    // Pin the budget so only `primary_len` bytes remain free — NOT enough to
+    // hold both `peek_cache` and the primary item concurrently. Controlled decode
+    // must evict `peek_cache` before retrying admission and succeed cleanly.
+    let avail = total_budget - reserved_at_final;
+    let pin = budget.bytes(avail - primary_len).unwrap();
+    stepper
+        .resume(
+            final_boundary.id(),
+            BoundaryAction::AdoptInterpretation,
+            None,
+        )
+        .unwrap();
+    let done_info = loop {
+        match cursor.next(&mut src, &mut stepper, None).unwrap() {
+            Yield::Output(ControlledEvent::Decode(_)) => continue,
+            Yield::Finished(ControlledEvent::Decode(Event::Done(info))) => break info,
+            other => panic!("unexpected event after AdoptInterpretation: {other:?}"),
+        }
+    };
+    assert!(done_info.width > 0 && done_info.height > 0);
+    assert!(!stepper.sink().bytes().is_empty());
+
+    drop(stepper);
+    drop(pin);
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(budget.reserved_objects(), 0);
 }

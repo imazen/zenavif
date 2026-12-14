@@ -17,6 +17,26 @@ use rav1d_safe::{Decoder as Rav1dDecoder, Frame, Settings};
 use whereat::at;
 
 impl ManagedAvifDecoder {
+    fn decoded_animation_info(
+        &self,
+    ) -> Result<(zenavif_parse::AnimationInfo, DecodedAnimationInfo)> {
+        let anim_info = self
+            .parser
+            .animation_info()
+            .ok_or_else(|| at!(Error::InvalidParameters("not an animated AVIF".into())))?;
+        let info = DecodedAnimationInfo {
+            exif: self.exif_for(MetadataSource::Animation),
+            xmp: self.xmp_for(MetadataSource::Animation)?,
+            frame_count: anim_info.frame_count,
+            loop_count: anim_info.loop_count,
+            hdr: anim_info.hdr,
+            spatial: anim_info.spatial,
+            has_alpha: anim_info.has_alpha,
+            timescale: anim_info.timescale,
+        };
+        Ok((anim_info, info))
+    }
+
     /// Exact timing for a frame, without decoding pixels or advancing playback.
     pub fn frame_timing(&self, index: usize) -> Result<AnimationFrameTiming> {
         self.parser
@@ -28,7 +48,7 @@ impl ManagedAvifDecoder {
     ///
     /// Returns [`Error::Unsupported`] if the file is not animated.
     /// Each frame's AV1 color (and optional alpha) data is decoded through
-    /// rav1d and converted to RGB/RGBA at the source bit depth.
+    /// the configured AV1 backend and converted to RGB/RGBA at the source bit depth.
     ///
     /// For memory-efficient frame-by-frame decoding, use [`AnimationDecoder`]
     /// instead.
@@ -40,10 +60,12 @@ impl ManagedAvifDecoder {
     pub fn decode_animation(&mut self, stop: &(impl Stop + ?Sized)) -> Result<DecodedAnimation> {
         // AnimationDecoder can't reuse our parser (it owns its own),
         // so we implement the loop directly here to avoid a redundant parse.
-        let anim_info = self
-            .parser
-            .animation_info()
-            .ok_or_else(|| at!(Error::InvalidParameters("not an animated AVIF".into())))?;
+        let (anim_info, info) = self.decoded_animation_info()?;
+        let frame_count = info.frame_count;
+        // The frame count comes from the (untrusted) container sample
+        // tables; reserve fallibly so an absurd declared count degrades to
+        // a graceful error instead of an allocator abort (zenavif#21).
+        let mut frames = crate::alloc_util::vec_with_capacity(self.alloc_pref, true, frame_count)?;
 
         let mut alpha_decoder = if anim_info.has_alpha {
             let mut settings = Settings::default();
@@ -56,11 +78,23 @@ impl ManagedAvifDecoder {
             None
         };
 
-        let frame_count = anim_info.frame_count;
-        // The frame count comes from the (untrusted) container sample
-        // tables; reserve fallibly so an absurd declared count degrades to
-        // a graceful error instead of an allocator abort (zenavif#21).
-        let mut frames = crate::alloc_util::vec_with_capacity(self.alloc_pref, true, frame_count)?;
+        // `ManagedAvifDecoder::decode_animation` historically ran on rav1d-safe
+        // even when `DecodeBackend::Zenav1Aom` was configured (supporting
+        // multi-sequence-header and 10-bit animations that `aom_decode`'s
+        // concatenated `decode_frames_with` rejects). Create a rav1d-safe
+        // decoder lazily here if the primary backend is not rav1d-safe.
+        let mut lazy_rav1d = if self.backend.rav1d_mut().is_none() {
+            let mut settings = Settings::default();
+            settings.threads = 0;
+            settings.frame_size_limit = self.frame_size_limit;
+            let decoder = Rav1dDecoder::with_settings(settings).map_err(|e| {
+                e.map_error(|re| error_from_rav1d(re, "Failed to create animation decoder"))
+                    .at()
+            })?;
+            Some(super::decoder::ManagedRav1d::new(decoder))
+        } else {
+            None
+        };
 
         for i in 0..frame_count {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -70,21 +104,18 @@ impl ManagedAvifDecoder {
                 .frame(i)
                 .map_err(|e| e.map_error(Error::Parse))?;
 
-            let primary_frame = self
+            let rav1d = self
                 .backend
                 .rav1d_mut()
-                .ok_or_else(|| {
-                    at!(Error::Unsupported(
-                        "ManagedAvifDecoder::decode_animation does not support this backend"
-                    ))
-                })?
-                .with_decoder(&enough::Unstoppable, |decoder| {
-                    Self::decode_anim_frame(
-                        decoder,
-                        &frame_ref.data,
-                        "Failed to decode animation frame",
-                    )
-                })?;
+                .or(lazy_rav1d.as_mut())
+                .expect("either primary backend is Rav1dSafe or lazy_rav1d was created");
+            let primary_frame = rav1d.with_decoder(&enough::Unstoppable, |decoder| {
+                Self::decode_anim_frame(
+                    decoder,
+                    &frame_ref.data,
+                    "Failed to decode animation frame",
+                )
+            })?;
 
             let alpha_frame = match (&mut alpha_decoder, &frame_ref.alpha_data) {
                 (Some(dec), Some(alpha_data)) => Some(Self::decode_anim_frame(
@@ -109,19 +140,7 @@ impl ManagedAvifDecoder {
             });
         }
 
-        Ok(DecodedAnimation {
-            frames,
-            info: DecodedAnimationInfo {
-                exif: self.exif_for(super::metadata::MetadataSource::Animation),
-                xmp: self.xmp_for(super::metadata::MetadataSource::Animation)?,
-                frame_count,
-                loop_count: anim_info.loop_count,
-                hdr: anim_info.hdr,
-                spatial: anim_info.spatial,
-                has_alpha: anim_info.has_alpha,
-                timescale: anim_info.timescale,
-            },
-        })
+        Ok(DecodedAnimation { frames, info })
     }
 
     /// Decode a single frame within an animation sequence.

@@ -4672,4 +4672,134 @@ mod sidecar_extent_tests {
         assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[mdat]).unwrap(), b"efgh");
         assert!(resolve_track_sidecar_eager(&item, &sidecars, &[]).is_err());
     }
+
+    #[test]
+    fn missing_optional_sidecar_iloc_skips_exif_and_xmp_gracefully() {
+        let orig = include_bytes!("../tests/colors-animated-8bpc-alpha-exif-xmp.avif");
+        let parsed = AvifParser::from_bytes(orig).unwrap();
+        assert!(parsed.exif().is_some());
+        assert!(parsed.xmp().is_some());
+
+        let meta_start = orig.windows(4).position(|w| w == b"meta").unwrap();
+        let iloc_rel = orig[meta_start..].windows(4).position(|w| w == b"iloc").unwrap();
+        let iloc_box_start = meta_start + iloc_rel - 4;
+        let iloc_box_len =
+            u32::from_be_bytes(orig[iloc_box_start..iloc_box_start + 4].try_into().unwrap())
+                as usize;
+
+        // Parse iloc entry item_ids in meta and reassign Exif/XMP item_ids inside iloc
+        // so iref/iinf still describe those optional sidecars, but iloc omits them.
+        let mut mutated = orig.to_vec();
+        let meta = read_avif_meta_scoped_from_slice(&orig[meta_start - 4..]);
+        let mut sidecar_ids = std::vec::Vec::new();
+        for iref in &meta.item_references {
+            if iref.to_item_id == meta.primary_item_id
+                && iref.item_type == b"cdsc"
+                && let Some(info) = meta
+                    .item_infos
+                    .iter()
+                    .find(|i| i.item_id == iref.from_item_id)
+                && (info.item_type == b"Exif" || info.is_xmp)
+            {
+                sidecar_ids.push(iref.from_item_id as u16);
+            }
+        }
+        assert_eq!(sidecar_ids.len(), 2, "expected Exif and XMP cdsc items");
+
+        // Walk iloc items directly and replace matching item_ids.
+        let iloc = &mut mutated[iloc_box_start + 8..iloc_box_start + iloc_box_len];
+        let version = iloc[0];
+        let offset_size = (iloc[4] >> 4) as usize;
+        let length_size = (iloc[4] & 0x0f) as usize;
+        let base_offset_size = (iloc[5] >> 4) as usize;
+        let index_size = if version == 1 || version == 2 {
+            (iloc[5] & 0x0f) as usize
+        } else {
+            0
+        };
+        let mut pos = 6usize;
+        let item_count = if version < 2 {
+            let c = u16::from_be_bytes([iloc[pos], iloc[pos + 1]]) as usize;
+            pos += 2;
+            c
+        } else {
+            let c = u32::from_be_bytes(iloc[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            c
+        };
+        for idx in 0..item_count {
+            let id_len = if version < 2 { 2 } else { 4 };
+            let item_id = if id_len == 2 {
+                u16::from_be_bytes([iloc[pos], iloc[pos + 1]]) as u32
+            } else {
+                u32::from_be_bytes(iloc[pos..pos + 4].try_into().unwrap())
+            };
+            if sidecar_ids.contains(&(item_id as u16)) {
+                let replacement = 0x7FF0u32 + idx as u32;
+                if id_len == 2 {
+                    iloc[pos..pos + 2].copy_from_slice(&(replacement as u16).to_be_bytes());
+                } else {
+                    iloc[pos..pos + 4].copy_from_slice(&replacement.to_be_bytes());
+                }
+            }
+            pos += id_len;
+            if version == 1 || version == 2 {
+                pos += 2;
+            }
+            pos += 2 + base_offset_size;
+            let extent_count = u16::from_be_bytes([iloc[pos], iloc[pos + 1]]) as usize;
+            pos += 2;
+            pos += extent_count * (index_size + offset_size + length_size);
+        }
+
+        let parser = AvifParser::from_bytes(&mutated).unwrap();
+        assert!(parser.exif().is_none());
+        assert!(parser.xmp().is_none());
+        assert!(!parser.primary_data().unwrap().is_empty());
+
+        let ftyp_start = orig.windows(4).position(|w| w == b"ftyp").unwrap() - 4;
+        let ftyp_len =
+            u32::from_be_bytes(orig[ftyp_start..ftyp_start + 4].try_into().unwrap()) as usize;
+        let meta_box_start = meta_start - 4;
+        let meta_box_len =
+            u32::from_be_bytes(orig[meta_box_start..meta_box_start + 4].try_into().unwrap())
+                as usize;
+        let sparse = crate::SparseAvifMeta::parse(
+            &mutated[ftyp_start + 8..ftyp_start + ftyp_len],
+            &mutated[meta_box_start + 8..meta_box_start + meta_box_len],
+            meta_box_start as u64,
+            &crate::DecodeConfig::default(),
+            &enough::Unstoppable,
+        )
+        .unwrap();
+        assert!(sparse.exif_extents().is_none());
+        assert!(sparse.xmp_extents().is_none());
+
+        #[cfg(feature = "eager")]
+        #[allow(deprecated)]
+        {
+            let mut reader = &mutated[..];
+            let eager = crate::read_avif(&mut reader).unwrap();
+            assert!(eager.exif.is_none());
+            assert!(eager.xmp.is_none());
+            assert!(!eager.primary_item.is_empty());
+        }
+    }
+
+    fn read_avif_meta_scoped_from_slice(meta_box: &[u8]) -> crate::meta_graph::AvifInternalMeta {
+        let len = u32::from_be_bytes(meta_box[0..4].try_into().unwrap()) as usize;
+        let mut payload = &meta_box[8..len];
+        let mut reader = OffsetReader::new(&mut payload);
+        let payload_len = (len - 8) as u64;
+        let mut bmff = BMFFBox {
+            head: RawBoxHeader {
+                name: BoxType::MetadataBox,
+                size: len as u64,
+                offset: 8,
+                uuid: None,
+            },
+            content: <_ as Read>::take(&mut reader as &mut dyn BoxRead, payload_len),
+        };
+        read_avif_meta_scoped(&mut bmff, &ParseOptions::default(), false).unwrap()
+    }
 }

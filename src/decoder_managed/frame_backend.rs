@@ -35,28 +35,6 @@ pub(crate) enum DecodedAv1Frame {
     Rav1dFfi(crate::decoder::FfiDecodedFrame),
 }
 
-impl DecodedAv1Frame {
-    pub(crate) fn width(&self) -> u32 {
-        match self {
-            Self::Rav1dSafe(f) => f.width(),
-            #[cfg(feature = "zenav1-aom")]
-            Self::Zenav1Aom(fd) => fd.width as u32,
-            #[cfg(feature = "unsafe-asm")]
-            Self::Rav1dFfi(f) => f.width(),
-        }
-    }
-
-    pub(crate) fn height(&self) -> u32 {
-        match self {
-            Self::Rav1dSafe(f) => f.height(),
-            #[cfg(feature = "zenav1-aom")]
-            Self::Zenav1Aom(fd) => fd.height as u32,
-            #[cfg(feature = "unsafe-asm")]
-            Self::Rav1dFfi(f) => f.height(),
-        }
-    }
-}
-
 /// Internal AV1 still-item frame decoder backend.
 pub(crate) enum Av1FrameBackend {
     Rav1dSafe(ManagedRav1d),
@@ -244,7 +222,6 @@ mod ffi_backend_tests {
         let frame = backend
             .decode_frame(&primary, "ffi test", &enough::Unstoppable)
             .unwrap();
-        assert_eq!((frame.width(), frame.height()), (5, 3));
         let props = ContainerProps::from_parser(&parser, MetadataSource::Primary);
         let opts = FrameConvertOpts {
             prefer_8bit: false,

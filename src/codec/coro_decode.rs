@@ -37,6 +37,7 @@ use super::seekable::{
     finalize_strip, finalize_whole_image, location_needs_eof_bounds, needs_av1_seq_header_peek,
     parse_config_from, plan_bounded_prefix_read, plan_item_read, reject_grid_alpha,
     resolve_extent_range, sparse_frame_to_strip_converter, stitch_tile_row,
+    validate_grid_row_coverage,
 };
 use crate::alloc_util::{AllocPref, alloc_zeroed};
 use crate::convert::descriptor_with_cicp;
@@ -549,6 +550,27 @@ async fn read_slices_into_buf<S: DecodeBufStrategy>(
     Ok(())
 }
 
+/// Allocate `bytes` through `strategy`, evicting any held sequence-header prefix
+/// cache if the first reservation fails under a tight `StorageBudget`.
+fn alloc_with_cache_eviction<S: DecodeBufStrategy>(
+    strategy: &S,
+    bytes: usize,
+    peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
+) -> Result<S::Bytes, S::Error> {
+    match strategy.alloc(bytes) {
+        Ok(buf) => Ok(buf),
+        Err(first_err) => {
+            if let Some(slot) = peek_cache
+                && slot.take().is_some()
+            {
+                strategy.alloc(bytes)
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_item_coro<S: DecodeBufStrategy>(
     ctx: &mut CoroutineContext,
@@ -560,7 +582,7 @@ async fn read_item_coro<S: DecodeBufStrategy>(
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-    peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
+    mut peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
 ) -> Result<S::Bytes, S::Error> {
     sync_known_total_len(known_total, total_len);
     if location_needs_eof_bounds(loc) && total_len.is_none() {
@@ -569,15 +591,18 @@ async fn read_item_coro<S: DecodeBufStrategy>(
         *total_len = Some(len);
     }
     let plan = plan_item_read(loc, mdat_ranges, idat_range, *total_len, limits)?;
-    let mut buf = strategy.alloc(plan.total_bytes)?;
+    let mut buf = alloc_with_cache_eviction(strategy, plan.total_bytes, peek_cache.as_deref_mut())?;
     read_slices_into_buf::<S>(
         ctx,
         &plan.slices,
         S::as_mut_slice(&mut buf),
         job_pulse,
-        peek_cache,
+        peek_cache.as_deref_mut(),
     )
     .await?;
+    if let Some(slot) = peek_cache {
+        *slot = None;
+    }
     Ok(buf)
 }
 
@@ -867,7 +892,7 @@ async fn peek_av1_seq_header_bounded_coro<S: DecodeBufStrategy>(
     if extended.total_bytes <= initial.total_bytes {
         return Ok((parsed_initial, cache));
     }
-    let mut ext_buf = strategy.alloc(extended.total_bytes)?;
+    let mut ext_buf = alloc_with_cache_eviction(strategy, extended.total_bytes, Some(&mut cache))?;
     read_slices_into_buf::<S>(
         ctx,
         &extended.slices,
@@ -1634,6 +1659,15 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 stop,
             )
             .await?;
+
+            validate_grid_row_coverage(
+                &row_tiles,
+                &mut expected_tile,
+                grid_rows,
+                cols,
+                out_w as usize,
+                out_h as usize,
+            )?;
 
             let tile_h = row_tiles[0].height();
             let strip_h = tile_h.min(out_h.saturating_sub(y_offset));

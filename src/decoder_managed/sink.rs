@@ -13,7 +13,7 @@ use super::frame_convert::{
     ContainerProps, FrameConvertOpts, FrameSupplements, build_rav1d_frame_info,
     check_rav1d_alpha_dims, convert_rav1d_to_image,
 };
-use super::grid::{check_grid_tile_uniformity, stitch_tile_row_into_view};
+use super::grid::{stitch_tile_row_into_view, validate_grid_row_coverage};
 use super::metadata::MetadataSource;
 use crate::error::{Error, Result};
 use crate::image::{ChromaSampling, ColorRange, ImageInfo};
@@ -174,7 +174,9 @@ impl ManagedAvifDecoder {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         let props = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
-        let sup = self.supplements_for(MetadataSource::Primary)?;
+        // Optional XMP is discarded if its extent is unreadable/out-of-bounds,
+        // matching probe_info and pre-unification strip conversion.
+        let sup = self.supplements_lenient_xmp(MetadataSource::Primary);
         Av1FrameBackend::frame_to_strip_converter(
             primary_frame,
             alpha_frame,
@@ -328,11 +330,18 @@ impl ManagedAvifDecoder {
                 let frame =
                     self.backend
                         .decode_frame(&tile_data, "Failed to decode grid tile", stop)?;
-                let (pixels, _info) =
-                    self.convert_backend_frame_from(frame, None, MetadataSource::Primary, stop)?;
-                check_grid_tile_uniformity(&mut expected_tile, &pixels)?;
+                let pixels = self.convert_tile_frame(frame, stop)?;
                 row_tiles.push(pixels);
             }
+
+            validate_grid_row_coverage(
+                &row_tiles,
+                &mut expected_tile,
+                grid_rows,
+                cols,
+                output_width,
+                output_height,
+            )?;
 
             // Get descriptor and tile height from the first tile, described
             // with the container's CICP (zenavif#37) — the streaming grid path
@@ -371,5 +380,159 @@ impl ManagedAvifDecoder {
         }
 
         self.probe_info()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingRowSink {
+        width: u32,
+        height: u32,
+        rows: u32,
+        buf: Option<PixelBuf>,
+    }
+
+    impl RecordingRowSink {
+        fn new() -> Self {
+            Self {
+                width: 0,
+                height: 0,
+                rows: 0,
+                buf: None,
+            }
+        }
+    }
+
+    impl zencodec::decode::DecodeRowSink for RecordingRowSink {
+        fn begin(
+            &mut self,
+            width: u32,
+            height: u32,
+            descriptor: PixelFormat,
+        ) -> std::result::Result<(), zencodec::decode::SinkError> {
+            self.width = width;
+            self.height = height;
+            self.buf = Some(
+                PixelBuf::new(width, 64.min(height.max(1)), descriptor)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?,
+            );
+            Ok(())
+        }
+
+        fn provide_next_buffer(
+            &mut self,
+            strip: zencodec::decode::RowStrip,
+            descriptor: &PixelFormat,
+        ) -> std::result::Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
+            self.rows += strip.height;
+            let need_realloc = self
+                .buf
+                .as_ref()
+                .is_none_or(|b| b.width() != strip.width || b.height() < strip.height);
+            if need_realloc {
+                self.buf = Some(
+                    PixelBuf::new(strip.width, strip.height, descriptor.clone())
+                        .map_err(|e| std::io::Error::other(e.to_string()))?,
+                );
+            }
+            Ok(self.buf.as_mut().expect("buf initialized").as_view_mut())
+        }
+
+        fn finish(&mut self) -> std::result::Result<(), zencodec::decode::SinkError> {
+            Ok(())
+        }
+    }
+
+    fn make_xmp_extent_oob(orig: &[u8]) -> Vec<u8> {
+        let mut pos = 0usize;
+        let (mut ftyp_payload, mut meta_payload, mut meta_offset) = (&[][..], &[][..], 0u64);
+        while pos + 8 <= orig.len() {
+            let sz = u32::from_be_bytes(orig[pos..pos + 4].try_into().unwrap()) as usize;
+            let ty = &orig[pos + 4..pos + 8];
+            if ty == b"ftyp" {
+                ftyp_payload = &orig[pos + 8..pos + sz];
+            } else if ty == b"meta" {
+                meta_payload = &orig[pos + 8..pos + sz];
+                meta_offset = pos as u64;
+            }
+            pos += sz;
+        }
+        let sparse = zenavif_parse::SparseAvifMeta::parse(
+            ftyp_payload,
+            meta_payload,
+            meta_offset,
+            &zenavif_parse::DecodeConfig::default(),
+            &enough::Unstoppable,
+        )
+        .unwrap();
+        let xmp_ext = sparse.xmp_extents().expect("fixture has XMP");
+        let (xmp_off, xmp_len) = match xmp_ext.extents()[0] {
+            zenavif_parse::ExtentSource::FileRange { offset, len } => (offset as u32, len as u32),
+            _ => panic!("expected FileRange XMP extent"),
+        };
+        let mut out = orig.to_vec();
+        let meta_pos = out.windows(4).position(|w| w == b"meta").unwrap();
+        let iloc_rel = out[meta_pos..]
+            .windows(4)
+            .position(|w| w == b"iloc")
+            .unwrap();
+        let iloc_start = meta_pos + iloc_rel;
+        let pair = [xmp_off.to_be_bytes(), xmp_len.to_be_bytes()].concat();
+        let rel = out[iloc_start..]
+            .windows(pair.len())
+            .position(|w| w == pair.as_slice())
+            .expect("find XMP offset+len in iloc");
+        let len_pos = iloc_start + rel + 4;
+        out[len_pos..len_pos + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn oob_optional_xmp_delivers_pixels_on_strip_and_row_sink_paths() {
+        let orig = std::fs::read("tests/vectors/libavif/paris_icc_exif_xmp.avif").unwrap();
+        let mutated = make_xmp_extent_oob(&orig);
+        let parser = zenavif_parse::AvifParser::from_bytes(&mutated).unwrap();
+        assert!(
+            parser.xmp().is_some_and(|r| r.is_err()),
+            "mutated XMP extent must fail when read explicitly"
+        );
+
+        // 1. ManagedAvifDecoder::decode_to_strip_converter
+        let mut dec1 = ManagedAvifDecoder::new(&mutated, &crate::DecoderConfig::default()).unwrap();
+        let (mut conv, info) = dec1
+            .decode_to_strip_converter(&enough::Unstoppable)
+            .unwrap();
+        assert!(info.xmp.is_none());
+        let strip_h = conv.optimal_strip_height().min(conv.display_height());
+        let mut strip = PixelBuf::new(
+            conv.display_width() as u32,
+            strip_h as u32,
+            conv.descriptor(),
+        )
+        .unwrap();
+        conv.convert_strip(0, strip_h, &mut strip).unwrap();
+
+        // 2. ManagedAvifDecoder::decode_to_sink
+        let mut dec2 = ManagedAvifDecoder::new(&mutated, &crate::DecoderConfig::default()).unwrap();
+        let mut sink = RecordingRowSink::new();
+        let sink_info = dec2
+            .decode_to_sink(&enough::Unstoppable, &mut sink)
+            .unwrap();
+        assert!(sink_info.xmp.is_none());
+        assert_eq!(sink.rows, sink_info.height);
+
+        // 3. zencodec StreamingDecode
+        use zencodec::decode::{DecodeJob as _, DecoderConfig as _, StreamingDecode as _};
+        let mut stream = crate::AvifDecoderConfig::new()
+            .job()
+            .streaming_decoder(std::borrow::Cow::Borrowed(&mutated), &[])
+            .unwrap();
+        let mut streamed_rows = 0u32;
+        while let Some((_y, batch)) = stream.next_batch().unwrap() {
+            streamed_rows += batch.height();
+        }
+        assert_eq!(streamed_rows, sink_info.height);
     }
 }

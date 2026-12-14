@@ -202,16 +202,6 @@ pub(crate) struct FfiDecodedFrame {
     picture: DecodedPicture,
 }
 
-impl FfiDecodedFrame {
-    pub(crate) fn width(&self) -> u32 {
-        self.picture.dimensions().0
-    }
-
-    pub(crate) fn height(&self) -> u32 {
-        self.picture.dimensions().1
-    }
-}
-
 /// Safe `pub(crate)` FFI frame decoder handle.
 pub(crate) struct FfiFrameDecoder {
     config: DecoderConfig,
@@ -630,22 +620,26 @@ impl AvifDecoder {
         // See tests/whereat_trace_preservation.rs.
         let info = match parser.primary_metadata() {
             Ok(metadata) => {
+                let (width, height) = if let Some(grid) = parser.grid_config() {
+                    (grid.output_width, grid.output_height)
+                } else {
+                    (
+                        metadata.max_frame_width.get(),
+                        metadata.max_frame_height.get(),
+                    )
+                };
                 // Reject oversized frames up front when a limit is configured.
                 if config.frame_size_limit > 0 {
-                    let total_pixels = metadata
-                        .max_frame_width
-                        .get()
-                        .saturating_mul(metadata.max_frame_height.get());
+                    let total_pixels = width.saturating_mul(height);
                     if total_pixels > config.frame_size_limit {
-                        return Err(at!(Error::ImageTooLarge {
-                            width: metadata.max_frame_width.get(),
-                            height: metadata.max_frame_height.get(),
-                        }));
+                        return Err(at!(Error::ImageTooLarge { width, height }));
                     }
                 }
 
                 let cs = metadata.chroma_subsampling;
-                let chroma_sampling = if cs.horizontal && cs.vertical {
+                let chroma_sampling = if metadata.monochrome {
+                    ChromaSampling::Monochrome
+                } else if cs.horizontal && cs.vertical {
                     ChromaSampling::Cs420
                 } else if cs.horizontal {
                     ChromaSampling::Cs422
@@ -672,8 +666,8 @@ impl AvifDecoder {
                     _ => None,
                 };
                 ImageInfo {
-                    width: metadata.max_frame_width.get(),
-                    height: metadata.max_frame_height.get(),
+                    width,
+                    height,
                     bit_depth: metadata.bit_depth,
                     has_alpha: parser.alpha_data().is_some(),
                     premultiplied_alpha: parser.premultiplied_alpha(),
@@ -688,14 +682,14 @@ impl AvifDecoder {
                     },
                     chroma_sampling,
                     icc_profile,
-                    rotation: None,
-                    mirror: None,
-                    clean_aperture: None,
-                    pixel_aspect_ratio: None,
-                    content_light_level: None,
-                    mastering_display: None,
-                    exif: None,
-                    xmp: None,
+                    rotation: parser.rotation().cloned(),
+                    mirror: parser.mirror().cloned(),
+                    clean_aperture: parser.clean_aperture().cloned(),
+                    pixel_aspect_ratio: parser.pixel_aspect_ratio().cloned(),
+                    content_light_level: parser.content_light_level().cloned(),
+                    mastering_display: parser.mastering_display().cloned(),
+                    exif: parser.exif().and_then(|r| r.ok()).map(|c| c.into_owned()),
+                    xmp: parser.xmp().and_then(|r| r.ok()).map(|c| c.into_owned()),
                     gain_map: crate::decoder_managed::metadata::extract_gain_map_from_parser(
                         &parser,
                     ),
@@ -755,7 +749,8 @@ impl AvifDecoder {
                     .parser
                     .tile_data(i)
                     .map_err(|e| e.map_error(Error::Parse))?;
-                tiles.push(self.decode_coded_item(&data, stop)?);
+                let (tile_px, _) = self.decode_coded_item(&data, stop)?;
+                tiles.push(tile_px);
             }
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
             return crate::decoder_managed::grid::stitch_tile_images(
@@ -770,10 +765,16 @@ impl AvifDecoder {
             .parser
             .primary_data()
             .map_err(|e| e.map_error(Error::Parse))?;
-        self.decode_coded_item(&primary_data, stop)
+        let (pixels, info) = self.decode_coded_item(&primary_data, stop)?;
+        self.info = info;
+        Ok(pixels)
     }
 
-    fn decode_coded_item(&self, data: &[u8], stop: &(impl Stop + ?Sized)) -> Result<PixelBuf> {
+    fn decode_coded_item(
+        &self,
+        data: &[u8],
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<(PixelBuf, ImageInfo)> {
         let mut ffi_dec = FfiFrameDecoder::new(&self.config);
         let primary = ffi_dec.decode_frame(data)?;
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -786,20 +787,18 @@ impl AvifDecoder {
         };
 
         let props = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
+        let sup = FrameSupplements {
+            exif: self.info.exif.clone(),
+            xmp: self.info.xmp.clone(),
+            gain_map: self.info.gain_map.clone(),
+            depth_map: self.info.depth_map.clone(),
+        };
         let opts = FrameConvertOpts {
             prefer_8bit: self.config.prefer_8bit,
             native_gray: false,
             alloc_pref: self.config.alloc_pref,
         };
-        let (pixels, _info) = convert_ffi_to_image(
-            primary,
-            alpha,
-            props,
-            FrameSupplements::default(),
-            opts,
-            stop,
-        )?;
-        Ok(pixels)
+        convert_ffi_to_image(primary, alpha, props, sup, opts, stop)
     }
 }
 
@@ -1441,5 +1440,56 @@ mod tests {
         // return an error, not poll EAGAIN forever.
         let mut decoder = Rav1dDecoder::new(&DecoderConfig::new().threads(1)).unwrap();
         assert!(decoder.decode(&[0x12, 0]).is_err());
+    }
+
+    #[test]
+    fn info_populates_container_metadata_and_hdr_fields() {
+        let paris = std::fs::read("tests/vectors/libavif/paris_icc_exif_xmp.avif").unwrap();
+        let managed = crate::ManagedAvifDecoder::new(&paris, &DecoderConfig::default()).unwrap();
+        let managed_info = managed.probe_info().unwrap();
+        let mut ffi_dec = AvifDecoder::new(&paris, &DecoderConfig::default()).unwrap();
+        assert_eq!(ffi_dec.info().exif, managed_info.exif);
+        assert_eq!(ffi_dec.info().xmp, managed_info.xmp);
+        assert_eq!(ffi_dec.info().icc_profile, managed_info.icc_profile);
+        assert!(ffi_dec.info().exif.is_some());
+        assert!(ffi_dec.info().xmp.is_some());
+        ffi_dec.decode(&enough::Unstoppable).unwrap();
+        assert_eq!(ffi_dec.info().exif, managed_info.exif);
+        assert_eq!(ffi_dec.info().xmp, managed_info.xmp);
+
+        let orient =
+            std::fs::read("tests/vectors/libavif/clap_irot_imir_non_essential.avif").unwrap();
+        let managed_o = crate::ManagedAvifDecoder::new(&orient, &DecoderConfig::default()).unwrap();
+        let managed_o_info = managed_o.probe_info().unwrap();
+        let mut ffi_o = AvifDecoder::new(&orient, &DecoderConfig::default()).unwrap();
+        assert_eq!(ffi_o.info().rotation, managed_o_info.rotation);
+        assert_eq!(ffi_o.info().mirror, managed_o_info.mirror);
+        assert_eq!(ffi_o.info().clean_aperture, managed_o_info.clean_aperture);
+        ffi_o.decode(&enough::Unstoppable).unwrap();
+        assert_eq!(ffi_o.info().rotation, managed_o_info.rotation);
+        assert_eq!(ffi_o.info().mirror, managed_o_info.mirror);
+        assert_eq!(ffi_o.info().clean_aperture, managed_o_info.clean_aperture);
+
+        let hdr = std::fs::read("tests/vectors/libavif/cosmos1650_yuv444_10bpc_p3pq.avif").unwrap();
+        let managed_h = crate::ManagedAvifDecoder::new(&hdr, &DecoderConfig::default()).unwrap();
+        let managed_h_info = managed_h.probe_info().unwrap();
+        let mut ffi_h = AvifDecoder::new(&hdr, &DecoderConfig::default()).unwrap();
+        assert_eq!(
+            ffi_h.info().content_light_level,
+            managed_h_info.content_light_level
+        );
+        assert_eq!(
+            ffi_h.info().mastering_display,
+            managed_h_info.mastering_display
+        );
+        ffi_h.decode(&enough::Unstoppable).unwrap();
+        assert_eq!(
+            ffi_h.info().content_light_level,
+            managed_h_info.content_light_level
+        );
+        assert_eq!(
+            ffi_h.info().mastering_display,
+            managed_h_info.mastering_display
+        );
     }
 }

@@ -614,6 +614,7 @@ impl AvifDecodeJob {
                 grid_rows: 0,
                 grid_cols: 0,
                 current_grid_row: 0,
+                expected_tile: None,
                 strip_descriptor: strip_descriptor.clone(),
                 strip_buffer: None,
                 strip_converter: None,
@@ -666,6 +667,7 @@ impl AvifDecodeJob {
                 grid_rows: 0,
                 grid_cols: 0,
                 current_grid_row: 0,
+                expected_tile: None,
                 strip_descriptor: strip_descriptor.clone(),
                 strip_buffer: None,
                 strip_converter: None,
@@ -685,6 +687,7 @@ impl AvifDecodeJob {
         let info = convert_native_info(&native_info);
 
         if decoder.is_grid() {
+            decoder.reject_grid_alpha()?;
             let grid = decoder.grid_config().ok_or_else(|| {
                 at!(Error::Decode {
                     code: -1,
@@ -720,6 +723,7 @@ impl AvifDecodeJob {
                 grid_rows: grid.rows as u32,
                 grid_cols: grid.columns as u32,
                 current_grid_row: 0,
+                expected_tile: None,
                 strip_descriptor: strip_descriptor.clone(),
                 strip_buffer: None,
                 strip_converter: None,
@@ -759,6 +763,7 @@ impl AvifDecodeJob {
             grid_rows: 0,
             grid_cols: 0,
             current_grid_row: 0,
+            expected_tile: None,
             strip_descriptor: desc.clone(),
             strip_buffer: None,
             strip_converter: Some(converter),
