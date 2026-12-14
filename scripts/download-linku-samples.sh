@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
-shopt -s nullglob
+shopt -s nullglob dotglob
+
+count_avif_files() {
+    local dir="$1"
+    find -H "$dir" -maxdepth 1 \( -type f -o -type l \) \( -name '*.avif' -o -name '*.avifs' \) -exec printf '%.0s1' {} + | wc -c | tr -d ' '
+}
 
 VERIFY_ONLY=0
 if [ "${1:-}" = "--verify-only" ]; then
@@ -59,8 +64,9 @@ verify_existing() {
         return 1
     fi
 
-    local disk_files=("$dir/"*.avif "$dir/"*.avifs)
-    if [ "${#disk_files[@]}" -ne "$got_count" ]; then
+    local disk_count
+    disk_count=$(count_avif_files "$dir")
+    if [ "$disk_count" -ne "$got_count" ]; then
         return 1
     fi
 
@@ -94,8 +100,8 @@ verify_existing() {
 }
 
 if verify_existing "$VECTORS_DIR" "${LINKU_SHA:-}"; then
-    disk_files=("$VECTORS_DIR/"*.avif "$VECTORS_DIR/"*.avifs)
-    echo "link-u samples verified in $VECTORS_DIR (${#disk_files[@]} files)"
+    disk_count=$(count_avif_files "$VECTORS_DIR")
+    echo "link-u samples verified in $VECTORS_DIR ($disk_count files)"
     exit 0
 fi
 
@@ -140,6 +146,12 @@ for f in "${src_files[@]}"; do
     cp -f -- "$f" "$VECTORS_DIR/"
     manifest_names+=("${f##*/}")
 done
+
+disk_count=$(count_avif_files "$VECTORS_DIR")
+if [ "$disk_count" -ne "${#src_files[@]}" ]; then
+    echo "ERROR: $VECTORS_DIR contains $disk_count AVIF files after copying ${#src_files[@]} upstream files; refusing to write manifest or completion marker" >&2
+    exit 1
+fi
 
 tmp_manifest=$(mktemp "$VECTORS_DIR/.manifest.XXXXXX")
 tmp_complete=$(mktemp "$VECTORS_DIR/.complete.XXXXXX")
