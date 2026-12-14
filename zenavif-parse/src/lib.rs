@@ -3688,9 +3688,9 @@ impl MediaDataBox {
         }
     }
 
-    /// Copy the range specified by `extent` to the end of `buf` or return an error if the range
+    /// Slice the range specified by `extent` from `MediaDataBox` or return an error if the range
     /// is not fully contained within `MediaDataBox`.
-    fn read_extent(&self, extent: &ExtentRange, buf: &mut TryVec<u8>) -> Result<()> {
+    fn extent_slice(&self, extent: &ExtentRange) -> Result<&[u8]> {
         let start_offset = extent
             .start()
             .checked_sub(self.offset)
@@ -3727,11 +3727,8 @@ impl MediaDataBox {
                 }
             }
         };
-        let slice = slice.ok_or_else(|| at!(Error::InvalidData("extent crosses box boundary")))?;
-        buf.extend_from_slice(slice).map_err(|e| at!(Error::from(e)))?;
-        Ok(())
+        slice.ok_or_else(|| at!(Error::InvalidData("extent crosses box boundary")))
     }
-
 }
 
 /// See ISO 14496-12:2015 § 4.2
@@ -4145,7 +4142,10 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
                     let size = b.bytes_left();
                     tracker.reserve(size)?;
                     let data = b.read_into_try_vec().map_err(|e| at!(Error::from(e)))?;
-                    tracker.release(size);
+                    let actual = data.len() as u64;
+                    if actual < size {
+                        tracker.release(size - actual);
+                    }
                     mdats.push(MediaDataBox { offset, data }).map_err(|e| at!(Error::from(e)))?;
                 }
             },
@@ -4239,8 +4239,10 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
     if extracted.is_grid {
         let descriptor = if extracted.explicit_grid_prop.is_none() {
             let mut desc_bytes = TryVec::new();
-            extractor.extract_extents(&extracted.primary, &mut desc_bytes)?;
-            Some(parse_grid_descriptor(&desc_bytes)?)
+            extractor.extract_extents(&extracted.primary, &mut desc_bytes, &mut tracker)?;
+            let parsed_desc = parse_grid_descriptor(&desc_bytes)?;
+            tracker.release(desc_bytes.len() as u64);
+            Some(parsed_desc)
         } else {
             None
         };
@@ -4257,53 +4259,61 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
                 stop.check().map_err(|e| at!(Error::from(e)))?;
             }
             let mut tile_data = TryVec::new();
-            extractor.extract_extents(tile_ext, &mut tile_data)?;
+            extractor.extract_extents(tile_ext, &mut tile_data, &mut tracker)?;
             context.grid_tiles.push(tile_data).map_err(|e| at!(Error::from(e)))?;
         }
         context.grid_config = Some(grid_config);
     } else {
-        extractor.extract_extents(&extracted.primary, &mut context.primary_item)?;
+        extractor.extract_extents(&extracted.primary, &mut context.primary_item, &mut tracker)?;
         if let Some(ref alpha_ext) = extracted.alpha {
             let mut alpha_data = TryVec::new();
-            extractor.extract_extents(alpha_ext, &mut alpha_data)?;
+            extractor.extract_extents(alpha_ext, &mut alpha_data, &mut tracker)?;
             context.alpha_item = Some(alpha_data);
         }
     }
 
     if let Some(ref exif_ext) = extracted.exif_item {
         let mut raw = TryVec::new();
-        extractor.extract_extents(exif_ext, &mut raw)?;
+        extractor.extract_extents(exif_ext, &mut raw, &mut tracker)?;
+        let raw_len = raw.len() as u64;
         if raw.len() > 4 {
             let offset = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
             let start = 4 + offset;
             if start < raw.len() {
+                let exif_len = (raw.len() - start) as u64;
+                tracker.reserve(exif_len)?;
                 let mut exif = TryVec::new();
                 exif.extend_from_slice(&raw[start..]).map_err(|e| at!(Error::from(e)))?;
                 context.exif = Some(exif);
             }
         }
+        drop(raw);
+        tracker.release(raw_len);
     }
     if let Some(ref xmp_ext) = extracted.xmp_item {
         let mut xmp = TryVec::new();
-        extractor.extract_extents(xmp_ext, &mut xmp)?;
+        extractor.extract_extents(xmp_ext, &mut xmp, &mut tracker)?;
         context.xmp = Some(xmp);
     }
 
     if let (Some(ref tmap_ext), Some(ref gm_ext)) = (extracted.tmap_item, extracted.gain_map) {
         let mut tmap_data = TryVec::new();
-        extractor.extract_extents(tmap_ext, &mut tmap_data)?;
+        extractor.extract_extents(tmap_ext, &mut tmap_data, &mut tracker)?;
+        let tmap_len = tmap_data.len() as u64;
         if let Ok(metadata) = parse_tone_map_image(&tmap_data) {
             context.gain_map_metadata = Some(metadata);
         }
+        drop(tmap_data);
+        tracker.release(tmap_len);
         let mut gmap_data = TryVec::new();
-        extractor.extract_extents(gm_ext, &mut gmap_data)?;
+        extractor.extract_extents(gm_ext, &mut gmap_data, &mut tracker)?;
         context.gain_map_item = Some(gmap_data);
         context.gain_map_color_info = extracted.gain_map_color_info;
     }
 
     if let Some(ref depth_ext) = extracted.depth_item {
         let mut depth_data = TryVec::new();
-        extractor.extract_extents(depth_ext, &mut depth_data)?;
+        extractor.extract_extents(depth_ext, &mut depth_data, &mut tracker)?;
         context.depth_item = Some(depth_data);
         context.depth_width = extracted.depth_width;
         context.depth_height = extracted.depth_height;
@@ -4351,51 +4361,68 @@ impl<'a> ItemDataExtractor<'a> {
 
 #[cfg(feature = "eager")]
 impl ItemDataExtractor<'_> {
-    fn extract_extents(&mut self, item: &ItemExtents, buf: &mut TryVec<u8>) -> Result<()> {
+    fn extract_extents(
+        &mut self,
+        item: &ItemExtents,
+        buf: &mut TryVec<u8>,
+        tracker: &mut ResourceTracker<'_>,
+    ) -> Result<()> {
         for ext in item.extents.iter() {
             match ext {
-                ResolvedExtent::File(extent) => self.extract_single_mdat(extent, buf)?,
-                ResolvedExtent::Idat(extent) => self.extract_single_idat(extent, buf)?,
+                ResolvedExtent::File(extent) => self.extract_single_mdat(extent, buf, tracker)?,
+                ResolvedExtent::Idat(extent) => self.extract_single_idat(extent, buf, tracker)?,
             }
         }
         Ok(())
     }
 
-    fn extract_single_mdat(&mut self, extent: &ExtentRange, buf: &mut TryVec<u8>) -> Result<()> {
+    fn extract_single_mdat(
+        &mut self,
+        extent: &ExtentRange,
+        buf: &mut TryVec<u8>,
+        tracker: &mut ResourceTracker<'_>,
+    ) -> Result<()> {
         if let Some(idx) = find_enclosing_mdat_idx(self.mdats, extent.start()) {
             let mdat = &self.mdats[idx];
             if mdat.contains_extent(extent) {
-                mdat.read_extent(extent, buf)?;
+                let slice = mdat.extent_slice(extent)?;
+                tracker.reserve(slice.len() as u64)?;
+                buf.extend_from_slice(slice).map_err(|e| at!(Error::from(e)))?;
                 return Ok(());
             }
         }
         Err(at!(Error::InvalidData("iloc contains an extent that is not in mdat")))
     }
 
-    fn extract_single_idat(&self, extent: &ExtentRange, buf: &mut TryVec<u8>) -> Result<()> {
+    fn extract_single_idat(
+        &self,
+        extent: &ExtentRange,
+        buf: &mut TryVec<u8>,
+        tracker: &mut ResourceTracker<'_>,
+    ) -> Result<()> {
         let idat_data = self.idat.ok_or_else(|| at!(Error::InvalidData("idat box missing for idat extent")))?;
-        match extent {
+        let slice = match extent {
             ExtentRange::WithLength(range) => {
                 let start = usize::try_from(range.start).map_err(|_| at!(Error::InvalidData("extent start too large")))?;
                 let end = usize::try_from(range.end).map_err(|_| at!(Error::InvalidData("extent end too large")))?;
                 if end > idat_data.len() {
                     return Err(at!(Error::InvalidData("extent exceeds idat size")));
                 }
-                buf.extend_from_slice(&idat_data[start..end]).map_err(|_| at!(Error::OutOfMemory))?;
+                &idat_data[start..end]
             },
             ExtentRange::ToEnd(range) => {
                 let start = usize::try_from(range.start).map_err(|_| at!(Error::InvalidData("extent start too large")))?;
                 if start >= idat_data.len() {
                     return Err(at!(Error::InvalidData("extent start exceeds idat size")));
                 }
-                buf.extend_from_slice(&idat_data[start..]).map_err(|_| at!(Error::OutOfMemory))?;
+                &idat_data[start..]
             },
             ExtentRange::ToEndBounded { offset, max_len: None, .. } => {
                 let start = usize::try_from(*offset).map_err(|_| at!(Error::InvalidData("extent start too large")))?;
                 if start >= idat_data.len() {
                     return Err(at!(Error::InvalidData("extent start exceeds idat size")));
                 }
-                buf.extend_from_slice(&idat_data[start..]).map_err(|_| at!(Error::OutOfMemory))?;
+                &idat_data[start..]
             },
             ExtentRange::ToEndBounded { offset, max_len: Some(len), .. } => {
                 let start = usize::try_from(*offset).map_err(|_| at!(Error::InvalidData("extent start too large")))?;
@@ -4404,20 +4431,28 @@ impl ItemDataExtractor<'_> {
                 if end > idat_data.len() {
                     return Err(at!(Error::InvalidData("extent exceeds idat size")));
                 }
-                buf.extend_from_slice(&idat_data[start..end]).map_err(|_| at!(Error::OutOfMemory))?;
+                &idat_data[start..end]
             },
-        }
+        };
+        tracker.reserve(slice.len() as u64)?;
+        buf.extend_from_slice(slice).map_err(|_| at!(Error::OutOfMemory))?;
         Ok(())
     }
 }
 
 #[cfg(feature = "eager")]
-fn resolve_track_sidecar_eager(item: &ItemExtents, sidecars: &TrackSidecars, mdats: &[MediaDataBox]) -> Result<std::vec::Vec<u8>> {
+fn resolve_track_sidecar_eager(
+    item: &ItemExtents,
+    sidecars: &TrackSidecars,
+    mdats: &[MediaDataBox],
+    tracker: &mut ResourceTracker<'_>,
+) -> Result<std::vec::Vec<u8>> {
     let mut bytes = TryVec::new();
     for ext in item.extents.iter() {
         match ext {
             ResolvedExtent::Idat(extent) => {
                 let slice = AvifParser::resolve_idat_extent_slice(sidecars.idat.as_deref(), extent)?;
+                tracker.reserve(slice.len() as u64)?;
                 bytes.extend_from_slice(slice).map_err(|e| at!(Error::from(e)))?;
             }
             ResolvedExtent::File(extent) => {
@@ -4425,7 +4460,9 @@ fn resolve_track_sidecar_eager(item: &ItemExtents, sidecars: &TrackSidecars, mda
                     .and_then(|idx| mdats.get(idx))
                     .filter(|mdat| mdat.contains_extent(extent))
                     .ok_or_else(|| at!(Error::InvalidData("track metadata extent outside mdat")))?;
-                mdat.read_extent(extent, &mut bytes)?;
+                let slice = mdat.extent_slice(extent)?;
+                tracker.reserve(slice.len() as u64)?;
+                bytes.extend_from_slice(slice).map_err(|e| at!(Error::from(e)))?;
             }
         }
     }
@@ -4448,17 +4485,23 @@ fn extract_animation(
     tracker.validate_animation_frames(frame_count)?;
 
     log::debug!("Animation: extracting frames (media_timescale={})", anim.color_timescale);
-    match extract_animation_frames(&anim.color_sample_table, anim.color_timescale, mdats) {
+    match extract_animation_frames(&anim.color_sample_table, anim.color_timescale, mdats, tracker) {
         Ok(frames) => {
             if !frames.is_empty() {
                 log::debug!("Animation: extracted {} frames", frames.len());
                 context.animation = Some(AnimationConfig {
-                    exif: anim.sidecars.exif.as_ref().map(|item|
-                        resolve_track_sidecar_eager(item, &anim.sidecars, mdats)
-                            .and_then(|raw| AvifParser::strip_exif(Cow::Owned(raw)).map(Cow::into_owned))
-                    ).transpose()?,
+                    exif: anim.sidecars.exif.as_ref().map(|item| {
+                        let raw = resolve_track_sidecar_eager(item, &anim.sidecars, mdats, tracker)?;
+                        let raw_len = raw.len() as u64;
+                        let stripped = AvifParser::strip_exif(Cow::Owned(raw)).map(Cow::into_owned);
+                        tracker.release(raw_len);
+                        if let Ok(ref s) = stripped {
+                            tracker.reserve(s.len() as u64)?;
+                        }
+                        stripped
+                    }).transpose()?,
                     xmp: anim.sidecars.xmp.as_ref().map(|item|
-                        resolve_track_sidecar_eager(item, &anim.sidecars, mdats)
+                        resolve_track_sidecar_eager(item, &anim.sidecars, mdats, tracker)
                     ).transpose()?,
                     loop_count: anim.loop_count,
                     hdr: anim.color_codec_config.hdr,
@@ -5217,6 +5260,7 @@ fn extract_animation_frames(
     sample_table: &SampleTable,
     media_timescale: u32,
     mdats: &mut [MediaDataBox],
+    tracker: &mut ResourceTracker<'_>,
 ) -> Result<TryVec<AnimationFrame>> {
     ensure_mdats_sorted(mdats);
     let mut frames = TryVec::new();
@@ -5256,7 +5300,9 @@ fn extract_animation_frames(
         if let Some(idx) = find_enclosing_mdat_idx(mdats, sample_offset) {
             let mdat = &mut mdats[idx];
             if mdat.contains_extent(&range) {
-                mdat.read_extent(&range, &mut frame_data)?;
+                let slice = mdat.extent_slice(&range)?;
+                tracker.reserve(slice.len() as u64)?;
+                frame_data.extend_from_slice(slice).map_err(|e| at!(Error::from(e)))?;
                 found = true;
             }
         }
@@ -5418,7 +5464,9 @@ mod sample_offset_overflow_tests {
             sync_samples: None,
         };
         let mut mdats: [MediaDataBox; 0] = [];
-        let result = extract_animation_frames(&sample_table, 1, &mut mdats[..]);
+        let cfg = DecodeConfig::unlimited();
+        let mut tracker = ResourceTracker::new(&cfg);
+        let result = extract_animation_frames(&sample_table, 1, &mut mdats[..], &mut tracker);
         // Unwrap the `At<Error>` location wrapper to match on the inner `Error`.
         match result.map_err(|e| e.decompose().0) {
             Err(Error::InvalidData(msg)) => assert_eq!(msg, "sample offset overflow"),
@@ -5510,15 +5558,17 @@ mod sidecar_extent_tests {
         extents.push(ResolvedExtent::Idat(ExtentRange::WithLength(4..6))).unwrap();
         extents.push(ResolvedExtent::Idat(ExtentRange::WithLength(1..3))).unwrap();
         let item = ItemExtents { extents: extents.as_slice().into(), ..ItemExtents::default() };
-        assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[]).unwrap(), b"efbc");
+        let cfg = DecodeConfig::unlimited();
+        let mut tracker = ResourceTracker::new(&cfg);
+        assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[], &mut tracker).unwrap(), b"efbc");
         let mut bytes = TryVec::new(); bytes.extend_from_slice(b"abcdefgh").unwrap();
         let mdat = MediaDataBox { offset: 100, data: bytes };
         let mut extents = TryVec::new();
         extents.push(ResolvedExtent::File(ExtentRange::WithLength(104..106))).unwrap();
         extents.push(ResolvedExtent::File(ExtentRange::ToEnd(106..))).unwrap();
         let item = ItemExtents { extents: extents.as_slice().into(), ..ItemExtents::default() };
-        assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[mdat]).unwrap(), b"efgh");
-        assert!(resolve_track_sidecar_eager(&item, &sidecars, &[]).is_err());
+        assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[mdat], &mut tracker).unwrap(), b"efgh");
+        assert!(resolve_track_sidecar_eager(&item, &sidecars, &[], &mut tracker).is_err());
     }
 
     #[cfg(feature = "eager")]
@@ -5539,25 +5589,27 @@ mod sidecar_extent_tests {
         }
         // Reverse order to also verify `ItemDataExtractor::new` sorts cleanly.
         mdats.reverse();
+        let cfg = DecodeConfig::unlimited();
+        let mut tracker = ResourceTracker::new(&cfg);
         let mut extractor = ItemDataExtractor::new(&mut mdats, None);
         for probe in [0u64, 9_999, 15_432, 19_999] {
             let off = 1_000 + probe * 16;
             let mut out = TryVec::new();
             extractor
-                .extract_single_mdat(&ExtentRange::WithLength(off + 1..off + 4), &mut out)
+                .extract_single_mdat(&ExtentRange::WithLength(off + 1..off + 4), &mut out, &mut tracker)
                 .unwrap();
             assert_eq!(out.as_slice(), &[0xAA, 0xBB, 0xCC]);
 
             let mut whole = TryVec::new();
             extractor
-                .extract_single_mdat(&ExtentRange::ToEnd(off..), &mut whole)
+                .extract_single_mdat(&ExtentRange::ToEnd(off..), &mut whole, &mut tracker)
                 .unwrap();
             assert_eq!(whole.as_slice(), &[(probe & 0xFF) as u8, 0xAA, 0xBB, 0xCC]);
         }
         let mut missing = TryVec::new();
         assert!(
             extractor
-                .extract_single_mdat(&ExtentRange::WithLength(500..502), &mut missing)
+                .extract_single_mdat(&ExtentRange::WithLength(500..502), &mut missing, &mut tracker)
                 .is_err()
         );
     }
@@ -5570,20 +5622,22 @@ mod sidecar_extent_tests {
         let mut mdats = TryVec::new();
         mdats.push(MediaDataBox { offset: 256, data }).unwrap();
 
+        let cfg = DecodeConfig::unlimited();
+        let mut tracker = ResourceTracker::new(&cfg);
         let full_extent = ExtentRange::WithLength(256..256 + b"shared-av1-tile-payload".len() as u64);
         let mut extractor = ItemDataExtractor::new(&mut mdats, None);
         let mut tile0 = TryVec::new();
         let mut tile1 = TryVec::new();
-        extractor.extract_single_mdat(&full_extent, &mut tile0).unwrap();
-        extractor.extract_single_mdat(&full_extent, &mut tile1).unwrap();
+        extractor.extract_single_mdat(&full_extent, &mut tile0, &mut tracker).unwrap();
+        extractor.extract_single_mdat(&full_extent, &mut tile1, &mut tracker).unwrap();
         assert_eq!(tile0.as_slice(), b"shared-av1-tile-payload");
         assert_eq!(tile1.as_slice(), b"shared-av1-tile-payload");
 
         let to_end = ExtentRange::ToEnd(256..);
         let mut tile2 = TryVec::new();
         let mut tile3 = TryVec::new();
-        extractor.extract_single_mdat(&to_end, &mut tile2).unwrap();
-        extractor.extract_single_mdat(&to_end, &mut tile3).unwrap();
+        extractor.extract_single_mdat(&to_end, &mut tile2, &mut tracker).unwrap();
+        extractor.extract_single_mdat(&to_end, &mut tile3, &mut tracker).unwrap();
         assert_eq!(tile2.as_slice(), b"shared-av1-tile-payload");
         assert_eq!(tile3.as_slice(), b"shared-av1-tile-payload");
     }
@@ -5675,6 +5729,19 @@ mod sidecar_extent_tests {
         assert_eq!(eager.grid_tiles.len(), 2);
         assert_eq!(eager.grid_tiles[0].as_slice(), tile.as_slice());
         assert_eq!(eager.grid_tiles[1].as_slice(), tile.as_slice());
+
+        // A shared full-mdat grid keeps `mdat` + `2` tile copies live simultaneously
+        // (`3 * tile_len`), so a limit smaller than `3 * tile_len` MUST fail cleanly while
+        // `3 * tile_len + 8` succeeds!
+        let tight_fail = DecodeConfig::unlimited().with_peak_memory_limit(u64::from(tile_len) * 3 - 1);
+        let err = read_avif_with_config(&mut avif.as_slice(), &tight_fail, &Unstoppable)
+            .expect_err("eager shared-mdat grid must charge retained mdat + tile copies against peak_memory_limit");
+        assert!(matches!(err.error(), Error::ResourceLimitExceeded(_)));
+
+        let tight_ok = DecodeConfig::unlimited().with_peak_memory_limit(u64::from(tile_len) * 3 + 8);
+        let ok = read_avif_with_config(&mut avif.as_slice(), &tight_ok, &Unstoppable)
+            .expect("3 * tile_len + idat descriptor fits peak_memory_limit");
+        assert_eq!(ok.grid_tiles.len(), 2);
     }
 
     #[test]

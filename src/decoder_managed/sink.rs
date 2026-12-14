@@ -403,14 +403,14 @@ impl ManagedAvifDecoder {
         stop: &(impl Stop + ?Sized),
         sink: &mut dyn zencodec::decode::DecodeRowSink,
     ) -> Result<ImageInfo> {
-        self.decode_to_sink_with_frame_info(stop, sink, |_, _| {}, |_, _| Ok(()))
+        self.decode_to_sink_with_frame_info(stop, sink, |_, _, _, _| {}, |_, _| Ok(()))
     }
 
     pub(crate) fn decode_to_sink_with_frame_info<S>(
         &mut self,
         stop: &(impl Stop + ?Sized),
         sink: &mut S,
-        on_info: impl FnOnce(&mut S, &ImageInfo),
+        on_info: impl FnOnce(&mut S, &ImageInfo, bool, u64),
         mut on_row_end: impl FnMut(&mut S, &mut Option<PixelBuf>) -> Result<()>,
     ) -> Result<ImageInfo>
     where
@@ -425,9 +425,11 @@ impl ManagedAvifDecoder {
             return self.decode_grid_to_sink_with_frame_info(stop, sink, on_info, on_row_end);
         }
 
-        // Single image: strip conversion, then copy rows to sink
+        // Single image (or full-raster fallback such as `iden`-wrapped grid / `iovl`):
+        // strip conversion, then copy rows to sink.
         let (mut converter, info) = self.decode_to_strip_converter(stop)?;
-        on_info(sink, &info);
+        let retained_raster_bytes = converter.retained_raster_bytes();
+        on_info(sink, &info, false, retained_raster_bytes);
         let width = converter.display_width() as u32;
         let height = converter.display_height() as u32;
         let desc = converter.descriptor();
@@ -451,9 +453,10 @@ impl ManagedAvifDecoder {
                     let strip_bytes = u64::from(width)
                         .saturating_mul(u64::from(h as u32))
                         .saturating_mul(bpp as u64);
-                    if strip_bytes > limit {
+                    let req = retained_raster_bytes.saturating_add(strip_bytes);
+                    if req > limit {
                         return Err(at!(Error::ResourceLimit(format!(
-                            "push_decoder strip buffer requires {strip_bytes} bytes, exceeding max_memory_bytes {limit}"
+                            "push_decoder strip buffer requires {req} bytes, exceeding max_memory_bytes {limit}"
                         ))));
                     }
                 }
@@ -498,7 +501,7 @@ impl ManagedAvifDecoder {
         &mut self,
         stop: &(impl Stop + ?Sized),
         sink: &mut S,
-        on_info: impl FnOnce(&mut S, &ImageInfo),
+        on_info: impl FnOnce(&mut S, &ImageInfo, bool, u64),
         mut on_row_end: impl FnMut(&mut S, &mut Option<PixelBuf>) -> Result<()>,
     ) -> Result<ImageInfo>
     where
@@ -522,7 +525,7 @@ impl ManagedAvifDecoder {
         check_grid_tile_count(grid_rows, cols, self.parser.grid_tile_count())?;
 
         let grid_info = self.probe_info()?;
-        on_info(sink, &grid_info);
+        on_info(sink, &grid_info, true, 0);
         let output_width = grid_config.output_width as usize;
         let output_height = grid_config.output_height as usize;
         let (_, _, clap_crop) = crate::clap::CleanApertureCrop::resolve_dims(

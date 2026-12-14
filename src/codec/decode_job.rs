@@ -1046,13 +1046,13 @@ impl AvifDecodeJob {
         // `preferred` reduction (#36) — deliberately in one place, because
         // the descriptor it announces to the caller's sink and the descriptor
         // it reports in `OutputInfo` are then literally the same value.
-        let is_grid = decoder.is_grid();
         let mut recorder = NegotiatingSink {
             inner: sink,
             preferred,
             source_color: native_source_color(&probe_info),
             max_memory_bytes: self.limits.max_memory_bytes,
-            is_grid,
+            direct_grid_sink: false,
+            retained_raster_bytes: 0,
             resolved: None,
             scratch: None,
             pending: None,
@@ -1061,8 +1061,10 @@ impl AvifDecodeJob {
         let res = decoder.decode_to_sink_with_frame_info(
             stop,
             &mut recorder,
-            |rec, info| {
+            |rec, info, direct_grid_sink, retained_raster_bytes| {
                 rec.source_color = native_source_color(info);
+                rec.direct_grid_sink = direct_grid_sink;
+                rec.retained_raster_bytes = retained_raster_bytes;
             },
             |rec, live_strip| {
                 // Drop the caller-side single-image strip buffer BEFORE
@@ -1131,7 +1133,8 @@ struct NegotiatingSink<'s> {
     preferred: &'s [PixelFormat],
     source_color: zencodec::SourceColor,
     max_memory_bytes: Option<u64>,
-    is_grid: bool,
+    direct_grid_sink: bool,
+    retained_raster_bytes: u64,
     /// `(stamped native, negotiated target)`, decided from the first
     /// descriptor the codec announces. `None` until then.
     resolved: Option<(PixelFormat, Option<PixelFormat>)>,
@@ -1187,7 +1190,10 @@ impl NegotiatingSink<'_> {
             let dst_bytes = u64::from(staged.width())
                 .saturating_mul(u64::from(staged.height()))
                 .saturating_mul(target.layout().bytes_per_pixel() as u64);
-            let req = cur_bytes.saturating_add(dst_bytes);
+            let req = self
+                .retained_raster_bytes
+                .saturating_add(cur_bytes)
+                .saturating_add(dst_bytes);
             if req > limit {
                 self.budget_err = Some(at!(Error::ResourceLimit(format!(
                     "push_decoder strip conversion requires {req} bytes, exceeding max_memory_bytes {limit}"
@@ -1260,13 +1266,14 @@ impl zencodec::decode::DecodeRowSink for NegotiatingSink<'_> {
                     let scratch_bytes = u64::from(strip.width)
                         .saturating_mul(u64::from(strip.height))
                         .saturating_mul(stamped.layout().bytes_per_pixel() as u64);
-                    // On the non-grid path, `decode_to_sink_with_frame_info` keeps
-                    // its `strip_pixels` buffer (`scratch_bytes`) live while
-                    // copying rows into `self.scratch`.
-                    let req = if self.is_grid {
+                    // On the non-direct-grid strip path, `decode_to_sink_with_frame_info`
+                    // holds `strip_pixels` (`scratch_bytes`) alongside any full-raster
+                    // `FromPixels` buffer (`retained_raster_bytes`) while copying into `self.scratch`.
+                    let req = if self.direct_grid_sink {
                         scratch_bytes
                     } else {
-                        scratch_bytes.saturating_mul(2)
+                        self.retained_raster_bytes
+                            .saturating_add(scratch_bytes.saturating_mul(2))
                     };
                     if req > limit {
                         self.budget_err = Some(at!(Error::ResourceLimit(format!(

@@ -370,6 +370,28 @@ pub(crate) fn negotiate_strip_descriptor(
         })
 }
 
+/// Check with zero allocations whether `collapse_neutral_rgb` can collapse `pixels` to gray.
+pub(crate) fn can_collapse_neutral_rgb(pixels: &PixelBuf) -> bool {
+    use zenpixels::{ColorSpace, SampleLayout};
+    use zenpixels_convert::CompactionReport;
+
+    let spec = pixels.format();
+    if !matches!(spec.layout(), SampleLayout::RGB8 | SampleLayout::RGB16) {
+        return false;
+    }
+    if CompactionReport::measure(&pixels.as_view()).requires_chroma() != Some(false) {
+        return false;
+    }
+    match spec.color() {
+        ColorSpace::Icc { profile, .. } => {
+            super::color::derived_cicp_from_icc(profile).is_some()
+                || (!super::color::icc_class_matches_layout(profile, spec.layout().order())
+                    && pixels.origin().cicp().is_some())
+        }
+        _ => true,
+    }
+}
+
 /// Estimate `(peak_bytes, final_out_bpp)` for [`negotiate_format`] given `native`,
 /// dimensions `(w, h)`, `preferred`, and `source_is_gray`.
 ///
@@ -382,6 +404,17 @@ pub(crate) fn negotiate_peak_bytes(
     h: u32,
     preferred: &[PixelFormat],
     source_is_gray: bool,
+) -> (u64, u64) {
+    negotiate_peak_bytes_with_neutral(native, w, h, preferred, source_is_gray, None)
+}
+
+pub(crate) fn negotiate_peak_bytes_with_neutral(
+    native: &PixelFormat,
+    w: u32,
+    h: u32,
+    preferred: &[PixelFormat],
+    source_is_gray: bool,
+    is_neutral: Option<bool>,
 ) -> (u64, u64) {
     let px_count = u64::from(w).saturating_mul(u64::from(h));
     let native_bpp = native.layout().bytes_per_pixel() as u64;
@@ -398,15 +431,23 @@ pub(crate) fn negotiate_peak_bytes(
             if source_is_gray && pref.layout().sample() == SampleType::U8 {
                 if native.layout() == zenpixels::SampleLayout::RGB16 {
                     // `collapse_neutral_rgb` allocates `Gray16` (2 bpp) while `RGB16` (6 bpp) is live,
-                    // then drops `RGB16` and downscales `Gray16 -> Gray8`. If the image is actually
-                    // non-neutral (e.g. mixed-color `iovl`), `collapse_neutral_rgb` returns `None` and
-                    // negotiation falls through to the next matching preference (e.g. `RGB8` = 9 B/px).
+                    // then drops `RGB16` and downscales `Gray16 -> Gray8`.
                     let peak = native_bytes.saturating_add(px_count.saturating_mul(2));
-                    fallback_floor = Some(match fallback_floor {
-                        Some((p, b)) => (p.max(peak), b.max(1)),
-                        None => (peak, 1),
-                    });
-                    continue;
+                    match is_neutral {
+                        // Verified neutral: Gray8 succeeds at 8 B/px with no fallback.
+                        Some(true) => return (peak, 1),
+                        // Verified non-neutral: Gray8 declines cleanly; check fallback prefs.
+                        Some(false) => continue,
+                        // Static preflight before pixels exist: keep 8 B/px floor and take
+                        // max against any later matching fallback (e.g. `RGB8` = 9 B/px).
+                        None => {
+                            fallback_floor = Some(match fallback_floor {
+                                Some((p, b)) => (p.max(peak), b.max(1)),
+                                None => (peak, 1),
+                            });
+                            continue;
+                        }
+                    }
                 }
                 if native.layout().order() == zenpixels::ChannelOrder::Gray {
                     return (native_bytes.saturating_add(px_count), 1);
@@ -819,9 +860,10 @@ mod tests {
             let out = negotiate_format(buf, &[PixelFormat::GRAY8_SRGB], true);
             assert_eq!(out.format().layout(), SampleLayout::GRAY8);
 
-            // When `[GRAY8, RGB8]` is requested with `source_is_gray = true`, a non-neutral
-            // image (such as a multi-layer `iovl` with color pixels) falls through to `RGB8`
-            // where `RGB16` (6 B/px) + `RGB8` (3 B/px) = `9 B/px` are live simultaneously.
+            // When `[GRAY8, RGB8]` is requested with `source_is_gray = true`:
+            // - Unknown neutrality (`None`, e.g., pre-composite `iovl`) budgets 9 B/px fallback.
+            // - Verified neutral (`Some(true)`) charges 8 B/px (`Gray8` succeeds without fallback).
+            // - Verified non-neutral (`Some(false)`) charges 9 B/px (`RGB8` fallback).
             let (fallthrough_peak, fallthrough_bpp) = super::super::negotiate_peak_bytes(
                 &PixelFormat::RGB16_SRGB,
                 w,
@@ -831,6 +873,29 @@ mod tests {
             );
             assert_eq!(fallthrough_bpp, 3);
             assert_eq!(fallthrough_peak, px_count * 9);
+
+            let (neutral_peak, neutral_bpp) = super::super::negotiate_peak_bytes_with_neutral(
+                &PixelFormat::RGB16_SRGB,
+                w,
+                h,
+                &[PixelFormat::GRAY8_SRGB, PixelFormat::RGB8_SRGB],
+                true,
+                Some(true),
+            );
+            assert_eq!(neutral_bpp, 1);
+            assert_eq!(neutral_peak, px_count * 8);
+
+            let (non_neutral_peak, non_neutral_bpp) =
+                super::super::negotiate_peak_bytes_with_neutral(
+                    &PixelFormat::RGB16_SRGB,
+                    w,
+                    h,
+                    &[PixelFormat::GRAY8_SRGB, PixelFormat::RGB8_SRGB],
+                    true,
+                    Some(false),
+                );
+            assert_eq!(non_neutral_bpp, 3);
+            assert_eq!(non_neutral_peak, px_count * 9);
         }
     }
 }

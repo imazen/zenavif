@@ -1723,7 +1723,22 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 None,
             )
         {
-            job.check_streaming_decode_limits(&provisional_native, cfg.prefer_8bit, None)?;
+            let prov_grid_rows = if meta.is_grid()
+                && !super::orientation::will_auto_orient(job.orientation)
+                && !meta.is_overlay()
+                && meta.pre_transforms().is_empty()
+                && !(matches!(job.gain_map_render, GainMapRender::ReconstructHdr { .. })
+                    && meta.has_gain_map())
+            {
+                meta.grid_config().map(|g| g.rows)
+            } else {
+                None
+            };
+            job.check_streaming_decode_limits(
+                &provisional_native,
+                cfg.prefer_8bit && prov_grid_rows.is_some(),
+                prov_grid_rows,
+            )?;
             let mut provisional_info = super::orientation::apply_reported_orientation(
                 super::info::convert_native_info(&provisional_native),
                 &provisional_native,

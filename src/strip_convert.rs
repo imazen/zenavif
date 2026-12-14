@@ -142,6 +142,16 @@ impl StripConverter {
         matches!(self.state, ConversionState::Streaming { .. })
     }
 
+    /// Bytes retained by a full-raster `PixelBuf` inside this converter (`0` when true streaming).
+    pub(crate) fn retained_raster_bytes(&self) -> u64 {
+        match &self.state {
+            ConversionState::Streaming { .. } => 0,
+            ConversionState::FullPixels(pixels) => u64::from(pixels.width())
+                .saturating_mul(u64::from(pixels.height()))
+                .saturating_mul(pixels.format().layout().bytes_per_pixel() as u64),
+        }
+    }
+
     /// Compute optimal strip height for L2 cache efficiency (~256 KB working set).
     /// For YUV420, strip height is rounded to an even number.
     pub fn optimal_strip_height(&self) -> usize {

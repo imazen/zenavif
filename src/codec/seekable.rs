@@ -32,8 +32,7 @@ use super::gain_map::{
 };
 use super::info::{apply_decode_policy, convert_native_info};
 use super::negotiate::{
-    apply_strip_reduction, negotiate_format, negotiate_peak_bytes, negotiate_strip_descriptor,
-    wants_gray_output,
+    apply_strip_reduction, negotiate_format, negotiate_strip_descriptor, wants_gray_output,
 };
 use super::orientation::{
     apply_reported_orientation, bake_orientation, intrinsic_orientation,
@@ -958,7 +957,21 @@ pub(super) fn build_decode_plan(
             )));
         }
     };
-    job.check_streaming_decode_limits(native_info, cfg.prefer_8bit, None)?;
+    let grid_rows = if meta.is_grid()
+        && !will_bake
+        && !meta.is_overlay()
+        && meta.pre_transforms().is_empty()
+        && reconstruct_headroom.is_none()
+    {
+        meta.grid_config().map(|g| g.rows)
+    } else {
+        None
+    };
+    job.check_streaming_decode_limits(
+        native_info,
+        cfg.prefer_8bit && grid_rows.is_some(),
+        grid_rows,
+    )?;
 
     if cfg.frame_size_limit > 0 {
         let total = native_info.width.saturating_mul(native_info.height);
@@ -1350,12 +1363,15 @@ pub(super) fn check_negotiate_memory_limit(
     preferred: &[PixelFormat],
     source_is_gray: bool,
 ) -> Result<()> {
-    let (peak_bytes, _) = negotiate_peak_bytes(
+    let is_neutral = (source_is_gray && pixels.format().layout() == zenpixels::SampleLayout::RGB16)
+        .then(|| super::negotiate::can_collapse_neutral_rgb(pixels));
+    let (peak_bytes, _) = super::negotiate::negotiate_peak_bytes_with_neutral(
         pixels.format(),
         pixels.width(),
         pixels.height(),
         preferred,
         source_is_gray,
+        is_neutral,
     );
     check_memory_limit(limits, peak_bytes)
 }
