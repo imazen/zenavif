@@ -6,14 +6,20 @@
 //! the reference frames inter prediction needs.
 
 use super::ManagedAvifDecoder;
-#[cfg(feature = "zenav1-aom")]
-use super::frame_backend::DecodedAv1Frame;
+use super::cicp_map::color_fields_from_container;
+use super::decoder::ManagedRav1d;
+use super::frame_backend::{Av1FrameBackend, DecodedAv1Frame};
+use super::frame_convert::{ContainerProps, FrameConvertOpts, FrameSupplements};
 use super::metadata::MetadataSource;
 use crate::config::DecoderConfig;
 use crate::error::{Error, Result, error_from_rav1d};
-use crate::image::{AnimationFrameTiming, DecodedAnimation, DecodedAnimationInfo, DecodedFrame};
+use crate::image::{
+    AnimationFrameTiming, ChromaSampling, ColorPrimaries, ColorRange, DecodedAnimation,
+    DecodedAnimationInfo, DecodedFrame, ImageInfo, MatrixCoefficients, TransferCharacteristics,
+};
 use enough::Stop;
 use rav1d_safe::{Decoder as Rav1dDecoder, Frame, Settings};
+use std::io::{Read, Seek};
 use whereat::at;
 
 impl ManagedAvifDecoder {
@@ -218,26 +224,221 @@ type AomAnimFrame = (
     Option<aom_decode::frame::FrameDecode>,
 );
 
+trait SeekableAnimationSource: Send {
+    fn animation_info(&self) -> zenavif_parse::AnimationInfo;
+    fn animation_dimensions(&self) -> (u32, u32);
+    fn animation_av1_config(&self) -> Option<&zenavif_parse::AV1Config>;
+    fn animation_color_info(&self) -> Option<&zenavif_parse::ColorInformation>;
+    fn animation_nclx_color_info(&self) -> Option<&zenavif_parse::ColorInformation>;
+    fn animation_premultiplied_alpha(&self) -> bool;
+    fn frame_timing(&self, index: usize) -> Result<AnimationFrameTiming>;
+    fn read_frame(&mut self, index: usize) -> Result<zenavif_parse::OwnedAnimationFrame>;
+}
+
+impl<R: Read + Seek + Send> SeekableAnimationSource for zenavif_parse::SeekableAnimationParser<R> {
+    fn animation_info(&self) -> zenavif_parse::AnimationInfo {
+        Self::animation_info(self)
+    }
+
+    fn animation_dimensions(&self) -> (u32, u32) {
+        Self::animation_dimensions(self)
+    }
+
+    fn animation_av1_config(&self) -> Option<&zenavif_parse::AV1Config> {
+        Self::animation_av1_config(self)
+    }
+
+    fn animation_color_info(&self) -> Option<&zenavif_parse::ColorInformation> {
+        Self::animation_color_info(self)
+    }
+
+    fn animation_nclx_color_info(&self) -> Option<&zenavif_parse::ColorInformation> {
+        Self::animation_nclx_color_info(self)
+    }
+
+    fn animation_premultiplied_alpha(&self) -> bool {
+        Self::animation_premultiplied_alpha(self)
+    }
+
+    fn frame_timing(&self, index: usize) -> Result<AnimationFrameTiming> {
+        Self::frame_timing(self, index).map_err(|e| e.map_error(Error::Parse))
+    }
+
+    fn read_frame(&mut self, index: usize) -> Result<zenavif_parse::OwnedAnimationFrame> {
+        Self::read_frame(self, index).map_err(|e| e.map_error(Error::Parse))
+    }
+}
+
+enum AnimDecoderBackend {
+    Buffered {
+        inner: Box<ManagedAvifDecoder>,
+        /// Eagerly decoded frames for the buffered aom backend (`decode_frames`
+        /// needs the whole temporal-unit stream for DPB/CDF state).
+        #[cfg(feature = "zenav1-aom")]
+        aom_frames: Option<Vec<Option<AomAnimFrame>>>,
+    },
+    Seekable {
+        parser: Box<dyn SeekableAnimationSource>,
+        color_decoder: Option<ManagedRav1d>,
+        backend: crate::DecodeBackend,
+        prefer_8bit: bool,
+        alloc_pref: crate::alloc_util::AllocPref,
+        frame_size_limit: u32,
+        #[cfg(feature = "zenav1-aom")]
+        cached_seq_obu: Option<Vec<u8>>,
+        #[cfg(feature = "zenav1-aom")]
+        cached_alpha_seq_obu: Option<Vec<u8>>,
+    },
+}
+
 pub struct AnimationDecoder {
-    /// Underlying decoder (owns parser + color decoder)
-    inner: ManagedAvifDecoder,
+    backend: AnimDecoderBackend,
     /// Separate decoder for the alpha track (inter-prediction needs its own state)
     alpha_decoder: Option<Rav1dDecoder>,
     /// Animation metadata
     info: DecodedAnimationInfo,
     /// Index of the next frame to decode
     frame_index: usize,
-    /// Eagerly decoded frames for the aom backend (`decode_frames` needs the
-    /// whole temporal-unit stream for DPB/CDF state; per-sample incremental
-    /// decode is a future upstream API). `None` on the rav1d path.
+}
+
+#[cfg(feature = "zenav1-aom")]
+fn write_uleb128(out: &mut Vec<u8>, mut value: usize) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+/// Returns `(obu_type, has_ext, has_size, payload_rel_start, total_span)`.
+#[cfg(feature = "zenav1-aom")]
+fn parse_obu_header_detail(data: &[u8]) -> Option<(u8, bool, bool, usize, usize)> {
+    let b0 = *data.first()?;
+    let has_ext = (b0 & 0x04) != 0;
+    let has_size = (b0 & 0x02) != 0;
+    let obu_type = (b0 >> 3) & 0x0F;
+    let mut pos = if has_ext { 2 } else { 1 };
+    if pos > data.len() {
+        return None;
+    }
+    if !has_size {
+        return Some((obu_type, has_ext, false, pos, data.len()));
+    }
+    let mut size: u64 = 0;
+    for i in 0..8u32 {
+        let byte = *data.get(pos)?;
+        pos += 1;
+        size |= u64::from(byte & 0x7F) << (i * 7);
+        if (byte & 0x80) == 0 {
+            let size_usize = usize::try_from(size).ok()?;
+            let end = pos.checked_add(size_usize)?;
+            return (end <= data.len()).then_some((obu_type, has_ext, true, pos, end));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "zenav1-aom")]
+fn append_normalized_obu(
+    out: &mut Vec<u8>,
+    obu: &[u8],
+    has_ext: bool,
+    has_size: bool,
+    hdr_end: usize,
+) {
+    if has_size {
+        out.extend_from_slice(obu);
+    } else {
+        out.push(obu[0] | 0x02);
+        if has_ext {
+            out.push(obu[1]);
+        }
+        write_uleb128(out, obu.len() - hdr_end);
+        out.extend_from_slice(&obu[hdr_end..]);
+    }
+}
+
+#[cfg(feature = "zenav1-aom")]
+fn append_normalized_obus(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
+    let mut cur = 0usize;
+    while cur < data.len() {
+        let Some((_, has_ext, has_size, hdr_end, len)) = parse_obu_header_detail(&data[cur..])
+        else {
+            return Err(at!(Error::Malformed(
+                "truncated or out-of-bounds OBU inside animation sample",
+            )));
+        };
+        append_normalized_obu(out, &data[cur..cur + len], has_ext, has_size, hdr_end);
+        cur += len;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "zenav1-aom")]
+fn prepare_keyframe_obus_with_seq<'a>(
+    data: &'a [u8],
+    cached_seq: &mut Option<Vec<u8>>,
+    scratch: &'a mut Vec<u8>,
+) -> Result<&'a [u8]> {
+    let mut pos = 0usize;
+    let mut has_seq = false;
+    let mut needs_size_patch = false;
+    while pos < data.len() {
+        let Some((obu_type, has_ext, has_size, hdr_end, len)) =
+            parse_obu_header_detail(&data[pos..])
+        else {
+            return Err(at!(Error::Malformed(
+                "truncated or out-of-bounds OBU inside animation sample",
+            )));
+        };
+        if !has_size {
+            needs_size_patch = true;
+        }
+        if obu_type == 1 {
+            has_seq = true;
+            if cached_seq.is_none() {
+                let mut seq = Vec::new();
+                append_normalized_obu(&mut seq, &data[pos..pos + len], has_ext, has_size, hdr_end);
+                *cached_seq = Some(seq);
+            }
+        }
+        pos += len;
+    }
+
+    if has_seq && !needs_size_patch {
+        return Ok(data);
+    }
+    if !has_seq && cached_seq.is_none() && !needs_size_patch {
+        return Ok(data);
+    }
+
+    scratch.clear();
+    if !has_seq && let Some(seq) = cached_seq.as_ref() {
+        scratch.extend_from_slice(seq);
+    }
+    append_normalized_obus(scratch, data)?;
+    Ok(scratch.as_slice())
+}
+
+fn is_aom_backend(backend: crate::DecodeBackend) -> bool {
     #[cfg(feature = "zenav1-aom")]
-    aom_frames: Option<Vec<Option<AomAnimFrame>>>,
+    if backend == crate::DecodeBackend::Zenav1Aom {
+        return true;
+    }
+    let _ = backend;
+    false
 }
 
 impl AnimationDecoder {
-    /// Create a new frame-by-frame animation decoder.
+    /// Create a new frame-by-frame animation decoder from an in-memory buffer.
     ///
-    /// Returns [`Error::Unsupported`] if the file is not animated.
+    /// Returns [`Error::Unsupported`] / [`Error::InvalidParameters`] if the file is not animated.
     pub fn new(data: &[u8], config: &DecoderConfig) -> Result<Self> {
         let inner = ManagedAvifDecoder::new_for_animation(data, config)?;
 
@@ -246,9 +447,11 @@ impl AnimationDecoder {
             .animation_info()
             .ok_or_else(|| at!(Error::InvalidParameters("not an animated AVIF".into())))?;
 
-        let alpha_decoder = if anim_info.has_alpha {
+        let alpha_decoder = if anim_info.has_alpha && !is_aom_backend(config.decode_backend) {
             let mut settings = Settings::default();
             settings.threads = config.threads;
+            settings.apply_grain = config.apply_grain;
+            settings.frame_size_limit = config.frame_size_limit;
             Some(Rav1dDecoder::with_settings(settings).map_err(|e| {
                 e.map_error(|re| error_from_rav1d(re, "Failed to create alpha decoder"))
                     .at()
@@ -258,8 +461,8 @@ impl AnimationDecoder {
         };
 
         let info = DecodedAnimationInfo {
-            exif: inner.exif_for(super::metadata::MetadataSource::Animation),
-            xmp: inner.xmp_for(super::metadata::MetadataSource::Animation)?,
+            exif: inner.exif_for(MetadataSource::Animation),
+            xmp: inner.xmp_for(MetadataSource::Animation)?,
             frame_count: anim_info.frame_count,
             loop_count: anim_info.loop_count,
             hdr: anim_info.hdr,
@@ -276,21 +479,254 @@ impl AnimationDecoder {
         };
 
         Ok(Self {
-            inner,
+            backend: AnimDecoderBackend::Buffered {
+                inner: Box::new(inner),
+                #[cfg(feature = "zenav1-aom")]
+                aom_frames,
+            },
             alpha_decoder,
             info,
             frame_index: 0,
-            #[cfg(feature = "zenav1-aom")]
-            aom_frames,
         })
     }
 
-    /// Eagerly decode the whole animation through zenav1-aom: the color (and
-    /// alpha) tracks' temporal units are concatenated per track and decoded
-    /// in one `decode_frames` pass, because inter frames carry DPB/CDF state
-    /// across samples. Memory is `frame_count` decoded frames up front —
-    /// bounded by the parser's animation caps; the rav1d path remains the
-    /// streaming choice.
+    /// Create a streaming, seekable animation decoder over `Read + Seek`.
+    ///
+    /// Parses only `ftyp` and `moov` up front without reading `mdat` payloads
+    /// into RAM, reading each frame's sample bytes on demand in [`Self::next_frame`].
+    ///
+    /// Supports both [`DecodeBackend::Rav1dSafe`](crate::DecodeBackend::Rav1dSafe)
+    /// (all frames including inter-predicted) and all-intra / keyframe animations on
+    /// `Zenav1Aom` (inter-predicted frames return [`Error::Unsupported`] on `Zenav1Aom`).
+    pub fn from_reader<R: Read + Seek + Send + 'static>(
+        reader: R,
+        config: &DecoderConfig,
+    ) -> Result<Self> {
+        let mut parse_config = zenavif_parse::DecodeConfig::default();
+        if let Some(mem) = config.parser_peak_memory_limit {
+            parse_config = parse_config.with_peak_memory_limit(mem);
+        }
+        if let Some(mp) = config.parser_total_megapixels_limit {
+            parse_config = parse_config.with_total_megapixels_limit(mp);
+        }
+        if let Some(frames) = config.parser_max_animation_frames {
+            parse_config = parse_config.with_max_animation_frames(frames);
+        }
+
+        let mut parser = zenavif_parse::SeekableAnimationParser::new_with_max_input_bytes(
+            reader,
+            &parse_config,
+            config.max_input_bytes,
+            &enough::Unstoppable,
+        )
+        .map_err(|e| e.map_error(Error::Parse))?;
+        let anim_info = parser.animation_info();
+
+        let (stsd_w, stsd_h) = parser.animation_dimensions();
+        if config.frame_size_limit > 0 && stsd_w > 0 && stsd_h > 0 {
+            let total = stsd_w.saturating_mul(stsd_h);
+            if total > config.frame_size_limit {
+                return Err(at!(Error::ImageTooLarge {
+                    width: stsd_w,
+                    height: stsd_h,
+                }));
+            }
+        }
+
+        let exif = parser
+            .animation_exif()
+            .transpose()
+            .map_err(|e| e.map_error(Error::Parse))?;
+        let xmp = parser
+            .animation_xmp()
+            .transpose()
+            .map_err(|e| e.map_error(Error::Parse))?;
+
+        let info = DecodedAnimationInfo {
+            exif,
+            xmp,
+            frame_count: anim_info.frame_count,
+            loop_count: anim_info.loop_count,
+            hdr: anim_info.hdr,
+            spatial: anim_info.spatial,
+            has_alpha: anim_info.has_alpha,
+            timescale: anim_info.timescale,
+        };
+
+        let make_rav1d = |msg: &'static str| -> Result<Rav1dDecoder> {
+            let mut settings = Settings::default();
+            settings.threads = config.threads;
+            settings.apply_grain = config.apply_grain;
+            settings.frame_size_limit = config.frame_size_limit;
+            Rav1dDecoder::with_settings(settings)
+                .map_err(|e| e.map_error(|re| error_from_rav1d(re, msg)).at())
+        };
+
+        let is_aom = is_aom_backend(config.decode_backend);
+
+        let color_decoder = if is_aom {
+            None
+        } else {
+            Some(ManagedRav1d::new(make_rav1d(
+                "Failed to create animation decoder",
+            )?))
+        };
+        let alpha_decoder = if anim_info.has_alpha && !is_aom {
+            Some(make_rav1d("Failed to create alpha decoder")?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            backend: AnimDecoderBackend::Seekable {
+                parser: Box::new(parser),
+                color_decoder,
+                backend: config.decode_backend,
+                prefer_8bit: config.prefer_8bit,
+                alloc_pref: config.alloc_pref,
+                frame_size_limit: config.frame_size_limit,
+                #[cfg(feature = "zenav1-aom")]
+                cached_seq_obu: None,
+                #[cfg(feature = "zenav1-aom")]
+                cached_alpha_seq_obu: None,
+            },
+            alpha_decoder,
+            info,
+            frame_index: 0,
+        })
+    }
+
+    /// Probe animation track [`ImageInfo`] for the codec adapter without reading
+    /// all frames (when seekable, uses `stsd` metadata directly and only peeks
+    /// frame 0 if `stsd` lacked dimensions or `av1C`).
+    pub(crate) fn probe_animation_info(&mut self) -> Result<ImageInfo> {
+        match &mut self.backend {
+            AnimDecoderBackend::Buffered { inner, .. } => inner.probe_animation_info(),
+            AnimDecoderBackend::Seekable { parser, .. } => {
+                let anim = parser.animation_info();
+                let (mut width, mut height) = parser.animation_dimensions();
+                let av1c = parser.animation_av1_config().cloned();
+                let color_info = parser.animation_color_info().cloned();
+                let nclx = parser.animation_nclx_color_info().cloned();
+                let premultiplied_alpha = parser.animation_premultiplied_alpha();
+
+                let frame0_meta = if width == 0 || height == 0 || av1c.is_none() || nclx.is_none() {
+                    let f0 = parser.read_frame(0)?;
+                    zenavif_parse::AV1Metadata::parse_av1_bitstream(&f0.data).ok()
+                } else {
+                    None
+                };
+                if (width == 0 || height == 0)
+                    && let Some(ref m) = frame0_meta
+                {
+                    width = m.max_frame_width.get();
+                    height = m.max_frame_height.get();
+                }
+                if width == 0 || height == 0 {
+                    return Err(at!(Error::Malformed(
+                        "animation dimensions missing from stsd and frame 0",
+                    )));
+                }
+                let bit_depth = av1c
+                    .as_ref()
+                    .map(|c| c.bit_depth)
+                    .or_else(|| frame0_meta.as_ref().map(|m| m.bit_depth))
+                    .unwrap_or(8);
+                let chroma_sampling = if let Some(ref c) = av1c {
+                    if c.monochrome {
+                        ChromaSampling::Monochrome
+                    } else if c.chroma_subsampling_x != 0 && c.chroma_subsampling_y != 0 {
+                        ChromaSampling::Cs420
+                    } else if c.chroma_subsampling_x != 0 {
+                        ChromaSampling::Cs422
+                    } else {
+                        ChromaSampling::Cs444
+                    }
+                } else if let Some(ref m) = frame0_meta {
+                    if m.monochrome {
+                        ChromaSampling::Monochrome
+                    } else if m.chroma_subsampling.horizontal && m.chroma_subsampling.vertical {
+                        ChromaSampling::Cs420
+                    } else if m.chroma_subsampling.horizontal {
+                        ChromaSampling::Cs422
+                    } else {
+                        ChromaSampling::Cs444
+                    }
+                } else {
+                    ChromaSampling::Cs420
+                };
+
+                let fallback_primaries = frame0_meta
+                    .as_ref()
+                    .map(|m| ColorPrimaries(m.color_primaries))
+                    .unwrap_or(ColorPrimaries::BT709);
+                let fallback_transfer = frame0_meta
+                    .as_ref()
+                    .map(|m| TransferCharacteristics(m.transfer_characteristics))
+                    .unwrap_or(TransferCharacteristics::SRGB);
+                let (color_primaries, transfer_characteristics, icc_profile) =
+                    color_fields_from_container(
+                        nclx.as_ref(),
+                        color_info.as_ref(),
+                        fallback_primaries,
+                        fallback_transfer,
+                    );
+                let (matrix_coefficients, color_range) = match (&nclx, &frame0_meta) {
+                    (
+                        Some(zenavif_parse::ColorInformation::Nclx {
+                            matrix_coefficients,
+                            full_range,
+                            ..
+                        }),
+                        _,
+                    ) => (
+                        MatrixCoefficients(*matrix_coefficients as u8),
+                        if *full_range {
+                            ColorRange::Full
+                        } else {
+                            ColorRange::Limited
+                        },
+                    ),
+                    (_, Some(m)) => (
+                        MatrixCoefficients(m.matrix_coefficients),
+                        if m.full_range {
+                            ColorRange::Full
+                        } else {
+                            ColorRange::Limited
+                        },
+                    ),
+                    _ => (MatrixCoefficients::BT601, ColorRange::Full),
+                };
+
+                Ok(ImageInfo {
+                    width,
+                    height,
+                    bit_depth,
+                    has_alpha: anim.has_alpha,
+                    premultiplied_alpha,
+                    monochrome: chroma_sampling == ChromaSampling::Monochrome,
+                    color_primaries,
+                    transfer_characteristics,
+                    matrix_coefficients,
+                    color_range,
+                    chroma_sampling,
+                    icc_profile,
+                    rotation: self.info.spatial.rotation,
+                    mirror: self.info.spatial.mirror,
+                    clean_aperture: self.info.spatial.clean_aperture,
+                    pixel_aspect_ratio: self.info.spatial.pixel_aspect_ratio,
+                    content_light_level: self.info.hdr.content_light_level,
+                    mastering_display: self.info.hdr.mastering_display,
+                    exif: self.info.exif.clone(),
+                    xmp: self.info.xmp.clone(),
+                    gain_map: None,
+                    depth_map: None,
+                })
+            }
+        }
+    }
+
+    /// Eagerly decode the whole animation through zenav1-aom (buffered path).
     #[cfg(feature = "zenav1-aom")]
     fn decode_all_frames_aom(
         inner: &ManagedAvifDecoder,
@@ -309,9 +745,9 @@ impl AnimationDecoder {
                 .parser
                 .frame(i)
                 .map_err(|e| e.map_error(Error::Parse))?;
-            color_stream.extend_from_slice(&fr.data);
+            append_normalized_obus(&mut color_stream, &fr.data)?;
             if let (Some(buf), Some(ad)) = (alpha_stream.as_mut(), fr.alpha_data.as_ref()) {
-                buf.extend_from_slice(ad);
+                append_normalized_obus(buf, ad)?;
             }
         }
         let color = aom_decode::frame::decode_frames_with(&color_stream, &aom_config)
@@ -357,7 +793,10 @@ impl AnimationDecoder {
     /// Exact timing for any frame, without decoding or advancing playback.
     /// Returns an error if the index or container timing is invalid.
     pub fn frame_timing(&self, index: usize) -> Result<AnimationFrameTiming> {
-        self.inner.frame_timing(index)
+        match &self.backend {
+            AnimDecoderBackend::Buffered { inner, .. } => inner.frame_timing(index),
+            AnimDecoderBackend::Seekable { parser, .. } => parser.frame_timing(index),
+        }
     }
 
     /// Decode and return the next frame, or `None` if all frames have been decoded.
@@ -371,78 +810,215 @@ impl AnimationDecoder {
 
         let timing = self.frame_timing(self.frame_index)?;
 
-        #[cfg(feature = "zenav1-aom")]
-        if let Some(frames) = self.aom_frames.as_mut() {
-            let (fd, fd_alpha) = frames[self.frame_index]
-                .take()
-                .expect("animation frames are consumed exactly once in order");
-            let duration_ms = self
-                .inner
-                .parser
-                .frame(self.frame_index)
-                .map_err(|e| e.map_error(Error::Parse))?
-                .duration_ms;
-            let (pixels, _info) = self.inner.convert_backend_frame_from(
-                DecodedAv1Frame::Zenav1Aom(fd),
-                fd_alpha.map(DecodedAv1Frame::Zenav1Aom),
-                MetadataSource::Animation,
-                stop,
-            )?;
-            self.frame_index += 1;
-            return Ok(Some(DecodedFrame {
-                pixels,
-                duration_ms,
-                timing,
-            }));
+        match &mut self.backend {
+            AnimDecoderBackend::Buffered {
+                inner,
+                #[cfg(feature = "zenav1-aom")]
+                aom_frames,
+            } => {
+                #[cfg(feature = "zenav1-aom")]
+                if let Some(frames) = aom_frames.as_mut() {
+                    let (fd, fd_alpha) = frames[self.frame_index]
+                        .take()
+                        .expect("animation frames are consumed exactly once in order");
+                    let duration_ms = inner
+                        .parser
+                        .frame(self.frame_index)
+                        .map_err(|e| e.map_error(Error::Parse))?
+                        .duration_ms;
+                    let (pixels, _info) = inner.convert_backend_frame_from(
+                        DecodedAv1Frame::Zenav1Aom(fd),
+                        fd_alpha.map(DecodedAv1Frame::Zenav1Aom),
+                        MetadataSource::Animation,
+                        stop,
+                    )?;
+                    self.frame_index += 1;
+                    return Ok(Some(DecodedFrame {
+                        pixels,
+                        duration_ms,
+                        timing,
+                    }));
+                }
+
+                let frame_ref = inner
+                    .parser
+                    .frame(self.frame_index)
+                    .map_err(|e| e.map_error(Error::Parse))?;
+
+                let primary_frame = inner
+                    .backend
+                    .rav1d_mut()
+                    .ok_or_else(|| {
+                        at!(Error::Unsupported(
+                            "AnimationDecoder frame path requires Rav1dSafe backend"
+                        ))
+                    })?
+                    .with_decoder(&enough::Unstoppable, |decoder| {
+                        ManagedAvifDecoder::decode_anim_frame(
+                            decoder,
+                            &frame_ref.data,
+                            "Failed to decode animation frame",
+                        )
+                    })?;
+
+                let alpha_frame = match (&mut self.alpha_decoder, &frame_ref.alpha_data) {
+                    (Some(dec), Some(alpha_data)) => Some(ManagedAvifDecoder::decode_anim_frame(
+                        dec,
+                        alpha_data,
+                        "Failed to decode animation alpha frame",
+                    )?),
+                    _ => None,
+                };
+
+                let (pixels, _info) = inner.convert_to_image_from(
+                    primary_frame,
+                    alpha_frame,
+                    MetadataSource::Animation,
+                    stop,
+                )?;
+
+                let duration_ms = frame_ref.duration_ms;
+                self.frame_index += 1;
+
+                Ok(Some(DecodedFrame {
+                    pixels,
+                    duration_ms,
+                    timing,
+                }))
+            }
+            AnimDecoderBackend::Seekable {
+                parser,
+                color_decoder,
+                backend,
+                prefer_8bit,
+                alloc_pref,
+                frame_size_limit,
+                #[cfg(feature = "zenav1-aom")]
+                cached_seq_obu,
+                #[cfg(feature = "zenav1-aom")]
+                cached_alpha_seq_obu,
+            } => {
+                let frame = parser.read_frame(self.frame_index)?;
+                let duration_ms = frame.duration_ms;
+                let props = ContainerProps {
+                    nclx: parser.animation_nclx_color_info(),
+                    color: parser.animation_color_info(),
+                    premultiplied_alpha: parser.animation_premultiplied_alpha(),
+                    spatial: self.info.spatial,
+                    content_light_level: self.info.hdr.content_light_level,
+                    mastering_display: self.info.hdr.mastering_display,
+                };
+                let sup = FrameSupplements {
+                    exif: self.info.exif.clone(),
+                    xmp: self.info.xmp.clone(),
+                    gain_map: None,
+                    depth_map: None,
+                };
+                let opts = FrameConvertOpts {
+                    prefer_8bit: *prefer_8bit,
+                    native_gray: false,
+                    // Preserve animation frame crop policy matching buffered AnimationDecoder.
+                    apply_clean_aperture: false,
+                    alloc_pref: *alloc_pref,
+                };
+
+                let (primary_decoded, alpha_decoded) = match backend {
+                    #[cfg(feature = "zenav1-aom")]
+                    crate::DecodeBackend::Zenav1Aom => {
+                        if !frame.is_sync {
+                            return Err(at!(Error::Unsupported(
+                                "inter-predicted animation frames are not supported on streaming \
+                                 Zenav1Aom backend; use Rav1dSafe or buffered decode"
+                            )));
+                        }
+                        let mut scratch = Vec::new();
+                        let color_obus = prepare_keyframe_obus_with_seq(
+                            &frame.data,
+                            cached_seq_obu,
+                            &mut scratch,
+                        )?;
+                        let p = super::aom::decode_item_aom(
+                            color_obus,
+                            *frame_size_limit,
+                            *alloc_pref,
+                            stop,
+                        )
+                        .map_err(|e| {
+                            if matches!(e.error(), Error::Decode { .. }) {
+                                at!(Error::Unsupported(
+                                    "inter-predicted or non-keyframe animation sample is not \
+                                     supported on streaming Zenav1Aom backend"
+                                ))
+                            } else {
+                                e
+                            }
+                        })?;
+                        let a = if let Some(ref alpha_bytes) = frame.alpha_data {
+                            let mut a_scratch = Vec::new();
+                            let a_obus = prepare_keyframe_obus_with_seq(
+                                alpha_bytes,
+                                cached_alpha_seq_obu,
+                                &mut a_scratch,
+                            )?;
+                            Some(
+                                super::aom::decode_item_aom(
+                                    a_obus,
+                                    *frame_size_limit,
+                                    *alloc_pref,
+                                    stop,
+                                )
+                                .map(DecodedAv1Frame::Zenav1Aom)?,
+                            )
+                        } else {
+                            None
+                        };
+                        (DecodedAv1Frame::Zenav1Aom(p), a)
+                    }
+                    _ => {
+                        let _ = frame_size_limit;
+                        let rav1d = color_decoder.as_mut().ok_or_else(|| {
+                            at!(Error::Unsupported(
+                                "AnimationDecoder frame path requires Rav1dSafe backend"
+                            ))
+                        })?;
+                        let p = rav1d.with_decoder(&enough::Unstoppable, |decoder| {
+                            ManagedAvifDecoder::decode_anim_frame(
+                                decoder,
+                                &frame.data,
+                                "Failed to decode animation frame",
+                            )
+                        })?;
+                        let a = match (&mut self.alpha_decoder, &frame.alpha_data) {
+                            (Some(dec), Some(alpha_data)) => Some(DecodedAv1Frame::Rav1dSafe(
+                                ManagedAvifDecoder::decode_anim_frame(
+                                    dec,
+                                    alpha_data,
+                                    "Failed to decode animation alpha frame",
+                                )?,
+                            )),
+                            _ => None,
+                        };
+                        (DecodedAv1Frame::Rav1dSafe(p), a)
+                    }
+                };
+
+                let (pixels, _info) = Av1FrameBackend::convert_to_image(
+                    primary_decoded,
+                    alpha_decoded,
+                    props,
+                    sup,
+                    opts,
+                    stop,
+                )?;
+                self.frame_index += 1;
+
+                Ok(Some(DecodedFrame {
+                    pixels,
+                    duration_ms,
+                    timing,
+                }))
+            }
         }
-
-        let frame_ref = self
-            .inner
-            .parser
-            .frame(self.frame_index)
-            .map_err(|e| e.map_error(Error::Parse))?;
-
-        let primary_frame = self
-            .inner
-            .backend
-            .rav1d_mut()
-            .ok_or_else(|| {
-                at!(Error::Unsupported(
-                    "AnimationDecoder frame path requires Rav1dSafe backend"
-                ))
-            })?
-            .with_decoder(&enough::Unstoppable, |decoder| {
-                ManagedAvifDecoder::decode_anim_frame(
-                    decoder,
-                    &frame_ref.data,
-                    "Failed to decode animation frame",
-                )
-            })?;
-
-        let alpha_frame = match (&mut self.alpha_decoder, &frame_ref.alpha_data) {
-            (Some(dec), Some(alpha_data)) => Some(ManagedAvifDecoder::decode_anim_frame(
-                dec,
-                alpha_data,
-                "Failed to decode animation alpha frame",
-            )?),
-            _ => None,
-        };
-
-        let (pixels, _info) = self.inner.convert_to_image_from(
-            primary_frame,
-            alpha_frame,
-            MetadataSource::Animation,
-            stop,
-        )?;
-
-        let duration_ms = frame_ref.duration_ms;
-        self.frame_index += 1;
-
-        Ok(Some(DecodedFrame {
-            pixels,
-            duration_ms,
-            timing,
-        }))
     }
 
     /// Number of frames remaining (not yet decoded).
@@ -514,4 +1090,25 @@ fn animation_fallback_preserves_threads_and_apply_grain_settings() {
         let anim = aom_dec.decode_animation(&enough::Unstoppable).unwrap();
         assert!(!anim.frames.is_empty());
     }
+}
+
+#[cfg(all(test, feature = "zenav1-aom"))]
+#[test]
+fn aom_animation_obu_normalizer_rejects_oversized_obu_past_sample_boundary() {
+    // Sample 0 has an OBU header with obu_has_size_field=1 and obu_size=50,
+    // extending far past sample0.len() (5 bytes). Must return Error::Malformed
+    // rather than appending raw bytes before concatenating sample 1.
+    let sample0 = [0x32, 50, 0xAA, 0xBB, 0xCC];
+    let mut out = Vec::new();
+    let err = append_normalized_obus(&mut out, &sample0).unwrap_err();
+    assert!(
+        matches!(err.error(), Error::Malformed(_)),
+        "expected Malformed for truncated/oversized OBU in sample, got {err}"
+    );
+    assert!(out.is_empty());
+
+    let mut cached_seq = None;
+    let mut scratch = Vec::new();
+    let err2 = prepare_keyframe_obus_with_seq(&sample0, &mut cached_seq, &mut scratch).unwrap_err();
+    assert!(matches!(err2.error(), Error::Malformed(_)));
 }

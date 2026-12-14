@@ -71,7 +71,7 @@ pub(crate) fn descriptor_with_cicp(
 
 /// Scale a limited-range Y value to full range (8-bit)
 #[inline]
-fn limited_to_full_8(y: u8) -> u8 {
+pub(crate) fn limited_to_full_8(y: u8) -> u8 {
     // Limited range: Y ∈ [16, 235]
     // Full range: Y ∈ [0, 255]
     // Use i32 to avoid i16 overflow: (235-16)*255 = 55845 > i16::MAX
@@ -81,7 +81,7 @@ fn limited_to_full_8(y: u8) -> u8 {
 
 /// Scale a limited-range Y value to full range (16-bit, given bit depth)
 #[inline]
-fn limited_to_full_16(y: u16, bit_depth: u8) -> u16 {
+pub(crate) fn limited_to_full_16(y: u16, bit_depth: u8) -> u16 {
     let max_val = (1u32 << bit_depth) - 1;
     let y_min = 16u32 << (bit_depth - 8);
     let y_range = 219u32 << (bit_depth - 8);
@@ -93,7 +93,7 @@ fn limited_to_full_16(y: u16, bit_depth: u8) -> u16 {
 ///
 /// This is `zenpixels_convert::codes` for intensity and alpha. Every code survives
 /// [`scale_from_u16`], and white is 65535.
-fn full_range_code_map(from_bits: u8, to_bits: u8) -> zenpixels_convert::codes::CodeMap {
+pub(crate) fn full_range_code_map(from_bits: u8, to_bits: u8) -> zenpixels_convert::codes::CodeMap {
     use zenpixels::{SampleType, SignalRange, sample::SampleEncoding};
     use zenpixels_convert::codes::{CodeMap, CodeRole};
     let encoding =
@@ -114,7 +114,7 @@ fn scale_to_u16(v: u16, bit_depth: u8) -> u16 {
 
 /// A canonical `u16` sample at 8 bits, the nearest value: `(v + 128) / 257`.
 #[inline]
-fn nearest_u8(v: u16) -> u8 {
+pub(crate) fn nearest_u8(v: u16) -> u8 {
     ((u32::from(v) + 128) / 257) as u8
 }
 

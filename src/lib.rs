@@ -79,6 +79,7 @@ pub use backend_tuner::{
 };
 
 mod cicp_resolve;
+pub(crate) mod clap;
 mod codec;
 mod config;
 mod convert;
@@ -122,6 +123,8 @@ pub mod expert;
 /// Calibrated encode/decode resource estimation (peak memory + time).
 pub mod heuristics;
 mod image;
+mod layer_select;
+mod overlay;
 /// q0-prediction head for target-quality mode (starting-quality seed for
 /// the ssim2-targeted search; fitted constants, fast_heads pattern).
 #[doc(hidden)]

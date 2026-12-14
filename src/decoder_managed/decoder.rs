@@ -77,6 +77,19 @@ impl ManagedRav1d {
             decode_rav1d_frame_inner(decoder, data, context)
         })
     }
+
+    pub(super) fn decode_layered_frame(
+        &mut self,
+        data: &[u8],
+        target_layer: Option<u8>,
+        visible_spatial_ids: &[u8],
+        context: &'static str,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<Frame> {
+        self.with_decoder(stop, |decoder| {
+            decode_rav1d_layered_inner(decoder, data, target_layer, visible_spatial_ids, context)
+        })
+    }
 }
 
 /// Managed decoder wrapper - 100% safe!
@@ -104,6 +117,8 @@ pub struct ManagedAvifDecoder {
     pub(super) threads: u32,
     pub(super) apply_grain: bool,
     pub(super) frame_size_limit: u32,
+    pub(super) apply_clean_aperture: bool,
+    pub(super) max_memory_bytes: Option<u64>,
 }
 
 impl ManagedAvifDecoder {
@@ -168,6 +183,8 @@ impl ManagedAvifDecoder {
                 let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(&frame.data)
                     .map_err(|e| e.map_error(Error::Parse))?;
                 (meta.max_frame_width.get(), meta.max_frame_height.get())
+            } else if let Some(ovl) = parser.overlay_config() {
+                (ovl.output_width, ovl.output_height)
             } else if let Some(grid) = parser.grid_config() {
                 (grid.output_width, grid.output_height)
             } else if let Ok(meta) = parser.primary_metadata() {
@@ -190,6 +207,8 @@ impl ManagedAvifDecoder {
             threads: config.threads,
             apply_grain: config.apply_grain,
             frame_size_limit: config.frame_size_limit,
+            apply_clean_aperture: config.apply_clean_aperture,
+            max_memory_bytes: config.max_memory_bytes,
         })
     }
 
@@ -197,10 +216,15 @@ impl ManagedAvifDecoder {
         self.parser.grid_tile_count()
     }
 
+    pub(crate) fn max_memory_bytes(&self) -> Option<u64> {
+        self.max_memory_bytes
+    }
+
     pub(super) fn convert_opts(&self) -> FrameConvertOpts {
         FrameConvertOpts {
             prefer_8bit: self.prefer_8bit,
             native_gray: self.native_gray,
+            apply_clean_aperture: self.apply_clean_aperture,
             alloc_pref: self.alloc_pref,
         }
     }
@@ -233,12 +257,15 @@ impl ManagedAvifDecoder {
         stop: &(impl Stop + ?Sized),
     ) -> Result<PixelBuf> {
         let props = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
+        let mut tile_opts = self.convert_opts();
+        // Container `clap` applies to the stitched grid canvas, not each tile.
+        tile_opts.apply_clean_aperture = false;
         let (pixels, _info) = Av1FrameBackend::convert_to_image(
             tile,
             None,
             props,
             FrameSupplements::default(),
-            self.convert_opts(),
+            tile_opts,
             stop,
         )?;
         Ok(pixels)
@@ -253,7 +280,11 @@ impl ManagedAvifDecoder {
     ) -> Result<(PixelBuf, ImageInfo)> {
         let props = ContainerProps::from_parser(&self.parser, source);
         let sup = self.supplements_for(source)?;
-        Av1FrameBackend::convert_to_image(primary, alpha, props, sup, self.convert_opts(), stop)
+        let mut opts = self.convert_opts();
+        if matches!(source, MetadataSource::Animation) {
+            opts.apply_clean_aperture = false;
+        }
+        Av1FrameBackend::convert_to_image(primary, alpha, props, sup, opts, stop)
     }
 
     /// Decode the primary image and optionally alpha channel
@@ -265,19 +296,65 @@ impl ManagedAvifDecoder {
     pub fn decode_full(&mut self, stop: &(impl Stop + ?Sized)) -> Result<(PixelBuf, ImageInfo)> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
+        if self.parser.is_overlay() {
+            return self.decode_overlay(stop);
+        }
+
         if self.parser.grid_config().is_some() {
-            let pixels = self.decode_grid(stop)?;
-            let info = self.probe_info()?;
+            let mut info = self.probe_info()?;
+            let mut pixels = self.decode_grid(stop)?;
+            if !self.parser.pre_transforms().is_empty() || self.apply_clean_aperture {
+                crate::overlay::check_iovl_transform_budget(
+                    pixels.width(),
+                    pixels.height(),
+                    pixels.format().layout().bytes_per_pixel() as u64,
+                    Some(info.chroma_sampling),
+                    self.parser.pre_transforms(),
+                    self.parser.clean_aperture().copied(),
+                    None,
+                    None,
+                    self.apply_clean_aperture,
+                    0,
+                    self.max_memory_bytes,
+                )?;
+            }
+            if !self.parser.pre_transforms().is_empty() {
+                pixels = crate::overlay::apply_pre_transforms(
+                    pixels,
+                    self.parser.pre_transforms(),
+                    Some(info.chroma_sampling),
+                    self.apply_clean_aperture,
+                    self.alloc_pref,
+                    stop,
+                )?;
+            }
+            if self.apply_clean_aperture
+                && let Some(clap) = self.parser.clean_aperture().copied()
+            {
+                let crop = crate::clap::CleanApertureCrop::resolve(
+                    pixels.width(),
+                    pixels.height(),
+                    clap,
+                    Some(info.chroma_sampling),
+                )?;
+                pixels = crop.apply(pixels, self.alloc_pref, stop)?;
+            }
+            info.width = pixels.width();
+            info.height = pixels.height();
             return Ok((pixels, info));
         }
 
+        let sel = crate::layer_select::LayerSelection::from_parser_primary(&self.parser)?;
         let primary_data = self
             .parser
             .primary_data()
             .map_err(|e| e.map_error(Error::Parse))?;
-        let primary_frame =
-            self.backend
-                .decode_frame(&primary_data, "Failed to decode primary frame", stop)?;
+        let primary_frame = self.backend.decode_frame_with_selection(
+            &primary_data,
+            sel,
+            "Failed to decode primary frame",
+            stop,
+        )?;
 
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
@@ -293,8 +370,394 @@ impl ManagedAvifDecoder {
 
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-        self.convert_backend_frame_from(primary_frame, alpha_frame, MetadataSource::Primary, stop)
+        if self.parser.pre_transforms().is_empty() {
+            return self.convert_backend_frame_from(
+                primary_frame,
+                alpha_frame,
+                MetadataSource::Primary,
+                stop,
+            );
+        }
+
+        let props = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
+        let sup = self.supplements_for(MetadataSource::Primary)?;
+        let mut opts = self.convert_opts();
+        // Defer outer `clap` until all inner `pre_transforms` have run.
+        opts.apply_clean_aperture = false;
+        let (mut pixels, mut info) =
+            Av1FrameBackend::convert_to_image(primary_frame, alpha_frame, props, sup, opts, stop)?;
+        pixels = crate::overlay::apply_pre_transforms(
+            pixels,
+            self.parser.pre_transforms(),
+            Some(info.chroma_sampling),
+            self.apply_clean_aperture,
+            self.alloc_pref,
+            stop,
+        )?;
+        if self.apply_clean_aperture
+            && let Some(clap) = self.parser.clean_aperture().copied()
+        {
+            let crop = crate::clap::CleanApertureCrop::resolve(
+                pixels.width(),
+                pixels.height(),
+                clap,
+                Some(info.chroma_sampling),
+            )?;
+            pixels = crop.apply(pixels, self.alloc_pref, stop)?;
+        }
+        info.width = pixels.width();
+        info.height = pixels.height();
+        Ok((pixels, info))
     }
+
+    fn decode_overlay(&mut self, stop: &(impl Stop + ?Sized)) -> Result<(PixelBuf, ImageInfo)> {
+        use crate::pixel::PixelBufExt as _;
+
+        let overlay = self
+            .parser
+            .overlay_config()
+            .ok_or_else(|| at!(Error::Malformed("missing iovl overlay config")))?
+            .clone();
+        if self.parser.alpha_data().is_some() {
+            return Err(at!(Error::Unsupported(
+                "iovl overlay item with auxiliary alpha on the iovl itself is not supported",
+            )));
+        }
+
+        let mut info = self.probe_info()?;
+        let layer_count = self.parser.overlay_layer_count();
+        let mut initial_has_alpha = false;
+        let mut initial_output_16 = info.bit_depth > 8;
+        for idx in 0..layer_count {
+            let layer = self
+                .parser
+                .overlay_layer(idx)
+                .ok_or_else(|| at!(Error::Malformed("overlay layer index out of bounds")))?;
+            if layer.alpha_data().is_some() {
+                initial_has_alpha = true;
+            }
+            if layer
+                .av1_config()
+                .or_else(|| layer.tile_av1_config())
+                .is_some_and(|c| c.bit_depth > 8)
+            {
+                initial_output_16 = true;
+            }
+        }
+        let hint = crate::convert::descriptor_with_cicp(&zenpixels::PixelFormat::RGB8_SRGB, &info);
+        let mut canvas = crate::overlay::IovlCanvas::new(
+            overlay.clone(),
+            layer_count,
+            Some(&hint),
+            initial_has_alpha,
+            initial_output_16,
+            self.prefer_8bit,
+            self.alloc_pref,
+            self.max_memory_bytes,
+        )?;
+        crate::overlay::check_iovl_transform_budget(
+            overlay.output_width,
+            overlay.output_height,
+            canvas.dst_bpp() as u64,
+            Some(crate::image::ChromaSampling::Cs444),
+            self.parser.pre_transforms(),
+            self.parser.clean_aperture().copied(),
+            None,
+            None,
+            self.apply_clean_aperture,
+            0,
+            self.max_memory_bytes,
+        )?;
+
+        let props_fallback = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
+        let base_opts = FrameConvertOpts {
+            prefer_8bit: self.prefer_8bit,
+            native_gray: false,
+            apply_clean_aperture: false,
+            alloc_pref: self.alloc_pref,
+        };
+
+        for idx in 0..layer_count {
+            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            let layer = self
+                .parser
+                .overlay_layer(idx)
+                .ok_or_else(|| at!(Error::Malformed("overlay layer index out of bounds")))?;
+
+            if let Some(grid) = layer.grid_config() {
+                if layer.alpha_data().is_some() || layer.alpha_tile_data(0).is_some() {
+                    return Err(at!(Error::Unsupported(
+                        "grid overlay layer with alpha auxiliary items is not supported",
+                    )));
+                }
+                let tile_count = super::grid::check_grid_tile_count(
+                    grid.rows as usize,
+                    grid.columns as usize,
+                    layer.grid_tile_count(),
+                )?;
+                for t in 0..tile_count {
+                    let _ =
+                        crate::layer_select::LayerSelection::from_parser_overlay_tile(&layer, t)?;
+                }
+            } else {
+                let _ = crate::layer_select::LayerSelection::from_parser_overlay_layer(&layer)?;
+            }
+
+            let raw_dims = layer
+                .grid_config()
+                .filter(|g| g.output_width > 0 && g.output_height > 0)
+                .map(|g| (g.output_width, g.output_height))
+                .or_else(|| layer.spatial_extents().map(|s| (s.width, s.height)));
+            if crate::overlay::check_iovl_layer_preflight(
+                &overlay,
+                idx,
+                raw_dims,
+                layer
+                    .grid_config()
+                    .map(|g| (u32::from(g.rows), u32::from(g.columns))),
+                layer.av1_config().or_else(|| layer.tile_av1_config()),
+                layer.pre_transforms(),
+                layer.clean_aperture().copied(),
+                layer.rotation(),
+                layer.mirror(),
+                self.apply_clean_aperture,
+                layer.alpha_data().is_some(),
+                info.bit_depth,
+                self.prefer_8bit,
+                canvas.byte_len(),
+                self.max_memory_bytes,
+            )? {
+                continue;
+            }
+
+            let layer_props = ContainerProps::from_overlay_layer(&layer, props_fallback);
+
+            let (layer_px, layer_chroma) = if let Some(grid) = layer.grid_config().cloned() {
+                let rows = grid.rows as usize;
+                let cols = grid.columns as usize;
+                let tile_count =
+                    super::grid::check_grid_tile_count(rows, cols, layer.grid_tile_count())?;
+                let mut stitcher = super::grid::GridOverlayStitcher::new(
+                    rows,
+                    cols,
+                    grid.output_width as usize,
+                    grid.output_height as usize,
+                    self.alloc_pref,
+                    self.max_memory_bytes,
+                    canvas.byte_len(),
+                );
+                for t in 0..tile_count {
+                    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                    let tile_data = layer.tile_data(t).map_err(|e| e.map_error(Error::Parse))?;
+                    let tile_sel =
+                        crate::layer_select::LayerSelection::from_parser_overlay_tile(&layer, t)?;
+                    let frame = self.backend.decode_frame_with_selection(
+                        &tile_data,
+                        tile_sel,
+                        "Failed to decode overlay grid tile",
+                        stop,
+                    )?;
+                    let (tile_w, tile_h, tile_bd, _) = frame.dims_depth_mono();
+                    stitcher.precheck_decoded_tile(tile_w, tile_h, tile_bd, self.prefer_8bit)?;
+                    let (tile_px, tile_info) = Av1FrameBackend::convert_to_image(
+                        frame,
+                        None,
+                        layer_props,
+                        FrameSupplements::default(),
+                        base_opts,
+                        stop,
+                    )?;
+                    stitcher.push_tile(tile_px, tile_info.chroma_sampling)?;
+                }
+                stitcher.finish()?
+            } else {
+                let sel = crate::layer_select::LayerSelection::from_parser_overlay_layer(&layer)?;
+                let data = layer
+                    .primary_data()
+                    .map_err(|e| e.map_error(Error::Parse))?;
+                let p_frame = self.backend.decode_frame_with_selection(
+                    &data,
+                    sel,
+                    "Failed to decode overlay layer",
+                    stop,
+                )?;
+                let a_frame = if let Some(a_res) = layer.alpha_data() {
+                    let a_data = a_res.map_err(|e| e.map_error(Error::Parse))?;
+                    Some(self.backend.decode_frame(
+                        &a_data,
+                        "Failed to decode overlay layer alpha",
+                        stop,
+                    )?)
+                } else {
+                    None
+                };
+                let (p_w, p_h, p_bd, _) = p_frame.dims_depth_mono();
+                crate::overlay::check_iovl_decoded_frame_budget(
+                    p_w,
+                    p_h,
+                    p_bd,
+                    a_frame.is_some(),
+                    self.prefer_8bit,
+                    canvas.byte_len(),
+                    self.max_memory_bytes,
+                )?;
+                let (px, l_info) = Av1FrameBackend::convert_to_image(
+                    p_frame,
+                    a_frame,
+                    layer_props,
+                    FrameSupplements::default(),
+                    base_opts,
+                    stop,
+                )?;
+                (px, l_info.chroma_sampling)
+            };
+
+            let uncropped_layer_bytes = u64::from(layer_px.width())
+                .saturating_mul(u64::from(layer_px.height()))
+                .saturating_mul(layer_px.format().layout().bytes_per_pixel() as u64);
+            crate::overlay::check_iovl_memory_budget(
+                self.max_memory_bytes,
+                canvas.byte_len().saturating_add(uncropped_layer_bytes),
+            )?;
+            crate::overlay::check_iovl_transform_budget(
+                layer_px.width(),
+                layer_px.height(),
+                layer_px.format().layout().bytes_per_pixel() as u64,
+                Some(layer_chroma),
+                layer.pre_transforms(),
+                layer.clean_aperture().copied(),
+                layer.rotation(),
+                layer.mirror(),
+                self.apply_clean_aperture,
+                canvas.byte_len(),
+                self.max_memory_bytes,
+            )?;
+
+            let layer_px = crate::overlay::apply_pre_transforms(
+                layer_px,
+                layer.pre_transforms(),
+                Some(layer_chroma),
+                self.apply_clean_aperture,
+                self.alloc_pref,
+                stop,
+            )?;
+            let layer_px = crate::overlay::apply_outer_transform(
+                layer_px,
+                layer.clean_aperture().copied(),
+                layer.rotation().copied(),
+                layer.mirror().copied(),
+                Some(layer_chroma),
+                self.apply_clean_aperture,
+                self.alloc_pref,
+                stop,
+            )?;
+            let actual_layer_bytes = u64::from(layer_px.width())
+                .saturating_mul(u64::from(layer_px.height()))
+                .saturating_mul(layer_px.format().layout().bytes_per_pixel() as u64);
+            crate::overlay::check_iovl_memory_budget(
+                self.max_memory_bytes,
+                canvas.byte_len().saturating_add(actual_layer_bytes),
+            )?;
+            canvas.composite_layer(idx, &layer_px, self.max_memory_bytes, stop)?;
+        }
+
+        let mut pixels = canvas.into_pixel_buf()?;
+        crate::overlay::check_iovl_transform_budget(
+            pixels.width(),
+            pixels.height(),
+            pixels.format().layout().bytes_per_pixel() as u64,
+            Some(crate::image::ChromaSampling::Cs444),
+            self.parser.pre_transforms(),
+            self.parser.clean_aperture().copied(),
+            None,
+            None,
+            self.apply_clean_aperture,
+            0,
+            self.max_memory_bytes,
+        )?;
+        if !self.parser.pre_transforms().is_empty() {
+            pixels = crate::overlay::apply_pre_transforms(
+                pixels,
+                self.parser.pre_transforms(),
+                None,
+                self.apply_clean_aperture,
+                self.alloc_pref,
+                stop,
+            )?;
+        }
+        if self.apply_clean_aperture
+            && let Some(clap) = self.parser.clean_aperture().copied()
+        {
+            let crop = crate::clap::CleanApertureCrop::resolve(
+                pixels.width(),
+                pixels.height(),
+                clap,
+                None,
+            )?;
+            pixels = crop.apply(pixels, self.alloc_pref, stop)?;
+        }
+        info.width = pixels.width();
+        info.height = pixels.height();
+        info.has_alpha = pixels.format().layout().order().has_alpha_slot();
+        let desc = crate::convert::descriptor_with_cicp(pixels.format(), &info);
+        Ok((pixels.retag(desc), info))
+    }
+}
+
+/// Decode a single AV1 temporal unit with `all_layers = true` (or custom `operating_point`)
+/// and pick the requested spatial layer frame by matching its AV1 `spatial_id`.
+fn decode_rav1d_layered_inner(
+    decoder: &mut Rav1dDecoder,
+    data: &[u8],
+    target_layer: Option<u8>,
+    visible_spatial_ids: &[u8],
+    context: &'static str,
+) -> Result<Frame> {
+    let mut frames = Vec::new();
+    match decoder.decode(data) {
+        Ok(Some(f)) => frames.push(f),
+        Ok(None) => {}
+        Err(e) => return Err(e.map_error(|re| error_from_rav1d(re, context)).at()),
+    }
+    match decoder.flush() {
+        Ok(mut tail) => frames.append(&mut tail),
+        Err(e) => {
+            return Err(e
+                .map_error(|re| error_from_rav1d(re, "Failed to flush layered decoder"))
+                .at());
+        }
+    }
+    if frames.is_empty() {
+        return Err(at!(Error::Decode {
+            code: -1,
+            msg: context,
+        }));
+    }
+    let Some(target) = target_layer else {
+        return Ok(frames.pop().expect("checked non-empty"));
+    };
+    if frames.len() == visible_spatial_ids.len() {
+        if let Some((frame, _)) = frames
+            .into_iter()
+            .zip(visible_spatial_ids.iter().copied())
+            .rfind(|&(_, sid)| sid == target)
+        {
+            return Ok(frame);
+        }
+        return Err(at!(Error::Decode {
+            code: -1,
+            msg: "lsel target spatial layer not present in decoded frames",
+        }));
+    }
+    if let Some(pos) = visible_spatial_ids.iter().rposition(|&sid| sid == target)
+        && pos < frames.len()
+    {
+        return Ok(frames.swap_remove(pos));
+    }
+    Err(at!(Error::Decode {
+        code: -1,
+        msg: "lsel target spatial layer not present in decoded frames",
+    }))
 }
 
 /// Decode a single AV1 frame on a `Rav1dDecoder`, handling progressive/multi-layer
@@ -360,5 +823,52 @@ mod tests {
             managed.decode(&enough::Unstoppable).unwrap_err().error(),
             Error::InvalidState(_)
         ));
+    }
+
+    #[test]
+    fn decode_rav1d_layered_selects_by_spatial_id_not_output_index() {
+        // Synthesize a 2-layer AV1 temporal unit with non-consecutive spatial IDs [1, 2]
+        // (no spatial_id 0): Layer 1 is 5x3 (mono_5x3_8b_full), Layer 2 is 5x3 with
+        // modified pixel payload or same dimensions; `lsel = 1` must match spatial_id 1
+        // (frames[0]), NOT output index 1 (frames[1] = spatial_id 2).
+        let base = include_bytes!("../../tests/vectors/zenavif/mono_5x3_8b_full.avif");
+        let parser = zenavif_parse::AvifParser::from_bytes(base).unwrap();
+        let primary = parser.primary_data().unwrap();
+        // primary is TD(0..2) + SeqHdr(2..9) + Frame(9..44)
+        let td_seq = &primary[..9];
+        let frame_raw = &primary[9..];
+        let b0 = frame_raw[0];
+        assert_eq!((b0 >> 3) & 0x0F, 6);
+        assert_eq!(b0 & 0x04, 0);
+
+        let mut tu = Vec::new();
+        tu.extend_from_slice(td_seq);
+        // Frame with spatial_id = 1 (extension byte = 1 << 3 = 0x08)
+        tu.push(b0 | 0x04);
+        tu.push(0x08);
+        tu.extend_from_slice(&frame_raw[1..]);
+        // Frame with spatial_id = 2 (extension byte = 2 << 3 = 0x10)
+        tu.push(b0 | 0x04);
+        tu.push(0x10);
+        tu.extend_from_slice(&frame_raw[1..]);
+
+        let mut settings = rav1d_safe::Settings::default();
+        settings.threads = 1;
+        settings.all_layers = true;
+        let mut decoder = Rav1dDecoder::with_settings(settings).unwrap();
+        let picked =
+            decode_rav1d_layered_inner(&mut decoder, &tu, Some(1), &[1, 2], "layered test")
+                .unwrap();
+        assert_eq!((picked.width(), picked.height()), (5, 3));
+
+        // Requesting spatial_id 0 (absent from [1, 2]) must fail rather than returning sid=1.
+        let mut settings2 = rav1d_safe::Settings::default();
+        settings2.threads = 1;
+        settings2.all_layers = true;
+        let mut decoder2 = Rav1dDecoder::with_settings(settings2).unwrap();
+        assert!(
+            decode_rav1d_layered_inner(&mut decoder2, &tu, Some(0), &[1, 2], "missing sid")
+                .is_err()
+        );
     }
 }

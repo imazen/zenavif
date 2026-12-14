@@ -9,13 +9,13 @@
 
 ## summary
 #
-#   inherent methods                           24
-#   trait roster entries (type × trait)        21
+#   inherent methods                           26
+#   trait roster entries (type × trait)        22
 #
 # per-module pub lines:
-#   (root)                           24
+#   (root)                           26
 
-## items (24 lines)
+## items (26 lines)
 
 pub fn AV1Config::assert_fields_are_eq(&self)
 pub fn AV1LayeredImageIndexing::assert_fields_are_eq(&self)
@@ -34,15 +34,17 @@ pub fn FourCC::assert_fields_are_eq(&self)
 pub fn GainMapChannel::assert_fields_are_eq(&self)
 pub fn GainMapMetadata::assert_fields_are_eq(&self)
 pub fn ImageMirror::assert_fields_are_eq(&self)
+pub fn ImageOverlay::assert_fields_are_eq(&self)
 pub fn ImageRotation::assert_fields_are_eq(&self)
 pub fn ImageSpatialExtents::assert_fields_are_eq(&self)
 pub fn ItemLocation::assert_fields_are_eq(&self)
+pub fn ItemTransform::assert_fields_are_eq(&self)
 pub fn LayerSelector::assert_fields_are_eq(&self)
 pub fn MasteringDisplayColourVolume::assert_fields_are_eq(&self)
 pub fn OperatingPointSelector::assert_fields_are_eq(&self)
 pub fn PixelAspectRatio::assert_fields_are_eq(&self)
 
-## trait impls (21 types)
+## trait impls (22 types)
 
 AV1LayeredImageIndexing: TrivialClone
 AmbientViewingEnvironment: TrivialClone
@@ -60,6 +62,7 @@ GainMapChannel: TrivialClone
 ImageMirror: TrivialClone
 ImageRotation: TrivialClone
 ImageSpatialExtents: TrivialClone
+ItemTransform: TrivialClone
 LayerSelector: TrivialClone
 MasteringDisplayColourVolume: TrivialClone
 OperatingPointSelector: TrivialClone

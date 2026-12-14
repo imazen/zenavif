@@ -70,9 +70,10 @@ impl AvifDecodeJob {
             let threads = policy_to_threads(self.limits.threading());
             cfg = cfg.threads(threads);
         }
-        // Forward resource limits to the container parser.
+        // Forward resource limits to the container parser and overlay compositing.
         if let Some(mem) = self.limits.max_memory_bytes {
             cfg.parser_peak_memory_limit = Some(mem);
+            cfg.max_memory_bytes = Some(mem);
         }
         if let Some(px) = self.limits.max_pixels {
             // Convert pixels to megapixels (round up to avoid zero).
@@ -87,6 +88,7 @@ impl AvifDecodeJob {
         // default) keeps each site's own default fallibility. The AV1 frame/tile
         // buffers are owned by `rav1d-safe` and are not affected.
         cfg.alloc_pref = self.limits.prefer_fallible_allocations.into();
+        cfg.max_input_bytes = self.limits.max_input_bytes;
         cfg
     }
 
@@ -106,6 +108,20 @@ impl AvifDecodeJob {
         self
     }
 
+    /// Random-access streaming animation frame decoder from `Read + Seek`:
+    /// parses only `ftyp` + `moov` up front without buffering `mdat` payloads
+    /// and reads each frame's sample bytes on demand.
+    pub fn animation_frame_decoder_from_reader<
+        R: std::io::Read + std::io::Seek + Send + 'static,
+    >(
+        self,
+        reader: R,
+        preferred: &[PixelFormat],
+    ) -> Result<AvifAnimationFrameDecoder, At<CodecError>> {
+        self.animation_frame_decoder_from_reader_inner(reader, preferred)
+            .map_err(zencodec::CodecError::of)
+    }
+
     /// Check input data size against limits.
     fn check_input_size(&self, data: &[u8]) -> Result<(), At<Error>> {
         self.limits
@@ -119,6 +135,18 @@ impl AvifDecodeJob {
         &self,
         info: &crate::image::ImageInfo,
     ) -> Result<(), At<Error>> {
+        self.check_streaming_decode_limits(info, false, None)
+    }
+
+    /// Check decoded image dimensions and estimated memory against limits for
+    /// streaming / push decode (honoring `prefer_8bit` and per-row grid strips
+    /// when not materializing a full-frame bake).
+    pub(super) fn check_streaming_decode_limits(
+        &self,
+        info: &crate::image::ImageInfo,
+        prefer_8bit: bool,
+        grid_rows: Option<u8>,
+    ) -> Result<(), At<Error>> {
         self.limits
             .check_dimensions(info.width, info.height)
             .map_err(|_| {
@@ -127,15 +155,22 @@ impl AvifDecodeJob {
                     height: info.height,
                 })
             })?;
-        // Estimate output memory: width * height * max_bpp (4 bytes for RGBA8, 8 for RGBA16)
-        let bpp: u64 = if info.bit_depth > 8 {
+        // Estimate output memory: width * est_height * max_bpp (4 for RGBA8, 8 for RGBA16)
+        let effective_16 = info.bit_depth > 8 && !prefer_8bit;
+        let bpp: u64 = if effective_16 {
             if info.has_alpha { 8 } else { 6 }
         } else if info.has_alpha {
             4
         } else {
             3
         };
-        let estimated_mem = info.width as u64 * info.height as u64 * bpp;
+        let est_height = match grid_rows {
+            Some(rows) => u64::from(info.height).div_ceil(u64::from(rows.max(1))),
+            None => u64::from(info.height),
+        };
+        let estimated_mem = u64::from(info.width)
+            .saturating_mul(est_height)
+            .saturating_mul(bpp);
         self.limits
             .check_memory(estimated_mem)
             .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
@@ -365,7 +400,7 @@ impl AvifDecodeJob {
         } else {
             decoder.probe_info()?
         };
-        if decoder.animation_info().is_some() {
+        if decoder.animation_info().is_some() && self.config.inner.apply_clean_aperture {
             super::animation_spatial::AnimationCrop::resolve(&mut native_info)?;
         }
         // `convert_native_info` reports the Preserve view (stored dims +
@@ -520,7 +555,21 @@ impl AvifDecodeJob {
 
         let mut decoder = crate::ManagedAvifDecoder::new(&data, &cfg)?;
         let native_info = decoder.probe_info()?;
-        self.check_decode_limits(&native_info)?;
+        let reconstructing = matches!(
+            self.gain_map_render,
+            zencodec::decode::GainMapRender::ReconstructHdr { .. }
+        ) && native_info.gain_map.is_some();
+        let streaming_grid_rows = if !reconstructing
+            && !will_auto_orient(self.orientation)
+            && !decoder.is_overlay()
+            && decoder.pre_transforms().is_empty()
+            && decoder.is_grid()
+        {
+            decoder.grid_config().map(|g| g.rows)
+        } else {
+            None
+        };
+        self.check_streaming_decode_limits(&native_info, cfg.prefer_8bit, streaming_grid_rows)?;
 
         // Native grayscale opt-in (zenavif#5) — mirrors the buffered
         // decode: alpha-free monochrome, not reconstructing, not a grid
@@ -529,10 +578,6 @@ impl AvifDecodeJob {
         // `StripConverter::new_from_pixels`, which carries the gray
         // descriptor into the emitted strips.
         let mono_source = native_info.monochrome && !native_info.has_alpha;
-        let reconstructing = matches!(
-            self.gain_map_render,
-            zencodec::decode::GainMapRender::ReconstructHdr { .. }
-        ) && native_info.gain_map.is_some();
         if mono_source
             && !reconstructing
             && !decoder.is_grid()
@@ -614,6 +659,10 @@ impl AvifDecodeJob {
                 grid_rows: 0,
                 grid_cols: 0,
                 current_grid_row: 0,
+                grid_coded_y: 0,
+                grid_coded_width: 0,
+                grid_coded_height: 0,
+                grid_clap: None,
                 expected_tile: None,
                 strip_descriptor: strip_descriptor.clone(),
                 strip_buffer: None,
@@ -636,17 +685,34 @@ impl AvifDecodeJob {
         // fixed-height strips. Mirrors `Decode::decode`'s buffer pipeline. The
         // preserve path (default) falls through to the low-memory grid / strip-
         // converter streaming below, unchanged.
-        if will_auto_orient(self.orientation) {
+        if will_auto_orient(self.orientation)
+            || decoder.is_overlay()
+            || !decoder.pre_transforms().is_empty()
+        {
             let (pixels, native_info) = decoder.decode_full(&pulse)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
-            let pixels = negotiate_format(
-                pixels,
+            let mono_source = native_info.monochrome && !native_info.has_alpha;
+            super::seekable::check_negotiate_memory_limit(
+                &self.limits,
+                &pixels,
                 preferred,
-                native_info.monochrome && !native_info.has_alpha,
-            );
-            let (baked, _orientation, w, h) =
-                bake_orientation(pixels, &native_info, self.orientation)?;
+                mono_source,
+            )?;
+            let pixels = negotiate_format(pixels, preferred, mono_source);
+            let (baked, _orientation, w, h) = {
+                if will_auto_orient(self.orientation)
+                    && !intrinsic_orientation(&native_info).is_identity()
+                {
+                    let cur_bytes = u64::from(pixels.width())
+                        .saturating_mul(u64::from(pixels.height()))
+                        .saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
+                    self.limits
+                        .check_memory(cur_bytes.saturating_mul(2))
+                        .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
+                }
+                bake_orientation(pixels, &native_info, self.orientation)?
+            };
             let strip_descriptor = baked.format().clone();
             let info = apply_reported_orientation(
                 convert_native_info(&native_info),
@@ -667,6 +733,10 @@ impl AvifDecodeJob {
                 grid_rows: 0,
                 grid_cols: 0,
                 current_grid_row: 0,
+                grid_coded_y: 0,
+                grid_coded_width: 0,
+                grid_coded_height: 0,
+                grid_clap: None,
                 expected_tile: None,
                 strip_descriptor: strip_descriptor.clone(),
                 strip_buffer: None,
@@ -699,10 +769,17 @@ impl AvifDecodeJob {
                 usize::from(grid.columns),
                 decoder.grid_tile_count(),
             )?;
-            let output_width = grid.output_width;
-            let output_height = grid.output_height;
+            let (output_width, output_height, grid_clap) =
+                crate::clap::CleanApertureCrop::resolve_dims(
+                    grid.output_width,
+                    grid.output_height,
+                    native_info.clean_aperture,
+                    native_info.chroma_sampling,
+                    self.effective_config().apply_clean_aperture,
+                )?;
 
-            let base_desc = if native_info.bit_depth > 8 {
+            let effective_16 = native_info.bit_depth > 8 && !self.effective_config().prefer_8bit;
+            let base_desc = if effective_16 {
                 if native_info.has_alpha {
                     PixelFormat::RGBA16_SRGB
                 } else {
@@ -728,6 +805,10 @@ impl AvifDecodeJob {
                 grid_rows: grid.rows as u32,
                 grid_cols: grid.columns as u32,
                 current_grid_row: 0,
+                grid_coded_y: 0,
+                grid_coded_width: grid.output_width,
+                grid_coded_height: grid.output_height,
+                grid_clap,
                 expected_tile: None,
                 strip_descriptor: strip_descriptor.clone(),
                 strip_buffer: None,
@@ -768,6 +849,10 @@ impl AvifDecodeJob {
             grid_rows: 0,
             grid_cols: 0,
             current_grid_row: 0,
+            grid_coded_y: 0,
+            grid_coded_width: 0,
+            grid_coded_height: 0,
+            grid_clap: None,
             expected_tile: None,
             strip_descriptor: desc.clone(),
             strip_buffer: None,
@@ -805,10 +890,56 @@ impl AvifDecodeJob {
         let probe_dec = crate::ManagedAvifDecoder::new_for_animation(&data, &cfg)?;
         let mut native_info = probe_dec.probe_animation_info()?;
         self.check_decode_limits(&native_info)?;
-        let crop = super::animation_spatial::AnimationCrop::resolve(&mut native_info)?;
+        let crop = if cfg.apply_clean_aperture {
+            super::animation_spatial::AnimationCrop::resolve(&mut native_info)?
+        } else {
+            None
+        };
         drop(probe_dec);
 
         let anim_dec = crate::AnimationDecoder::new(&data, &cfg)?;
+        let probe = crate::detect::probe(&data).ok();
+        self.finish_animation_frame_decoder(anim_dec, native_info, crop, probe, &cfg, preferred)
+    }
+
+    fn animation_frame_decoder_from_reader_inner<
+        R: std::io::Read + std::io::Seek + Send + 'static,
+    >(
+        self,
+        reader: R,
+        preferred: &[PixelFormat],
+    ) -> Result<AvifAnimationFrameDecoder, At<Error>> {
+        if let Some(ref policy) = self.policy
+            && !policy.resolve_animation(true)
+        {
+            return Err(at!(Error::UnsupportedOperation(
+                zencodec::UnsupportedOperation::AnimationDecode,
+            )));
+        }
+        if let Some(pulse) = &self.pulse {
+            pulse.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        }
+        let cfg = self.effective_config();
+        let mut anim_dec = crate::AnimationDecoder::from_reader(reader, &cfg)?;
+        let mut native_info = anim_dec.probe_animation_info()?;
+        self.check_decode_limits(&native_info)?;
+        let crop = if cfg.apply_clean_aperture {
+            super::animation_spatial::AnimationCrop::resolve(&mut native_info)?
+        } else {
+            None
+        };
+        self.finish_animation_frame_decoder(anim_dec, native_info, crop, None, &cfg, preferred)
+    }
+
+    fn finish_animation_frame_decoder(
+        self,
+        anim_dec: crate::AnimationDecoder,
+        native_info: crate::image::ImageInfo,
+        crop: Option<super::animation_spatial::AnimationCrop>,
+        probe: Option<crate::detect::AvifProbe>,
+        cfg: &crate::DecoderConfig,
+        preferred: &[PixelFormat],
+    ) -> Result<AvifAnimationFrameDecoder, At<Error>> {
         let anim_info = anim_dec.info().clone();
 
         // `convert_native_info` reports the Preserve view (stored dims +
@@ -824,8 +955,7 @@ impl AvifDecodeJob {
             loop_count: Some(codec_loop_count(anim_info.loop_count)?),
             random_access: true,
         });
-        // Attach source encoding details to the shared animation ImageInfo.
-        if let Ok(probe) = crate::detect::probe(&data) {
+        if let Some(probe) = probe {
             base_info = base_info.with_source_encoding_details(probe);
         }
         if let Some(ref policy) = self.policy {
@@ -872,7 +1002,20 @@ impl AvifDecodeJob {
         };
         let mut decoder = crate::ManagedAvifDecoder::new(&data, &cfg)?;
         let probe_info = decoder.probe_info()?;
-        self.check_decode_limits(&probe_info)?;
+        let reconstructing = matches!(
+            self.gain_map_render,
+            zencodec::decode::GainMapRender::ReconstructHdr { .. }
+        ) && probe_info.gain_map.is_some();
+        let push_grid_rows = if !reconstructing
+            && !decoder.is_overlay()
+            && decoder.pre_transforms().is_empty()
+            && decoder.is_grid()
+        {
+            decoder.grid_config().map(|g| g.rows)
+        } else {
+            None
+        };
+        self.check_streaming_decode_limits(&probe_info, cfg.prefer_8bit, push_grid_rows)?;
 
         // Native grayscale opt-in (zenavif#5, gap closed in zenavif#35) —
         // the SAME gate as the buffered (`AvifDecoder::decode`) and streaming
@@ -883,10 +1026,6 @@ impl AvifDecodeJob {
         // always expanded mono to RGB, at 3x the bytes and a descriptor no
         // other path emitted.
         let mono_source = probe_info.monochrome && !probe_info.has_alpha;
-        let reconstructing = matches!(
-            self.gain_map_render,
-            zencodec::decode::GainMapRender::ReconstructHdr { .. }
-        ) && probe_info.gain_map.is_some();
         if mono_source
             && !reconstructing
             && !decoder.is_grid()
@@ -911,21 +1050,48 @@ impl AvifDecodeJob {
             inner: sink,
             preferred,
             source_color: native_source_color(&probe_info),
+            max_memory_bytes: self.limits.max_memory_bytes,
+            direct_grid_sink: false,
+            retained_raster_bytes: 0,
             resolved: None,
             scratch: None,
             pending: None,
+            budget_err: None,
         };
-        let native_info =
-            decoder.decode_to_sink_with_frame_info(stop, &mut recorder, |rec, info| {
+        let res = decoder.decode_to_sink_with_frame_info(
+            stop,
+            &mut recorder,
+            |rec, info, direct_grid_sink, retained_raster_bytes| {
                 rec.source_color = native_source_color(info);
-            })?;
+                rec.direct_grid_sink = direct_grid_sink;
+                rec.retained_raster_bytes = retained_raster_bytes;
+            },
+            |rec, live_strip| {
+                // Drop the caller-side single-image strip buffer BEFORE
+                // `flush_pending` allocates `converted`, preventing a 3-buffer
+                // simultaneous peak (`strip_pixels + staged + converted`).
+                if rec.pending.is_some() {
+                    *live_strip = None;
+                }
+                rec.flush_pending().map_err(|e| {
+                    rec.budget_err
+                        .take()
+                        .unwrap_or_else(|| at!(Error::Io(e.to_string())))
+                })
+            },
+        );
+        if let Some(err) = recorder.budget_err.take() {
+            return Err(err);
+        }
+        let native_info = res?;
         let recorded = recorder
             .resolved
             .map(|(native, target)| target.unwrap_or(native));
 
         // Fallback only for a decode that emitted no strips at all (so the
         // sink was never told a format): keep the historical derivation.
-        let desc = recorded.unwrap_or(if native_info.bit_depth > 8 {
+        let effective_16 = native_info.bit_depth > 8 && !cfg.prefer_8bit;
+        let desc = recorded.unwrap_or(if effective_16 {
             if native_info.has_alpha {
                 PixelFormat::RGBA16_SRGB
             } else {
@@ -966,6 +1132,9 @@ struct NegotiatingSink<'s> {
     inner: &'s mut dyn zencodec::decode::DecodeRowSink,
     preferred: &'s [PixelFormat],
     source_color: zencodec::SourceColor,
+    max_memory_bytes: Option<u64>,
+    direct_grid_sink: bool,
+    retained_raster_bytes: u64,
     /// `(stamped native, negotiated target)`, decided from the first
     /// descriptor the codec announces. `None` until then.
     resolved: Option<(PixelFormat, Option<PixelFormat>)>,
@@ -974,6 +1143,8 @@ struct NegotiatingSink<'s> {
     /// Geometry of the strip currently staged in `scratch`, awaiting
     /// conversion into the caller's sink.
     pending: Option<zencodec::decode::RowStrip>,
+    /// Preserved `ResourceLimit` error when strip staging/reduction exceeds `max_memory_bytes`.
+    budget_err: Option<At<Error>>,
 }
 
 impl NegotiatingSink<'_> {
@@ -1012,6 +1183,26 @@ impl NegotiatingSink<'_> {
         let Some((_stamped, Some(target))) = &self.resolved else {
             return Ok(());
         };
+        if let Some(limit) = self.max_memory_bytes {
+            let cur_bytes = u64::from(staged.width())
+                .saturating_mul(u64::from(staged.height()))
+                .saturating_mul(staged.format().layout().bytes_per_pixel() as u64);
+            let dst_bytes = u64::from(staged.width())
+                .saturating_mul(u64::from(staged.height()))
+                .saturating_mul(target.layout().bytes_per_pixel() as u64);
+            let req = self
+                .retained_raster_bytes
+                .saturating_add(cur_bytes)
+                .saturating_add(dst_bytes);
+            if req > limit {
+                self.budget_err = Some(at!(Error::ResourceLimit(format!(
+                    "push_decoder strip conversion requires {req} bytes, exceeding max_memory_bytes {limit}"
+                ))));
+                return Err(zencodec::decode::SinkError::from(
+                    "max_memory_bytes exceeded during strip conversion",
+                ));
+            }
+        }
         let converted = apply_strip_reduction(staged, target.clone()).ok_or_else(|| {
             zencodec::decode::SinkError::from(
                 "negotiated strip conversion failed after its plan was probed",
@@ -1071,6 +1262,28 @@ impl zencodec::decode::DecodeRowSink for NegotiatingSink<'_> {
             // Reduction: stage the strip in the native format, convert on the
             // next call (or at `finish`).
             Some(_) => {
+                if let Some(limit) = self.max_memory_bytes {
+                    let scratch_bytes = u64::from(strip.width)
+                        .saturating_mul(u64::from(strip.height))
+                        .saturating_mul(stamped.layout().bytes_per_pixel() as u64);
+                    // On the non-direct-grid strip path, `decode_to_sink_with_frame_info`
+                    // holds `strip_pixels` (`scratch_bytes`) alongside any full-raster
+                    // `FromPixels` buffer (`retained_raster_bytes`) while copying into `self.scratch`.
+                    let req = if self.direct_grid_sink {
+                        scratch_bytes
+                    } else {
+                        self.retained_raster_bytes
+                            .saturating_add(scratch_bytes.saturating_mul(2))
+                    };
+                    if req > limit {
+                        self.budget_err = Some(at!(Error::ResourceLimit(format!(
+                            "push_decoder strip staging requires {req} bytes, exceeding max_memory_bytes {limit}"
+                        ))));
+                        return Err(zencodec::decode::SinkError::from(
+                            "max_memory_bytes exceeded during strip staging",
+                        ));
+                    }
+                }
                 self.pending = Some(strip);
                 self.scratch = Some(
                     zenpixels::PixelBuf::new(strip.width, strip.height, stamped)

@@ -25,6 +25,179 @@ use zensim::{RgbSlice, RgbaSlice, Zensim, ZensimProfile};
 mod regression;
 use regression::{RegressionReport, RegressionTolerance, check_regression};
 
+struct StrictClapExpectation {
+    filename: &'static str,
+    expected_unsupported_msg: &'static str,
+    expected_dims: (u32, u32),
+    uncropped_sibling: &'static str,
+}
+
+/// Files with invalid MIAF fractional clean-aperture origin (`543/2 = 271.5`,
+/// plus odd 4:2:0 offset `39`), which `libavif`'s strict `avifdec` also rejects.
+/// Permissive fallback (`apply_clean_aperture(false)`) recovers the stored frames
+/// at `722x1024` and `1024x722` (matching `avifdec --no-strict --info`) and must
+/// match the uncropped sibling vector pixel-for-pixel.
+const EXPECTED_STRICT_CLAP_REJECTIONS: &[StrictClapExpectation] = &[
+    StrictClapExpectation {
+        filename: "kimono.crop.avif",
+        expected_unsupported_msg: "fractional clean aperture origin requires resampling",
+        expected_dims: (722, 1024),
+        uncropped_sibling: "kimono.avif",
+    },
+    StrictClapExpectation {
+        filename: "kimono.mirror-vertical.rotate270.crop.avif",
+        expected_unsupported_msg: "fractional clean aperture origin requires resampling",
+        expected_dims: (1024, 722),
+        uncropped_sibling: "kimono.mirror-vertical.rotate270.avif",
+    },
+];
+
+fn find_strict_clap_expectation(name: &str) -> Option<&'static StrictClapExpectation> {
+    EXPECTED_STRICT_CLAP_REJECTIONS
+        .iter()
+        .find(|e| e.filename == name)
+}
+
+fn has_non_constant_pixels(image: &PixelBuf) -> bool {
+    let view = image.as_view();
+    let row0 = view.row(0);
+    let bpp = image.format().layout().bytes_per_pixel();
+    if row0.len() < bpp || image.width() == 0 || image.height() == 0 {
+        return false;
+    }
+    let first = &row0[..bpp];
+    let row_bytes = image.width() as usize * bpp;
+    (0..image.height()).any(|y| {
+        view.row(y)[..row_bytes]
+            .chunks_exact(bpp)
+            .any(|px| px != first)
+    })
+}
+
+fn panic_payload_to_string(panic_info: &(dyn std::any::Any + Send)) -> String {
+    panic_info
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| panic_info.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
+}
+
+enum StrictClapOutcome {
+    Decoded(PixelBuf),
+    Error(String),
+    Panic(String),
+}
+
+fn pixels_equal_exact(a: &PixelBuf, b: &PixelBuf) -> std::result::Result<(), String> {
+    if a.format() != b.format() || a.width() != b.width() || a.height() != b.height() {
+        return Err(format!(
+            "format/size mismatch: {:?} {}x{} vs {:?} {}x{}",
+            a.format(),
+            a.width(),
+            a.height(),
+            b.format(),
+            b.width(),
+            b.height()
+        ));
+    }
+    let row_bytes = a.width() as usize * a.format().layout().bytes_per_pixel();
+    let va = a.as_view();
+    let vb = b.as_view();
+    for y in 0..a.height() {
+        if va.row(y)[..row_bytes] != vb.row(y)[..row_bytes] {
+            return Err(format!("pixel mismatch on row {y}"));
+        }
+    }
+    Ok(())
+}
+
+fn decode_expected_strict_clap_file(
+    data: &[u8],
+    path: &Path,
+    config: &DecoderConfig,
+    exp: &StrictClapExpectation,
+) -> StrictClapOutcome {
+    let strict_cfg = config.clone();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_with(data, &strict_cfg, &Unstoppable)
+    })) {
+        Ok(Err(e)) => match e.error() {
+            zenavif::Error::Unsupported(msg) if *msg == exp.expected_unsupported_msg => {}
+            zenavif::Error::Unsupported(msg) => {
+                return StrictClapOutcome::Error(format!(
+                    "expected Unsupported({:?}), got Unsupported({msg:?})",
+                    exp.expected_unsupported_msg
+                ));
+            }
+            other => {
+                return StrictClapOutcome::Error(format!(
+                    "expected strict clap Unsupported error, got {other}"
+                ));
+            }
+        },
+        Ok(Ok(img)) => {
+            return StrictClapOutcome::Error(format!(
+                "expected strict clap Unsupported rejection, but decoded {}x{}",
+                img.width(),
+                img.height()
+            ));
+        }
+        Err(panic_info) => {
+            return StrictClapOutcome::Panic(panic_payload_to_string(&*panic_info));
+        }
+    }
+
+    let permissive_cfg = config.clone().apply_clean_aperture(false);
+    let image = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        decode_with(data, &permissive_cfg, &Unstoppable)
+    })) {
+        Ok(Ok(image)) => {
+            let actual_dims = (image.width(), image.height());
+            if actual_dims != exp.expected_dims {
+                return StrictClapOutcome::Error(format!(
+                    "apply_clean_aperture(false) decoded {}x{}, expected {}x{}",
+                    actual_dims.0, actual_dims.1, exp.expected_dims.0, exp.expected_dims.1
+                ));
+            }
+            if !has_non_constant_pixels(&image) {
+                return StrictClapOutcome::Error(
+                    "apply_clean_aperture(false) decoded constant/blank pixels".to_string(),
+                );
+            }
+            image
+        }
+        Ok(Err(e)) => return StrictClapOutcome::Error(format!("apply_clean_aperture(false): {e}")),
+        Err(panic_info) => return StrictClapOutcome::Panic(panic_payload_to_string(&*panic_info)),
+    };
+
+    let sibling_path = path.with_file_name(exp.uncropped_sibling);
+    let sibling_data = match fs::read(&sibling_path) {
+        Ok(d) => d,
+        Err(e) => {
+            return StrictClapOutcome::Error(format!(
+                "read uncropped sibling {}: {e}",
+                sibling_path.display()
+            ));
+        }
+    };
+    let sibling_img = match decode_with(&sibling_data, &strict_cfg, &Unstoppable) {
+        Ok(img) => img,
+        Err(e) => {
+            return StrictClapOutcome::Error(format!(
+                "decode uncropped sibling {}: {e}",
+                exp.uncropped_sibling
+            ));
+        }
+    };
+    if let Err(reason) = pixels_equal_exact(&image, &sibling_img) {
+        return StrictClapOutcome::Error(format!(
+            "mismatch vs uncropped sibling {}: {reason}",
+            exp.uncropped_sibling
+        ));
+    }
+    StrictClapOutcome::Decoded(image)
+}
+
 fn linku_vectors_dir() -> PathBuf {
     PathBuf::from("tests/vectors/link-u")
 }
@@ -355,6 +528,7 @@ fn linku_decode_all() {
     let config = DecoderConfig::new().threads(1);
 
     let mut passed = 0usize;
+    let mut expected_strict_rejections = 0usize;
     let mut panicked = 0usize;
     let mut errored = 0usize;
     let mut panicked_files = Vec::new();
@@ -375,6 +549,33 @@ fn linku_decode_all() {
                 continue;
             }
         };
+
+        if let Some(exp) = find_strict_clap_expectation(&name) {
+            match decode_expected_strict_clap_file(&data, path, &config, exp) {
+                StrictClapOutcome::Decoded(image) => {
+                    let desc = image.format();
+                    eprintln!(
+                        "STRICT-CLAP OK  {:6} {}x{}",
+                        format_name(desc),
+                        image.width(),
+                        image.height()
+                    );
+                    expected_strict_rejections += 1;
+                    passed += 1;
+                }
+                StrictClapOutcome::Error(msg) => {
+                    eprintln!("ERR {msg}");
+                    errored += 1;
+                    errored_files.push((name.to_string(), msg));
+                }
+                StrictClapOutcome::Panic(msg) => {
+                    eprintln!("PANIC {msg}");
+                    panicked += 1;
+                    panicked_files.push((name.to_string(), msg));
+                }
+            }
+            continue;
+        }
 
         let config = config.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -398,11 +599,7 @@ fn linku_decode_all() {
                 errored_files.push((name.to_string(), e.to_string()));
             }
             Err(panic_info) => {
-                let msg = panic_info
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic_info.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string());
+                let msg = panic_payload_to_string(&*panic_info);
                 eprintln!("PANIC {msg}");
                 panicked += 1;
                 panicked_files.push((name.to_string(), msg));
@@ -412,6 +609,10 @@ fn linku_decode_all() {
 
     eprintln!("\n--- link-u Decode Results ---");
     eprintln!("  Passed:   {passed}/{}", vectors.len());
+    eprintln!(
+        "  Strict clap rejections: {expected_strict_rejections}/{}",
+        EXPECTED_STRICT_CLAP_REJECTIONS.len()
+    );
     eprintln!("  Panicked: {panicked}");
     eprintln!("  Errored:  {errored}");
 
@@ -428,6 +629,11 @@ fn linku_decode_all() {
         }
     }
 
+    assert_eq!(
+        expected_strict_rejections,
+        EXPECTED_STRICT_CLAP_REJECTIONS.len(),
+        "expected strict-clap files missing or renamed"
+    );
     assert_eq!(
         panicked, 0,
         "{panicked} files caused panics (integer underflow / index out of bounds)"
@@ -459,6 +665,7 @@ fn linku_pixel_parity() {
     let mut matched = 0usize;
     let mut mismatched = 0usize;
     let mut no_ref = 0usize;
+    let mut expected_strict_rejections = 0usize;
     let mut panicked = 0usize;
     let mut errored = 0usize;
     let mut mismatch_details = Vec::new();
@@ -484,14 +691,54 @@ fn linku_pixel_parity() {
             }
         };
 
-        let config = config.clone();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            decode_with(&data, &config, &Unstoppable)
-        }));
+        let mut matched_strict_exp = None;
+        let result: std::result::Result<std::result::Result<PixelBuf, String>, String> =
+            if let Some(exp) = find_strict_clap_expectation(&name) {
+                matched_strict_exp = Some(exp);
+                match decode_expected_strict_clap_file(&data, path, &config, exp) {
+                    StrictClapOutcome::Decoded(image) => {
+                        expected_strict_rejections += 1;
+                        Ok(Ok(image))
+                    }
+                    StrictClapOutcome::Error(msg) => Ok(Err(msg)),
+                    StrictClapOutcome::Panic(msg) => Err(msg),
+                }
+            } else {
+                let config = config.clone();
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode_with(&data, &config, &Unstoppable)
+                })) {
+                    Ok(Ok(image)) => Ok(Ok(image)),
+                    Ok(Err(e)) => Ok(Err(e.to_string())),
+                    Err(panic_info) => Err(panic_payload_to_string(&*panic_info)),
+                }
+            };
+
+        let ref_path = if let Some(exp) = matched_strict_exp {
+            let sib_stem = Path::new(exp.uncropped_sibling)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy();
+            let sib_ref = ref_dir.join(format!("{sib_stem}.png"));
+            assert!(
+                sib_ref.exists(),
+                "missing sibling reference PNG for {}: {}",
+                exp.filename,
+                sib_ref.display()
+            );
+            sib_ref
+        } else {
+            ref_path
+        };
 
         match result {
             Ok(Ok(image)) => {
                 let fmt = format_name(image.format());
+                if !ref_path.exists() {
+                    eprintln!("NOREF  {fmt:6}");
+                    no_ref += 1;
+                    continue;
+                }
                 match compare_against_libavif(&zensim, &image, &ref_path) {
                     CompareResult::Pass(report) => {
                         eprintln!(
@@ -525,12 +772,7 @@ fn linku_pixel_parity() {
                 eprintln!("DECERR {e}");
                 errored += 1;
             }
-            Err(panic_info) => {
-                let msg = panic_info
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic_info.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string());
+            Err(msg) => {
                 eprintln!("PANIC  {msg}");
                 panicked += 1;
                 panic_details.push((name.to_string(), msg));
@@ -542,6 +784,10 @@ fn linku_pixel_parity() {
     eprintln!("  Passed:      {matched}");
     eprintln!("  Failed:      {mismatched}");
     eprintln!("  No ref:      {no_ref}");
+    eprintln!(
+        "  Strict clap: {expected_strict_rejections}/{}",
+        EXPECTED_STRICT_CLAP_REJECTIONS.len()
+    );
     eprintln!("  Panicked:    {panicked}");
     eprintln!("  Errored:     {errored}");
 
@@ -559,6 +805,11 @@ fn linku_pixel_parity() {
         }
     }
 
+    assert_eq!(
+        expected_strict_rejections,
+        EXPECTED_STRICT_CLAP_REJECTIONS.len(),
+        "expected strict-clap files missing or renamed"
+    );
     assert_eq!(panicked, 0, "{panicked} files caused panics");
     assert_eq!(errored, 0, "{errored} files had decode/compare errors");
     if mismatched > 0 {

@@ -9,16 +9,18 @@
 
 use crate::boxes::{BoxType, FourCC};
 use crate::meta_graph::{
-    ConstructionMethod, ExtentRange, ItemExtents, extract_meta_items, parse_tone_map_image,
+    ExtentBounds, ExtentRange, ItemExtents, ItemLayering, ResolvedExtent,
+    extract_meta_items_with_bounds, parse_iovl_descriptor, parse_tone_map_image,
     resolve_grid_layout,
 };
 use crate::{
     AV1Config, AV1LayeredImageIndexing, AmbientViewingEnvironment, BMFFBox, BoxRead,
     CleanAperture, ColorInformation, ContentColourVolume, ContentLightLevel, DecodeConfig, Error,
-    GainMapMetadata, GridConfig, ImageMirror, ImageRotation, ImageSpatialExtents, LayerSelector,
-    MasteringDisplayColourVolume, OffsetReader, OperatingPointSelector, ParseOptions,
-    PixelAspectRatio, RawBoxHeader, ResourceTracker, Result, Stop, ToU64 as _, check_parser_state,
-    read_avif_meta_sparse, read_ftyp,
+    GainMapMetadata, GridConfig, ImageMirror, ImageOverlay, ImageRotation, ImageSpatialExtents,
+    ItemTransform, LayerSelector, MasteringDisplayColourVolume, OffsetReader,
+    OperatingPointSelector, ParseOptions, PixelAspectRatio, RawBoxHeader, ResourceTracker, Result,
+    Stop, ToU64 as _, check_parser_state, read_avif_meta_sparse, read_ftyp,
+    to_public_transforms,
 };
 use std::io::Read;
 use whereat::at;
@@ -243,6 +245,19 @@ pub enum ExtentSource {
         /// Absolute byte offset from the start of the container file.
         offset: u64,
     },
+    /// Byte range sliced via `iloc` `construction_method == 2` from an
+    /// open-ended (`extent_length == 0`) file extent starting at `anchor_offset`,
+    /// bounded by the end of the `mdat` box enclosing `anchor_offset` (or EOF).
+    FileRangeToEndSlice {
+        /// Start offset of the referenced open-ended extent (used to locate
+        /// its enclosing `mdat` box).
+        anchor_offset: u64,
+        /// Absolute byte offset where this slice begins (`>= anchor_offset`).
+        offset: u64,
+        /// Requested byte length (`Some(n)` for fixed-length slices, `None`
+        /// for open-ended slices).
+        max_len: Option<u64>,
+    },
     /// Byte range inside the `meta` box's `idat` payload
     /// (`construction_method == 1`), stored without copying coded bytes during
     /// metadata parsing so callers can admit the read through their own budget.
@@ -257,7 +272,8 @@ pub enum ExtentSource {
 /// Ordered list of extents for one ISOBMFF item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemLocation {
-    extents: std::vec::Vec<ExtentSource>,
+    extents: std::sync::Arc<[ExtentSource]>,
+    to_end_bounds: std::sync::Arc<[(u64, u64)]>,
 }
 
 impl ItemLocation {
@@ -265,6 +281,60 @@ impl ItemLocation {
     #[inline]
     pub fn extents(&self) -> &[ExtentSource] {
         &self.extents
+    }
+
+    /// Minimum required end file offsets `(anchor_offset, required_end)` for
+    /// open-ended `ToEnd` slices (including any narrowed or skipped intermediate
+    /// method-2 slices).
+    #[inline]
+    pub fn to_end_anchor_bounds(&self) -> &[(u64, u64)] {
+        &self.to_end_bounds
+    }
+
+    /// Validate all `to_end_anchor_bounds` against resolved `(payload_start, payload_end)`
+    /// `mdat` ranges and optional total file length.
+    pub fn validate_to_end_bounds(
+        &self,
+        mdat_ranges: &[(u64, u64)],
+        total_len: Option<u64>,
+    ) -> Result<()> {
+        if self.to_end_bounds.is_empty() {
+            return Ok(());
+        }
+        let mut sorted_buf: crate::TryVec<(u64, u64)>;
+        let ranges: &[(u64, u64)] = if mdat_ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
+            mdat_ranges
+        } else {
+            sorted_buf =
+                crate::TryVec::with_capacity(mdat_ranges.len()).map_err(|e| at!(Error::from(e)))?;
+            for &r in mdat_ranges {
+                sorted_buf.push(r).map_err(|e| at!(Error::from(e)))?;
+            }
+            sorted_buf.sort_unstable_by_key(|&(start, end)| (start, end));
+            &sorted_buf
+        };
+        for &(anchor, req_end) in self.to_end_bounds.iter() {
+            if let Some(end) = crate::meta_graph::enclosing_mdat_end_in_pairs(ranges, anchor) {
+                if let Some(total) = total_len
+                    && end > total
+                {
+                    return Err(at!(Error::UnexpectedEOF));
+                }
+                if req_end > end {
+                    return Err(at!(Error::InvalidData(
+                        "iloc item_offset extent exceeds referenced item bounds",
+                    )));
+                }
+            } else {
+                let total = total_len.ok_or_else(|| at!(Error::UnexpectedEOF))?;
+                if req_end > total {
+                    return Err(at!(Error::InvalidData(
+                        "iloc item_offset extent exceeds referenced item bounds",
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `true` if the item has no extents.
@@ -285,10 +355,12 @@ impl ItemLocation {
     /// [`ExtentSource::FileRangeToEnd`] or the sum overflows `u64`.
     pub fn total_known_len(&self) -> Option<u64> {
         let mut total = 0u64;
-        for ext in &self.extents {
+        for ext in self.extents.iter() {
             let len = match ext {
                 ExtentSource::FileRange { len, .. } | ExtentSource::IdatRange { len, .. } => *len,
-                ExtentSource::FileRangeToEnd { .. } => return None,
+                ExtentSource::FileRangeToEnd { .. } | ExtentSource::FileRangeToEndSlice { .. } => {
+                    return None;
+                }
             };
             total = total.checked_add(len)?;
         }
@@ -314,84 +386,143 @@ fn find_idat_range_in_meta(meta_payload: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn item_extents_to_location(item: &ItemExtents, idat_len: Option<u64>) -> Result<ItemLocation> {
-    match item.construction_method {
-        ConstructionMethod::File => {
-            let mut extents = std::vec::Vec::new();
-            extents
-                .try_reserve(item.extents.len())
-                .map_err(|_| at!(Error::OutOfMemory))?;
-            for ext in &item.extents {
-                match ext {
-                    ExtentRange::WithLength(range) => {
-                        let len = range
-                            .end
-                            .checked_sub(range.start)
-                            .ok_or_else(|| at!(Error::InvalidData("extent range start > end")))?;
-                        extents.push(ExtentSource::FileRange {
-                            offset: range.start,
-                            len,
-                        });
-                    }
-                    ExtentRange::ToEnd(rf) => {
-                        extents.push(ExtentSource::FileRangeToEnd { offset: rf.start });
-                    }
-                }
-            }
-            Ok(ItemLocation { extents })
-        }
-        ConstructionMethod::Idat => {
-            let idat_total = idat_len.ok_or_else(|| {
-                at!(Error::InvalidData(
-                    "idat box missing but construction_method is Idat"
-                ))
-            })?;
-            let mut extents = std::vec::Vec::new();
-            extents
-                .try_reserve(item.extents.len())
-                .map_err(|_| at!(Error::OutOfMemory))?;
-            for ext in &item.extents {
-                match ext {
-                    ExtentRange::WithLength(range) => {
-                        let len = range
-                            .end
-                            .checked_sub(range.start)
-                            .ok_or_else(|| at!(Error::InvalidData("idat extent start > end")))?;
-                        if range.end > idat_total {
-                            return Err(at!(Error::InvalidData("idat extent out of bounds")));
-                        }
-                        extents.push(ExtentSource::IdatRange {
-                            offset: range.start,
-                            len,
-                        });
-                    }
-                    ExtentRange::ToEnd(rf) => {
-                        let len = idat_total
-                            .checked_sub(rf.start)
-                            .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?;
-                        extents.push(ExtentSource::IdatRange {
-                            offset: rf.start,
-                            len,
-                        });
-                    }
-                }
-            }
-            Ok(ItemLocation { extents })
-        }
-        ConstructionMethod::Item => Err(at!(Error::Unsupported(
-            "construction_method 'item' not supported"
-        ))),
-    }
+#[derive(Default)]
+struct LocationCache {
+    by_item: std::collections::BTreeMap<(usize, usize, usize, usize), ItemLocation>,
 }
 
-/// Resolve a tiny metadata item (such as `tmap` or a `grid` descriptor) that
-/// lives in `idat` directly from the borrowed `idat_slice`, capped at `max_bytes`.
+fn item_extents_to_location(
+    cache: &mut LocationCache,
+    item: &ItemExtents,
+    idat_len: Option<u64>,
+) -> Result<ItemLocation> {
+    let key = (
+        std::sync::Arc::as_ptr(&item.extents) as *const ResolvedExtent as usize,
+        item.extents.len(),
+        std::sync::Arc::as_ptr(&item.to_end_bounds) as *const (u64, u64) as usize,
+        item.to_end_bounds.len(),
+    );
+    if let Some(cached) = cache.by_item.get(&key) {
+        return Ok(cached.clone());
+    }
+    let mut extents = std::vec::Vec::new();
+    extents
+        .try_reserve(item.extents.len())
+        .map_err(|_| at!(Error::OutOfMemory))?;
+    for ext in item.extents.iter() {
+        match ext {
+            ResolvedExtent::File(ExtentRange::WithLength(range)) => {
+                let len = range
+                    .end
+                    .checked_sub(range.start)
+                    .ok_or_else(|| at!(Error::InvalidData("extent range start > end")))?;
+                extents.push(ExtentSource::FileRange {
+                    offset: range.start,
+                    len,
+                });
+            }
+            ResolvedExtent::File(ExtentRange::ToEnd(rf)) => {
+                extents.push(ExtentSource::FileRangeToEnd { offset: rf.start });
+            }
+            ResolvedExtent::File(ExtentRange::ToEndBounded {
+                source_start,
+                offset,
+                max_len,
+                ..
+            }) => {
+                extents.push(ExtentSource::FileRangeToEndSlice {
+                    anchor_offset: *source_start,
+                    offset: *offset,
+                    max_len: *max_len,
+                });
+            }
+            ResolvedExtent::Idat(ExtentRange::WithLength(range)) => {
+                let idat_total = idat_len.ok_or_else(|| {
+                    at!(Error::InvalidData(
+                        "idat box missing for idat extent"
+                    ))
+                })?;
+                let len = range
+                    .end
+                    .checked_sub(range.start)
+                    .ok_or_else(|| at!(Error::InvalidData("idat extent start > end")))?;
+                if range.end > idat_total {
+                    return Err(at!(Error::InvalidData("idat extent out of bounds")));
+                }
+                extents.push(ExtentSource::IdatRange {
+                    offset: range.start,
+                    len,
+                });
+            }
+            ResolvedExtent::Idat(ExtentRange::ToEnd(rf)) => {
+                let idat_total = idat_len.ok_or_else(|| {
+                    at!(Error::InvalidData(
+                        "idat box missing for idat extent"
+                    ))
+                })?;
+                let len = idat_total
+                    .checked_sub(rf.start)
+                    .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?;
+                extents.push(ExtentSource::IdatRange {
+                    offset: rf.start,
+                    len,
+                });
+            }
+            ResolvedExtent::Idat(ExtentRange::ToEndBounded {
+                offset,
+                max_len,
+                required_end,
+                ..
+            }) => {
+                let idat_total = idat_len.ok_or_else(|| {
+                    at!(Error::InvalidData(
+                        "idat box missing for idat extent"
+                    ))
+                })?;
+                if *required_end > idat_total {
+                    return Err(at!(Error::InvalidData("idat extent out of bounds")));
+                }
+                let avail = idat_total
+                    .checked_sub(*offset)
+                    .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?;
+                let len = match max_len {
+                    Some(req) => {
+                        if *req > avail {
+                            return Err(at!(Error::InvalidData("idat extent out of bounds")));
+                        }
+                        *req
+                    }
+                    None => avail,
+                };
+                extents.push(ExtentSource::IdatRange {
+                    offset: *offset,
+                    len,
+                });
+            }
+        }
+    }
+    let loc = ItemLocation {
+        extents: extents.into(),
+        to_end_bounds: item.to_end_bounds.clone(),
+    };
+    cache.by_item.insert(key, loc.clone());
+    Ok(loc)
+}
+
+/// Resolve a tiny metadata item (such as `tmap`, `iovl`, or a `grid` descriptor)
+/// that lives entirely in `idat` directly from the borrowed `idat_slice`, capped
+/// at `max_bytes`.
 fn resolve_small_idat_metadata<'a>(
     loc: &ItemLocation,
     idat_slice: Option<&'a [u8]>,
     max_bytes: usize,
 ) -> Result<Option<std::borrow::Cow<'a, [u8]>>> {
-    if !loc.has_idat_extents() {
+    if loc.extents().is_empty()
+        || !loc
+            .extents()
+            .iter()
+            .all(|e| matches!(e, ExtentSource::IdatRange { .. }))
+    {
         return Ok(None);
     }
     let idat = idat_slice.ok_or_else(|| {
@@ -436,6 +567,225 @@ fn resolve_small_idat_metadata<'a>(
     Ok(Some(std::borrow::Cow::Owned(out)))
 }
 
+/// Sparse metadata for one composited layer inside an `iovl` overlay item.
+#[derive(Debug, Clone)]
+pub struct SparseOverlayLayer {
+    primary: ItemLocation,
+    alpha: Option<ItemLocation>,
+    premultiplied_alpha: bool,
+    is_grid: bool,
+    grid_config: Option<GridConfig>,
+    explicit_grid_prop: Option<GridConfig>,
+    first_tile_spatial_extents: Option<ImageSpatialExtents>,
+    first_tile_av1_config: Option<AV1Config>,
+    tiles: std::vec::Vec<ItemLocation>,
+    alpha_tiles: std::vec::Vec<ItemLocation>,
+    tile_layerings: std::vec::Vec<ItemLayering>,
+    max_grid_tiles: Option<u32>,
+    total_megapixels_limit: Option<u32>,
+    spatial_extents: Option<ImageSpatialExtents>,
+    av1_config: Option<AV1Config>,
+    color_info: Option<ColorInformation>,
+    nclx_color_info: Option<ColorInformation>,
+    rotation: Option<ImageRotation>,
+    mirror: Option<ImageMirror>,
+    clean_aperture: Option<CleanAperture>,
+    pre_transforms: std::vec::Vec<ItemTransform>,
+    layering: ItemLayering,
+}
+
+impl SparseOverlayLayer {
+    /// Resolve a `grid` overlay layer's layout from its descriptor bytes.
+    pub fn resolve_grid(&mut self, grid_bytes: &[u8]) -> Result<GridConfig> {
+        if !self.is_grid {
+            return Err(at!(Error::InvalidData("overlay layer is not a grid")));
+        }
+        let descriptor = if grid_bytes.is_empty() {
+            None
+        } else {
+            Some(crate::meta_graph::parse_grid_descriptor(grid_bytes)?)
+        };
+        let grid = resolve_grid_layout(
+            self.explicit_grid_prop.as_ref(),
+            descriptor,
+            self.spatial_extents,
+            self.first_tile_spatial_extents,
+        )?;
+        let expected_tiles = u32::from(grid.rows)
+            .checked_mul(u32::from(grid.columns))
+            .ok_or_else(|| at!(Error::InvalidData("grid tile count overflow")))?;
+        if expected_tiles == 0 {
+            return Err(at!(Error::InvalidData("grid rows or columns is zero")));
+        }
+        let mut cfg = DecodeConfig::unlimited();
+        cfg.max_grid_tiles = self.max_grid_tiles;
+        cfg.total_megapixels_limit = self.total_megapixels_limit;
+        let tracker = ResourceTracker::new(&cfg);
+        tracker.validate_grid_tiles(expected_tiles)?;
+        tracker.validate_total_megapixels(grid.output_width, grid.output_height)?;
+        if expected_tiles as usize != self.tiles.len() {
+            return Err(at!(Error::InvalidData(
+                "overlay grid tile count does not match rows * columns",
+            )));
+        }
+        self.grid_config = Some(grid.clone());
+        Ok(grid)
+    }
+
+    /// Primary coded extents of this layer (or grid descriptor if [`Self::is_grid`]).
+    #[inline]
+    pub fn primary_extents(&self) -> &ItemLocation {
+        &self.primary
+    }
+
+    /// Auxiliary alpha extents of this layer, if single-item alpha is present.
+    #[inline]
+    pub fn alpha_extents(&self) -> Option<&ItemLocation> {
+        self.alpha.as_ref()
+    }
+
+    /// Whether the layer uses premultiplied alpha.
+    #[inline]
+    pub fn premultiplied_alpha(&self) -> bool {
+        self.premultiplied_alpha
+    }
+
+    /// `true` if this layer is itself a `grid` derived item.
+    #[inline]
+    pub fn is_grid(&self) -> bool {
+        self.is_grid
+    }
+
+    /// Extents of this grid layer's descriptor when [`Self::is_grid`] is `true`.
+    #[inline]
+    pub fn grid_descriptor_extents(&self) -> Option<&ItemLocation> {
+        self.is_grid.then_some(&self.primary)
+    }
+
+    /// Resolved grid configuration once determined.
+    #[inline]
+    pub fn grid_config(&self) -> Option<&GridConfig> {
+        self.grid_config.as_ref()
+    }
+
+    /// Number of tiles when this layer is a grid (`0` otherwise).
+    #[inline]
+    pub fn grid_tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// Extents of tile `index` when this layer is a grid.
+    #[inline]
+    pub fn tile_extents(&self, index: usize) -> Option<&ItemLocation> {
+        self.tiles.get(index)
+    }
+
+    /// Extents of alpha tile `index` when this layer is a grid.
+    #[inline]
+    pub fn alpha_tile_extents(&self, index: usize) -> Option<&ItemLocation> {
+        self.alpha_tiles.get(index)
+    }
+
+    /// First grid tile's `av1C` config.
+    #[inline]
+    pub fn tile_av1_config(&self) -> Option<&AV1Config> {
+        self.first_tile_av1_config.as_ref()
+    }
+
+    /// First grid tile's `ispe` spatial extents.
+    #[inline]
+    pub fn tile_spatial_extents(&self) -> Option<&ImageSpatialExtents> {
+        self.first_tile_spatial_extents.as_ref()
+    }
+
+    /// Declared `ispe` spatial extents of this layer.
+    #[inline]
+    pub fn spatial_extents(&self) -> Option<&ImageSpatialExtents> {
+        self.spatial_extents.as_ref()
+    }
+
+    /// `av1C` codec config of this layer.
+    #[inline]
+    pub fn av1_config(&self) -> Option<&AV1Config> {
+        self.av1_config.as_ref()
+    }
+
+    /// Preferred color property (ICC > nclx).
+    #[inline]
+    pub fn color_info(&self) -> Option<&ColorInformation> {
+        self.color_info.as_ref()
+    }
+
+    /// `nclx` color property.
+    #[inline]
+    pub fn nclx_color_info(&self) -> Option<&ColorInformation> {
+        self.nclx_color_info.as_ref()
+    }
+
+    /// Outer `irot` rotation.
+    #[inline]
+    pub fn rotation(&self) -> Option<&ImageRotation> {
+        self.rotation.as_ref()
+    }
+
+    /// Outer `imir` mirror.
+    #[inline]
+    pub fn mirror(&self) -> Option<&ImageMirror> {
+        self.mirror.as_ref()
+    }
+
+    /// Outer `clap` clean aperture.
+    #[inline]
+    pub fn clean_aperture(&self) -> Option<&CleanAperture> {
+        self.clean_aperture.as_ref()
+    }
+
+    /// Earlier `iden` transforms preceding the outer transform.
+    #[inline]
+    pub fn pre_transforms(&self) -> &[ItemTransform] {
+        &self.pre_transforms
+    }
+
+    /// Layer `a1op`.
+    #[inline]
+    pub fn operating_point(&self) -> Option<&OperatingPointSelector> {
+        self.layering.operating_point.as_ref()
+    }
+
+    /// Layer `lsel`.
+    #[inline]
+    pub fn layer_selector(&self) -> Option<&LayerSelector> {
+        self.layering.layer_selector.as_ref()
+    }
+
+    /// Layer `a1lx`.
+    #[inline]
+    pub fn layered_image_indexing(&self) -> Option<&AV1LayeredImageIndexing> {
+        self.layering.layered_image_indexing.as_ref()
+    }
+
+    /// Per-tile `a1op` when this layer is a grid.
+    #[inline]
+    pub fn tile_operating_point(&self, index: usize) -> Option<&OperatingPointSelector> {
+        self.tile_layerings.get(index)?.operating_point.as_ref()
+    }
+
+    /// Per-tile `lsel` when this layer is a grid.
+    #[inline]
+    pub fn tile_layer_selector(&self, index: usize) -> Option<&LayerSelector> {
+        self.tile_layerings.get(index)?.layer_selector.as_ref()
+    }
+
+    /// Per-tile `a1lx` when this layer is a grid.
+    #[inline]
+    pub fn tile_layered_image_indexing(&self, index: usize) -> Option<&AV1LayeredImageIndexing> {
+        self.tile_layerings
+            .get(index)?
+            .layered_image_indexing
+            .as_ref()
+    }
+}
+
 /// Sparse AVIF container index parsed solely from `ftyp` + `meta` without
 /// reading `mdat`.
 ///
@@ -453,12 +803,16 @@ pub struct SparseAvifMeta {
     alpha_aux_present: bool,
     premultiplied_alpha: bool,
     is_grid: bool,
+    is_overlay: bool,
     grid_config: Option<GridConfig>,
+    overlay_config: Option<ImageOverlay>,
+    overlay_layers: std::vec::Vec<SparseOverlayLayer>,
     explicit_grid_prop: Option<GridConfig>,
     first_tile_spatial_extents: Option<ImageSpatialExtents>,
     first_tile_av1_config: Option<AV1Config>,
     tiles: std::vec::Vec<ItemLocation>,
     alpha_tiles: std::vec::Vec<ItemLocation>,
+    tile_layerings: std::vec::Vec<ItemLayering>,
     max_grid_tiles: Option<u32>,
     total_megapixels_limit: Option<u32>,
     spatial_extents: Option<ImageSpatialExtents>,
@@ -468,6 +822,7 @@ pub struct SparseAvifMeta {
     rotation: Option<ImageRotation>,
     mirror: Option<ImageMirror>,
     clean_aperture: Option<CleanAperture>,
+    pre_transforms: std::vec::Vec<ItemTransform>,
     pixel_aspect_ratio: Option<PixelAspectRatio>,
     content_light_level: Option<ContentLightLevel>,
     mastering_display: Option<MasteringDisplayColourVolume>,
@@ -569,38 +924,46 @@ impl SparseAvifMeta {
         let idat_len = idat_slice.map(|s| s.len() as u64);
 
         let tracker = ResourceTracker::new(config);
-        let extracted = extract_meta_items(&meta, &tracker)?;
+        let extracted = extract_meta_items_with_bounds(
+            &meta,
+            &tracker,
+            ExtentBounds {
+                mdat_ranges: None,
+                idat_len,
+            },
+        )?;
 
-        let primary = item_extents_to_location(&extracted.primary, idat_len)?;
+        let mut loc_cache = LocationCache::default();
+        let primary = item_extents_to_location(&mut loc_cache, &extracted.primary, idat_len)?;
         let alpha = extracted
             .alpha
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
         let exif_item = extracted
             .exif_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
         let xmp_item = extracted
             .xmp_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
         let tmap_item = extracted
             .tmap_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
         let gain_map = extracted
             .gain_map
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
         let depth_item = extracted
             .depth_item
             .as_ref()
-            .map(|e| item_extents_to_location(e, idat_len))
+            .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
             .transpose()?;
 
         let mut tiles = std::vec::Vec::new();
@@ -608,7 +971,7 @@ impl SparseAvifMeta {
             .try_reserve(extracted.tiles.len())
             .map_err(|_| at!(Error::OutOfMemory))?;
         for tile in extracted.tiles.iter() {
-            tiles.push(item_extents_to_location(tile, idat_len)?);
+            tiles.push(item_extents_to_location(&mut loc_cache, tile, idat_len)?);
         }
 
         let mut alpha_tiles = std::vec::Vec::new();
@@ -616,7 +979,78 @@ impl SparseAvifMeta {
             .try_reserve(extracted.alpha_tiles.len())
             .map_err(|_| at!(Error::OutOfMemory))?;
         for tile in extracted.alpha_tiles.iter() {
-            alpha_tiles.push(item_extents_to_location(tile, idat_len)?);
+            alpha_tiles.push(item_extents_to_location(&mut loc_cache, tile, idat_len)?);
+        }
+
+        let mut tile_layerings = std::vec::Vec::new();
+        tile_layerings
+            .try_reserve(extracted.tile_layerings.len())
+            .map_err(|_| at!(Error::OutOfMemory))?;
+        tile_layerings.extend(extracted.tile_layerings.iter().copied());
+
+        let mut overlay_layers = std::vec::Vec::new();
+        overlay_layers
+            .try_reserve(extracted.overlay_layers.len())
+            .map_err(|_| at!(Error::OutOfMemory))?;
+        for layer in &extracted.overlay_layers {
+            let l_primary = item_extents_to_location(&mut loc_cache, &layer.primary, idat_len)?;
+            let l_alpha = layer
+                .alpha
+                .as_ref()
+                .map(|e| item_extents_to_location(&mut loc_cache, e, idat_len))
+                .transpose()?;
+            let mut l_tiles = std::vec::Vec::new();
+            l_tiles
+                .try_reserve(layer.tiles.len())
+                .map_err(|_| at!(Error::OutOfMemory))?;
+            for tile in layer.tiles.iter() {
+                l_tiles.push(item_extents_to_location(&mut loc_cache, tile, idat_len)?);
+            }
+            let mut l_alpha_tiles = std::vec::Vec::new();
+            l_alpha_tiles
+                .try_reserve(layer.alpha_tiles.len())
+                .map_err(|_| at!(Error::OutOfMemory))?;
+            for tile in layer.alpha_tiles.iter() {
+                l_alpha_tiles.push(item_extents_to_location(&mut loc_cache, tile, idat_len)?);
+            }
+            let mut l_tile_layerings = std::vec::Vec::new();
+            l_tile_layerings
+                .try_reserve(layer.tile_layerings.len())
+                .map_err(|_| at!(Error::OutOfMemory))?;
+            l_tile_layerings.extend(layer.tile_layerings.iter().copied());
+
+            let mut sparse_layer = SparseOverlayLayer {
+                primary: l_primary,
+                alpha: l_alpha,
+                premultiplied_alpha: layer.premultiplied_alpha,
+                is_grid: layer.is_grid,
+                grid_config: None,
+                explicit_grid_prop: layer.explicit_grid_prop.clone(),
+                first_tile_spatial_extents: layer.first_tile_spatial_extents,
+                first_tile_av1_config: layer.first_tile_av1_config.clone(),
+                tiles: l_tiles,
+                alpha_tiles: l_alpha_tiles,
+                tile_layerings: l_tile_layerings,
+                max_grid_tiles: config.max_grid_tiles,
+                total_megapixels_limit: config.total_megapixels_limit,
+                spatial_extents: layer.spatial_extents,
+                av1_config: layer.av1_config.clone(),
+                color_info: layer.color_info.clone(),
+                nclx_color_info: layer.nclx_color_info.clone(),
+                rotation: layer.rotation,
+                mirror: layer.mirror,
+                clean_aperture: layer.clean_aperture,
+                pre_transforms: to_public_transforms(&layer.pre_transforms),
+                layering: layer.layering,
+            };
+            if sparse_layer.is_grid {
+                if let Some(bytes) = resolve_small_idat_metadata(&sparse_layer.primary, idat_slice, 256)? {
+                    sparse_layer.resolve_grid(&bytes)?;
+                } else if sparse_layer.explicit_grid_prop.is_some() {
+                    sparse_layer.resolve_grid(&[])?;
+                }
+            }
+            overlay_layers.push(sparse_layer);
         }
 
         // If `tmap` is a small inline `idat` item (<= 4 KiB), parse it straight
@@ -639,12 +1073,16 @@ impl SparseAvifMeta {
             alpha_aux_present: extracted.alpha_aux_present,
             premultiplied_alpha: extracted.premultiplied_alpha,
             is_grid: extracted.is_grid,
+            is_overlay: extracted.is_overlay,
             grid_config: None,
+            overlay_config: None,
+            overlay_layers,
             explicit_grid_prop: extracted.explicit_grid_prop,
             first_tile_spatial_extents: extracted.first_tile_spatial_extents,
             first_tile_av1_config: extracted.first_tile_av1_config,
             tiles,
             alpha_tiles,
+            tile_layerings,
             max_grid_tiles: config.max_grid_tiles,
             total_megapixels_limit: config.total_megapixels_limit,
             spatial_extents: extracted.spatial_extents,
@@ -654,6 +1092,7 @@ impl SparseAvifMeta {
             rotation: extracted.rotation,
             mirror: extracted.mirror,
             clean_aperture: extracted.clean_aperture,
+            pre_transforms: to_public_transforms(&extracted.pre_transforms),
             pixel_aspect_ratio: extracted.pixel_aspect_ratio,
             content_light_level: extracted.content_light_level,
             mastering_display: extracted.mastering_display,
@@ -683,9 +1122,42 @@ impl SparseAvifMeta {
             } else if sparse.explicit_grid_prop.is_some() {
                 sparse.resolve_grid(&[])?;
             }
+        } else if sparse.is_overlay
+            && let Some(bytes) = resolve_small_idat_metadata(&sparse.primary, idat_slice, 65536)?
+        {
+            sparse.resolve_overlay(&bytes)?;
         }
 
         Ok(sparse)
+    }
+
+    /// Resolve an `iovl` overlay item's descriptor payload (obtained from
+    /// [`Self::overlay_descriptor_extents`]).
+    pub fn resolve_overlay(&mut self, iovl_bytes: &[u8]) -> Result<ImageOverlay> {
+        if !self.is_overlay {
+            return Err(at!(Error::InvalidData("primary item is not an iovl overlay")));
+        }
+        let parsed = parse_iovl_descriptor(iovl_bytes, self.overlay_layers.len())?;
+        let mut cfg = DecodeConfig::unlimited();
+        cfg.max_grid_tiles = self.max_grid_tiles;
+        cfg.total_megapixels_limit = self.total_megapixels_limit;
+        let tracker = ResourceTracker::new(&cfg);
+        tracker.validate_total_megapixels(parsed.output_width, parsed.output_height)?;
+
+        if self.spatial_extents.is_none() {
+            self.spatial_extents = Some(ImageSpatialExtents {
+                width: parsed.output_width,
+                height: parsed.output_height,
+            });
+        }
+        let overlay = ImageOverlay {
+            canvas_fill_value: parsed.canvas_fill_value,
+            output_width: parsed.output_width,
+            output_height: parsed.output_height,
+            layer_offsets: parsed.layer_offsets.into_iter().collect(),
+        };
+        self.overlay_config = Some(overlay.clone());
+        Ok(overlay)
     }
 
     /// Resolve a `grid` item's layout from its descriptor payload bytes (usually
@@ -942,6 +1414,12 @@ impl SparseAvifMeta {
         self.first_tile_av1_config.as_ref()
     }
 
+    /// First grid tile's `ispe` spatial extents, if declared.
+    #[inline]
+    pub fn tile_spatial_extents(&self) -> Option<&ImageSpatialExtents> {
+        self.first_tile_spatial_extents.as_ref()
+    }
+
     /// Preferred color property for the primary item (ICC when both ICC and nclx
     /// are present).
     #[inline]
@@ -1019,6 +1497,71 @@ impl SparseAvifMeta {
     #[inline]
     pub fn layered_image_indexing(&self) -> Option<&AV1LayeredImageIndexing> {
         self.layered_image_indexing.as_ref()
+    }
+
+    /// Operating point selector (`a1op`) for grid tile `index`, if present.
+    #[inline]
+    pub fn tile_operating_point(&self, index: usize) -> Option<&OperatingPointSelector> {
+        self.tile_layerings.get(index)?.operating_point.as_ref()
+    }
+
+    /// Layer selector (`lsel`) for grid tile `index`, if present.
+    #[inline]
+    pub fn tile_layer_selector(&self, index: usize) -> Option<&LayerSelector> {
+        self.tile_layerings.get(index)?.layer_selector.as_ref()
+    }
+
+    /// AV1 layered image indexing (`a1lx`) for grid tile `index`, if present.
+    #[inline]
+    pub fn tile_layered_image_indexing(&self, index: usize) -> Option<&AV1LayeredImageIndexing> {
+        self.tile_layerings
+            .get(index)?
+            .layered_image_indexing
+            .as_ref()
+    }
+
+    /// Earlier `iden` transform steps preceding [`Self::clean_aperture`] /
+    /// [`Self::rotation`] / [`Self::mirror`].
+    #[inline]
+    pub fn pre_transforms(&self) -> &[ItemTransform] {
+        &self.pre_transforms
+    }
+
+    /// `true` if the primary item is (or unwraps to) an `iovl` overlay item.
+    #[inline]
+    pub fn is_overlay(&self) -> bool {
+        self.is_overlay
+    }
+
+    /// Extents of the `iovl` descriptor payload when [`Self::is_overlay`] is `true`.
+    #[inline]
+    pub fn overlay_descriptor_extents(&self) -> Option<&ItemLocation> {
+        self.is_overlay.then_some(&self.primary)
+    }
+
+    /// Resolved `iovl` overlay configuration, once resolved (via inline `idat`
+    /// or [`Self::resolve_overlay`]).
+    #[inline]
+    pub fn overlay_config(&self) -> Option<&ImageOverlay> {
+        self.overlay_config.as_ref()
+    }
+
+    /// Number of composited input layers in an `iovl` overlay (`0` otherwise).
+    #[inline]
+    pub fn overlay_layer_count(&self) -> usize {
+        self.overlay_layers.len()
+    }
+
+    /// Access `iovl` layer `index` metadata and item locations.
+    #[inline]
+    pub fn overlay_layer(&self, index: usize) -> Option<&SparseOverlayLayer> {
+        self.overlay_layers.get(index)
+    }
+
+    /// Mutable access to `iovl` layer `index` (for [`SparseOverlayLayer::resolve_grid`]).
+    #[inline]
+    pub fn overlay_layer_mut(&mut self, index: usize) -> Option<&mut SparseOverlayLayer> {
+        self.overlay_layers.get_mut(index)
     }
 
     /// Whether the primary item is premultiplied by its alpha item (`prem`).
@@ -1127,6 +1670,15 @@ mod tests {
                 }
                 ExtentSource::FileRangeToEnd { offset } => {
                     out.extend_from_slice(&data[*offset as usize..]);
+                }
+                ExtentSource::FileRangeToEndSlice {
+                    offset, max_len, ..
+                } => {
+                    let s = *offset as usize;
+                    match max_len {
+                        Some(len) => out.extend_from_slice(&data[s..s + *len as usize]),
+                        None => out.extend_from_slice(&data[s..]),
+                    }
                 }
                 ExtentSource::IdatRange { offset, len } => {
                     let base = idat_file_offset.expect("idat_file_offset required for IdatRange");
@@ -1499,5 +2051,119 @@ mod tests {
         huge_desc.extend_from_slice(&4096u32.to_be_bytes());
         huge_desc.extend_from_slice(&4096u32.to_be_bytes());
         assert!(gsparse.resolve_grid(&huge_desc).is_err());
+    }
+
+    #[test]
+    fn sparse_grid_shares_multi_extent_tile_locations_via_arc() {
+        // Build a synthetic meta box with 1 grid item (id=1) referencing 256 placements
+        // of ONE shared 1,000-extent tile item (id=2). Sparse parsing must share a single
+        // Arc<[ExtentSource]> across all 256 placements instead of cloning 256 Vecs.
+        let mut meta_children = std::vec::Vec::new();
+        let push_box = |dst: &mut std::vec::Vec<u8>, fourcc: &[u8; 4], body: &[u8]| {
+            let len = (8 + body.len()) as u32;
+            dst.extend_from_slice(&len.to_be_bytes());
+            dst.extend_from_slice(fourcc);
+            dst.extend_from_slice(body);
+        };
+        let push_fullbox = |dst: &mut std::vec::Vec<u8>, fourcc: &[u8; 4], ver: u8, body: &[u8]| {
+            let mut full = std::vec![ver, 0, 0, 0];
+            full.extend_from_slice(body);
+            push_box(dst, fourcc, &full);
+        };
+
+        push_fullbox(&mut meta_children, b"hdlr", 0, &[0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        push_fullbox(&mut meta_children, b"pitm", 0, &1u16.to_be_bytes());
+
+        // iinf: 2 items (1=grid, 2=av01)
+        let mut infe1 = std::vec::Vec::new();
+        infe1.extend_from_slice(&1u16.to_be_bytes());
+        infe1.extend_from_slice(&0u16.to_be_bytes());
+        infe1.extend_from_slice(b"grid");
+        infe1.push(0);
+        let mut infe2 = std::vec::Vec::new();
+        infe2.extend_from_slice(&2u16.to_be_bytes());
+        infe2.extend_from_slice(&0u16.to_be_bytes());
+        infe2.extend_from_slice(b"av01");
+        infe2.push(0);
+        let mut iinf_body = std::vec::Vec::new();
+        iinf_body.extend_from_slice(&2u16.to_be_bytes());
+        push_fullbox(&mut iinf_body, b"infe", 2, &infe1);
+        push_fullbox(&mut iinf_body, b"infe", 2, &infe2);
+        push_fullbox(&mut meta_children, b"iinf", 0, &iinf_body);
+
+        // iref: dimg from 1 -> 2 repeated 256 times
+        let mut dimg_body = std::vec::Vec::new();
+        dimg_body.extend_from_slice(&1u16.to_be_bytes());
+        dimg_body.extend_from_slice(&256u16.to_be_bytes());
+        for _ in 0..256 {
+            dimg_body.extend_from_slice(&2u16.to_be_bytes());
+        }
+        let mut iref_body = std::vec::Vec::new();
+        push_box(&mut iref_body, b"dimg", &dimg_body);
+        push_fullbox(&mut meta_children, b"iref", 0, &iref_body);
+
+        // iloc v1: item 1 (cm=1 idat 0..8), item 2 (cm=0, 1000 extents)
+        let mut iloc_body = std::vec::Vec::new();
+        iloc_body.extend_from_slice(&[0x44, 0x00]);
+        iloc_body.extend_from_slice(&2u16.to_be_bytes());
+        // item 1
+        iloc_body.extend_from_slice(&1u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0u32.to_be_bytes());
+        iloc_body.extend_from_slice(&8u32.to_be_bytes());
+        // item 2
+        iloc_body.extend_from_slice(&2u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1000u16.to_be_bytes());
+        for i in 0..1000u32 {
+            iloc_body.extend_from_slice(&(1000 + i * 4).to_be_bytes());
+            iloc_body.extend_from_slice(&4u32.to_be_bytes());
+        }
+        push_fullbox(&mut meta_children, b"iloc", 1, &iloc_body);
+
+        // iprp minimal
+        let mut ipco_body = std::vec::Vec::new();
+        let mut ispe_body = std::vec::Vec::new();
+        ispe_body.extend_from_slice(&64u32.to_be_bytes());
+        ispe_body.extend_from_slice(&64u32.to_be_bytes());
+        push_fullbox(&mut ipco_body, b"ispe", 0, &ispe_body);
+        let mut ipma_body = std::vec::Vec::new();
+        ipma_body.extend_from_slice(&1u32.to_be_bytes());
+        ipma_body.extend_from_slice(&1u16.to_be_bytes());
+        ipma_body.push(1);
+        ipma_body.push(1);
+        let mut iprp_body = std::vec::Vec::new();
+        push_box(&mut iprp_body, b"ipco", &ipco_body);
+        push_fullbox(&mut iprp_body, b"ipma", 0, &ipma_body);
+        push_box(&mut meta_children, b"iprp", &iprp_body);
+
+        // idat: 16x16 grid -> 64x64 (version=0, flags=0, rows-1=15, cols-1=15, w=64, h=64)
+        push_box(&mut meta_children, b"idat", &[0, 0, 15, 15, 0, 64, 0, 64]);
+
+        let mut meta_payload = std::vec![0, 0, 0, 0];
+        meta_payload.extend_from_slice(&meta_children);
+
+        let ftyp_payload = b"avif\x00\x00\x00\x00avifmif1miaf";
+        let sparse = SparseAvifMeta::parse(
+            ftyp_payload,
+            &meta_payload,
+            32,
+            &DecodeConfig::default(),
+            &Unstoppable,
+        )
+        .unwrap();
+        assert_eq!(sparse.grid_tile_count(), 256);
+        let t0 = sparse.tile_extents(0).unwrap();
+        assert_eq!(t0.extents().len(), 1000);
+        for idx in 1..256 {
+            let ti = sparse.tile_extents(idx).unwrap();
+            assert!(
+                std::ptr::eq(t0.extents().as_ptr(), ti.extents().as_ptr()),
+                "tile {idx} must share the exact same Arc<[ExtentSource]> allocation as tile 0"
+            );
+        }
     }
 }

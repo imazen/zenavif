@@ -43,9 +43,7 @@ use crate::convert::descriptor_with_cicp;
 use crate::decoder_managed::cicp_map::color_fields_from_container;
 use crate::decoder_managed::frame_backend::{Av1FrameBackend, DecodedAv1Frame};
 use crate::decoder_managed::frame_convert::{ContainerProps, FrameConvertOpts, FrameSupplements};
-pub(super) use crate::decoder_managed::grid::{
-    check_grid_tile_count, check_grid_tile_uniformity, stitch_tile_row, validate_grid_row_coverage,
-};
+pub(super) use crate::decoder_managed::grid::{GridRowStripStitcher, check_grid_tile_count};
 use crate::error::{Error, Result};
 use crate::image::{
     AvifDepthMap, AvifGainMap, ChromaSampling, ColorPrimaries, ColorRange,
@@ -101,10 +99,7 @@ pub(super) fn validate_sparse_backend(cfg: &crate::DecoderConfig) -> Result<()> 
     match cfg.decode_backend {
         crate::DecodeBackend::Rav1dSafe => Ok(()),
         #[cfg(feature = "zenav1-aom")]
-        crate::DecodeBackend::Zenav1Aom => Err(at!(Error::Unsupported(
-            "DecodeBackend::Zenav1Aom is not supported on sparse incremental, controlled, \
-             or seekable decode paths; select DecodeBackend::Rav1dSafe or use buffered Decode"
-        ))),
+        crate::DecodeBackend::Zenav1Aom => Ok(()),
         #[cfg(feature = "unsafe-asm")]
         crate::DecodeBackend::Rav1dFfi => Err(at!(Error::Unsupported(
             "DecodeBackend::Rav1dFfi is only supported on raw OBU decode, not container \
@@ -143,6 +138,34 @@ pub(super) fn check_memory_limit(limits: &ResourceLimits, bytes: u64) -> Result<
         .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))
 }
 
+/// Push an `MdatRange` while preserving ascending `payload_offset` order for
+/// `O(log M)` `partition_point` lookups.
+pub(super) fn push_mdat_range(mdat_ranges: &mut Vec<MdatRange>, range: MdatRange) {
+    let needs_sort = mdat_ranges
+        .last()
+        .is_some_and(|prev| prev.payload_offset > range.payload_offset);
+    mdat_ranges.push(range);
+    if needs_sort {
+        mdat_ranges.sort_unstable_by_key(|m| (m.payload_offset, m.payload_len));
+    }
+}
+
+fn enclosing_mdat_end(mdat_ranges: &[MdatRange], offset: u64) -> Result<Option<u64>> {
+    let idx = mdat_ranges.partition_point(|m| m.payload_offset <= offset);
+    let Some(mdat) = idx.checked_sub(1).and_then(|i| mdat_ranges.get(i)) else {
+        return Ok(None);
+    };
+    let end = mdat
+        .payload_offset
+        .checked_add(mdat.payload_len)
+        .ok_or_else(|| {
+            at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                "mdat end overflow"
+            )))
+        })?;
+    Ok((offset >= mdat.payload_offset && offset < end).then_some(end))
+}
+
 /// Resolve any [`ExtentSource`] into an absolute `(offset, len)` file byte range,
 /// validating overflow, half-open `mdat` containment (matching `AvifParser`),
 /// `idat` containment, and known EOF bounds BEFORE any buffer allocation.
@@ -170,23 +193,13 @@ pub(super) fn resolve_extent_range(
             // Half-open `mdat` containment (`start <= offset < end`), matching
             // `AvifParser::extent_byte_range` so an offset at an `mdat`'s exact
             // end does not return an empty range instead of falling through.
-            for mdat in mdat_ranges {
-                let end = mdat
-                    .payload_offset
-                    .checked_add(mdat.payload_len)
-                    .ok_or_else(|| {
-                        at!(Error::Parse(zenavif_parse::Error::InvalidData(
-                            "mdat end overflow"
-                        )))
-                    })?;
-                if *offset >= mdat.payload_offset && *offset < end {
-                    if let Some(total) = total_len
-                        && end > total
-                    {
-                        return Err(at!(Error::UnexpectedEof("mdat extent extends past EOF")));
-                    }
-                    return Ok((*offset, end - *offset));
+            if let Some(end) = enclosing_mdat_end(mdat_ranges, *offset)? {
+                if let Some(total) = total_len
+                    && end > total
+                {
+                    return Err(at!(Error::UnexpectedEof("mdat extent extends past EOF")));
                 }
+                return Ok((*offset, end - *offset));
             }
             let total = total_len
                 .ok_or_else(|| at!(Error::UnexpectedEof("unknown length for EOF-sized extent")))?;
@@ -196,6 +209,55 @@ pub(super) fn resolve_extent_range(
                 ))));
             }
             Ok((*offset, total - *offset))
+        }
+        ExtentSource::FileRangeToEndSlice {
+            anchor_offset,
+            offset,
+            max_len,
+        } => {
+            if let Some(end) = enclosing_mdat_end(mdat_ranges, *anchor_offset)? {
+                if *offset < *anchor_offset || *offset >= end {
+                    return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                        "iloc item_offset extent exceeds referenced item bounds"
+                    ))));
+                }
+                if let Some(total) = total_len
+                    && end > total
+                {
+                    return Err(at!(Error::UnexpectedEof("mdat extent extends past EOF")));
+                }
+                let avail = end - *offset;
+                let len = match max_len {
+                    Some(req) => {
+                        if *req > avail {
+                            return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                                "iloc item_offset extent exceeds referenced item bounds"
+                            ))));
+                        }
+                        *req
+                    }
+                    None => avail,
+                };
+                return Ok((*offset, len));
+            }
+            let total = total_len
+                .ok_or_else(|| at!(Error::UnexpectedEof("unknown length for EOF-sized extent")))?;
+            if *offset > total {
+                return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "extent offset past EOF"
+                ))));
+            }
+            let avail = total - *offset;
+            let len = match max_len {
+                Some(req) => {
+                    if *req > avail {
+                        return Err(at!(Error::UnexpectedEof("extent extends past EOF")));
+                    }
+                    *req
+                }
+                None => avail,
+            };
+            Ok((*offset, len))
         }
         ExtentSource::IdatRange { offset, len } => {
             let idat = idat_range.ok_or_else(|| {
@@ -236,6 +298,55 @@ pub(super) fn resolve_extent_range(
     }
 }
 
+/// Validate and plan all file slices (optionally capped at `max_bytes` for
+/// `a1lx` progressive layer reads) BEFORE allocating any buffer.
+pub(super) fn plan_item_read_with_limit(
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    total_len: Option<u64>,
+    limits: &ResourceLimits,
+    max_bytes: Option<u64>,
+) -> Result<PlannedItemRead> {
+    match max_bytes {
+        Some(limit) => {
+            let max_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+            plan_bounded_prefix_read(loc, mdat_ranges, idat_range, total_len, limits, max_usize)
+        }
+        None => plan_item_read(loc, mdat_ranges, idat_range, total_len, limits),
+    }
+}
+
+pub(super) fn check_location_to_end_bounds(
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    total_len: Option<u64>,
+) -> Result<()> {
+    for &(anchor, req_end) in loc.to_end_anchor_bounds() {
+        if let Some(end) = enclosing_mdat_end(mdat_ranges, anchor)? {
+            if let Some(total) = total_len
+                && end > total
+            {
+                return Err(at!(Error::UnexpectedEof("mdat extent extends past EOF")));
+            }
+            if req_end > end {
+                return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "iloc item_offset extent exceeds referenced item bounds"
+                ))));
+            }
+        } else {
+            let total = total_len
+                .ok_or_else(|| at!(Error::UnexpectedEof("unknown length for EOF-sized extent")))?;
+            if req_end > total {
+                return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                    "iloc item_offset extent exceeds referenced item bounds"
+                ))));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate and plan all file slices for `loc` BEFORE allocating any buffer.
 pub(super) fn plan_item_read(
     loc: &ItemLocation,
@@ -244,6 +355,7 @@ pub(super) fn plan_item_read(
     total_len: Option<u64>,
     limits: &ResourceLimits,
 ) -> Result<PlannedItemRead> {
+    check_location_to_end_bounds(loc, mdat_ranges, total_len)?;
     let mut total_bytes = 0usize;
     let mut slices = Vec::with_capacity(loc.extents().len());
     for ext in loc.extents() {
@@ -283,6 +395,7 @@ pub(super) fn plan_bounded_prefix_read(
     limits: &ResourceLimits,
     max_bytes: usize,
 ) -> Result<PlannedItemRead> {
+    check_location_to_end_bounds(loc, mdat_ranges, total_len)?;
     let mut total_bytes = 0usize;
     let mut slices = Vec::new();
     for ext in loc.extents() {
@@ -315,11 +428,16 @@ pub(super) fn plan_bounded_prefix_read(
     })
 }
 
-/// Whether `location` contains any [`ExtentSource::FileRangeToEnd`] extent.
+/// Whether `location` contains any [`ExtentSource::FileRangeToEnd`] extent
+/// or inherited `ToEnd` anchor bounds.
 pub(super) fn location_needs_eof_bounds(loc: &ItemLocation) -> bool {
-    loc.extents()
-        .iter()
-        .any(|e| matches!(e, ExtentSource::FileRangeToEnd { .. }))
+    !loc.to_end_anchor_bounds().is_empty()
+        || loc.extents().iter().any(|e| {
+            matches!(
+                e,
+                ExtentSource::FileRangeToEnd { .. } | ExtentSource::FileRangeToEndSlice { .. }
+            )
+        })
 }
 
 /// Whether any item that may be read during this decode uses
@@ -336,7 +454,15 @@ pub(super) fn any_item_needs_mdat_bounds(meta: &SparseAvifMeta, include_optional
             .gain_map_extents()
             .is_some_and(location_needs_eof_bounds)
         || (0..meta.grid_tile_count())
-            .any(|i| meta.tile_extents(i).is_some_and(location_needs_eof_bounds));
+            .any(|i| meta.tile_extents(i).is_some_and(location_needs_eof_bounds))
+        || (0..meta.overlay_layer_count()).any(|i| {
+            meta.overlay_layer(i).is_some_and(|layer| {
+                location_needs_eof_bounds(layer.primary_extents())
+                    || layer.alpha_extents().is_some_and(location_needs_eof_bounds)
+                    || (0..layer.grid_tile_count())
+                        .any(|t| layer.tile_extents(t).is_some_and(location_needs_eof_bounds))
+            })
+        });
     if core {
         return true;
     }
@@ -394,6 +520,8 @@ pub(super) fn compute_streams_before_eof(
 
     // 1. Multi-row Preserve grid: streams row 0 before requesting rows 1..N.
     if meta.is_grid()
+        && !meta.is_overlay()
+        && meta.pre_transforms().is_empty()
         && !plan.will_bake
         && plan.reconstruct_headroom.is_none()
         && let Some(grid) = meta.grid_config()
@@ -435,7 +563,26 @@ pub(super) fn compute_streams_before_eof(
 
     // 2. General case: compute max byte end required before emitting the first final row.
     let mut required_end = meta_end_offset;
-    if meta.is_grid() {
+    if meta.is_overlay() {
+        for i in 0..meta.overlay_layer_count() {
+            let layer = meta.overlay_layer(i)?;
+            if layer.is_grid() {
+                for t in 0..layer.grid_tile_count() {
+                    let loc = layer.tile_extents(t)?;
+                    let end = max_end_offset_of(loc, mdat_ranges, idat_range, total_len)?;
+                    required_end = required_end.max(end);
+                }
+            } else {
+                let end =
+                    max_end_offset_of(layer.primary_extents(), mdat_ranges, idat_range, total_len)?;
+                required_end = required_end.max(end);
+                if let Some(alpha) = layer.alpha_extents() {
+                    let a_end = max_end_offset_of(alpha, mdat_ranges, idat_range, total_len)?;
+                    required_end = required_end.max(a_end);
+                }
+            }
+        }
+    } else if meta.is_grid() {
         for i in 0..meta.grid_tile_count() {
             let loc = meta.tile_extents(i)?;
             let end = max_end_offset_of(loc, mdat_ranges, idat_range, total_len)?;
@@ -509,7 +656,11 @@ pub(super) fn reject_grid_alpha(meta: &SparseAvifMeta) -> Result<()> {
 /// Standard AVIFs carrying `ispe` + `av1C` + `colr` (nclx or ICC) return `false`
 /// and require ZERO `mdat` pixel reads before header readiness / interpretation!
 pub(super) fn needs_av1_seq_header_peek(meta: &SparseAvifMeta) -> bool {
-    let has_dims = if meta.is_grid() {
+    let has_dims = if meta.is_overlay() {
+        meta.overlay_config()
+            .is_some_and(|o| o.output_width > 0 && o.output_height > 0)
+            || meta.spatial_extents().is_some()
+    } else if meta.is_grid() {
         meta.grid_config()
             .is_some_and(|g| g.output_width > 0 && g.output_height > 0)
             || meta.spatial_extents().is_some()
@@ -529,16 +680,25 @@ pub(super) fn needs_av1_seq_header_peek(meta: &SparseAvifMeta) -> bool {
 pub(super) fn build_probe_native_info(
     meta: &SparseAvifMeta,
     av1_meta: Option<&AV1Metadata>,
+    apply_clean_aperture: bool,
     exif: Option<Vec<u8>>,
     xmp: Option<Vec<u8>>,
     gain_map: Option<AvifGainMap>,
     depth_map: Option<AvifDepthMap>,
 ) -> Result<NativeImageInfo> {
-    let (width, height) = if let Some(grid) = meta.grid_config()
+    let (width, height) = if let Some(ovl) = meta.overlay_config() {
+        (ovl.output_width, ovl.output_height)
+    } else if let Some(grid) = meta.grid_config()
         && grid.output_width > 0
         && grid.output_height > 0
     {
         (grid.output_width, grid.output_height)
+    } else if !meta.is_grid()
+        && (meta.operating_point().is_some()
+            || meta.layer_selector().is_some_and(|l| l.layer_id != 0xFFFF))
+        && let Some(ispe) = meta.spatial_extents()
+    {
+        (ispe.width, ispe.height)
     } else if let Some(ispe) = meta.spatial_extents() {
         (ispe.width, ispe.height)
     } else if let Some(m) = av1_meta {
@@ -553,12 +713,27 @@ pub(super) fn build_probe_native_info(
         .av1_config()
         .or_else(|| meta.is_grid().then(|| meta.tile_av1_config()).flatten());
 
-    let bit_depth = av1c
-        .map(|c| c.bit_depth)
+    let (ovl_depth, ovl_chroma) = if meta.is_overlay() {
+        crate::overlay::overlay_composite_depth_and_chroma(
+            av1c,
+            (0..meta.overlay_layer_count()).map(|i| {
+                meta.overlay_layer(i)
+                    .and_then(|l| l.av1_config().or_else(|| l.tile_av1_config()))
+                    .map(std::borrow::Cow::Borrowed)
+            }),
+        )
+    } else {
+        (None, None)
+    };
+
+    let bit_depth = ovl_depth
+        .or_else(|| av1c.map(|c| c.bit_depth))
         .or_else(|| av1_meta.map(|m| m.bit_depth))
         .unwrap_or(8);
 
-    let chroma_sampling = if let Some(c) = av1c {
+    let chroma_sampling = if let Some(ovl_cs) = ovl_chroma {
+        ovl_cs
+    } else if let Some(c) = av1c {
         if c.monochrome {
             ChromaSampling::Monochrome
         } else if c.chroma_subsampling_x != 0 && c.chroma_subsampling_y != 0 {
@@ -623,11 +798,43 @@ pub(super) fn build_probe_native_info(
         }
     };
 
+    let tx_chroma = if meta.is_overlay() {
+        ChromaSampling::Cs444
+    } else {
+        chroma_sampling
+    };
+    let (width, height) = crate::overlay::apply_transforms_to_dims(
+        width,
+        height,
+        meta.pre_transforms(),
+        tx_chroma,
+        apply_clean_aperture,
+    )?;
+    let (width, height, _) = crate::clap::CleanApertureCrop::resolve_dims(
+        width,
+        height,
+        meta.clean_aperture().copied(),
+        tx_chroma,
+        apply_clean_aperture,
+    )?;
+
+    let has_alpha = if let Some(ovl) = meta.overlay_config() {
+        meta.has_alpha()
+            || ovl.canvas_fill_value[3] < u16::MAX
+            || (0..meta.overlay_layer_count()).any(|i| {
+                meta.overlay_layer(i).is_some_and(|l| {
+                    l.alpha_extents().is_some() || l.alpha_tile_extents(0).is_some()
+                })
+            })
+    } else {
+        meta.has_alpha()
+    };
+
     Ok(NativeImageInfo {
         width,
         height,
         bit_depth,
-        has_alpha: meta.has_alpha(),
+        has_alpha,
         premultiplied_alpha: meta.premultiplied_alpha(),
         monochrome: chroma_sampling == ChromaSampling::Monochrome,
         color_primaries,
@@ -750,21 +957,10 @@ pub(super) fn build_decode_plan(
     meta: &SparseAvifMeta,
     native_info: &NativeImageInfo,
     preferred: &[PixelFormat],
+    stop: &(impl Stop + ?Sized),
 ) -> Result<DecodePlan> {
-    job.check_decode_limits(native_info)?;
-
     let cfg = job.effective_config();
-    if cfg.frame_size_limit > 0 {
-        let total = native_info.width.saturating_mul(native_info.height);
-        if total > cfg.frame_size_limit {
-            return Err(at!(Error::ImageTooLarge {
-                width: native_info.width,
-                height: native_info.height,
-            }));
-        }
-    }
-
-    let mono_source = native_info.monochrome && !native_info.has_alpha;
+    let will_bake = will_auto_orient(job.orientation);
     let reconstruct_headroom = match job.gain_map_render {
         GainMapRender::ReconstructHdr { target_headroom } if meta.has_gain_map() => {
             Some(target_headroom)
@@ -777,14 +973,41 @@ pub(super) fn build_decode_plan(
             )));
         }
     };
+    let grid_rows = if meta.is_grid()
+        && !will_bake
+        && !meta.is_overlay()
+        && meta.pre_transforms().is_empty()
+        && reconstruct_headroom.is_none()
+    {
+        meta.grid_config().map(|g| g.rows)
+    } else {
+        None
+    };
+    job.check_streaming_decode_limits(
+        native_info,
+        cfg.prefer_8bit && (grid_rows.is_some() || meta.is_overlay()),
+        grid_rows,
+    )?;
+
+    if cfg.frame_size_limit > 0 {
+        let total = native_info.width.saturating_mul(native_info.height);
+        if total > cfg.frame_size_limit {
+            return Err(at!(Error::ImageTooLarge {
+                width: native_info.width,
+                height: native_info.height,
+            }));
+        }
+    }
+
+    let mono_source = native_info.monochrome && !native_info.has_alpha;
 
     let native_gray = mono_source
         && reconstruct_headroom.is_none()
         && !meta.is_grid()
+        && !meta.is_overlay()
         && icc_allows_native_gray(native_info)
         && wants_gray_output(preferred);
 
-    let will_bake = will_auto_orient(job.orientation);
     let (output_width, output_height, _) =
         reported_dims_and_orientation(native_info, job.orientation);
     let orientation_applied = if will_bake {
@@ -850,7 +1073,35 @@ pub(super) fn build_decode_plan(
             predict_reconstruct_hdr_format(native_info, tmap_meta, meta.gain_map_color_info())?;
         (None, hdr_fmt)
     } else {
-        let target = negotiate_strip_descriptor(&native_strip_format, preferred);
+        let is_whole_image_non_overlay =
+            !meta.is_overlay() && (will_bake || !meta.pre_transforms().is_empty());
+        let whole_image_target =
+            if !native_gray && mono_source && (is_whole_image_non_overlay || meta.is_overlay()) {
+                super::negotiate::negotiate_whole_image_descriptor(
+                    &native_strip_format,
+                    &source_color,
+                    preferred,
+                    icc_allows_native_gray(native_info),
+                )
+            } else {
+                None
+            };
+        let target = if !native_gray
+            && mono_source
+            && (is_whole_image_non_overlay
+                || (meta.is_overlay()
+                    && whole_image_target
+                        .as_ref()
+                        .is_some_and(|d| d.layout() == zenpixels::SampleLayout::GRAY8)
+                    && crate::overlay::overlay_opaque_mono_covers_canvas(
+                        meta,
+                        cfg.apply_clean_aperture,
+                        stop,
+                    )?)) {
+            whole_image_target
+        } else {
+            negotiate_strip_descriptor(&native_strip_format, preferred)
+        };
         let out = target
             .clone()
             .unwrap_or_else(|| native_strip_format.clone());
@@ -873,15 +1124,15 @@ pub(super) fn build_decode_plan(
 /// Convert a decoded sparse-path AV1 frame via the shared [`Av1FrameBackend`] pipeline.
 pub(super) fn convert_sparse_frame(
     meta: &SparseAvifMeta,
-    primary: rav1d_safe::Frame,
-    alpha: Option<rav1d_safe::Frame>,
+    primary: DecodedAv1Frame,
+    alpha: Option<DecodedAv1Frame>,
     opts: FrameConvertOpts,
     gain_map: Option<AvifGainMap>,
     stop: &(impl Stop + ?Sized),
 ) -> Result<(PixelBuf, NativeImageInfo)> {
     Av1FrameBackend::convert_to_image(
-        DecodedAv1Frame::Rav1dSafe(primary),
-        alpha.map(DecodedAv1Frame::Rav1dSafe),
+        primary,
+        alpha,
         ContainerProps::from_sparse(meta),
         FrameSupplements {
             gain_map,
@@ -895,19 +1146,41 @@ pub(super) fn convert_sparse_frame(
 /// Build a [`StripConverter`] from decoded sparse-path AV1 frames via the shared pipeline.
 pub(super) fn sparse_frame_to_strip_converter(
     meta: &SparseAvifMeta,
-    primary: rav1d_safe::Frame,
-    alpha: Option<rav1d_safe::Frame>,
+    primary: DecodedAv1Frame,
+    alpha: Option<DecodedAv1Frame>,
     opts: FrameConvertOpts,
     stop: &(impl Stop + ?Sized),
 ) -> Result<(StripConverter, NativeImageInfo)> {
     Av1FrameBackend::frame_to_strip_converter(
-        DecodedAv1Frame::Rav1dSafe(primary),
-        alpha.map(DecodedAv1Frame::Rav1dSafe),
+        primary,
+        alpha,
         ContainerProps::from_sparse(meta),
         FrameSupplements::default(),
         opts,
         stop,
     )
+}
+
+/// Apply optional negotiated strip reduction, enforcing `max_memory_bytes`
+/// if converting allocates a second strip buffer, and re-attach source origin & HDR.
+pub(super) fn finalize_strip_budgeted(
+    strip: PixelBuf,
+    strip_target: Option<&PixelFormat>,
+    source_color: &zencodec::decode::SourceColor,
+    limits: &ResourceLimits,
+) -> Result<PixelBuf> {
+    if let Some(target) = strip_target
+        && *target != *strip.format()
+    {
+        let cur_bytes = u64::from(strip.width())
+            .saturating_mul(u64::from(strip.height()))
+            .saturating_mul(strip.format().layout().bytes_per_pixel() as u64);
+        let dst_bytes = u64::from(strip.width())
+            .saturating_mul(u64::from(strip.height()))
+            .saturating_mul(target.layout().bytes_per_pixel() as u64);
+        check_memory_limit(limits, cur_bytes.saturating_add(dst_bytes))?;
+    }
+    finalize_strip(strip, strip_target, source_color)
 }
 
 /// Apply optional negotiated strip reduction, re-attaching source origin & HDR.
@@ -1129,6 +1402,25 @@ pub(super) struct FinalizedImage {
     pub reconstructed_gm: Option<PixelBuf>,
 }
 
+pub(super) fn check_negotiate_memory_limit(
+    limits: &ResourceLimits,
+    pixels: &PixelBuf,
+    preferred: &[PixelFormat],
+    source_is_gray: bool,
+) -> Result<()> {
+    let is_neutral = (source_is_gray && pixels.format().layout() == zenpixels::SampleLayout::RGB16)
+        .then(|| super::negotiate::can_collapse_neutral_rgb(pixels));
+    let (peak_bytes, _) = super::negotiate::negotiate_peak_bytes_with_neutral(
+        pixels.format(),
+        pixels.width(),
+        pixels.height(),
+        preferred,
+        source_is_gray,
+        is_neutral,
+    );
+    check_memory_limit(limits, peak_bytes)
+}
+
 /// Complete whole-image decode + HDR reconstruction / negotiation + orientation
 /// bake from already-decoded primary (+ optional alpha) or grid tile pixels.
 #[allow(clippy::too_many_arguments)]
@@ -1162,8 +1454,17 @@ pub(super) fn finalize_whole_image(
         reconstructed_gm = Some(gm_buf);
         hdr
     } else {
+        check_negotiate_memory_limit(&job.limits, &pixels, preferred, mono_source)?;
         negotiate_format(pixels, preferred, mono_source)
     };
+    if super::orientation::will_auto_orient(job.orientation)
+        && !super::orientation::intrinsic_orientation(native_info).is_identity()
+    {
+        let cur_bytes = u64::from(pixels.width())
+            .saturating_mul(u64::from(pixels.height()))
+            .saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
+        check_memory_limit(&job.limits, cur_bytes.saturating_mul(2))?;
+    }
     let (baked, _orientation, _w, _h) = bake_orientation(pixels, native_info, job.orientation)?;
     Ok(FinalizedImage {
         pixels: baked,
@@ -1259,13 +1560,75 @@ fn read_item_from_source(
     limits: &ResourceLimits,
     alloc_pref: AllocPref,
 ) -> Result<Vec<u8>> {
+    read_item_from_source_limited(
+        source,
+        loc,
+        mdat_ranges,
+        idat_range,
+        total_len,
+        limits,
+        alloc_pref,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_item_for_layer(
+    source: &mut dyn DynReadAt,
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    alloc_pref: AllocPref,
+    sel: &crate::layer_select::LayerSelection,
+) -> Result<Vec<u8>> {
+    let candidates = sel.a1lx_prefix_candidates()?;
+    for &limit in &candidates {
+        let buf = read_item_from_source_limited(
+            source,
+            loc,
+            mdat_ranges,
+            idat_range,
+            total_len,
+            limits,
+            alloc_pref,
+            Some(limit),
+        )?;
+        if sel.prefix_satisfies_target(&buf) {
+            return Ok(buf);
+        }
+    }
+    read_item_from_source(
+        source,
+        loc,
+        mdat_ranges,
+        idat_range,
+        total_len,
+        limits,
+        alloc_pref,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_item_from_source_limited(
+    source: &mut dyn DynReadAt,
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    alloc_pref: AllocPref,
+    max_bytes: Option<u64>,
+) -> Result<Vec<u8>> {
     // Resolve total_len lazily only when an EOF-sized extent actually needs it.
     if location_needs_eof_bounds(loc) && total_len.is_none() {
         let len = source.len().map_err(map_source_err)?;
         check_input_limit(limits, len)?;
         *total_len = Some(len);
     }
-    let plan = plan_item_read(loc, mdat_ranges, idat_range, *total_len, limits)?;
+    let plan =
+        plan_item_read_with_limit(loc, mdat_ranges, idat_range, *total_len, limits, max_bytes)?;
     read_planned_from_source(source, &plan, alloc_pref)
 }
 
@@ -1456,10 +1819,13 @@ fn push_decoder_from_source_inner(
             }
             meta_payload = Some((buf, header.offset(), header.payload_offset()));
         } else if header.fourcc() == *b"mdat" {
-            mdat_ranges.push(MdatRange {
-                payload_offset: header.payload_offset(),
-                payload_len,
-            });
+            push_mdat_range(
+                &mut mdat_ranges,
+                MdatRange {
+                    payload_offset: header.payload_offset(),
+                    payload_len,
+                },
+            );
         }
 
         offset = box_end;
@@ -1523,10 +1889,13 @@ fn push_decoder_from_source_inner(
                 .checked_add(payload_len)
                 .ok_or_else(|| at!(Error::Malformed("box end overflow")))?;
             if header.fourcc() == *b"mdat" {
-                mdat_ranges.push(MdatRange {
-                    payload_offset: header.payload_offset(),
-                    payload_len,
-                });
+                push_mdat_range(
+                    &mut mdat_ranges,
+                    MdatRange {
+                        payload_offset: header.payload_offset(),
+                        payload_len,
+                    },
+                );
             }
             offset = box_end;
             if header.is_eof_sized() {
@@ -1535,8 +1904,56 @@ fn push_decoder_from_source_inner(
         }
     }
 
-    // 2. Resolve grid descriptor (usually 8 bytes) if this is a grid image.
-    if meta.is_grid() {
+    // 2. Resolve grid or overlay descriptor if needed.
+    if meta.is_overlay() {
+        if meta.has_alpha() {
+            return Err(at!(Error::Unsupported(
+                "iovl overlay item with auxiliary alpha on the iovl itself is not supported",
+            )));
+        }
+        if meta.overlay_config().is_none() {
+            let desc_loc = meta
+                .overlay_descriptor_extents()
+                .ok_or_else(|| at!(Error::Malformed("missing iovl descriptor extents")))?
+                .clone();
+            let iovl_bytes = read_item_from_source(
+                source,
+                &desc_loc,
+                &mdat_ranges,
+                idat_range,
+                &mut total_len,
+                &job.limits,
+                cfg.alloc_pref,
+            )?;
+            meta.resolve_overlay(&iovl_bytes)
+                .map_err(|e| e.map_error(Error::Parse))?;
+        }
+        for i in 0..meta.overlay_layer_count() {
+            let needs_grid_resolve = meta
+                .overlay_layer(i)
+                .is_some_and(|l| l.is_grid() && l.grid_config().is_none());
+            if needs_grid_resolve {
+                let desc_loc = meta
+                    .overlay_layer(i)
+                    .and_then(|l| l.grid_descriptor_extents())
+                    .ok_or_else(|| at!(Error::Malformed("missing overlay grid descriptor")))?
+                    .clone();
+                let grid_bytes = read_item_from_source(
+                    source,
+                    &desc_loc,
+                    &mdat_ranges,
+                    idat_range,
+                    &mut total_len,
+                    &job.limits,
+                    cfg.alloc_pref,
+                )?;
+                meta.overlay_layer_mut(i)
+                    .ok_or_else(|| at!(Error::Malformed("overlay layer index out of bounds")))?
+                    .resolve_grid(&grid_bytes)
+                    .map_err(|e| e.map_error(Error::Parse))?;
+            }
+        }
+    } else if meta.is_grid() {
         reject_grid_alpha(&meta)?;
         if meta.grid_config().is_none() {
             let desc_loc = meta
@@ -1579,7 +1996,19 @@ fn push_decoder_from_source_inner(
 
     // 4. Peek bounded AV1 sequence header ONLY if `meta` lacked `ispe`, `av1C`, or `colr`.
     let av1_meta = if needs_av1_seq_header_peek(&meta) {
-        let loc = if meta.is_grid() {
+        let loc = if meta.is_overlay() {
+            let layer0 = meta
+                .overlay_layer(0)
+                .ok_or_else(|| at!(Error::Malformed("iovl overlay has no layers")))?;
+            if layer0.is_grid() {
+                layer0
+                    .tile_extents(0)
+                    .ok_or_else(|| at!(Error::Malformed("overlay grid has no tiles")))?
+                    .clone()
+            } else {
+                layer0.primary_extents().clone()
+            }
+        } else if meta.is_grid() {
             meta.tile_extents(0)
                 .ok_or_else(|| at!(Error::Malformed("grid has no tiles")))?
                 .clone()
@@ -1599,17 +2028,30 @@ fn push_decoder_from_source_inner(
         None
     };
 
-    let probe_native = build_probe_native_info(&meta, av1_meta.as_ref(), None, None, None, None)?;
-    let plan = build_decode_plan(&job, &meta, &probe_native, preferred)?;
-    let mut av1 = Av1FrameBackend::new_rav1d_only(&cfg)?;
+    let probe_native = build_probe_native_info(
+        &meta,
+        av1_meta.as_ref(),
+        cfg.apply_clean_aperture,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let plan = build_decode_plan(&job, &meta, &probe_native, preferred, stop)?;
+    let mut av1 = Av1FrameBackend::new_for_managed(&cfg)?;
     let tile_opts = FrameConvertOpts {
         prefer_8bit: cfg.prefer_8bit,
         native_gray: false,
+        apply_clean_aperture: false,
         alloc_pref: cfg.alloc_pref,
     };
 
-    // 5. Whole-image path for `ReconstructHdr` or orientation bake.
-    if plan.will_bake || plan.reconstruct_headroom.is_some() {
+    // 5. Whole-image path for `ReconstructHdr`, orientation bake, `iovl`, or `iden` pre-transforms.
+    if plan.will_bake
+        || plan.reconstruct_headroom.is_some()
+        || meta.is_overlay()
+        || !meta.pre_transforms().is_empty()
+    {
         let gain_map = if plan.reconstruct_headroom.is_some() {
             let gm_loc = meta
                 .gain_map_extents()
@@ -1637,45 +2079,176 @@ fn push_decoder_from_source_inner(
             None
         };
 
-        let (pixels, native_info) = if meta.is_grid() {
+        let (pixels, native_info) = if meta.is_overlay() {
+            decode_overlay_from_source(
+                source,
+                &meta,
+                &probe_native,
+                &mdat_ranges,
+                idat_range,
+                &mut total_len,
+                &job.limits,
+                &cfg,
+                &mut av1,
+                gain_map,
+                super::orientation::will_auto_orient(job.orientation),
+                plan.reconstruct_headroom.is_some(),
+                preferred,
+                stop,
+            )?
+        } else if meta.is_grid() {
             let grid = meta
                 .grid_config()
                 .ok_or_else(|| at!(Error::Malformed("missing grid config")))?
                 .clone();
+            let rows = grid.rows as usize;
             let cols = grid.columns as usize;
-            let count = check_grid_tile_count(grid.rows as usize, cols, meta.grid_tile_count())?;
-            let mut tile_images = Vec::with_capacity(count);
-            for i in 0..count {
-                stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-                let loc = meta
-                    .tile_extents(i)
-                    .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
-                    .clone();
-                let bytes = read_item_from_source(
-                    source,
-                    &loc,
-                    &mdat_ranges,
-                    idat_range,
-                    &mut total_len,
-                    &job.limits,
-                    cfg.alloc_pref,
-                )?;
-                let frame = av1.decode_rav1d_frame(&bytes, "Failed to decode grid tile", stop)?;
-                let (tile_px, _) = convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
-                tile_images.push(tile_px);
-            }
-            let stitched = crate::decoder_managed::grid::stitch_tile_images(
-                tile_images,
+            check_grid_tile_count(rows, cols, meta.grid_tile_count())?;
+            let crop_plan = super::grid_crop::GridCropPlan::new_with_transforms(
+                grid.output_width,
+                grid.output_height,
+                meta.pre_transforms(),
+                meta.clean_aperture().copied(),
+                probe_native.chroma_sampling,
+                cfg.apply_clean_aperture,
+                job.crop_hint,
+            )?;
+            let tile_subset = if job.crop_hint.is_some() || crop_plan.has_any_crop {
+                let (tile_w, tile_h) = if let Some(ispe) = meta
+                    .tile_spatial_extents()
+                    .filter(|s| s.width > 0 && s.height > 0)
+                {
+                    (ispe.width, ispe.height)
+                } else if let Some(ref m) = av1_meta {
+                    (m.max_frame_width.get(), m.max_frame_height.get())
+                } else if let Some(tile0_loc) = meta.tile_extents(0)
+                    && let Some(m) = read_seq_header_peek_from_source(
+                        source,
+                        tile0_loc,
+                        &mdat_ranges,
+                        idat_range,
+                        &mut total_len,
+                        &job.limits,
+                        cfg.alloc_pref,
+                    )?
+                {
+                    (m.max_frame_width.get(), m.max_frame_height.get())
+                } else {
+                    (0, 0)
+                };
+                if tile_w > 0 && tile_h > 0 {
+                    Some(crop_plan.tile_subset(rows, cols, tile_w, tile_h)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mut stitcher = crate::decoder_managed::grid::GridOverlayStitcher::new(
+                rows,
                 cols,
                 grid.output_width as usize,
                 grid.output_height as usize,
                 cfg.alloc_pref,
-            )?;
+                job.limits.max_memory_bytes,
+                0,
+            )
+            .with_native_gray(tile_opts.native_gray);
+            if let Some(sub) = tile_subset {
+                stitcher = stitcher.with_required_tile_dims(sub.tile_w, sub.tile_h);
+            }
+            let (row_range, col_range) = match tile_subset {
+                Some(sub) => (sub.row_start..sub.row_end, sub.col_start..sub.col_end),
+                None => (0..rows, 0..cols),
+            };
+            for row in row_range {
+                for col in col_range.clone() {
+                    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                    let tile_idx = row * cols + col;
+                    let sel =
+                        crate::layer_select::LayerSelection::from_sparse_tile(&meta, tile_idx)?;
+                    let loc = meta
+                        .tile_extents(tile_idx)
+                        .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
+                        .clone();
+                    let bytes = read_item_for_layer(
+                        source,
+                        &loc,
+                        &mdat_ranges,
+                        idat_range,
+                        &mut total_len,
+                        &job.limits,
+                        cfg.alloc_pref,
+                        &sel,
+                    )?;
+                    let frame = av1.decode_frame_with_selection(
+                        &bytes,
+                        sel,
+                        "Failed to decode grid tile",
+                        stop,
+                    )?;
+                    let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+                    stitcher.precheck_decoded_tile_with_mono(
+                        tw,
+                        th,
+                        tbd,
+                        tmono,
+                        tile_opts.prefer_8bit,
+                    )?;
+                    let (tile_px, tile_info) =
+                        convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
+                    stitcher.push_tile_at(row, col, tile_px, tile_info.chroma_sampling)?;
+                }
+            }
+            let mut stitched = if tile_subset.is_some() {
+                let fallback = super::grid_crop::grid_native_descriptor(
+                    &probe_native,
+                    cfg.prefer_8bit,
+                    &native_source_color(&probe_native),
+                );
+                stitcher.finish_sparse(&fallback)?
+            } else {
+                stitcher.finish()?.0
+            };
+            if !meta.pre_transforms().is_empty() || crop_plan.clap_crop.is_some() {
+                crate::overlay::check_iovl_transform_budget(
+                    stitched.width(),
+                    stitched.height(),
+                    stitched.format().layout().bytes_per_pixel() as u64,
+                    Some(probe_native.chroma_sampling),
+                    meta.pre_transforms(),
+                    crop_plan
+                        .clap_crop
+                        .and_then(|_| meta.clean_aperture().copied()),
+                    None,
+                    None,
+                    cfg.apply_clean_aperture,
+                    0,
+                    job.limits.max_memory_bytes,
+                )?;
+            }
+            if !meta.pre_transforms().is_empty() {
+                stitched = crate::overlay::apply_pre_transforms(
+                    stitched,
+                    meta.pre_transforms(),
+                    Some(probe_native.chroma_sampling),
+                    cfg.apply_clean_aperture,
+                    cfg.alloc_pref,
+                    stop,
+                )?;
+            }
+            if let Some(crop) = crop_plan.clap_crop {
+                stitched = crop.apply(stitched, cfg.alloc_pref, stop)?;
+            }
             let mut info = probe_native;
+            info.width = stitched.width();
+            info.height = stitched.height();
             info.gain_map = gain_map;
             (stitched, info)
         } else {
-            let primary_bytes = read_item_from_source(
+            let sel = crate::layer_select::LayerSelection::from_sparse_primary(&meta)?;
+            let primary_bytes = read_item_for_layer(
                 source,
                 meta.primary_extents(),
                 &mdat_ranges,
@@ -1683,9 +2256,14 @@ fn push_decoder_from_source_inner(
                 &mut total_len,
                 &job.limits,
                 cfg.alloc_pref,
+                &sel,
             )?;
-            let primary_frame =
-                av1.decode_rav1d_frame(&primary_bytes, "Failed to decode primary frame", stop)?;
+            let primary_frame = av1.decode_frame_with_selection(
+                &primary_bytes,
+                sel,
+                "Failed to decode primary frame",
+                stop,
+            )?;
             let alpha_frame = if let Some(alpha_loc) = meta.alpha_extents().cloned() {
                 let alpha_bytes = read_item_from_source(
                     source,
@@ -1696,22 +2274,48 @@ fn push_decoder_from_source_inner(
                     &job.limits,
                     cfg.alloc_pref,
                 )?;
-                Some(av1.decode_rav1d_frame(&alpha_bytes, "Failed to decode alpha frame", stop)?)
+                Some(av1.decode_frame(&alpha_bytes, "Failed to decode alpha frame", stop)?)
             } else {
                 None
             };
-            convert_sparse_frame(
+            let has_pre = !meta.pre_transforms().is_empty();
+            let (mut pixels, mut info) = convert_sparse_frame(
                 &meta,
                 primary_frame,
                 alpha_frame,
                 FrameConvertOpts {
                     prefer_8bit: cfg.prefer_8bit,
                     native_gray: plan.native_gray,
+                    apply_clean_aperture: cfg.apply_clean_aperture && !has_pre,
                     alloc_pref: cfg.alloc_pref,
                 },
                 gain_map,
                 stop,
-            )?
+            )?;
+            if has_pre {
+                pixels = crate::overlay::apply_pre_transforms(
+                    pixels,
+                    meta.pre_transforms(),
+                    Some(info.chroma_sampling),
+                    cfg.apply_clean_aperture,
+                    cfg.alloc_pref,
+                    stop,
+                )?;
+                if cfg.apply_clean_aperture
+                    && let Some(clap) = meta.clean_aperture().copied()
+                {
+                    let crop = crate::clap::CleanApertureCrop::resolve(
+                        pixels.width(),
+                        pixels.height(),
+                        clap,
+                        Some(info.chroma_sampling),
+                    )?;
+                    pixels = crop.apply(pixels, cfg.alloc_pref, stop)?;
+                }
+                info.width = pixels.width();
+                info.height = pixels.height();
+            }
+            (pixels, info)
         };
 
         let final_buf = finalize_whole_image(
@@ -1734,7 +2338,7 @@ fn push_decoder_from_source_inner(
             .with_orientation_applied(plan.orientation_applied));
     }
 
-    // 6. Streaming Preserve path: Grid tile-row by tile-row.
+    // 6. Streaming Preserve path: Grid tile-row by tile-row (with optional `crop_hint` culling).
     if meta.is_grid() {
         let grid = meta
             .grid_config()
@@ -1743,56 +2347,162 @@ fn push_decoder_from_source_inner(
         let grid_rows = grid.rows as usize;
         let cols = grid.columns as usize;
         check_grid_tile_count(grid_rows, cols, meta.grid_tile_count())?;
-        let out_w = grid.output_width;
-        let out_h = grid.output_height;
+        let coded_w = grid.output_width;
+        let coded_h = grid.output_height;
+        let crop_plan = super::grid_crop::GridCropPlan::new(
+            coded_w,
+            coded_h,
+            meta.clean_aperture().copied(),
+            probe_native.chroma_sampling,
+            cfg.apply_clean_aperture,
+            job.crop_hint,
+        )?;
+        let (out_w, out_h) = (crop_plan.stored_w, crop_plan.stored_h);
+        let win_x = crop_plan.clap_crop.map_or(0, |c| c.x);
+        let crop_y0 = crop_plan.clap_crop.map_or(0, |c| c.y);
+        let crop_y1 = crop_plan.clap_crop.map_or(coded_h, |c| c.y + c.height);
         let source_color = native_source_color(&probe_native);
         let mut expected_tile: Option<(u32, u32, PixelFormat)> = None;
-        let mut y_offset = 0u32;
+        let mut coded_y_offset = 0u32;
+        let mut emitted_y = 0u32;
         let mut began = false;
         let mut final_fmt = plan.output_format.clone();
 
-        for row in 0..grid_rows {
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-            let mut row_tiles: Vec<PixelBuf> = Vec::with_capacity(cols);
-            for col in 0..cols {
-                let tile_idx = row * cols + col;
-                let loc = meta
-                    .tile_extents(tile_idx)
-                    .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
-                    .clone();
-                let tile_bytes = read_item_from_source(
+        let known_tile_dims = if job.crop_hint.is_some() || crop_plan.clap_crop.is_some() {
+            if let Some(ispe) = meta
+                .tile_spatial_extents()
+                .filter(|s| s.width > 0 && s.height > 0)
+            {
+                Some((ispe.width, ispe.height))
+            } else if let Some(ref m) = av1_meta {
+                Some((m.max_frame_width.get(), m.max_frame_height.get()))
+            } else if let Some(tile0_loc) = meta.tile_extents(0) {
+                read_seq_header_peek_from_source(
                     source,
-                    &loc,
+                    tile0_loc,
                     &mdat_ranges,
                     idat_range,
                     &mut total_len,
                     &job.limits,
                     cfg.alloc_pref,
-                )?;
-                let frame =
-                    av1.decode_rav1d_frame(&tile_bytes, "Failed to decode grid tile", stop)?;
-                let (tile_px, _) = convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
-                row_tiles.push(tile_px);
+                )?
+                .map(|m| (m.max_frame_width.get(), m.max_frame_height.get()))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        let subset = known_tile_dims
+            .map(|(tw, th)| crop_plan.tile_subset(grid_rows, cols, tw, th))
+            .transpose()?;
 
-            validate_grid_row_coverage(
-                &row_tiles,
-                &mut expected_tile,
-                grid_rows,
-                cols,
-                out_w as usize,
-                out_h as usize,
-            )?;
+        for row in 0..grid_rows {
+            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            let strip = if let Some(sub) = subset
+                && (row < sub.row_start || row >= sub.row_end)
+            {
+                let row_h = sub.tile_h.min(coded_h.saturating_sub(coded_y_offset));
+                if row_h == 0 {
+                    break;
+                }
+                let row_y0 = coded_y_offset;
+                let row_y1 = row_y0 + row_h;
+                coded_y_offset = row_y1;
+                let ov_y0 = row_y0.max(crop_y0);
+                let ov_y1 = row_y1.min(crop_y1);
+                if ov_y0 >= ov_y1 {
+                    continue;
+                }
+                let strip_h = ov_y1 - ov_y0;
+                super::grid_crop::build_zero_grid_row_strip(
+                    expected_tile.clone(),
+                    &probe_native,
+                    cfg.prefer_8bit,
+                    out_w,
+                    strip_h,
+                    plan.strip_target.as_ref(),
+                    &source_color,
+                    &job.limits,
+                )?
+            } else {
+                let col_range = match subset {
+                    Some(sub) => sub.col_start..sub.col_end,
+                    None => 0..cols,
+                };
+                let mut row_stitcher = GridRowStripStitcher::new(
+                    grid_rows,
+                    cols,
+                    coded_w,
+                    coded_h,
+                    coded_y_offset,
+                    crop_y0,
+                    crop_y1,
+                    win_x,
+                    out_w,
+                    job.limits.max_memory_bytes,
+                )
+                .with_native_gray(tile_opts.native_gray);
+                if let Some(sub) = subset {
+                    row_stitcher = row_stitcher.with_required_tile_dims(sub.tile_w, sub.tile_h);
+                }
+                for col in col_range {
+                    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                    let tile_idx = row * cols + col;
+                    let sel =
+                        crate::layer_select::LayerSelection::from_sparse_tile(&meta, tile_idx)?;
+                    let loc = meta
+                        .tile_extents(tile_idx)
+                        .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
+                        .clone();
+                    let tile_bytes = read_item_for_layer(
+                        source,
+                        &loc,
+                        &mdat_ranges,
+                        idat_range,
+                        &mut total_len,
+                        &job.limits,
+                        cfg.alloc_pref,
+                        &sel,
+                    )?;
+                    let frame = av1.decode_frame_with_selection(
+                        &tile_bytes,
+                        sel,
+                        "Failed to decode grid tile",
+                        stop,
+                    )?;
+                    let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+                    row_stitcher.precheck_decoded_tile(
+                        tw,
+                        th,
+                        tbd,
+                        tmono,
+                        tile_opts.prefer_8bit,
+                    )?;
+                    let (tile_px, _) =
+                        convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
+                    row_stitcher.push_tile_at(col, tile_px, &mut expected_tile, |fmt| {
+                        spec_for_source(descriptor_with_cicp(fmt, &probe_native), &source_color)
+                    })?;
+                }
+                let row_empty = row_stitcher.row_empty();
+                let (next_y, maybe_strip) = row_stitcher.take_strip();
+                coded_y_offset = next_y;
+                if row_empty {
+                    break;
+                }
+                let Some(strip) = maybe_strip else {
+                    continue;
+                };
+                finalize_strip_budgeted(
+                    strip,
+                    plan.strip_target.as_ref(),
+                    &source_color,
+                    &job.limits,
+                )?
+            };
 
-            let tile_h = row_tiles[0].height();
-            let strip_h = tile_h.min(out_h.saturating_sub(y_offset));
-            if strip_h == 0 {
-                break;
-            }
-            let cicp_desc = descriptor_with_cicp(row_tiles[0].format(), &probe_native);
-            let native_desc = spec_for_source(cicp_desc, &source_color);
-            let strip = stitch_tile_row(&row_tiles, out_w, strip_h, &native_desc)?;
-            let strip = finalize_strip(strip, plan.strip_target.as_ref(), &source_color)?;
+            let strip_h = strip.height();
             if !began {
                 final_fmt = strip.format().clone();
                 sink.begin(out_w, out_h, final_fmt.clone())
@@ -1800,8 +2510,9 @@ fn push_decoder_from_source_inner(
                 began = true;
             }
             let view = strip.as_view();
-            write_view_to_sink(sink, y_offset, &view).map_err(|e| at!(Error::Io(e.to_string())))?;
-            y_offset += strip_h;
+            write_view_to_sink(sink, emitted_y, &view)
+                .map_err(|e| at!(Error::Io(e.to_string())))?;
+            emitted_y += strip_h;
         }
         if began {
             sink.finish().map_err(|e| at!(Error::Io(e.to_string())))?;
@@ -1810,7 +2521,8 @@ fn push_decoder_from_source_inner(
     }
 
     // 7. Streaming Preserve path: Single-frame via `StripConverter`.
-    let primary_bytes = read_item_from_source(
+    let sel = crate::layer_select::LayerSelection::from_sparse_primary(&meta)?;
+    let primary_bytes = read_item_for_layer(
         source,
         meta.primary_extents(),
         &mdat_ranges,
@@ -1818,9 +2530,14 @@ fn push_decoder_from_source_inner(
         &mut total_len,
         &job.limits,
         cfg.alloc_pref,
+        &sel,
     )?;
-    let primary_frame =
-        av1.decode_rav1d_frame(&primary_bytes, "Failed to decode primary frame", stop)?;
+    let primary_frame = av1.decode_frame_with_selection(
+        &primary_bytes,
+        sel,
+        "Failed to decode primary frame",
+        stop,
+    )?;
     let alpha_frame = if let Some(alpha_loc) = meta.alpha_extents().cloned() {
         let alpha_bytes = read_item_from_source(
             source,
@@ -1831,7 +2548,7 @@ fn push_decoder_from_source_inner(
             &job.limits,
             cfg.alloc_pref,
         )?;
-        Some(av1.decode_rav1d_frame(&alpha_bytes, "Failed to decode alpha frame", stop)?)
+        Some(av1.decode_frame(&alpha_bytes, "Failed to decode alpha frame", stop)?)
     } else {
         None
     };
@@ -1843,6 +2560,7 @@ fn push_decoder_from_source_inner(
         FrameConvertOpts {
             prefer_8bit: cfg.prefer_8bit,
             native_gray: plan.native_gray,
+            apply_clean_aperture: cfg.apply_clean_aperture,
             alloc_pref: cfg.alloc_pref,
         },
         stop,
@@ -1873,4 +2591,385 @@ fn push_decoder_from_source_inner(
 
     sink.finish().map_err(|e| at!(Error::Io(e.to_string())))?;
     Ok(OutputInfo::full_decode(w, h, out_fmt))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_overlay_from_source(
+    source: &mut dyn DynReadAt,
+    meta: &SparseAvifMeta,
+    probe_native: &NativeImageInfo,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    cfg: &crate::config::DecoderConfig,
+    av1: &mut Av1FrameBackend,
+    gain_map: Option<AvifGainMap>,
+    bake_outer_orient: bool,
+    reconstruct_hdr: bool,
+    preferred: &[PixelFormat],
+    stop: &(impl Stop + ?Sized),
+) -> Result<(PixelBuf, NativeImageInfo)> {
+    use crate::pixel::PixelBufExt as _;
+
+    let overlay = meta
+        .overlay_config()
+        .ok_or_else(|| at!(Error::Malformed("missing iovl overlay config")))?;
+    let layer_count = meta.overlay_layer_count();
+    let mut initial_has_alpha = false;
+    let mut initial_output_16 = probe_native.bit_depth > 8;
+    for i in 0..layer_count {
+        let layer = meta
+            .overlay_layer(i)
+            .ok_or_else(|| at!(Error::Malformed("overlay layer index out of bounds")))?;
+        if layer.alpha_extents().is_some() {
+            initial_has_alpha = true;
+        }
+        if layer
+            .av1_config()
+            .or_else(|| layer.tile_av1_config())
+            .is_some_and(|c| c.bit_depth > 8)
+        {
+            initial_output_16 = true;
+        }
+    }
+
+    let hint = descriptor_with_cicp(&PixelFormat::RGB8_SRGB, probe_native);
+    let mut canvas = crate::overlay::IovlCanvas::new(
+        overlay.clone(),
+        layer_count,
+        Some(&hint),
+        initial_has_alpha,
+        initial_output_16,
+        cfg.prefer_8bit,
+        cfg.alloc_pref,
+        limits.max_memory_bytes,
+    )?;
+    let mono_source =
+        probe_native.monochrome && !canvas.canvas_fmt().layout().order().has_alpha_slot();
+    crate::overlay::check_iovl_finalize_budget(
+        overlay.output_width,
+        overlay.output_height,
+        canvas.canvas_fmt(),
+        meta.pre_transforms(),
+        meta.clean_aperture().copied(),
+        meta.rotation(),
+        meta.mirror(),
+        cfg.apply_clean_aperture,
+        bake_outer_orient,
+        reconstruct_hdr,
+        mono_source,
+        preferred,
+        None,
+        limits.max_memory_bytes,
+    )?;
+
+    let props_fallback = ContainerProps::from_sparse(meta);
+    let base_opts = FrameConvertOpts {
+        prefer_8bit: cfg.prefer_8bit,
+        native_gray: false,
+        apply_clean_aperture: false,
+        alloc_pref: cfg.alloc_pref,
+    };
+
+    for i in 0..layer_count {
+        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        let layer = meta
+            .overlay_layer(i)
+            .ok_or_else(|| at!(Error::Malformed("overlay layer index out of bounds")))?;
+
+        // Always validate container metadata/caps before off-canvas culling.
+        if let Some(grid) = layer.grid_config() {
+            if layer.alpha_extents().is_some() || layer.alpha_tile_extents(0).is_some() {
+                return Err(at!(Error::Unsupported(
+                    "grid overlay layer with alpha auxiliary items is not supported",
+                )));
+            }
+            let tile_count = crate::decoder_managed::grid::check_grid_tile_count(
+                grid.rows as usize,
+                grid.columns as usize,
+                layer.grid_tile_count(),
+            )?;
+            for t in 0..tile_count {
+                let _ = crate::layer_select::LayerSelection::from_sparse_overlay_tile(layer, t)?;
+            }
+        } else {
+            let _ = crate::layer_select::LayerSelection::from_sparse_overlay_layer(layer)?;
+        }
+
+        let raw_dims = layer
+            .grid_config()
+            .filter(|g| g.output_width > 0 && g.output_height > 0)
+            .map(|g| (g.output_width, g.output_height))
+            .or_else(|| layer.spatial_extents().map(|s| (s.width, s.height)));
+        if let Some((rw, rh)) = raw_dims.filter(|&(w, h)| w > 0 && h > 0) {
+            limits.check_dimensions(rw, rh).map_err(|_| {
+                at!(Error::ImageTooLarge {
+                    width: rw,
+                    height: rh,
+                })
+            })?;
+        }
+        if crate::overlay::check_iovl_layer_preflight(
+            overlay,
+            i,
+            raw_dims,
+            layer
+                .grid_config()
+                .map(|g| (u32::from(g.rows), u32::from(g.columns))),
+            layer.av1_config().or_else(|| layer.tile_av1_config()),
+            layer.pre_transforms(),
+            layer.clean_aperture().copied(),
+            layer.rotation(),
+            layer.mirror(),
+            cfg.apply_clean_aperture,
+            layer.alpha_extents().is_some(),
+            probe_native.bit_depth,
+            cfg.prefer_8bit,
+            canvas.byte_len(),
+            limits.max_memory_bytes,
+        )? {
+            continue;
+        }
+
+        let layer_props = ContainerProps::from_sparse_overlay_layer(layer, props_fallback);
+
+        let (layer_px, layer_chroma) = if let Some(grid) = layer.grid_config().cloned() {
+            let rows = grid.rows as usize;
+            let cols = grid.columns as usize;
+            let tile_count = crate::decoder_managed::grid::check_grid_tile_count(
+                rows,
+                cols,
+                layer.grid_tile_count(),
+            )?;
+            let mut stitcher = crate::decoder_managed::grid::GridOverlayStitcher::new(
+                rows,
+                cols,
+                grid.output_width as usize,
+                grid.output_height as usize,
+                cfg.alloc_pref,
+                limits.max_memory_bytes,
+                canvas.byte_len(),
+            );
+            for t in 0..tile_count {
+                stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                let tile_sel =
+                    crate::layer_select::LayerSelection::from_sparse_overlay_tile(layer, t)?;
+                let loc = layer
+                    .tile_extents(t)
+                    .ok_or_else(|| at!(Error::Malformed("overlay tile index out of bounds")))?;
+                let bytes = read_item_for_layer(
+                    source,
+                    loc,
+                    mdat_ranges,
+                    idat_range,
+                    total_len,
+                    limits,
+                    cfg.alloc_pref,
+                    &tile_sel,
+                )?;
+                let frame = av1.decode_frame_with_selection(
+                    &bytes,
+                    tile_sel,
+                    "Failed to decode overlay grid tile",
+                    stop,
+                )?;
+                let (tile_w, tile_h, tile_bd, _) = frame.dims_depth_mono();
+                stitcher.precheck_decoded_tile(tile_w, tile_h, tile_bd, cfg.prefer_8bit)?;
+                let (tile_px, tile_info) = Av1FrameBackend::convert_to_image(
+                    frame,
+                    None,
+                    layer_props,
+                    FrameSupplements::default(),
+                    base_opts,
+                    stop,
+                )?;
+                stitcher.push_tile(tile_px, tile_info.chroma_sampling)?;
+            }
+            stitcher.finish()?
+        } else {
+            let sel = crate::layer_select::LayerSelection::from_sparse_overlay_layer(layer)?;
+            let primary_bytes = read_item_for_layer(
+                source,
+                layer.primary_extents(),
+                mdat_ranges,
+                idat_range,
+                total_len,
+                limits,
+                cfg.alloc_pref,
+                &sel,
+            )?;
+            let p_frame = av1.decode_frame_with_selection(
+                &primary_bytes,
+                sel,
+                "Failed to decode overlay layer",
+                stop,
+            )?;
+            let a_frame = if let Some(a_loc) = layer.alpha_extents() {
+                let a_bytes = read_item_from_source(
+                    source,
+                    a_loc,
+                    mdat_ranges,
+                    idat_range,
+                    total_len,
+                    limits,
+                    cfg.alloc_pref,
+                )?;
+                Some(av1.decode_frame(&a_bytes, "Failed to decode overlay layer alpha", stop)?)
+            } else {
+                None
+            };
+            let (p_w, p_h, p_bd, _) = p_frame.dims_depth_mono();
+            crate::overlay::check_iovl_decoded_frame_budget(
+                p_w,
+                p_h,
+                p_bd,
+                a_frame.is_some(),
+                cfg.prefer_8bit,
+                canvas.byte_len(),
+                limits.max_memory_bytes,
+            )?;
+            let (px, l_info) = Av1FrameBackend::convert_to_image(
+                p_frame,
+                a_frame,
+                layer_props,
+                FrameSupplements::default(),
+                base_opts,
+                stop,
+            )?;
+            (px, l_info.chroma_sampling)
+        };
+
+        let uncropped_layer_bytes = u64::from(layer_px.width())
+            .saturating_mul(u64::from(layer_px.height()))
+            .saturating_mul(layer_px.format().layout().bytes_per_pixel() as u64);
+        check_memory_limit(
+            limits,
+            canvas.byte_len().saturating_add(uncropped_layer_bytes),
+        )?;
+        crate::overlay::check_iovl_transform_budget(
+            layer_px.width(),
+            layer_px.height(),
+            layer_px.format().layout().bytes_per_pixel() as u64,
+            Some(layer_chroma),
+            layer.pre_transforms(),
+            layer.clean_aperture().copied(),
+            layer.rotation(),
+            layer.mirror(),
+            cfg.apply_clean_aperture,
+            canvas.byte_len(),
+            limits.max_memory_bytes,
+        )?;
+
+        let layer_px = crate::overlay::apply_pre_transforms(
+            layer_px,
+            layer.pre_transforms(),
+            Some(layer_chroma),
+            cfg.apply_clean_aperture,
+            cfg.alloc_pref,
+            stop,
+        )?;
+        let layer_px = crate::overlay::apply_outer_transform(
+            layer_px,
+            layer.clean_aperture().copied(),
+            layer.rotation().copied(),
+            layer.mirror().copied(),
+            Some(layer_chroma),
+            cfg.apply_clean_aperture,
+            cfg.alloc_pref,
+            stop,
+        )?;
+        let actual_layer_bytes = u64::from(layer_px.width())
+            .saturating_mul(u64::from(layer_px.height()))
+            .saturating_mul(layer_px.format().layout().bytes_per_pixel() as u64);
+        check_memory_limit(limits, canvas.byte_len().saturating_add(actual_layer_bytes))?;
+        canvas.composite_layer(i, &layer_px, limits.max_memory_bytes, stop)?;
+    }
+
+    let mut pixels = canvas.into_pixel_buf()?;
+    let mono_source = probe_native.monochrome && !pixels.format().layout().order().has_alpha_slot();
+    crate::overlay::check_iovl_finalize_budget(
+        pixels.width(),
+        pixels.height(),
+        pixels.format(),
+        meta.pre_transforms(),
+        meta.clean_aperture().copied(),
+        meta.rotation(),
+        meta.mirror(),
+        cfg.apply_clean_aperture,
+        bake_outer_orient,
+        reconstruct_hdr,
+        mono_source,
+        preferred,
+        Some(&pixels),
+        limits.max_memory_bytes,
+    )?;
+    if !meta.pre_transforms().is_empty() {
+        pixels = crate::overlay::apply_pre_transforms(
+            pixels,
+            meta.pre_transforms(),
+            None,
+            cfg.apply_clean_aperture,
+            cfg.alloc_pref,
+            stop,
+        )?;
+    }
+    if cfg.apply_clean_aperture
+        && let Some(clap) = meta.clean_aperture().copied()
+    {
+        let crop =
+            crate::clap::CleanApertureCrop::resolve(pixels.width(), pixels.height(), clap, None)?;
+        pixels = crop.apply(pixels, cfg.alloc_pref, stop)?;
+    }
+
+    let mut info = probe_native.clone();
+    info.width = pixels.width();
+    info.height = pixels.height();
+    info.has_alpha = pixels.format().layout().order().has_alpha_slot();
+    info.gain_map = gain_map;
+    let desc = descriptor_with_cicp(pixels.format(), &info);
+    Ok((pixels.retag(desc), info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_mdat_ranges_binary_search_extent_bounds() {
+        let mut mdats = Vec::with_capacity(20_000);
+        for i in 0..20_000u64 {
+            push_mdat_range(
+                &mut mdats,
+                MdatRange {
+                    payload_offset: i * 100 + 8,
+                    payload_len: 64,
+                },
+            );
+        }
+        let target_anchor = 19_999 * 100 + 8;
+        let resolved = resolve_extent_range(
+            &ExtentSource::FileRangeToEnd {
+                offset: target_anchor + 10,
+            },
+            &mdats,
+            None,
+            Some(2_100_000),
+        )
+        .unwrap();
+        assert_eq!(resolved, (target_anchor + 10, 54));
+
+        let err = resolve_extent_range(
+            &ExtentSource::FileRangeToEndSlice {
+                anchor_offset: target_anchor,
+                offset: target_anchor + 10,
+                max_len: Some(55),
+            },
+            &mdats,
+            None,
+            Some(2_100_000),
+        )
+        .unwrap_err();
+        assert!(matches!(err.error(), Error::Parse(_)));
+    }
 }

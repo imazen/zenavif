@@ -6,15 +6,15 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif.txt 360 lines (supported surface) | zenavif.features.txt 803 added (features: aom-backend,auto-tune,avx512,encode,encode-asm,encode-imazen,encode-mono,encode-svt-rs,encode-threading,inventory,media,media-encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,unsafe-asm,zenav1-aom,zenav1-aom-decode,zenav1-aom-encode,zenav1-svt) | zenavif.internal.txt 368 lines (238 hidden + 332 excluded-feature)
+# files: zenavif.txt 365 lines (supported surface) | zenavif.features.txt 803 added (features: aom-backend,auto-tune,avx512,encode,encode-asm,encode-imazen,encode-mono,encode-svt-rs,encode-threading,inventory,media,media-encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,unsafe-asm,zenav1-aom,zenav1-aom-decode,zenav1-aom-encode,zenav1-svt) | zenavif.internal.txt 368 lines (238 hidden + 332 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 3
 #   pub types (struct/enum/trait/alias)        33
-#   pub consts/statics                         44
+#   pub consts/statics                         45
 #   free functions                             15
-#   inherent methods                           46
+#   inherent methods                           50
 #   struct fields                             111
 #   enum variants                              54
 #   re-exports                                 15
@@ -23,11 +23,11 @@
 #   auto-trait exceptions                       8
 #
 # per-module pub lines:
-#   (root)                          250
+#   (root)                          255
 #   detect                           42
 #   heuristics                       29
 
-## items (320 lines)
+## items (325 lines)
 
 pub mod zenavif
 pub use AnimationFrameTiming
@@ -192,6 +192,7 @@ pub ValidationError::VaqStrengthOutOfRange::value: f64
 pub struct AnimationDecoder
 pub fn AnimationDecoder::frame_index(&self) -> usize
 pub fn AnimationDecoder::frame_timing(&self, usize) -> Result<zenavif_parse::AnimationFrameTiming>
+pub fn AnimationDecoder::from_reader<R: alloc::io::read::Read + core::io::seek::Seek + core::marker::Send + 'static>(R, &DecoderConfig) -> Result<Self>
 pub fn AnimationDecoder::info(&self) -> &DecodedAnimationInfo
 pub fn AnimationDecoder::new(&[u8], &DecoderConfig) -> Result<Self>
 pub fn AnimationDecoder::next_frame(&mut self, &impl enough::Stop + ?core::marker::Sized) -> Result<core::option::Option<DecodedFrame>>
@@ -201,6 +202,7 @@ pub fn AvifAnimationFrameDecoder::frame_timing(&self, usize) -> core::result::Re
 pub fn AvifAnimationFrameDecoder::hdr_metadata(&self) -> zenavif_parse::AnimationHdrMetadata
 pub fn AvifAnimationFrameDecoder::spatial_metadata(&self) -> zenavif_parse::AnimationSpatialMetadata
 pub struct AvifDecodeJob
+pub fn AvifDecodeJob::animation_frame_decoder_from_reader<R: alloc::io::read::Read + core::io::seek::Seek + core::marker::Send + 'static>(self, R, &[zenpixels::color::PixelFormat]) -> core::result::Result<AvifAnimationFrameDecoder, whereat::at::At<zencodec::error::CodecError>>
 pub fn AvifDecodeJob::with_extract_gain_map(self, bool) -> Self
 pub struct AvifDecoderConfig
 pub fn AvifDecoderConfig::decode(&self, &[u8]) -> core::result::Result<zencodec::output::DecodeOutput, whereat::at::At<zencodec::error::CodecError>>
@@ -214,6 +216,7 @@ pub fn AvifDecoderConfig::inner_mut(&mut self) -> &mut DecoderConfig
 pub fn AvifDecoderConfig::new() -> Self
 pub fn AvifDecoderConfig::probe_full(&self, &[u8]) -> core::result::Result<zencodec::info::ImageInfo, whereat::at::At<zencodec::error::CodecError>>
 pub fn AvifDecoderConfig::probe_header(&self, &[u8]) -> core::result::Result<zencodec::info::ImageInfo, whereat::at::At<zencodec::error::CodecError>>
+pub fn AvifDecoderConfig::with_apply_clean_aperture(self, bool) -> Self
 pub fn AvifDecoderConfig::with_extract_gain_map(self, bool) -> Self
 pub fn AvifDecoderConfig::with_film_grain(self, bool) -> Self
 pub fn AvifDecoderConfig::with_limits(self, zencodec::limits::ResourceLimits) -> Self
@@ -269,7 +272,9 @@ pub DecodedYuv::width_uv: usize
 pub DecodedYuv::y: alloc::vec::Vec<u16>
 pub fn DecodedYuv::luma_pixels(&self) -> usize
 pub struct DecoderConfig
+pub fn DecoderConfig::apply_clean_aperture(self, bool) -> Self
 pub fn DecoderConfig::apply_grain(self, bool) -> Self
+pub const fn DecoderConfig::clean_aperture_applied(&self) -> bool
 pub fn DecoderConfig::decode_backend(self, DecodeBackend) -> Self
 pub fn DecoderConfig::frame_size_limit(self, u32) -> Self
 pub fn DecoderConfig::new() -> Self
@@ -387,8 +392,8 @@ whereat::at::At<zencodec::error::CodecError>: From<Error>
 ## auto traits
 
 24 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-AnimationDecoder: !RefUnwindSafe !UnwindSafe
-AvifAnimationFrameDecoder: !RefUnwindSafe !UnwindSafe
+AnimationDecoder: !RefUnwindSafe !Sync !UnwindSafe
+AvifAnimationFrameDecoder: !RefUnwindSafe !Sync !UnwindSafe
 AvifDecodeJob: !RefUnwindSafe !UnwindSafe
 AvifZenDecoder<'a>: !RefUnwindSafe !UnwindSafe
 DecodedAnimation: !RefUnwindSafe !UnwindSafe

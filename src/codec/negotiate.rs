@@ -348,10 +348,11 @@ fn collapse_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
 /// other reduction `preferred` can express, so a caller asking for `Rgb8` got
 /// `Rgb16` or `Rgba8` — 2x or 1.33x the bytes per pixel, in a different
 /// layout, with no error.
-pub(super) fn negotiate_strip_descriptor(
+pub(crate) fn negotiate_strip_descriptor(
     native: &PixelFormat,
     preferred: &[PixelFormat],
 ) -> Option<PixelFormat> {
+    // If any preferred descriptor matches native, no conversion allocation occurs.
     if preferred.is_empty() || preferred.iter().any(|p| format_matches(p, native)) {
         return None;
     }
@@ -367,6 +368,139 @@ pub(super) fn negotiate_strip_descriptor(
                 .and_then(|pixels| apply_strip_reduction(pixels, target.clone()))
                 .is_some()
         })
+}
+
+/// Check with zero allocations whether `collapse_neutral_rgb` can collapse `pixels` to gray.
+pub(crate) fn can_collapse_neutral_rgb(pixels: &PixelBuf) -> bool {
+    use zenpixels::{ColorSpace, SampleLayout};
+    use zenpixels_convert::CompactionReport;
+
+    let spec = pixels.format();
+    if !matches!(spec.layout(), SampleLayout::RGB8 | SampleLayout::RGB16) {
+        return false;
+    }
+    if CompactionReport::measure(&pixels.as_view()).requires_chroma() != Some(false) {
+        return false;
+    }
+    match spec.color() {
+        ColorSpace::Icc { profile, .. } => {
+            super::color::derived_cicp_from_icc(profile).is_some()
+                || (!super::color::icc_class_matches_layout(profile, spec.layout().order())
+                    && pixels.origin().cicp().is_some())
+        }
+        _ => true,
+    }
+}
+
+/// Estimate `(peak_bytes, final_out_bpp)` for [`negotiate_format`] given `native`,
+/// dimensions `(w, h)`, `preferred`, and `source_is_gray`.
+///
+/// Accounts for intermediate allocations that descriptor-only probing misses —
+/// specifically the `Gray16` buffer allocated by `collapse_neutral_rgb` when a
+/// 10/12-bit monochrome `RGB16` image is negotiated to `Gray8`.
+#[cfg(test)]
+pub(crate) fn negotiate_peak_bytes(
+    native: &PixelFormat,
+    w: u32,
+    h: u32,
+    preferred: &[PixelFormat],
+    source_is_gray: bool,
+) -> (u64, u64) {
+    negotiate_peak_bytes_with_neutral(native, w, h, preferred, source_is_gray, None)
+}
+
+pub(crate) fn negotiate_peak_bytes_with_neutral(
+    native: &PixelFormat,
+    w: u32,
+    h: u32,
+    preferred: &[PixelFormat],
+    source_is_gray: bool,
+    is_neutral: Option<bool>,
+) -> (u64, u64) {
+    let px_count = u64::from(w).saturating_mul(u64::from(h));
+    let native_bpp = native.layout().bytes_per_pixel() as u64;
+    let native_bytes = px_count.saturating_mul(native_bpp);
+    if preferred.is_empty() || preferred.iter().any(|p| format_matches(p, native)) {
+        return (native_bytes, native_bpp);
+    }
+    let mut fallback_floor: Option<(u64, u64)> = None;
+    for pref in preferred {
+        if pref.layout().sample().byte_size() > native.layout().sample().byte_size() {
+            continue;
+        }
+        if pref.layout().order() == zenpixels::ChannelOrder::Gray {
+            if source_is_gray && pref.layout().sample() == SampleType::U8 {
+                if native.layout() == zenpixels::SampleLayout::RGB16 {
+                    // `collapse_neutral_rgb` allocates `Gray16` (2 bpp) while `RGB16` (6 bpp) is live,
+                    // then drops `RGB16` and downscales `Gray16 -> Gray8`.
+                    let peak = native_bytes.saturating_add(px_count.saturating_mul(2));
+                    match is_neutral {
+                        // Verified neutral: Gray8 succeeds at 8 B/px with no fallback.
+                        Some(true) => return (peak, 1),
+                        // Verified non-neutral: Gray8 declines cleanly; check fallback prefs.
+                        Some(false) => continue,
+                        // Static preflight before pixels exist: keep 8 B/px floor and take
+                        // max against any later matching fallback (e.g. `RGB8` = 9 B/px).
+                        None => {
+                            fallback_floor = Some(match fallback_floor {
+                                Some((p, b)) => (p.max(peak), b.max(1)),
+                                None => (peak, 1),
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if native.layout().order() == zenpixels::ChannelOrder::Gray {
+                    return (native_bytes.saturating_add(px_count), 1);
+                }
+            }
+            continue;
+        }
+        if let Some(target) = negotiate_strip_descriptor(native, core::slice::from_ref(pref)) {
+            let out_bpp = target.layout().bytes_per_pixel() as u64;
+            let peak = if target.layout() != native.layout() {
+                native_bytes.saturating_add(px_count.saturating_mul(out_bpp))
+            } else {
+                native_bytes
+            };
+            return match fallback_floor {
+                Some((fp, fb)) => (peak.max(fp), out_bpp.max(fb)),
+                None => (peak, out_bpp),
+            };
+        }
+    }
+    fallback_floor.unwrap_or((native_bytes, native_bpp))
+}
+
+/// Returns `true` when `preferred` includes an 8-bit grayscale preference.
+fn has_gray8_preference(preferred: &[PixelFormat]) -> bool {
+    preferred.iter().any(|p| {
+        p.layout().order() == zenpixels::ChannelOrder::Gray && p.layout().sample() == SampleType::U8
+    })
+}
+
+/// Predict the exact output [`PixelFormat`] that [`negotiate_format`] will produce on
+/// a non-overlay whole-image path (including neutral monochrome collapse to `Gray8`).
+pub(crate) fn negotiate_whole_image_descriptor(
+    native: &PixelFormat,
+    source_color: &zencodec::SourceColor,
+    preferred: &[PixelFormat],
+    icc_allows_gray: bool,
+) -> Option<PixelFormat> {
+    if preferred.is_empty() || preferred.iter().any(|p| format_matches(p, native)) {
+        return None;
+    }
+    if icc_allows_gray
+        && has_gray8_preference(preferred)
+        && let Ok(probe) = PixelBuf::new(1, 1, native.clone())
+    {
+        let probe = probe.with_origin(source_color.color_origin());
+        let negotiated = negotiate_format(probe, preferred, true);
+        if negotiated.format() != native {
+            return Some(negotiated.format().clone());
+        }
+    }
+    negotiate_strip_descriptor(native, preferred)
 }
 
 /// Convert one strip to the descriptor [`negotiate_strip_descriptor`] chose.
@@ -455,6 +589,7 @@ pub(super) fn negotiate_format(
                     return pixels;
                 }
                 if let Some(gray) = collapse_neutral_rgb(&pixels) {
+                    drop(pixels);
                     return crate::convert::downscale_to_8bit(gray);
                 }
             }
@@ -730,6 +865,89 @@ mod tests {
                 &PixelFormat::GRAY8_SRGB,
                 &PixelFormat::GRAY8_SRGB
             ));
+        }
+
+        #[test]
+        fn rgb16_to_gray8_drops_rgb16_and_matches_8bpp_peak() {
+            let w = 8u32;
+            let h = 4u32;
+            let px_count = u64::from(w) * u64::from(h);
+            let (peak, out_bpp) = super::super::negotiate_peak_bytes(
+                &PixelFormat::RGB16_SRGB,
+                w,
+                h,
+                &[PixelFormat::GRAY8_SRGB],
+                true,
+            );
+            assert_eq!(out_bpp, 1);
+            assert_eq!(peak, px_count * 8);
+
+            let px: alloc::vec::Vec<rgb::Rgb<u16>> = (0..px_count)
+                .map(|i| {
+                    let g = ((i * 1024) & 0xFFFF) as u16;
+                    rgb::Rgb { r: g, g, b: g }
+                })
+                .collect();
+            let buf = crate::pixel::from_pixels(px, w, h).unwrap();
+            let out = negotiate_format(buf, &[PixelFormat::GRAY8_SRGB], true);
+            assert_eq!(out.format().layout(), SampleLayout::GRAY8);
+
+            // When `[GRAY8, RGB8]` is requested with `source_is_gray = true`:
+            // - Unknown neutrality (`None`, e.g., pre-composite `iovl`) budgets 9 B/px fallback.
+            // - Verified neutral (`Some(true)`) charges 8 B/px (`Gray8` succeeds without fallback).
+            // - Verified non-neutral (`Some(false)`) charges 9 B/px (`RGB8` fallback).
+            let (fallthrough_peak, fallthrough_bpp) = super::super::negotiate_peak_bytes(
+                &PixelFormat::RGB16_SRGB,
+                w,
+                h,
+                &[PixelFormat::GRAY8_SRGB, PixelFormat::RGB8_SRGB],
+                true,
+            );
+            assert_eq!(fallthrough_bpp, 3);
+            assert_eq!(fallthrough_peak, px_count * 9);
+
+            let (neutral_peak, neutral_bpp) = super::super::negotiate_peak_bytes_with_neutral(
+                &PixelFormat::RGB16_SRGB,
+                w,
+                h,
+                &[PixelFormat::GRAY8_SRGB, PixelFormat::RGB8_SRGB],
+                true,
+                Some(true),
+            );
+            assert_eq!(neutral_bpp, 1);
+            assert_eq!(neutral_peak, px_count * 8);
+
+            let (non_neutral_peak, non_neutral_bpp) =
+                super::super::negotiate_peak_bytes_with_neutral(
+                    &PixelFormat::RGB16_SRGB,
+                    w,
+                    h,
+                    &[PixelFormat::GRAY8_SRGB, PixelFormat::RGB8_SRGB],
+                    true,
+                    Some(false),
+                );
+            assert_eq!(non_neutral_bpp, 3);
+            assert_eq!(non_neutral_peak, px_count * 9);
+
+            // Earlier satisfiable preferences (`[RGB8, Gray8]`) take precedence over `Gray8`.
+            let src_color = zencodec::SourceColor::default();
+            let rgb8_first = super::super::negotiate_whole_image_descriptor(
+                &PixelFormat::RGB16_SRGB,
+                &src_color,
+                &[PixelFormat::RGB8_SRGB, PixelFormat::GRAY8_SRGB],
+                true,
+            )
+            .expect("RGB8 should be selected");
+            assert_eq!(rgb8_first.layout(), SampleLayout::RGB8);
+
+            let gray8_first = super::super::negotiate_whole_image_descriptor(
+                &PixelFormat::RGB16_SRGB,
+                &src_color,
+                &[PixelFormat::GRAY8_SRGB, PixelFormat::RGB8_SRGB],
+                true,
+            )
+            .expect("Gray8 should be selected");
+            assert_eq!(gray8_first.layout(), SampleLayout::GRAY8);
         }
     }
 }

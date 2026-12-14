@@ -41,6 +41,13 @@ pub struct DecoderConfig {
     /// leaves it `CodecDefault` so behavior is unchanged. Does not affect the
     /// AV1 frame/tile buffers, which live in the `rav1d-safe` dependency.
     pub(crate) alloc_pref: crate::alloc_util::AllocPref,
+    /// Whether container `clap` (clean aperture) cropping is applied during
+    /// still-image decode and probe. Defaults to `true` (per MIAF §7.3.6.7).
+    pub(crate) apply_clean_aperture: bool,
+    /// Optional total input byte limit enforced by seekable parsers before scanning boxes.
+    pub(crate) max_input_bytes: Option<u64>,
+    /// Optional decoded-pixel memory budget enforced across multi-layer `iovl` compositing.
+    pub(crate) max_memory_bytes: Option<u64>,
 }
 
 impl Default for DecoderConfig {
@@ -68,6 +75,9 @@ impl Default for DecoderConfig {
             prefer_8bit: false,
             decode_backend: crate::DecodeBackend::Rav1dSafe,
             alloc_pref: crate::alloc_util::AllocPref::CodecDefault,
+            apply_clean_aperture: true,
+            max_input_bytes: None,
+            max_memory_bytes: None,
         }
     }
 }
@@ -160,6 +170,21 @@ impl DecoderConfig {
     pub fn decode_backend(mut self, backend: crate::DecodeBackend) -> Self {
         self.decode_backend = backend;
         self
+    }
+
+    /// Enable or disable applying the container's `clap` (clean aperture) crop.
+    ///
+    /// Defaults to `true` (per MIAF / ISO 23000-22 §7.3.6.7, `clap` is applied
+    /// before `irot` and `imir`). Set to `false` to preserve the uncropped
+    /// coded dimensions and ignore `clap` cropping during still decode and probe.
+    pub fn apply_clean_aperture(mut self, apply: bool) -> Self {
+        self.apply_clean_aperture = apply;
+        self
+    }
+
+    /// Whether container `clap` (clean aperture) cropping is enabled.
+    pub const fn clean_aperture_applied(&self) -> bool {
+        self.apply_clean_aperture
     }
 }
 

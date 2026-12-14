@@ -31,9 +31,19 @@ impl ManagedAvifDecoder {
         let cols = grid_config.columns as usize;
         let tile_count = check_grid_tile_count(rows, cols, self.parser.grid_tile_count())?;
 
-        // Decode and convert one tile at a time so each tile's decoded YUV
-        // planes are released before decoding the next tile.
-        let mut tile_images = Vec::with_capacity(tile_count);
+        // Decode, convert, and blit one tile at a time directly into the stitched
+        // canvas so peak memory stays `stitched + 1 tile` instead of retaining all tiles.
+        let mut stitcher = GridOverlayStitcher::new(
+            rows,
+            cols,
+            grid_config.output_width as usize,
+            grid_config.output_height as usize,
+            self.alloc_pref,
+            self.max_memory_bytes,
+            0,
+        )
+        .with_native_gray(self.native_gray);
+
         for i in 0..tile_count {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
@@ -41,29 +51,28 @@ impl ManagedAvifDecoder {
                 .parser
                 .tile_data(i)
                 .map_err(|e| e.map_error(Error::Parse))?;
-            let frame =
-                self.backend
-                    .decode_frame(&tile_data, "Failed to decode grid tile", stop)?;
+            let sel = crate::layer_select::LayerSelection::from_parser_tile(&self.parser, i)?;
+            let frame = self.backend.decode_frame_with_selection(
+                &tile_data,
+                sel,
+                "Failed to decode grid tile",
+                stop,
+            )?;
+            let (tile_w, tile_h, tile_bd, tile_mono) = frame.dims_depth_mono();
+            stitcher.precheck_decoded_tile_with_mono(
+                tile_w,
+                tile_h,
+                tile_bd,
+                tile_mono,
+                self.prefer_8bit,
+            )?;
             let img = self.convert_tile_frame(frame, stop)?;
-            tile_images.push(img);
+            stitcher.push_tile(img, crate::image::ChromaSampling::Cs420)?;
         }
 
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-
-        let tile_width = tile_images[0].width() as usize;
-        let tile_height = tile_images[0].height() as usize;
-        let output_width = if grid_config.output_width > 0 {
-            grid_config.output_width as usize
-        } else {
-            tile_width * cols
-        };
-        let output_height = if grid_config.output_height > 0 {
-            grid_config.output_height as usize
-        } else {
-            tile_height * rows
-        };
-
-        self.stitch_tile_images(tile_images, cols, output_width, output_height)
+        let (stitched, _) = stitcher.finish()?;
+        Ok(stitched)
     }
 
     /// Grid alpha (per-tile `auxl` alpha items or an alpha grid item) is not
@@ -80,114 +89,405 @@ impl ManagedAvifDecoder {
         Ok(())
     }
 
-    /// Byte-stitch converted tile images into the grid canvas
-    /// (format-agnostic; shared by the rav1d and aom grid paths).
-    pub(super) fn stitch_tile_images(
-        &self,
-        tile_images: Vec<PixelBuf>,
-        cols: usize,
-        output_width: usize,
-        output_height: usize,
-    ) -> Result<PixelBuf> {
-        stitch_tile_images(
-            tile_images,
-            cols,
-            output_width,
-            output_height,
-            self.alloc_pref,
-        )
-    }
-
-    /// Decode one tile-row of a grid image, returning converted pixel buffers.
-    ///
-    /// Each tile is decoded from AV1 and color-converted before the next,
-    /// so peak memory is one raw Frame + one converted PixelBuf per tile.
-    #[allow(dead_code)]
-    pub(crate) fn decode_tile_row(
+    /// Decode one tile-row of a grid image, converting and blitting one tile at a time
+    /// directly into `stitcher` so peak memory stays `strip + 1 tile`.
+    pub(crate) fn decode_tile_row_into_strip_stitcher(
         &mut self,
         grid_row: usize,
         cols: usize,
+        stitcher: &mut GridRowStripStitcher,
+        expected_tile: &mut Option<(u32, u32, PixelFormat)>,
+        strip_desc: &PixelFormat,
         stop: &(impl Stop + ?Sized),
-    ) -> Result<Vec<PixelBuf>> {
+    ) -> Result<()> {
         self.reject_grid_alpha()?;
-        let mut row_tiles = Vec::with_capacity(cols);
         for col in 0..cols {
+            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
             let tile_idx = grid_row * cols + col;
             let tile_data = self
                 .parser
                 .tile_data(tile_idx)
                 .map_err(|e| e.map_error(Error::Parse))?;
-            let frame =
-                self.backend
-                    .decode_frame(&tile_data, "Failed to decode grid tile", stop)?;
+            let sel =
+                crate::layer_select::LayerSelection::from_parser_tile(&self.parser, tile_idx)?;
+            let frame = self.backend.decode_frame_with_selection(
+                &tile_data,
+                sel,
+                "Failed to decode grid tile",
+                stop,
+            )?;
+            let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+            stitcher.precheck_decoded_tile(tw, th, tbd, tmono, self.prefer_8bit)?;
             let pixels = self.convert_tile_frame(frame, stop)?;
-            row_tiles.push(pixels);
+            stitcher.push_tile_at(col, pixels, expected_tile, |_| strip_desc.clone())?;
         }
-        Ok(row_tiles)
+        Ok(())
     }
 }
 
-/// Validate a decoded tile set against the declared grid geometry and return
-/// the single authoritative tile size.
+/// Incremental grid stitcher for standalone grids and `iovl` overlay grid layers.
 ///
-/// HEIF/MIAF grids require uniform input-image sizes; placement is computed
-/// from the validated tile-0 size, never from each tile's own decoded dims —
-/// a crafted grid with one differently-sized tile would otherwise be silently
-/// misplaced over earlier tiles or leave zero-filled holes (sweep issue #40).
-/// Tiles must also cover the declared output canvas; larger coverage is the
-/// spec-legal right/bottom-edge crop, clipped per row by the caller.
-/// Shared canvas assembly for managed, AOM and legacy assembly decoding.
-pub(crate) fn stitch_tile_images(
-    tile_images: Vec<PixelBuf>,
+/// Blits each decoded tile directly into the stitched buffer and drops
+/// the tile before decoding the next, keeping peak memory at
+/// `canvas + stitched_layer + 1 tile` instead of `canvas + all tiles + stitched_layer`,
+/// and checks that peak against `max_memory_bytes` before allocating.
+pub(crate) struct GridOverlayStitcher {
+    rows: usize,
     cols: usize,
-    output_width: usize,
-    output_height: usize,
+    declared_out_w: usize,
+    declared_out_h: usize,
+    native_gray: bool,
+    required_tile_dims: Option<(u32, u32)>,
     alloc_pref: crate::alloc_util::AllocPref,
-) -> Result<PixelBuf> {
-    if tile_images.is_empty() || cols == 0 || !tile_images.len().is_multiple_of(cols) {
-        return Err(at!(Error::Malformed("invalid grid tile layout")));
-    }
-    let descriptor = tile_images[0].format();
-    let bpp = descriptor.layout().bytes_per_pixel();
-    let (tile_w, tile_h) =
-        validate_tile_uniformity(&tile_images, cols, output_width, output_height)?;
-    let alloc_size = output_width
-        .checked_mul(output_height)
-        .and_then(|n| n.checked_mul(bpp))
-        .ok_or_else(|| at!(Error::OutOfMemory))?;
-    // Full grid-stitch canvas, sized from the (untrusted) grid output
-    // dimensions → fallible by default.
-    let data = crate::alloc_util::alloc_zeroed::<u8>(alloc_pref, true, alloc_size)?;
-    let mut output = PixelBuf::from_bytes(
-        data,
-        output_width as u32,
-        output_height as u32,
-        descriptor.clone(),
-    )
-    .map_err(|_| {
-        at!(Error::Decode {
-            code: -1,
-            msg: "failed to create output buffer for grid stitch",
-        })
-    })?;
+    max_memory_bytes: Option<u64>,
+    canvas_bytes: u64,
+    expected_tile: Option<(u32, u32, PixelFormat)>,
+    tile_w: usize,
+    tile_h: usize,
+    out_w: usize,
+    out_h: usize,
+    output: Option<PixelBuf>,
+    first_chroma: crate::image::ChromaSampling,
+    tile_idx: usize,
+}
 
-    for (tile_idx, tile) in tile_images.iter().enumerate() {
-        let row = tile_idx / cols;
-        let col = tile_idx % cols;
-        let dst_x = col * tile_w;
-        let dst_y = row * tile_h;
+fn check_stitcher_memory_budget(
+    max_memory_bytes: Option<u64>,
+    canvas_bytes: u64,
+    bytes: u64,
+) -> Result<()> {
+    if canvas_bytes > 0 {
+        crate::overlay::check_iovl_memory_budget(max_memory_bytes, bytes)
+    } else if let Some(limit) = max_memory_bytes
+        && bytes > limit
+    {
+        Err(at!(Error::ResourceLimit(format!(
+            "grid stitch requires {bytes} bytes, exceeding max_memory_bytes {limit}"
+        ))))
+    } else {
+        Ok(())
+    }
+}
+
+impl GridOverlayStitcher {
+    pub(crate) fn new(
+        rows: usize,
+        cols: usize,
+        declared_out_w: usize,
+        declared_out_h: usize,
+        alloc_pref: crate::alloc_util::AllocPref,
+        max_memory_bytes: Option<u64>,
+        canvas_bytes: u64,
+    ) -> Self {
+        Self {
+            rows,
+            cols,
+            declared_out_w,
+            declared_out_h,
+            native_gray: false,
+            required_tile_dims: None,
+            alloc_pref,
+            max_memory_bytes,
+            canvas_bytes,
+            expected_tile: None,
+            tile_w: 0,
+            tile_h: 0,
+            out_w: 0,
+            out_h: 0,
+            output: None,
+            first_chroma: crate::image::ChromaSampling::Cs420,
+            tile_idx: 0,
+        }
+    }
+
+    pub(crate) fn with_native_gray(mut self, native_gray: bool) -> Self {
+        self.native_gray = native_gray;
+        self
+    }
+
+    pub(crate) fn with_required_tile_dims(mut self, tile_w: u32, tile_h: u32) -> Self {
+        self.required_tile_dims = Some((tile_w, tile_h));
+        self
+    }
+
+    /// Validate decoded AV1 tile dimensions, grid coverage, uniformity, and
+    /// `max_memory_bytes` BEFORE converting YUV planes to an RGB(A) `PixelBuf`.
+    pub(crate) fn precheck_decoded_tile(
+        &self,
+        tile_w: u32,
+        tile_h: u32,
+        bit_depth: u8,
+        prefer_8bit: bool,
+    ) -> Result<()> {
+        self.precheck_decoded_tile_with_mono(tile_w, tile_h, bit_depth, false, prefer_8bit)
+    }
+
+    /// Validate decoded AV1 tile dimensions, grid coverage, uniformity, and
+    /// `max_memory_bytes` BEFORE converting YUV planes to an RGB(A)/Gray `PixelBuf`.
+    pub(crate) fn precheck_decoded_tile_with_mono(
+        &self,
+        tile_w: u32,
+        tile_h: u32,
+        bit_depth: u8,
+        is_monochrome: bool,
+        prefer_8bit: bool,
+    ) -> Result<()> {
+        let tile_w_us = tile_w as usize;
+        let tile_h_us = tile_h as usize;
+        if tile_w_us == 0 || tile_h_us == 0 {
+            return Err(at!(Error::Malformed("grid tile has zero dimensions")));
+        }
+        if let Some((req_w, req_h)) = self.required_tile_dims
+            && (tile_w != req_w || tile_h != req_h)
+        {
+            return Err(at!(Error::Malformed(
+                "grid tiles decoded to non-uniform dimensions"
+            )));
+        }
+        let channels = if is_monochrome && self.native_gray {
+            1u64
+        } else {
+            3u64
+        };
+        let bpp_8 = channels;
+        let bpp_16 = channels * 2;
+        let out_bpp = if bit_depth > 8 && !prefer_8bit {
+            bpp_16
+        } else {
+            bpp_8
+        };
+        let conv_peak_bpp = if bit_depth > 8 {
+            if prefer_8bit { bpp_16 + bpp_8 } else { bpp_16 }
+        } else {
+            bpp_8
+        };
+        let tile_conv_peak = u64::from(tile_w)
+            .saturating_mul(u64::from(tile_h))
+            .saturating_mul(conv_peak_bpp);
+        let tile_out_bytes = u64::from(tile_w)
+            .saturating_mul(u64::from(tile_h))
+            .saturating_mul(out_bpp);
+
+        if let Some((exp_w, exp_h, _)) = &self.expected_tile {
+            if tile_w != *exp_w || tile_h != *exp_h {
+                return Err(at!(Error::Malformed(
+                    "Grid tiles have different dimensions"
+                )));
+            }
+            let existing_out_bytes = self.output.as_ref().map_or(0, |o| {
+                u64::from(o.width())
+                    .saturating_mul(u64::from(o.height()))
+                    .saturating_mul(o.format().layout().bytes_per_pixel() as u64)
+            });
+            return check_stitcher_memory_budget(
+                self.max_memory_bytes,
+                self.canvas_bytes,
+                self.canvas_bytes
+                    .saturating_add(existing_out_bytes)
+                    .saturating_add(tile_conv_peak),
+            );
+        }
+
+        let out_w = if self.declared_out_w > 0 {
+            self.declared_out_w
+        } else {
+            tile_w_us
+                .checked_mul(self.cols)
+                .ok_or_else(|| at!(Error::OutOfMemory))?
+        };
+        let out_h = if self.declared_out_h > 0 {
+            self.declared_out_h
+        } else {
+            tile_h_us
+                .checked_mul(self.rows)
+                .ok_or_else(|| at!(Error::OutOfMemory))?
+        };
+        if tile_w_us.checked_mul(self.cols).is_none_or(|w| w < out_w)
+            || tile_h_us.checked_mul(self.rows).is_none_or(|h| h < out_h)
+        {
+            return Err(at!(Error::Malformed(
+                "grid tiles do not cover the declared output dimensions"
+            )));
+        }
+
+        check_stitcher_memory_budget(
+            self.max_memory_bytes,
+            self.canvas_bytes,
+            self.canvas_bytes.saturating_add(tile_conv_peak),
+        )?;
+
+        if !(self.rows == 1
+            && self.cols == 1
+            && out_w == tile_w_us
+            && out_h == tile_h_us
+            && self.required_tile_dims.is_none())
+        {
+            let alloc_size = (out_w as u64)
+                .checked_mul(out_h as u64)
+                .and_then(|n| n.checked_mul(out_bpp))
+                .ok_or_else(|| at!(Error::OutOfMemory))?;
+            check_stitcher_memory_budget(
+                self.max_memory_bytes,
+                self.canvas_bytes,
+                self.canvas_bytes
+                    .saturating_add(tile_out_bytes)
+                    .saturating_add(alloc_size),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_tile(
+        &mut self,
+        tile_px: PixelBuf,
+        chroma: crate::image::ChromaSampling,
+    ) -> Result<()> {
+        let row = self.tile_idx / self.cols;
+        let col = self.tile_idx % self.cols;
+        self.push_tile_at(row, col, tile_px, chroma)
+    }
+
+    pub(crate) fn push_tile_at(
+        &mut self,
+        row: usize,
+        col: usize,
+        tile_px: PixelBuf,
+        chroma: crate::image::ChromaSampling,
+    ) -> Result<()> {
+        check_grid_tile_uniformity(&mut self.expected_tile, &tile_px)?;
+        if let Some((req_w, req_h)) = self.required_tile_dims
+            && (tile_px.width() != req_w || tile_px.height() != req_h)
+        {
+            return Err(at!(Error::Malformed(
+                "grid tiles decoded to non-uniform dimensions"
+            )));
+        }
+        if self.output.is_none() {
+            self.first_chroma = chroma;
+            let tile_w = tile_px.width() as usize;
+            let tile_h = tile_px.height() as usize;
+            let out_w = if self.declared_out_w > 0 {
+                self.declared_out_w
+            } else {
+                tile_w.saturating_mul(self.cols)
+            };
+            let out_h = if self.declared_out_h > 0 {
+                self.declared_out_h
+            } else {
+                tile_h.saturating_mul(self.rows)
+            };
+            if tile_w.saturating_mul(self.cols) < out_w || tile_h.saturating_mul(self.rows) < out_h
+            {
+                return Err(at!(Error::Malformed(
+                    "grid tiles do not cover the declared output dimensions"
+                )));
+            }
+            self.tile_w = tile_w;
+            self.tile_h = tile_h;
+            self.out_w = out_w;
+            self.out_h = out_h;
+
+            let descriptor = tile_px.format();
+            let bpp = descriptor.layout().bytes_per_pixel();
+            let tile_bytes = (tile_w as u64)
+                .saturating_mul(tile_h as u64)
+                .saturating_mul(bpp as u64);
+
+            if self.rows == 1
+                && self.cols == 1
+                && out_w == tile_w
+                && out_h == tile_h
+                && self.required_tile_dims.is_none()
+            {
+                check_stitcher_memory_budget(
+                    self.max_memory_bytes,
+                    self.canvas_bytes,
+                    self.canvas_bytes.saturating_add(tile_bytes),
+                )?;
+                self.output = Some(tile_px);
+                self.tile_idx += 1;
+                return Ok(());
+            }
+
+            let alloc_size = out_w
+                .checked_mul(out_h)
+                .and_then(|n| n.checked_mul(bpp))
+                .ok_or_else(|| at!(Error::OutOfMemory))?;
+            check_stitcher_memory_budget(
+                self.max_memory_bytes,
+                self.canvas_bytes,
+                self.canvas_bytes
+                    .saturating_add(tile_bytes)
+                    .saturating_add(alloc_size as u64),
+            )?;
+            let data = crate::alloc_util::alloc_zeroed::<u8>(self.alloc_pref, true, alloc_size)?;
+            let output = PixelBuf::from_bytes(data, out_w as u32, out_h as u32, descriptor.clone())
+                .map_err(|_| {
+                    at!(Error::Decode {
+                        code: -1,
+                        msg: "failed to create output buffer for grid stitch",
+                    })
+                })?;
+            self.output = Some(output);
+        }
+
+        let output = self.output.as_mut().expect("output initialized on tile 0");
+        let bpp = output.format().layout().bytes_per_pixel();
         stitch_tile_into_buffer(
-            tile,
-            &mut output,
-            dst_x,
-            dst_y,
-            output_width,
-            output_height,
+            &tile_px,
+            output,
+            col * self.tile_w,
+            row * self.tile_h,
+            self.out_w,
+            self.out_h,
             bpp,
         );
+        self.tile_idx += 1;
+        Ok(())
     }
 
-    Ok(output)
+    pub(crate) fn finish(self) -> Result<(PixelBuf, crate::image::ChromaSampling)> {
+        let expected = self.rows.saturating_mul(self.cols);
+        if self.tile_idx != expected {
+            return Err(at!(Error::Malformed(
+                "Tile count doesn't match grid dimensions"
+            )));
+        }
+        let output = self
+            .output
+            .ok_or_else(|| at!(Error::Malformed("invalid grid tile layout")))?;
+        Ok((output, self.first_chroma))
+    }
+
+    pub(crate) fn finish_sparse(self, fallback_descriptor: &PixelFormat) -> Result<PixelBuf> {
+        if let Some(output) = self.output {
+            return Ok(output);
+        }
+        let bpp = fallback_descriptor.layout().bytes_per_pixel();
+        let alloc_size = self
+            .declared_out_w
+            .checked_mul(self.declared_out_h)
+            .and_then(|n| n.checked_mul(bpp))
+            .ok_or_else(|| at!(Error::OutOfMemory))?;
+        check_stitcher_memory_budget(
+            self.max_memory_bytes,
+            self.canvas_bytes,
+            self.canvas_bytes.saturating_add(alloc_size as u64),
+        )?;
+        let data = crate::alloc_util::alloc_zeroed::<u8>(self.alloc_pref, true, alloc_size)?;
+        PixelBuf::from_bytes(
+            data,
+            self.declared_out_w as u32,
+            self.declared_out_h as u32,
+            fallback_descriptor.clone(),
+        )
+        .map_err(|_| {
+            at!(Error::Decode {
+                code: -1,
+                msg: "failed to create output buffer for grid stitch",
+            })
+        })
+    }
 }
 
 /// Verify every decoded grid tile has uniform dimensions and pixel format.
@@ -216,37 +516,6 @@ pub(crate) fn check_grid_tile_uniformity(
     }
 }
 
-/// Stitch one horizontal row of decoded grid tiles into an already-allocated view.
-pub(crate) fn stitch_tile_row_into_view(
-    tiles: &[PixelBuf],
-    dst: &mut PixelViewMut<'_>,
-    output_width: usize,
-    strip_h: usize,
-    bpp: usize,
-) {
-    for py in 0..strip_h {
-        let dst_row = dst.row_mut(py as u32);
-        let mut x_offset = 0usize;
-        for tile in tiles {
-            let tile_w = tile.width() as usize;
-            let actual_w = tile_w.min(output_width.saturating_sub(x_offset));
-            // Guard the source row by each tile's own height: tiles in a grid
-            // row may decode to different heights and `strip_h` comes from the
-            // first tile, so a shorter tile would make `tile.row(py)` panic.
-            // Off-canvas (actual_w == 0) or too-short tiles contribute nothing;
-            // still advance `x_offset` so later tiles in the row line up.
-            if actual_w != 0 && (py as u32) < tile.height() {
-                let tile_slice = tile.as_view();
-                let src = tile_slice.row(py as u32);
-                let copy_bytes = actual_w * bpp;
-                let dst_start = x_offset * bpp;
-                dst_row[dst_start..dst_start + copy_bytes].copy_from_slice(&src[..copy_bytes]);
-            }
-            x_offset += tile_w;
-        }
-    }
-}
-
 /// Validate that `rows * cols` is non-zero and matches `tile_count` (`dimg` entries).
 pub(crate) fn check_grid_tile_count(rows: usize, cols: usize, tile_count: usize) -> Result<usize> {
     let expected = rows
@@ -260,40 +529,343 @@ pub(crate) fn check_grid_tile_count(rows: usize, cols: usize, tile_count: usize)
     Ok(expected)
 }
 
-/// Validate one decoded tile-row against the grid's running `(w, h, format)`
-/// expectation and verify full canvas coverage (`tile_w * cols >= output_width`,
-/// `tile_h * rows >= output_height`).
-pub(crate) fn validate_grid_row_coverage(
-    row_tiles: &[PixelBuf],
-    expected_tile: &mut Option<(u32, u32, PixelFormat)>,
-    rows: usize,
-    cols: usize,
-    output_width: usize,
-    output_height: usize,
+#[expect(clippy::too_many_arguments, reason = "internal grid-tile blitter")]
+pub(crate) fn blit_tile_into_strip_view(
+    tile: &PixelBuf,
+    col: usize,
+    tile_w: usize,
+    dst: &mut PixelViewMut<'_>,
+    window_x: usize,
+    window_w: usize,
+    local_y0: usize,
+    strip_h: usize,
+    bpp: usize,
+) {
+    let win_x1 = window_x + window_w;
+    let tile_x0 = col * tile_w;
+    let tile_x1 = tile_x0 + tile.width() as usize;
+    let copy_x0 = tile_x0.max(window_x);
+    let copy_x1 = tile_x1.min(win_x1);
+    if copy_x0 >= copy_x1 {
+        return;
+    }
+    let src_x = copy_x0 - tile_x0;
+    let dst_x = copy_x0 - window_x;
+    let copy_bytes = (copy_x1 - copy_x0) * bpp;
+    let dst_start = dst_x * bpp;
+    let src_start = src_x * bpp;
+    let tile_view = tile.as_view();
+    let tile_h = tile.height();
+    for dy in 0..strip_h {
+        let src_y = (local_y0 + dy) as u32;
+        if src_y < tile_h {
+            let src_row = tile_view.row(src_y);
+            let dst_row = dst.row_mut(dy as u32);
+            dst_row[dst_start..dst_start + copy_bytes]
+                .copy_from_slice(&src_row[src_start..src_start + copy_bytes]);
+        }
+    }
+}
+
+pub(crate) struct TileRowBudgetSpec {
+    pub(crate) tile_w: u32,
+    pub(crate) tile_h: u32,
+    pub(crate) bit_depth: u8,
+    pub(crate) is_monochrome: bool,
+    pub(crate) native_gray: bool,
+    pub(crate) prefer_8bit: bool,
+    pub(crate) strip_w: u32,
+    pub(crate) strip_h: u32,
+    pub(crate) strip_bpp: Option<u64>,
+}
+
+/// Check `max_memory_bytes` for one grid tile in a strip row, modeling sequential peaks:
+/// - Before the row strip exists (`col == 0`): Peak 1 = `conv_bytes` (including 16->8 transient),
+///   Peak 2 = `tile_out_bytes + strip_bytes` (once 16-bit intermediate has been dropped).
+/// - Once the row strip exists (`col > 0`): `strip_bytes + conv_bytes` simultaneously live,
+///   using the allocated strip's actual `strip_bpp`.
+pub(crate) fn check_tile_row_strip_budget(
+    max_memory_bytes: Option<u64>,
+    spec: TileRowBudgetSpec,
 ) -> Result<()> {
-    if row_tiles.is_empty() || row_tiles.len() != cols {
-        return Err(at!(Error::Malformed(
-            "Tile count doesn't match grid dimensions"
-        )));
+    let ch = if spec.is_monochrome && spec.native_gray {
+        1u64
+    } else {
+        3
+    };
+    let conv_bpp = if spec.bit_depth > 8 {
+        if spec.prefer_8bit { ch * 3 } else { ch * 2 }
+    } else {
+        ch
+    };
+    let tile_out_bpp = if spec.bit_depth > 8 && !spec.prefer_8bit {
+        ch * 2
+    } else {
+        ch
+    };
+    let conv_bytes = u64::from(spec.tile_w)
+        .saturating_mul(u64::from(spec.tile_h))
+        .saturating_mul(conv_bpp);
+    let tile_out_bytes = u64::from(spec.tile_w)
+        .saturating_mul(u64::from(spec.tile_h))
+        .saturating_mul(tile_out_bpp);
+    let strip_bpp = spec.strip_bpp.unwrap_or(tile_out_bpp);
+    let strip_bytes = u64::from(spec.strip_w)
+        .saturating_mul(u64::from(spec.strip_h))
+        .saturating_mul(strip_bpp);
+    let required = if spec.strip_bpp.is_some() {
+        strip_bytes.saturating_add(conv_bytes)
+    } else {
+        conv_bytes.max(tile_out_bytes.saturating_add(strip_bytes))
+    };
+    check_stitcher_memory_budget(max_memory_bytes, 0, required)
+}
+
+/// Incremental per-row strip stitcher for streaming / seekable / coroutine grids.
+///
+/// Decodes, converts, and blits one tile at a time directly into the output row
+/// strip and drops each tile before the next, keeping peak memory at
+/// `strip + 1 tile` instead of `row_tiles + strip`.
+pub(crate) struct GridRowStripStitcher {
+    grid_rows: usize,
+    cols: usize,
+    coded_w: u32,
+    coded_h: u32,
+    coded_y_offset: u32,
+    crop_y0: u32,
+    crop_y1: u32,
+    win_x: u32,
+    out_w: u32,
+    required_tile_dims: Option<(u32, u32)>,
+    max_memory_bytes: Option<u64>,
+    native_gray: bool,
+    first_tile_h: Option<u32>,
+    tile_w: Option<u32>,
+    local_y0: u32,
+    strip_h: u32,
+    next_coded_y: u32,
+    row_empty: bool,
+    strip: Option<PixelBuf>,
+}
+
+impl GridRowStripStitcher {
+    #[expect(clippy::too_many_arguments, reason = "row strip configuration")]
+    pub(crate) fn new(
+        grid_rows: usize,
+        cols: usize,
+        coded_w: u32,
+        coded_h: u32,
+        coded_y_offset: u32,
+        crop_y0: u32,
+        crop_y1: u32,
+        win_x: u32,
+        out_w: u32,
+        max_memory_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            grid_rows,
+            cols,
+            coded_w,
+            coded_h,
+            coded_y_offset,
+            crop_y0,
+            crop_y1,
+            win_x,
+            out_w,
+            required_tile_dims: None,
+            max_memory_bytes,
+            native_gray: false,
+            first_tile_h: None,
+            tile_w: None,
+            local_y0: 0,
+            strip_h: 0,
+            next_coded_y: coded_y_offset,
+            row_empty: false,
+            strip: None,
+        }
     }
-    for tile in row_tiles {
-        check_grid_tile_uniformity(expected_tile, tile)?;
+
+    pub(crate) fn with_native_gray(mut self, native_gray: bool) -> Self {
+        self.native_gray = native_gray;
+        self
     }
-    let &(tile_w, tile_h, _) = expected_tile.as_ref().expect("row_tiles is non-empty");
-    if (tile_w as usize).saturating_mul(cols) < output_width
-        || (tile_h as usize).saturating_mul(rows) < output_height
-    {
-        return Err(at!(Error::Malformed(
-            "grid tiles do not cover the declared output dimensions"
-        )));
+
+    pub(crate) fn with_required_tile_dims(mut self, tile_w: u32, tile_h: u32) -> Self {
+        self.required_tile_dims = Some((tile_w, tile_h));
+        self
     }
-    Ok(())
+
+    pub(crate) fn precheck_decoded_tile(
+        &self,
+        tile_w: u32,
+        tile_h: u32,
+        bit_depth: u8,
+        is_monochrome: bool,
+        prefer_8bit: bool,
+    ) -> Result<()> {
+        if tile_w == 0 || tile_h == 0 {
+            return Err(at!(Error::Malformed("grid tile has zero dimensions")));
+        }
+        if let Some((req_w, req_h)) = self.required_tile_dims
+            && (tile_w != req_w || tile_h != req_h)
+        {
+            return Err(at!(Error::Malformed(
+                "grid tiles decoded to non-uniform dimensions"
+            )));
+        }
+        if self.first_tile_h.is_none()
+            && ((tile_w as usize).saturating_mul(self.cols) < self.coded_w as usize
+                || (tile_h as usize).saturating_mul(self.grid_rows) < self.coded_h as usize)
+        {
+            return Err(at!(Error::Malformed(
+                "grid tiles do not cover the declared output dimensions"
+            )));
+        }
+        let (strip_w, strip_h, strip_bpp) = match &self.strip {
+            Some(s) => (
+                s.width(),
+                s.height(),
+                Some(s.format().layout().bytes_per_pixel() as u64),
+            ),
+            None => {
+                let row_h = tile_h.min(self.coded_h.saturating_sub(self.coded_y_offset));
+                let row_y0 = self.coded_y_offset;
+                let row_y1 = row_y0.saturating_add(row_h);
+                let ov_y0 = row_y0.max(self.crop_y0);
+                let ov_y1 = row_y1.min(self.crop_y1);
+                let sh = if row_h == 0 || ov_y0 >= ov_y1 {
+                    0
+                } else {
+                    ov_y1 - ov_y0
+                };
+                (self.out_w, sh, None)
+            }
+        };
+        check_tile_row_strip_budget(
+            self.max_memory_bytes,
+            TileRowBudgetSpec {
+                tile_w,
+                tile_h,
+                bit_depth,
+                is_monochrome,
+                native_gray: self.native_gray,
+                prefer_8bit,
+                strip_w,
+                strip_h,
+                strip_bpp,
+            },
+        )
+    }
+
+    pub(crate) fn push_tile_at(
+        &mut self,
+        col: usize,
+        tile: PixelBuf,
+        expected_tile: &mut Option<(u32, u32, PixelFormat)>,
+        make_strip_desc: impl FnOnce(&PixelFormat) -> PixelFormat,
+    ) -> Result<()> {
+        check_grid_tile_uniformity(expected_tile, &tile)?;
+        if let Some((req_w, req_h)) = self.required_tile_dims
+            && (tile.width() != req_w || tile.height() != req_h)
+        {
+            return Err(at!(Error::Malformed(
+                "grid tiles decoded to non-uniform dimensions"
+            )));
+        }
+        if self.first_tile_h.is_none() {
+            if (tile.width() as usize).saturating_mul(self.cols) < self.coded_w as usize
+                || (tile.height() as usize).saturating_mul(self.grid_rows) < self.coded_h as usize
+            {
+                return Err(at!(Error::Malformed(
+                    "grid tiles do not cover the declared output dimensions"
+                )));
+            }
+            let strip_desc = make_strip_desc(tile.format());
+            if tile.format().layout() != strip_desc.layout() {
+                return Err(at!(Error::Malformed(
+                    "grid tile pixel layout does not match strip format"
+                )));
+            }
+            let tile_h = tile.height();
+            let row_h = tile_h.min(self.coded_h.saturating_sub(self.coded_y_offset));
+            let row_y0 = self.coded_y_offset;
+            let row_y1 = row_y0.saturating_add(row_h);
+            self.first_tile_h = Some(tile_h);
+            self.tile_w = Some(tile.width());
+            self.next_coded_y = row_y1;
+            if row_h == 0 {
+                self.row_empty = true;
+                return Ok(());
+            }
+            let ov_y0 = row_y0.max(self.crop_y0);
+            let ov_y1 = row_y1.min(self.crop_y1);
+            if ov_y0 < ov_y1 {
+                let local_y0 = ov_y0 - row_y0;
+                let strip_h = ov_y1 - ov_y0;
+                self.local_y0 = local_y0;
+                self.strip_h = strip_h;
+                let tile_bytes = u64::from(tile.width())
+                    .saturating_mul(u64::from(tile.height()))
+                    .saturating_mul(tile.format().layout().bytes_per_pixel() as u64);
+                let strip_bytes = u64::from(self.out_w)
+                    .saturating_mul(u64::from(strip_h))
+                    .saturating_mul(strip_desc.layout().bytes_per_pixel() as u64);
+                check_stitcher_memory_budget(
+                    self.max_memory_bytes,
+                    0,
+                    tile_bytes.saturating_add(strip_bytes),
+                )?;
+                let strip = PixelBuf::new(self.out_w, strip_h, strip_desc)
+                    .map_err(|_| at!(Error::OutOfMemory))?;
+                self.strip = Some(strip);
+            }
+        }
+        if let Some(ref mut strip) = self.strip {
+            let tile_w = self.tile_w.expect("tile_w initialized with strip") as usize;
+            let bpp = strip.format().layout().bytes_per_pixel();
+            let mut sm = strip.as_view_mut();
+            blit_tile_into_strip_view(
+                &tile,
+                col,
+                tile_w,
+                &mut sm,
+                self.win_x as usize,
+                self.out_w as usize,
+                self.local_y0 as usize,
+                self.strip_h as usize,
+                bpp,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn row_empty(&self) -> bool {
+        self.row_empty
+    }
+
+    pub(crate) fn take_strip(self) -> (u32, Option<PixelBuf>) {
+        (self.next_coded_y, self.strip)
+    }
 }
 
 /// Stitch one horizontal row of decoded grid tiles into a freshly allocated strip buffer.
+#[cfg(test)]
 pub(crate) fn stitch_tile_row(
     tiles: &[PixelBuf],
     output_width: u32,
+    strip_h: u32,
+    strip_desc: &PixelFormat,
+) -> Result<PixelBuf> {
+    stitch_tile_row_window(tiles, 0, output_width, 0, strip_h, strip_desc)
+}
+
+/// Stitch a cropped horizontal+vertical window of a decoded grid tile-row.
+#[cfg(test)]
+pub(crate) fn stitch_tile_row_window(
+    tiles: &[PixelBuf],
+    window_x: u32,
+    window_w: u32,
+    local_y0: u32,
     strip_h: u32,
     strip_desc: &PixelFormat,
 ) -> Result<PixelBuf> {
@@ -315,21 +887,48 @@ pub(crate) fn stitch_tile_row(
             )));
         }
     }
-    if (first_w as usize).saturating_mul(tiles.len()) < output_width as usize {
+    if (first_w as usize).saturating_mul(tiles.len()) < (window_x as usize) + (window_w as usize) {
         return Err(at!(Error::Malformed(
             "grid tiles do not cover the declared output dimensions"
         )));
     }
     let bpp = strip_desc.layout().bytes_per_pixel();
-    let mut strip = PixelBuf::new(output_width, strip_h, strip_desc.clone())
+    let mut strip = PixelBuf::new(window_w, strip_h, strip_desc.clone())
         .map_err(|_| at!(Error::OutOfMemory))?;
     {
         let mut sm = strip.as_view_mut();
-        stitch_tile_row_into_view(tiles, &mut sm, output_width as usize, strip_h as usize, bpp);
+        let win_x1 = window_x as usize + window_w as usize;
+        let tile_w = first_w as usize;
+        for (col, tile) in tiles.iter().enumerate() {
+            let tile_x0 = col * tile_w;
+            let tile_x1 = tile_x0 + tile_w;
+            let copy_x0 = tile_x0.max(window_x as usize);
+            let copy_x1 = tile_x1.min(win_x1);
+            if copy_x0 >= copy_x1 {
+                continue;
+            }
+            let src_x = copy_x0 - tile_x0;
+            let dst_x = copy_x0 - window_x as usize;
+            let copy_bytes = (copy_x1 - copy_x0) * bpp;
+            let dst_start = dst_x * bpp;
+            let src_start = src_x * bpp;
+            let tile_view = tile.as_view();
+            let tile_h = tile.height();
+            for dy in 0..strip_h as usize {
+                let src_y = local_y0 as usize + dy;
+                if (src_y as u32) < tile_h {
+                    let src_row = tile_view.row(src_y as u32);
+                    let dst_row = sm.row_mut(dy as u32);
+                    dst_row[dst_start..dst_start + copy_bytes]
+                        .copy_from_slice(&src_row[src_start..src_start + copy_bytes]);
+                }
+            }
+        }
     }
     Ok(strip)
 }
 
+#[cfg(test)]
 fn validate_tile_uniformity(
     tile_images: &[PixelBuf],
     cols: usize,
@@ -518,5 +1117,64 @@ mod stitch_tests {
             matches!(err.error(), Error::Malformed(_)),
             "expected Malformed error, got {err}"
         );
+    }
+
+    #[test]
+    fn ten_bit_prefer_8bit_row_strip_separates_conversion_peak_from_strip_alloc() {
+        // 1x1 10-bit RGB tile (100x100) decoded with `prefer_8bit = true`:
+        // - Peak 1 (16-to-8 conversion): 100*100 * (6 + 3) = 90,000 B
+        // - Peak 2 (8-bit tile + 8-bit strip): 30,000 + 30,000 = 60,000 B
+        // Sequential max = 90,000 B (whereas conv_peak + strip would be 120,000 B).
+        let mut stitcher =
+            GridRowStripStitcher::new(1, 1, 100, 100, 0, 0, 100, 0, 100, Some(90_000));
+        stitcher
+            .precheck_decoded_tile(100, 100, 10, false, true)
+            .expect("90,000 B fits both sequential Peak 1 (90,000) and Peak 2 (60,000)");
+        let tile8 = PixelBuf::new(100, 100, PixelFormat::RGB8_SRGB).unwrap();
+        let mut expected = None;
+        stitcher
+            .push_tile_at(0, tile8, &mut expected, |_| PixelFormat::RGB8_SRGB)
+            .expect("push_tile_at with 8-bit tile + 8-bit strip = 60,000 B must succeed");
+        let (_, strip) = stitcher.take_strip();
+        assert!(strip.is_some());
+
+        let under = GridRowStripStitcher::new(1, 1, 100, 100, 0, 0, 100, 0, 100, Some(89_999));
+        assert!(
+            under
+                .precheck_decoded_tile(100, 100, 10, false, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mixed_depth_tile_budget_charges_allocated_16bit_strip_bpp() {
+        // 1x3 grid: 300x100 strip allocated for 16-bit tile 0 (300*100*6 = 180,000 B).
+        // Tile 0 (100x100 RGB16 = 60,000 B) fits within 269,999 B (180,000 + 60,000 = 240,000 B).
+        // Tile 1 arrives as an oversized 8-bit tile (300*100 RGB8 = 90,000 B):
+        // real simultaneous memory is 180,000 + 90,000 = 270,000 B (not 90,000 + 90,000).
+        let mut stitcher =
+            GridRowStripStitcher::new(1, 3, 300, 100, 0, 0, 100, 0, 300, Some(269_999));
+        let tile16 = PixelBuf::new(100, 100, PixelFormat::RGB16_SRGB).unwrap();
+        let mut expected = None;
+        stitcher
+            .push_tile_at(0, tile16, &mut expected, |_| PixelFormat::RGB16_SRGB)
+            .expect("tile 0 (240,000 B total) fits within 269,999 B");
+        let err = stitcher
+            .precheck_decoded_tile(300, 100, 8, false, false)
+            .expect_err(
+                "oversized 8-bit tile 1 must charge the 16-bit strip (180,000 + 90,000 > 269,999)",
+            );
+        assert!(matches!(err.error(), Error::ResourceLimit(_)));
+
+        let mut ok_stitcher =
+            GridRowStripStitcher::new(1, 3, 300, 100, 0, 0, 100, 0, 300, Some(270_000));
+        let tile16_ok = PixelBuf::new(100, 100, PixelFormat::RGB16_SRGB).unwrap();
+        let mut expected_ok = None;
+        ok_stitcher
+            .push_tile_at(0, tile16_ok, &mut expected_ok, |_| PixelFormat::RGB16_SRGB)
+            .unwrap();
+        ok_stitcher
+            .precheck_decoded_tile(300, 100, 8, false, false)
+            .expect("270,000 B exact budget fits 180,000 B 16-bit strip + 90,000 B 8-bit tile");
     }
 }
