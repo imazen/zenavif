@@ -586,6 +586,15 @@ pub(super) enum AomBatchPulse<'a> {
 }
 
 #[cfg_attr(not(feature = "zenav1-aom"), allow(dead_code))]
+fn aom_batch_outcome<R>(res: &Result<R>) -> zencodec::how_far::Outcome {
+    match res {
+        Ok(_) => zencodec::how_far::Outcome::Succeeded,
+        Err(e) if matches!(e.error(), Error::Cancelled(_)) => zencodec::how_far::Outcome::Cancelled,
+        Err(_) => zencodec::how_far::Outcome::Failed,
+    }
+}
+
+#[cfg_attr(not(feature = "zenav1-aom"), allow(dead_code))]
 impl<'a> AomBatchPulse<'a> {
     pub(super) fn new(
         pulse: Option<&'a dyn zencodec::Pulse>,
@@ -613,19 +622,14 @@ impl<'a> AomBatchPulse<'a> {
         &mut self,
         f: impl FnOnce(Option<&dyn zencodec::Pulse>) -> Result<R>,
     ) -> Result<R> {
-        use zencodec::how_far::{Outcome, Report as _};
+        use zencodec::how_far::Report as _;
         match self {
             Self::Single(p) => f(Some(*p)),
             Self::Children(q) => {
                 let child = q.pop_front();
                 let res = f(child.as_ref().map(|c| c as &dyn zencodec::Pulse));
                 if let Some(c) = child {
-                    let outcome = if res.is_ok() {
-                        Outcome::Succeeded
-                    } else {
-                        Outcome::Failed
-                    };
-                    let _ = c.finish(outcome);
+                    let _ = c.finish(aom_batch_outcome(&res));
                 }
                 res
             }
@@ -659,7 +663,7 @@ impl<'a> AomBatchPulse<'a> {
         name: &'static str,
         f: impl FnOnce(AomBatchPulse<'_>) -> Result<R>,
     ) -> Result<R> {
-        use zencodec::how_far::{Outcome, Report as _};
+        use zencodec::how_far::Report as _;
         match self {
             Self::Single(p) => f(AomBatchPulse::new(Some(*p), count, name)),
             Self::Children(q) => {
@@ -671,12 +675,7 @@ impl<'a> AomBatchPulse<'a> {
                 );
                 let res = f(sub);
                 if let Some(c) = child {
-                    let outcome = if res.is_ok() {
-                        Outcome::Succeeded
-                    } else {
-                        Outcome::Failed
-                    };
-                    let _ = c.finish(outcome);
+                    let _ = c.finish(aom_batch_outcome(&res));
                 }
                 res
             }

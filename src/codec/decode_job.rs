@@ -981,7 +981,7 @@ impl AvifDecodeJob {
         Ok(AvifAnimationFrameDecoder {
             anim_decoder: anim_dec,
             frames_decoded: 0,
-            pulse: self.pulse,
+            job_control: crate::cancel::SessionControl::new(self.pulse, None),
             failed: false,
             start_frame_index: self.start_frame_index,
             info: Arc::new(base_info),

@@ -61,14 +61,41 @@ impl ManagedRav1d {
         }
 
         if let Some(p) = pulse {
-            let invalidate = InvalidateOnUnwind(Some(&mut self.reusable));
-            // Keep `SharedPulse` installed across calls within one decode so
-            // rav1d-safe preserves cumulative progress across primary+alpha or
-            // grid tiles; callers clear once via `clear_pulse`.
-            self.decoder.set_pulse(Some(p.clone()));
-            let out = decode(&mut self.decoder);
-            invalidate.disarm();
-            return out;
+            if !stop.may_stop() {
+                let invalidate = InvalidateOnUnwind(Some(&mut self.reusable));
+                // Keep `SharedPulse` installed across calls within one decode so
+                // rav1d-safe preserves cumulative progress across primary+alpha or
+                // grid tiles; callers clear once via `clear_pulse`.
+                self.decoder.set_pulse(Some(p.clone()));
+                let out = decode(&mut self.decoder);
+                invalidate.disarm();
+                return out;
+            }
+            return crate::cancel::with_relayed_stop(stop, |token| {
+                use zencodec::how_far::Pulse as _;
+                struct ArcStop(std::sync::Arc<dyn Stop>);
+                impl Stop for ArcStop {
+                    fn check(&self) -> std::result::Result<(), enough::StopReason> {
+                        self.0.check()
+                    }
+                    fn may_stop(&self) -> bool {
+                        self.0.may_stop()
+                    }
+                }
+                let invalidate = InvalidateOnUnwind(Some(&mut self.reusable));
+                if let Some(tok) = token {
+                    let combined = zencodec::how_far::WithStop::new(p, ArcStop(tok))
+                        .share()
+                        .unwrap_or_else(|_| p.clone());
+                    self.decoder.set_pulse(Some(combined));
+                } else {
+                    self.decoder.set_pulse(Some(p.clone()));
+                }
+                let out = decode(&mut self.decoder);
+                self.decoder.set_pulse(Some(p.clone()));
+                invalidate.disarm();
+                out
+            });
         }
         // Unconditionally clear any prior pulse when this call passes `None`
         // so a later frame never inherits a previous call's pulse.

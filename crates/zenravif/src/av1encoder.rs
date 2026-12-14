@@ -3461,9 +3461,11 @@ fn encode_to_av1<P: zenrav1e::Pixel>(
         };
         if let Some(ref pulse) = p.pulse {
             if almost_enough::Stop::may_stop(&extra) {
-                let combined =
-                    how_far::Pulse::share(&how_far::WithStop::new(pulse.as_pulse(), extra))
-                        .unwrap_or_else(|_| pulse.clone());
+                // Wrap `pulse` (`&SharedPulse`, which is itself infallibly
+                // shareable) rather than `pulse.as_pulse()`, so custom inner
+                // `Pulse` impls returning `NotShareable` never drop `extra`.
+                let combined = how_far::Pulse::share(&how_far::WithStop::new(pulse, extra))
+                    .unwrap_or_else(|_| pulse.clone());
                 ctx.set_pulse(combined);
             } else {
                 ctx.set_pulse(pulse.clone());
@@ -3664,6 +3666,7 @@ mod pulse_cancel_tests {
     struct TriggerTokenOnAdvance {
         advances: Arc<AtomicU64>,
         token: CancellationToken,
+        allow_share: bool,
     }
 
     impl almost_enough::Stop for TriggerTokenOnAdvance {
@@ -3710,39 +3713,48 @@ mod pulse_cancel_tests {
         }
 
         fn share(&self) -> core::result::Result<how_far::SharedPulse, how_far::PlanError> {
-            Ok(how_far::SharedPulse::new(self.clone()))
+            if self.allow_share {
+                Ok(how_far::SharedPulse::new(self.clone()))
+            } else {
+                Err(how_far::PlanError::NotShareable)
+            }
         }
     }
 
     #[test]
     fn with_pulse_preserves_cancellation_token_inside_still_encode() {
-        let token = CancellationToken::new();
-        let advances = Arc::new(AtomicU64::new(0));
-        let pulse = how_far::SharedPulse::new(TriggerTokenOnAdvance {
-            advances: Arc::clone(&advances),
-            token: token.clone(),
-        });
-        let (w, h) = (128, 128);
-        let pixels: Vec<RGB8> = (0..w * h)
-            .map(|i| RGB8::new((i * 13) as u8, (i * 29) as u8, (i * 7) as u8))
-            .collect();
-        let err = match Encoder::new()
-            .with_speed(6)
-            .with_num_threads(Some(1))
-            .with_pulse(pulse)
-            .with_cancellation_token(token)
-            .encode_rgb(Img::new(&pixels, w, h))
-        {
-            Ok(_) => panic!("expected encode_rgb to cancel mid-encode"),
-            Err(err) => err,
-        };
-        assert!(
-            matches!(err.error(), Error::Cancelled),
-            "expected Cancelled when CancellationToken triggers mid-encode alongside with_pulse, got {err:?}"
-        );
-        assert!(
-            advances.load(Ordering::Relaxed) >= 1,
-            "expected CancellationToken to fire inside still-encode superblock loop"
-        );
+        for allow_share in [true, false] {
+            let token = CancellationToken::new();
+            let advances = Arc::new(AtomicU64::new(0));
+            let pulse = how_far::SharedPulse::new(TriggerTokenOnAdvance {
+                advances: Arc::clone(&advances),
+                token: token.clone(),
+                allow_share,
+            });
+            let (w, h) = (128, 128);
+            let pixels: Vec<RGB8> = (0..w * h)
+                .map(|i| RGB8::new((i * 13) as u8, (i * 29) as u8, (i * 7) as u8))
+                .collect();
+            let err = match Encoder::new()
+                .with_speed(6)
+                .with_num_threads(Some(1))
+                .with_pulse(pulse)
+                .with_cancellation_token(token)
+                .encode_rgb(Img::new(&pixels, w, h))
+            {
+                Ok(_) => {
+                    panic!("expected encode_rgb to cancel mid-encode (allow_share={allow_share})")
+                }
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err.error(), Error::Cancelled),
+                "expected Cancelled when CancellationToken triggers mid-encode alongside with_pulse (allow_share={allow_share}), got {err:?}"
+            );
+            assert!(
+                advances.load(Ordering::Relaxed) >= 1,
+                "expected CancellationToken to fire inside still-encode superblock loop (allow_share={allow_share})"
+            );
+        }
     }
 }

@@ -58,6 +58,350 @@ pub(crate) fn with_relayed_stop<S: enough::Stop + ?Sized, R>(
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::with_relayed_stop;
 
+/// Combines up to two borrowed [`enough::Stop`] controls while preserving an
+/// accurate [`Stop::may_stop`] fast path so inert pairs never spawn a relay.
+pub(crate) struct Stops<'a, A: enough::Stop + ?Sized, B: enough::Stop + ?Sized>(
+    pub(crate) Option<&'a A>,
+    pub(crate) Option<&'a B>,
+);
+
+impl<A: enough::Stop + ?Sized, B: enough::Stop + ?Sized> enough::Stop for Stops<'_, A, B> {
+    fn check(&self) -> Result<(), enough::StopReason> {
+        if let Some(stop) = self.0 {
+            stop.check()?;
+        }
+        if let Some(stop) = self.1 {
+            stop.check()?;
+        }
+        Ok(())
+    }
+
+    fn may_stop(&self) -> bool {
+        self.0.is_some_and(enough::Stop::may_stop) || self.1.is_some_and(enough::Stop::may_stop)
+    }
+}
+
+/// Persistent wrapper keeping one stable [`zencodec::SharedPulse`] identity
+/// across repeated backend calls so decoders/encoders (`rav1d-safe`,
+/// `zenrav1e`) retain cumulative progress totals while still enforcing an
+/// owned `Stop` and a transiently swapped per-call stop.
+#[derive(Clone)]
+#[allow(dead_code)] // Only built when zencodec/media paths are exercised.
+pub(crate) struct SessionControl {
+    inner: std::sync::Arc<SessionControlInner>,
+    shared: zencodec::SharedPulse,
+}
+
+struct SessionControlInner {
+    owned_pulse: Option<zencodec::SharedPulse>,
+    owned_stop: Option<std::sync::Arc<dyn enough::Stop>>,
+    call_stop: std::sync::Mutex<Option<std::sync::Arc<dyn enough::Stop>>>,
+}
+
+#[derive(Clone)]
+struct SessionControlHandle(std::sync::Arc<SessionControlInner>);
+
+struct SessionControlStop(std::sync::Arc<SessionControlInner>);
+
+impl enough::Stop for SessionControlStop {
+    #[track_caller]
+    fn check(&self) -> Result<(), enough::StopReason> {
+        check_session_stops(&self.0)
+    }
+
+    fn may_stop(&self) -> bool {
+        may_session_stop(&self.0)
+    }
+}
+
+fn check_session_stops(inner: &SessionControlInner) -> Result<(), enough::StopReason> {
+    use enough::Stop as _;
+    if let Some(ref p) = inner.owned_pulse {
+        p.check()?;
+    }
+    if let Some(ref s) = inner.owned_stop {
+        s.check()?;
+    }
+    let call_stop = inner
+        .call_stop
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(s) = call_stop {
+        s.check()?;
+    }
+    Ok(())
+}
+
+fn may_session_stop(inner: &SessionControlInner) -> bool {
+    inner
+        .owned_pulse
+        .as_ref()
+        .is_some_and(enough::Stop::may_stop)
+        || inner
+            .owned_stop
+            .as_ref()
+            .is_some_and(enough::Stop::may_stop)
+        || inner
+            .call_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(enough::Stop::may_stop)
+}
+
+fn split_with_session_control<'a>(
+    base: &'a (dyn zencodec::Pulse + 'a),
+    inner: &std::sync::Arc<SessionControlInner>,
+    execution: zencodec::how_far::Execution,
+    parts: &[zencodec::how_far::PhaseSpec<'_>],
+) -> Result<Vec<zencodec::how_far::Child<'a>>, zencodec::how_far::PlanError> {
+    let children = base.split(execution, parts)?;
+    Ok(children
+        .into_iter()
+        .map(|child| {
+            zencodec::how_far::Child::new(SessionControlChild {
+                child,
+                inner: std::sync::Arc::clone(inner),
+            })
+        })
+        .collect())
+}
+
+struct SessionControlChild<'a> {
+    child: zencodec::how_far::Child<'a>,
+    inner: std::sync::Arc<SessionControlInner>,
+}
+
+impl enough::Stop for SessionControlChild<'_> {
+    #[track_caller]
+    fn check(&self) -> Result<(), enough::StopReason> {
+        (&self.child as &dyn zencodec::Pulse).check()?;
+        check_session_stops(&self.inner)
+    }
+
+    fn may_stop(&self) -> bool {
+        (&self.child as &dyn zencodec::Pulse).may_stop() || may_session_stop(&self.inner)
+    }
+}
+
+impl zencodec::how_far::Report for SessionControlChild<'_> {
+    #[track_caller]
+    fn advance(&self, n: u64) {
+        (&self.child as &dyn zencodec::Pulse).advance(n);
+    }
+
+    fn may_report(&self) -> bool {
+        (&self.child as &dyn zencodec::Pulse).may_report()
+    }
+}
+
+impl zencodec::Pulse for SessionControlChild<'_> {
+    #[track_caller]
+    fn record_issue(&self, error: zencodec::how_far::PlanError) {
+        (&self.child as &dyn zencodec::Pulse).record_issue(error);
+    }
+
+    fn split(
+        &self,
+        execution: zencodec::how_far::Execution,
+        parts: &[zencodec::how_far::PhaseSpec<'_>],
+    ) -> Result<Vec<zencodec::how_far::Child<'_>>, zencodec::how_far::PlanError> {
+        split_with_session_control(&self.child, &self.inner, execution, parts)
+    }
+
+    fn start(&self) -> Result<(), zencodec::how_far::PlanError> {
+        (&self.child as &dyn zencodec::Pulse).start()
+    }
+
+    fn set_total(
+        &self,
+        total: zencodec::how_far::Total,
+    ) -> Result<(), zencodec::how_far::PlanError> {
+        (&self.child as &dyn zencodec::Pulse).set_total(total)
+    }
+
+    fn share(&self) -> Result<zencodec::SharedPulse, zencodec::how_far::PlanError> {
+        let shared_child = (&self.child as &dyn zencodec::Pulse).share()?;
+        zencodec::how_far::WithStop::new(
+            &shared_child,
+            SessionControlStop(std::sync::Arc::clone(&self.inner)),
+        )
+        .share()
+    }
+}
+
+impl zencodec::how_far::ChildPulse for SessionControlChild<'_> {
+    fn complete_inferred(self: Box<Self>, outcome: zencodec::how_far::Outcome) {
+        self.child.complete_inferred(outcome);
+    }
+
+    fn complete_as(self: Box<Self>, outcome: zencodec::how_far::Outcome) {
+        zencodec::how_far::Complete::complete_as(self.child, outcome);
+    }
+
+    fn finish(
+        self: Box<Self>,
+        outcome: zencodec::how_far::Outcome,
+    ) -> Result<(), zencodec::how_far::PlanError> {
+        self.child.finish(outcome)
+    }
+}
+
+impl enough::Stop for SessionControlHandle {
+    #[track_caller]
+    fn check(&self) -> Result<(), enough::StopReason> {
+        check_session_stops(&self.0)
+    }
+
+    fn may_stop(&self) -> bool {
+        may_session_stop(&self.0)
+    }
+}
+
+impl zencodec::how_far::Report for SessionControlHandle {
+    #[track_caller]
+    fn advance(&self, n: u64) {
+        if let Some(ref p) = self.0.owned_pulse {
+            p.advance(n);
+        }
+    }
+
+    fn may_report(&self) -> bool {
+        self.0
+            .owned_pulse
+            .as_ref()
+            .is_some_and(zencodec::how_far::Report::may_report)
+    }
+}
+
+impl zencodec::Pulse for SessionControlHandle {
+    #[track_caller]
+    fn record_issue(&self, error: zencodec::how_far::PlanError) {
+        if let Some(ref p) = self.0.owned_pulse {
+            p.record_issue(error);
+        }
+    }
+
+    fn split(
+        &self,
+        execution: zencodec::how_far::Execution,
+        parts: &[zencodec::how_far::PhaseSpec<'_>],
+    ) -> Result<Vec<zencodec::how_far::Child<'_>>, zencodec::how_far::PlanError> {
+        let base: &dyn zencodec::Pulse = match &self.0.owned_pulse {
+            Some(p) => p.as_pulse(),
+            None => &zencodec::NoPulse,
+        };
+        split_with_session_control(base, &self.0, execution, parts)
+    }
+
+    fn start(&self) -> Result<(), zencodec::how_far::PlanError> {
+        match &self.0.owned_pulse {
+            Some(p) => p.start(),
+            None => Ok(()),
+        }
+    }
+
+    fn set_total(
+        &self,
+        total: zencodec::how_far::Total,
+    ) -> Result<(), zencodec::how_far::PlanError> {
+        match &self.0.owned_pulse {
+            Some(p) => p.set_total(total),
+            None => Ok(()),
+        }
+    }
+
+    fn share(&self) -> Result<zencodec::SharedPulse, zencodec::how_far::PlanError> {
+        Ok(zencodec::SharedPulse::new(self.clone()))
+    }
+}
+
+#[allow(dead_code)] // Helper methods used conditionally by media/codec features.
+impl SessionControl {
+    pub(crate) fn new(
+        owned_pulse: Option<zencodec::SharedPulse>,
+        owned_stop: Option<std::sync::Arc<dyn enough::Stop>>,
+    ) -> Option<Self> {
+        use enough::Stop as _;
+        use zencodec::how_far::ProgressExt as _;
+
+        let owned_stop = owned_stop.filter(|s| s.may_stop());
+        let owned_pulse = owned_pulse.filter(|p| p.live().is_some() || p.may_stop());
+        if owned_pulse.is_none() && owned_stop.is_none() {
+            return None;
+        }
+        let inner = std::sync::Arc::new(SessionControlInner {
+            owned_pulse,
+            owned_stop,
+            call_stop: std::sync::Mutex::new(None),
+        });
+        let shared =
+            zencodec::SharedPulse::new(SessionControlHandle(std::sync::Arc::clone(&inner)));
+        Some(Self { inner, shared })
+    }
+
+    pub(crate) fn shared(&self) -> &zencodec::SharedPulse {
+        &self.shared
+    }
+
+    pub(crate) fn with_call_stop<T>(
+        &self,
+        stop: Option<std::sync::Arc<dyn enough::Stop>>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        struct Clear<'a>(&'a SessionControlInner);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                *self
+                    .0
+                    .call_stop
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        if stop.is_some() {
+            *self
+                .inner
+                .call_stop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = stop;
+            let _clear = Clear(&self.inner);
+            f()
+        } else {
+            f()
+        }
+    }
+
+    pub(crate) fn with_call_pulse<T>(
+        &self,
+        pulse: Option<&dyn zencodec::Pulse>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let Some(cp) = pulse.filter(|p| p.may_stop()) else {
+            return f();
+        };
+        if let Ok(shared) = cp.share() {
+            return self.with_call_stop(Some(std::sync::Arc::new(shared)), f);
+        }
+        with_relayed_stop(cp, |tok| self.with_call_stop(tok, f))
+    }
+}
+
+#[cfg(test)]
+mod stops_tests {
+    use super::Stops;
+    use enough::{Stop as _, Unstoppable};
+
+    #[test]
+    fn stops_none_none_may_stop_is_false() {
+        let inert: Stops<'_, Unstoppable, Unstoppable> = Stops(None, None);
+        assert!(!inert.may_stop());
+        let inert_both = Stops(Some(&Unstoppable), Some(&Unstoppable));
+        assert!(!inert_both.may_stop());
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::sync::atomic::{AtomicBool, Ordering};

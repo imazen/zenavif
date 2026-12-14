@@ -68,8 +68,9 @@ pub struct AvifAnimationFrameDecoder {
     pub(super) bake_to: zencodec::Orientation,
     pub(super) crop: Option<super::animation_spatial::AnimationCrop>,
     pub(super) alloc_pref: crate::alloc_util::AllocPref,
-    /// The job's control, polled for cancellation with each call's pulse.
-    pub(super) pulse: Option<zencodec::SharedPulse>,
+    /// The job's persistent control, keeping one stable `SharedPulse` identity
+    /// across frames while swapping any per-frame stop.
+    pub(super) job_control: Option<crate::cancel::SessionControl>,
     pub(super) failed: bool,
 }
 
@@ -149,42 +150,17 @@ impl AvifAnimationFrameDecoder {
         &mut self,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<Option<AnimationFrame<'_>>, At<Error>> {
-        struct Stops<'a>(
-            Option<&'a zencodec::SharedPulse>,
-            Option<&'a dyn zencodec::Pulse>,
-        );
-        impl enough::Stop for Stops<'_> {
-            fn check(&self) -> Result<(), enough::StopReason> {
-                if let Some(stop) = self.0 {
-                    stop.check()?;
-                }
-                if let Some(stop) = self.1 {
-                    stop.check()?;
-                }
-                Ok(())
-            }
-        }
         use enough::Stop as _;
-        use zencodec::how_far::{ProgressExt as _, Pulse as _, WithStop};
-        let job = self.pulse.clone();
-        let frame_pulse_owned = pulse
-            .filter(|p| p.live().is_some() || (job.is_some() && p.may_stop()))
-            .and_then(|p| p.share().ok());
-        let combined_pulse = match (&job, &frame_pulse_owned) {
-            (Some(j), Some(fp)) if fp.may_stop() => {
-                WithStop::new(j.as_pulse(), fp.clone()).share().ok()
-            }
-            _ => None,
-        };
-        let active_pulse = combined_pulse
-            .as_ref()
-            .or(job.as_ref())
-            .or(frame_pulse_owned.as_ref());
-        let stops = Stops(job.as_ref(), pulse);
-        let stop: &dyn enough::Stop = &stops;
+        use zencodec::how_far::ProgressExt as _;
+
         self.current_frame = None;
         loop {
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            if let Some(ref jc) = self.job_control {
+                jc.shared().check().map_err(|e| at!(Error::Cancelled(e)))?;
+            }
+            if let Some(p) = pulse {
+                p.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            }
             if self.frames_decoded == self.total_frames {
                 self.failed = false;
                 self.anim_decoder.clear_pulse();
@@ -204,7 +180,14 @@ impl AvifAnimationFrameDecoder {
                         .saturating_mul(u64::from(count)),
                 )
                 .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
-            let frame = {
+            let frame = if let Some(ref jc) = self.job_control {
+                let anim_dec = &mut self.anim_decoder;
+                jc.with_call_pulse(pulse, || {
+                    anim_dec
+                        .next_frame_with_pulse(Some(jc.shared()), &enough::Unstoppable)
+                        .at()
+                })?
+            } else {
                 struct ClearFramePulse<'a>(&'a mut crate::AnimationDecoder, bool);
                 impl Drop for ClearFramePulse<'_> {
                     fn drop(&mut self) {
@@ -213,13 +196,30 @@ impl AvifAnimationFrameDecoder {
                         }
                     }
                 }
-                let clear_guard = ClearFramePulse(
-                    &mut self.anim_decoder,
-                    job.is_none() || combined_pulse.is_some(),
+                let frame_pulse_owned = pulse
+                    .filter(|p| p.live().is_some() || p.may_stop())
+                    .and_then(|p| {
+                        p.share().ok().map(|sp| {
+                            if p.live().is_none() {
+                                zencodec::SharedPulse::new(zencodec::how_far::StopOnly::new(sp))
+                            } else {
+                                sp
+                            }
+                        })
+                    });
+                let stops = crate::cancel::Stops::<enough::Unstoppable, dyn zencodec::Pulse>(
+                    None,
+                    if frame_pulse_owned.is_none() {
+                        pulse
+                    } else {
+                        None
+                    },
                 );
+                let clear_guard =
+                    ClearFramePulse(&mut self.anim_decoder, frame_pulse_owned.is_some());
                 clear_guard
                     .0
-                    .next_frame_with_pulse(active_pulse, stop)
+                    .next_frame_with_pulse(frame_pulse_owned.as_ref(), &stops)
                     .at()?
             };
             let Some(frame) = frame else {
@@ -258,8 +258,10 @@ impl AvifAnimationFrameDecoder {
 
             // Animation frames stay on the RGB path (native-gray opt-in is
             // still-image only); no gray claims here.
+            let crop_stop =
+                crate::cancel::Stops(self.job_control.as_ref().map(|jc| jc.shared()), pulse);
             let pixels = match self.crop {
-                Some(crop) => crop.apply(frame.pixels, self.alloc_pref, stop)?,
+                Some(crop) => crop.apply(frame.pixels, self.alloc_pref, &crop_stop)?,
                 None => frame.pixels,
             };
             let pixels = attach_color_context_class_gated(pixels, &self.info.source_color);
