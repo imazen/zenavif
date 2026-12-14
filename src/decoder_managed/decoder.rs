@@ -4,15 +4,18 @@
 //! `decode_frame` handles independent still-image items and relays caller
 //! cancellation to rav1d. The retained decoder also serves animation frames.
 
+use super::frame_backend::{Av1FrameBackend, DecodedAv1Frame};
+use super::frame_convert::{ContainerProps, FrameConvertOpts, FrameSupplements};
+use super::metadata::MetadataSource;
 use crate::config::DecoderConfig;
 use crate::error::{Error, Result, error_from_rav1d};
 use crate::image::ImageInfo;
 use enough::Stop;
-use rav1d_safe::{Decoder as Rav1dDecoder, Frame, Settings};
+use rav1d_safe::{Decoder as Rav1dDecoder, Frame};
 use whereat::at;
 use zenpixels::PixelBuf;
 
-pub(super) struct ManagedRav1d {
+pub(crate) struct ManagedRav1d {
     decoder: Rav1dDecoder,
     reusable: bool,
 }
@@ -28,6 +31,13 @@ impl Drop for InvalidateOnUnwind<'_> {
 }
 
 impl ManagedRav1d {
+    pub(super) fn new(decoder: Rav1dDecoder) -> Self {
+        Self {
+            decoder,
+            reusable: true,
+        }
+    }
+
     pub(super) fn with_decoder<T>(
         &mut self,
         stop: &(impl Stop + ?Sized),
@@ -56,6 +66,17 @@ impl ManagedRav1d {
             out
         })
     }
+
+    pub(super) fn decode_frame(
+        &mut self,
+        data: &[u8],
+        context: &'static str,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<Frame> {
+        self.with_decoder(stop, |decoder| {
+            decode_rav1d_frame_inner(decoder, data, context)
+        })
+    }
 }
 
 /// Managed decoder wrapper - 100% safe!
@@ -64,16 +85,7 @@ impl ManagedRav1d {
 /// decodes through that context return [`Error::InvalidState`]. Create a new
 /// decoder to continue.
 pub struct ManagedAvifDecoder {
-    pub(super) decoder: ManagedRav1d,
-    // TODO(whereat): every `self.parser.<m>(...)` (and the `AvifParser::from_owned_with_config`
-    // constructor) is currently consumed via `.map_err(|e| at!(Error::from(e)))?`. That is
-    // correct today: zenavif-parse (0.6.x) returns a *bare* `Error`, so `at!` is what starts
-    // the trace. When zenavif-parse begins returning `At<Error>` (the planned >=0.6.3
-    // trace-carrying release), switch those boundaries to `.map_err_at(Error::from)?` so the
-    // parser-side trace is preserved instead of discarded and re-started here. This mirrors the
-    // way ravif consumes the same parser. Sites, by sibling module:
-    //   from_owned_with_config + primary_data + alpha_data (decoder, sink, aom),
-    //   primary_metadata (metadata), frame (animation), tile_data (grid, sink, aom).
+    pub(super) backend: Av1FrameBackend,
     pub(super) parser: zenavif_parse::AvifParser<'static>,
     pub(super) prefer_8bit: bool,
     /// When true, alpha-free monochrome images decode to native Gray8 /
@@ -87,13 +99,7 @@ pub struct ManagedAvifDecoder {
     /// honor `Fallible` / `Infallible` overrides. `CodecDefault` keeps each
     /// site's own default.
     pub(super) alloc_pref: crate::alloc_util::AllocPref,
-    /// Which AV1 kernel serves item decodes ([`DecoderConfig::decode_backend`]).
-    /// Full decode caps (limits/stop/alloc) are re-threaded per item decode.
-    /// (Only read by the `zenav1-aom` routing; the rav1d path bakes its caps
-    /// into `Settings` at construction.)
-    #[cfg_attr(not(feature = "zenav1-aom"), allow(dead_code))]
-    pub(super) decode_backend: crate::DecodeBackend,
-    /// Retained caps for the aom-backed item decodes.
+    /// Retained frame size limit (used by `AnimationDecoder` aom path).
     #[cfg_attr(not(feature = "zenav1-aom"), allow(dead_code))]
     pub(super) frame_size_limit: u32,
 }
@@ -151,15 +157,7 @@ impl ManagedAvifDecoder {
         )
         .map_err(|e| e.map_error(Error::Parse))?;
 
-        let mut settings = Settings::default();
-        settings.threads = config.threads;
-        settings.apply_grain = config.apply_grain;
-        settings.frame_size_limit = config.frame_size_limit;
-
-        let decoder = Rav1dDecoder::with_settings(settings).map_err(|e| {
-            e.map_error(|re| error_from_rav1d(re, "Failed to create decoder"))
-                .at()
-        })?;
+        let backend = Av1FrameBackend::new_for_managed(config)?;
 
         // Validate dimensions against frame_size_limit before any decode work
         if config.frame_size_limit > 0 {
@@ -182,126 +180,52 @@ impl ManagedAvifDecoder {
         }
 
         Ok(Self {
-            decoder: ManagedRav1d {
-                decoder,
-                reusable: true,
-            },
+            backend,
             parser,
             prefer_8bit: config.prefer_8bit,
             native_gray: false,
             alloc_pref: config.alloc_pref,
-            decode_backend: config.decode_backend,
             frame_size_limit: config.frame_size_limit,
         })
     }
 
-    /// Decode a single AV1 frame, handling progressive/multi-layer streams transparently.
-    ///
-    /// If the decoder buffers data internally (returns `Ok(None)`), flushes to retrieve
-    /// the composed frame. Always flushes afterward to reset state, so sequential calls
-    /// (e.g. primary then alpha) work without the caller needing to manage decoder state.
-    ///
-    /// Takes `decoder` explicitly to avoid borrowing `self` (which would conflict
-    /// with borrows of `self.parser` for data access).
-    ///
-    /// Installs the caller's relayed stop token for this decode. On ordinary
-    /// return the token is cleared before the decoder is used again.
-    pub(super) fn decode_frame(
-        decoder: &mut ManagedRav1d,
-        data: &[u8],
-        context: &'static str,
-        stop: &(impl Stop + ?Sized),
-    ) -> Result<Frame> {
-        decoder.with_decoder(stop, |decoder| {
-            Self::decode_frame_inner(decoder, data, context)
+    pub(super) fn convert_opts(&self) -> FrameConvertOpts {
+        FrameConvertOpts {
+            prefer_8bit: self.prefer_8bit,
+            native_gray: self.native_gray,
+            alloc_pref: self.alloc_pref,
+        }
+    }
+
+    pub(super) fn supplements_for(&self, source: MetadataSource) -> Result<FrameSupplements> {
+        Ok(FrameSupplements {
+            exif: self.exif_for(source),
+            xmp: self.xmp_for(source)?,
+            gain_map: self.extract_gain_map(),
+            depth_map: self.extract_depth_map(),
         })
     }
 
-    /// The decode itself, with no cancellation plumbing — see [`Self::decode_frame`].
-    fn decode_frame_inner(
-        decoder: &mut Rav1dDecoder,
-        data: &[u8],
-        context: &'static str,
-    ) -> Result<Frame> {
-        // Send data and try to get a frame immediately
-        let frame = match decoder.decode(data) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => {
-                // Progressive/multi-layer: flush to get the composed frame
-                let frames = decoder.flush().map_err(|e| {
-                    e.map_error(|re| error_from_rav1d(re, "Failed to flush decoder"))
-                        .at()
-                })?;
-                frames.into_iter().last().ok_or_else(|| {
-                    at!(Error::Decode {
-                        code: -1,
-                        msg: context,
-                    })
-                })?
-            }
-            Err(e) => {
-                return Err(e.map_error(|re| error_from_rav1d(re, context)).at());
-            }
-        };
-        // Reset decoder state so the next decode_frame call starts clean
-        // (e.g. primary → alpha without cross-contamination)
-        let _ = decoder.flush();
-        Ok(frame)
+    pub(super) fn convert_backend_frame_from(
+        &self,
+        primary: DecodedAv1Frame,
+        alpha: Option<DecodedAv1Frame>,
+        source: MetadataSource,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<(PixelBuf, ImageInfo)> {
+        let props = ContainerProps::from_parser(&self.parser, source);
+        let sup = self.supplements_for(source)?;
+        Av1FrameBackend::convert_to_image(primary, alpha, props, sup, self.convert_opts(), stop)
     }
 
     /// Decode the primary image and optionally alpha channel
     pub fn decode(&mut self, stop: &(impl Stop + ?Sized)) -> Result<PixelBuf> {
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-
-        #[cfg(feature = "zenav1-aom")]
-        if self.decode_backend == crate::DecodeBackend::Zenav1Aom {
-            return self.decode_full_aom(stop).map(|(pixels, _info)| pixels);
-        }
-
-        // Check if this is a grid image (tiled/multi-frame)
-        if self.parser.grid_config().is_some() {
-            return self.decode_grid(stop);
-        }
-
-        let primary_data = self
-            .parser
-            .primary_data()
-            .map_err(|e| e.map_error(Error::Parse))?;
-        let primary_frame = Self::decode_frame(
-            &mut self.decoder,
-            &primary_data,
-            "Failed to decode primary frame",
-            stop,
-        )?;
-
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-
-        let alpha_frame = if let Some(alpha_result) = self.parser.alpha_data() {
-            let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
-            Some(Self::decode_frame(
-                &mut self.decoder,
-                &alpha_data,
-                "Failed to decode alpha frame",
-                stop,
-            )?)
-        } else {
-            None
-        };
-
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-
-        let (pixels, _info) = self.convert_to_image(primary_frame, alpha_frame, stop)?;
-        Ok(pixels)
+        self.decode_full(stop).map(|(pixels, _info)| pixels)
     }
 
     /// Decode the primary image and return both pixels and metadata.
     pub fn decode_full(&mut self, stop: &(impl Stop + ?Sized)) -> Result<(PixelBuf, ImageInfo)> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-
-        #[cfg(feature = "zenav1-aom")]
-        if self.decode_backend == crate::DecodeBackend::Zenav1Aom {
-            return self.decode_full_aom(stop);
-        }
 
         if self.parser.grid_config().is_some() {
             let pixels = self.decode_grid(stop)?;
@@ -313,31 +237,55 @@ impl ManagedAvifDecoder {
             .parser
             .primary_data()
             .map_err(|e| e.map_error(Error::Parse))?;
-        let primary_frame = Self::decode_frame(
-            &mut self.decoder,
-            &primary_data,
-            "Failed to decode primary frame",
-            stop,
-        )?;
+        let primary_frame =
+            self.backend
+                .decode_frame(&primary_data, "Failed to decode primary frame", stop)?;
 
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         let alpha_frame = if let Some(alpha_result) = self.parser.alpha_data() {
             let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
-            Some(Self::decode_frame(
-                &mut self.decoder,
-                &alpha_data,
-                "Failed to decode alpha frame",
-                stop,
-            )?)
+            Some(
+                self.backend
+                    .decode_frame(&alpha_data, "Failed to decode alpha frame", stop)?,
+            )
         } else {
             None
         };
 
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-        self.convert_to_image(primary_frame, alpha_frame, stop)
+        self.convert_backend_frame_from(primary_frame, alpha_frame, MetadataSource::Primary, stop)
     }
+}
+
+/// Decode a single AV1 frame on a `Rav1dDecoder`, handling progressive/multi-layer
+/// streams transparently and flushing afterward so sequential calls stay clean.
+fn decode_rav1d_frame_inner(
+    decoder: &mut Rav1dDecoder,
+    data: &[u8],
+    context: &'static str,
+) -> Result<Frame> {
+    let frame = match decoder.decode(data) {
+        Ok(Some(frame)) => frame,
+        Ok(None) => {
+            let frames = decoder.flush().map_err(|e| {
+                e.map_error(|re| error_from_rav1d(re, "Failed to flush decoder"))
+                    .at()
+            })?;
+            frames.into_iter().last().ok_or_else(|| {
+                at!(Error::Decode {
+                    code: -1,
+                    msg: context,
+                })
+            })?
+        }
+        Err(e) => {
+            return Err(e.map_error(|re| error_from_rav1d(re, context)).at());
+        }
+    };
+    let _ = decoder.flush();
+    Ok(frame)
 }
 
 #[cfg(all(test, panic = "unwind"))]
@@ -355,7 +303,9 @@ mod tests {
 
         let panic = catch_unwind(AssertUnwindSafe(|| {
             managed
-                .decoder
+                .backend
+                .rav1d_mut()
+                .expect("rav1d backend")
                 .with_decoder(&stop, |decoder| -> Result<()> {
                     assert!(decoder.decode(&primary).unwrap().is_some());
                     stop.cancel();

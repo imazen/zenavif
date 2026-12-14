@@ -623,6 +623,18 @@ fn six_path_parity_matrix_across_formats_layouts_and_options() {
             "grid_5x4_720p",
             "zenavif-parse/av1-avif/testFiles/Microsoft/Summer_in_Tomsk_720p_5x4_grid.avif",
         ),
+        (
+            "chimera_10b_cropped",
+            "zenavif-parse/av1-avif/testFiles/Microsoft/Chimera_10bit_cropped_to_1920x1008.avif",
+        ),
+        (
+            "still_alpha",
+            "zenavif-parse/av1-avif/testFiles/Microsoft/bbb_alpha_inverted.avif",
+        ),
+        (
+            "ronda_rotate90",
+            "zenavif-parse/av1-avif/testFiles/Microsoft/Ronda_rotate90.avif",
+        ),
     ];
 
     for (name, rel) in cases {
@@ -630,10 +642,17 @@ fn six_path_parity_matrix_across_formats_layouts_and_options() {
         assert_six_path_parity(name, &data, &[], || AvifDecoderConfig::new().job());
     }
 
-    // Orientation bake (Correct) on irot+imir fixture
+    // Orientation bake (Correct) on irot+imir and rotate90 fixtures
     let rot_data =
         std::fs::read("tests/vectors/libavif/clap_irot_imir_non_essential.avif").unwrap();
     assert_six_path_parity("clap_irot_imir_baked", &rot_data, &[], || {
+        AvifDecoderConfig::new()
+            .with_orientation(OrientationHint::Correct)
+            .job()
+    });
+    let r90_data =
+        std::fs::read("zenavif-parse/av1-avif/testFiles/Microsoft/Ronda_rotate90.avif").unwrap();
+    assert_six_path_parity("ronda_rotate90_baked", &r90_data, &[], || {
         AvifDecoderConfig::new()
             .with_orientation(OrientationHint::Correct)
             .job()

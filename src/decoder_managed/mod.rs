@@ -26,13 +26,14 @@
 mod animation;
 #[cfg(feature = "zenav1-aom")]
 mod aom;
-mod cicp_map;
+pub(crate) mod cicp_map;
 mod decoder;
-mod frame_convert;
+pub(crate) mod frame_backend;
+pub(crate) mod frame_convert;
 pub(crate) mod grid;
-mod metadata;
-mod plane_convert;
-mod sink;
+pub(crate) mod metadata;
+pub(crate) mod plane_convert;
+pub(crate) mod sink;
 
 pub use animation::AnimationDecoder;
 pub use decoder::ManagedAvifDecoder;

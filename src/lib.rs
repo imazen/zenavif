@@ -21,8 +21,8 @@
 //! - **`unsafe-asm`**: Hand-written assembly decoder via C FFI (fastest) — overrides the default safe decoder
 //! - **`encode`**: AVIF encoding via zenravif
 //! - **`target-quality`**: [encode_rgb8_with_target](https://github.com/imazen/zenavif/blob/3be52e05d7bba4ca615bee0a065985d609766be3/src/target_quality.rs) — converge on a requested SSIMULACRA2/zensim score
-//! - **`zencodec`**: Integration with [`zencodec`](https://crates.io/crates/zencodec) traits
 //!
+//! Integration with [`zencodec`](https://crates.io/crates/zencodec) traits is always enabled.
 //! The default decoder uses rav1d-safe's managed API — completely safe Rust
 //! with zero unsafe code in the entire decode path.
 //!

@@ -37,6 +37,7 @@ mod animation_repetition;
 mod animation_spatial;
 mod color;
 mod controlled;
+mod coro_decode;
 #[cfg(feature = "encode")]
 mod declared;
 mod decode_config;

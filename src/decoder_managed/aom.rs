@@ -4,8 +4,8 @@
 //! the `mod aom;` declaration in [`super`], so the items themselves carry no
 //! feature gates.
 
-use super::ManagedAvifDecoder;
-use super::metadata::MetadataSource;
+use super::cicp_map::{color_fields_from_container, resolved_matrix_from_nclx};
+use super::frame_convert::{ContainerProps, FrameConvertOpts, FrameSupplements};
 use crate::cicp_resolve::ResolvedMatrix;
 use crate::convert::{
     add_alpha8, add_alpha16, downscale_to_8bit, scale_pixels_to_u16, state_widened_depth,
@@ -22,329 +22,231 @@ use rgb::{Rgb, Rgba};
 use whereat::at;
 use zenpixels::PixelBuf;
 
-/// The aom-backed still decode path (`DecoderConfig::decode_backend =
-/// Zenav1Aom`). Item payloads decode through `zenav1-aom` instead of rav1d-safe;
-/// conversion runs the SAME in-house `yuv_convert` kernel family the rav1d
-/// path uses (one canonical recipe → byte-identical output by construction,
-/// pinned by `tests/product_aom_backend.rs`). Scope: non-grid stills;
-/// grid images and animation return honest `Unsupported` until the aom
-/// inter/grid envelopes land.
-impl ManagedAvifDecoder {
-    fn decode_item_aom(
-        &self,
-        data: &[u8],
-        stop: &(impl Stop + ?Sized),
-    ) -> Result<aom_decode::frame::FrameDecode> {
-        let config = crate::DecoderConfig {
-            frame_size_limit: self.frame_size_limit,
-            alloc_pref: self.alloc_pref,
-            ..crate::DecoderConfig::default()
-        };
-        let aom_config = crate::decode_av1::aom_config_from(&config).with_stop(&stop);
-        aom_decode::frame::decode_frame_obus_with(data, &aom_config)
-            .map_err(crate::decode_av1::map_aom_error)
-    }
+/// Decode a single AV1 item payload via `zenav1-aom`.
+pub(crate) fn decode_item_aom(
+    data: &[u8],
+    frame_size_limit: u32,
+    alloc_pref: crate::alloc_util::AllocPref,
+    stop: &(impl Stop + ?Sized),
+) -> Result<aom_decode::frame::FrameDecode> {
+    let config = crate::DecoderConfig {
+        frame_size_limit,
+        alloc_pref,
+        ..crate::DecoderConfig::default()
+    };
+    let aom_config = crate::decode_av1::aom_config_from(&config).with_stop(&stop);
+    aom_decode::frame::decode_frame_obus_with(data, &aom_config)
+        .map_err(crate::decode_av1::map_aom_error)
+}
 
-    pub(super) fn decode_full_aom(
-        &mut self,
-        stop: &(impl Stop + ?Sized),
-    ) -> Result<(PixelBuf, ImageInfo)> {
-        if self.parser.grid_config().is_some() {
-            let pixels = self.decode_grid_aom(stop)?;
-            let info = self.probe_info()?;
-            return Ok((pixels, info));
-        }
-        let primary_data = self
-            .parser
-            .primary_data()
-            .map_err(|e| e.map_error(Error::Parse))?;
-        let fd = self.decode_item_aom(&primary_data, stop)?;
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-        let fd_alpha = if let Some(alpha_result) = self.parser.alpha_data() {
-            let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
-            Some(self.decode_item_aom(&alpha_data, stop)?)
-        } else {
-            None
-        };
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-        self.convert_aom_to_image(fd, fd_alpha, stop)
+/// Mirror of `convert_rav1d_to_image` over an aom `FrameDecode`: identical CICP
+/// precedence (container colr > AV1 bitstream > AVIF defaults; MC + range
+/// always from the bitstream), identical `ImageInfo` shape, and the same
+/// in-house kernels — driven through the depth-generic u16 entries
+/// (`FrameDecode` planes are u16 at every depth; the canonical recipe is
+/// depth-parameterized, so d=8 through the u16 kernels is byte-identical
+/// to the u8 kernels the rav1d path runs).
+pub(crate) fn convert_aom_to_image(
+    fd: aom_decode::frame::FrameDecode,
+    fd_alpha: Option<aom_decode::frame::FrameDecode>,
+    props: ContainerProps<'_>,
+    sup: FrameSupplements,
+    opts: FrameConvertOpts,
+    stop: &(impl Stop + ?Sized),
+) -> Result<(PixelBuf, ImageInfo)> {
+    let (width, height) = (fd.width, fd.height);
+    let bit_depth = fd.bit_depth as u8;
+    if !matches!(bit_depth, 8 | 10 | 12) {
+        return Err(at!(Error::Unsupported(
+            "unsupported bit depth (AV1 spec only defines 8/10/12)"
+        )));
     }
+    let has_alpha = fd_alpha.is_some();
+    let chroma_sampling = if fd.monochrome {
+        ChromaSampling::Monochrome
+    } else {
+        match (fd.subsampling_x, fd.subsampling_y) {
+            (0, 0) => ChromaSampling::Cs444,
+            (1, 0) => ChromaSampling::Cs422,
+            _ => ChromaSampling::Cs420,
+        }
+    };
+    let matrix_coefficients = MatrixCoefficients(fd.matrix_coefficients as u8);
+    let color_range = if fd.full_range {
+        ColorRange::Full
+    } else {
+        ColorRange::Limited
+    };
+    let (color_primaries, transfer_characteristics, icc_profile) = color_fields_from_container(
+        props.nclx,
+        props.color,
+        ColorPrimaries(fd.color_primaries as u8),
+        TransferCharacteristics(fd.transfer_characteristics as u8),
+    );
 
-    /// Grid (tiled) AVIF via the aom backend: every grid cell is an
-    /// independently-coded AV1 still — decode each item with zenav1-aom,
-    /// convert with the shared aom conversion path, and byte-stitch into
-    /// the grid canvas exactly like the rav1d grid path (same
-    /// `stitch_tile_images` helper). (Container `grid` items are unrelated
-    /// to AV1 bitstream tiles, which the decoder handles internally.)
-    fn decode_grid_aom(&mut self, stop: &(impl Stop + ?Sized)) -> Result<PixelBuf> {
-        let grid_config = self
-            .parser
-            .grid_config()
-            .ok_or_else(|| {
-                at!(Error::Decode {
-                    code: -1,
-                    msg: "Expected grid config but found none",
-                })
-            })?
-            .clone();
-        self.reject_grid_alpha()?;
-        let rows = grid_config.rows as usize;
-        let cols = grid_config.columns as usize;
-        let tile_count = self.parser.grid_tile_count();
-        if tile_count != rows * cols {
-            return Err(at!(Error::Malformed(
-                "Tile count doesn't match grid dimensions"
-            )));
-        }
-        if tile_count == 0 {
-            return Err(at!(Error::Malformed("No tiles to stitch")));
-        }
-        let mut tile_images = Vec::new();
-        let mut tile_dims = (0usize, 0usize);
-        for i in 0..tile_count {
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-            let tile_data = self
-                .parser
-                .tile_data(i)
-                .map_err(|e| e.map_error(Error::Parse))?;
-            let fd = self.decode_item_aom(&tile_data, stop)?;
-            if i == 0 {
-                tile_dims = (fd.width, fd.height);
+    let info = ImageInfo {
+        width: width as u32,
+        height: height as u32,
+        bit_depth,
+        has_alpha,
+        premultiplied_alpha: props.premultiplied_alpha,
+        monochrome: fd.monochrome,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        color_range,
+        chroma_sampling,
+        icc_profile,
+        rotation: props.spatial.rotation,
+        mirror: props.spatial.mirror,
+        clean_aperture: props.spatial.clean_aperture,
+        pixel_aspect_ratio: props.spatial.pixel_aspect_ratio,
+        content_light_level: props.content_light_level,
+        mastering_display: props.mastering_display,
+        exif: sup.exif,
+        xmp: sup.xmp,
+        gain_map: sup.gain_map,
+        depth_map: sup.depth_map,
+    };
+    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+
+    let our_range = match color_range {
+        ColorRange::Full => OurYuvRange::Full,
+        ColorRange::Limited => OurYuvRange::Limited,
+    };
+    let wide_out = bit_depth > 8;
+    let mut image = if fd.monochrome {
+        aom_mono_to_buffer(&fd, our_range, bit_depth, wide_out, has_alpha, opts)?
+    } else {
+        let resolved =
+            resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
+        match resolved {
+            ResolvedMatrix::Identity if chroma_sampling == ChromaSampling::Cs444 => {
+                aom_identity_to_buffer(
+                    &fd,
+                    our_range,
+                    bit_depth,
+                    wide_out,
+                    has_alpha,
+                    opts.alloc_pref,
+                )?
             }
-            let (img, _info) = self.convert_aom_to_image(fd, None, stop)?;
-            tile_images.push(img);
+            ResolvedMatrix::Identity => {
+                return Err(at!(Error::Unsupported(
+                    "matrix_coefficients=0 (identity/GBR) requires 4:4:4 chroma; \
+                     subsampled identity has no defined reconstruction"
+                )));
+            }
+            _ => {
+                let matrix = resolved
+                    .to_our()
+                    .expect("identity guarded before planar conversion");
+                let sampling = match chroma_sampling {
+                    ChromaSampling::Cs444 => crate::yuv_convert::ChromaSubsampling::Cs444,
+                    ChromaSampling::Cs422 => crate::yuv_convert::ChromaSubsampling::Cs422,
+                    _ => crate::yuv_convert::ChromaSubsampling::Cs420,
+                };
+                aom_planar_to_buffer(
+                    &fd,
+                    sampling,
+                    our_range,
+                    matrix,
+                    bit_depth,
+                    wide_out,
+                    has_alpha,
+                    opts.alloc_pref,
+                )?
+            }
         }
-        let output_width = if grid_config.output_width > 0 {
-            grid_config.output_width as usize
-        } else {
-            tile_dims.0 * cols
-        };
-        let output_height = if grid_config.output_height > 0 {
-            grid_config.output_height as usize
-        } else {
-            tile_dims.1 * rows
-        };
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-        self.stitch_tile_images(tile_images, cols, output_width, output_height)
+    };
+    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+
+    // Scale native-depth values (0..2^bd-1) to full u16 — same order as
+    // the rav1d path: before alpha attachment so unpremultiply runs on
+    // the correct 16-bit range.
+    if wide_out {
+        scale_pixels_to_u16(&mut image, bit_depth);
     }
 
-    /// Mirror of `convert_to_image` over an aom `FrameDecode`: identical CICP
-    /// precedence (container colr > AV1 bitstream > AVIF defaults; MC + range
-    /// always from the bitstream), identical `ImageInfo` shape, and the same
-    /// in-house kernels — driven through the depth-generic u16 entries
-    /// (`FrameDecode` planes are u16 at every depth; the canonical recipe is
-    /// depth-parameterized, so d=8 through the u16 kernels is byte-identical
-    /// to the u8 kernels the rav1d path runs).
-    pub(super) fn convert_aom_to_image(
-        &self,
-        fd: aom_decode::frame::FrameDecode,
-        fd_alpha: Option<aom_decode::frame::FrameDecode>,
-        stop: &(impl Stop + ?Sized),
-    ) -> Result<(PixelBuf, ImageInfo)> {
-        self.convert_aom_to_image_from(fd, fd_alpha, MetadataSource::Primary, stop)
-    }
+    // Widened color stays on its code grid unless it gets unpremultiplied.
+    let mut widened_alpha_bits = Some(bit_depth);
 
-    pub(super) fn convert_aom_to_image_from(
-        &self,
-        fd: aom_decode::frame::FrameDecode,
-        fd_alpha: Option<aom_decode::frame::FrameDecode>,
-        source: MetadataSource,
-        stop: &(impl Stop + ?Sized),
-    ) -> Result<(PixelBuf, ImageInfo)> {
-        let (width, height) = (fd.width, fd.height);
-        let bit_depth = fd.bit_depth as u8;
-        if !matches!(bit_depth, 8 | 10 | 12) {
+    if let Some(af) = fd_alpha {
+        if af.width != width || af.height != height {
             return Err(at!(Error::Unsupported(
-                "unsupported bit depth (AV1 spec only defines 8/10/12)"
+                "alpha item dimensions do not match the primary item"
             )));
         }
-        let has_alpha = fd_alpha.is_some();
-        let chroma_sampling = if fd.monochrome {
-            ChromaSampling::Monochrome
-        } else {
-            match (fd.subsampling_x, fd.subsampling_y) {
-                (0, 0) => ChromaSampling::Cs444,
-                (1, 0) => ChromaSampling::Cs422,
-                _ => ChromaSampling::Cs420,
-            }
-        };
-        let matrix_coefficients = MatrixCoefficients(fd.matrix_coefficients as u8);
-        let color_range = if fd.full_range {
+        let alpha_range = if af.full_range {
             ColorRange::Full
         } else {
             ColorRange::Limited
         };
-        let (color_primaries, transfer_characteristics, icc_profile) = self.color_fields_for(
-            source,
-            ColorPrimaries(fd.color_primaries as u8),
-            TransferCharacteristics(fd.transfer_characteristics as u8),
-        );
-
-        let spatial = self.spatial_for(source);
-        let info = ImageInfo {
-            width: width as u32,
-            height: height as u32,
-            bit_depth,
-            has_alpha,
-            premultiplied_alpha: self.premultiplied_for(source),
-            monochrome: fd.monochrome,
-            color_primaries,
-            transfer_characteristics,
-            matrix_coefficients,
-            color_range,
-            chroma_sampling,
-            icc_profile,
-            rotation: spatial.rotation,
-            mirror: spatial.mirror,
-            clean_aperture: spatial.clean_aperture,
-            pixel_aspect_ratio: spatial.pixel_aspect_ratio,
-            content_light_level: self.parser.content_light_level().cloned(),
-            mastering_display: self.parser.mastering_display().cloned(),
-            exif: self.exif_for(source),
-            xmp: self.xmp_for(source)?,
-            gain_map: self.extract_gain_map(),
-            depth_map: self.extract_depth_map(),
-        };
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-
-        let our_range = match color_range {
-            ColorRange::Full => OurYuvRange::Full,
-            ColorRange::Limited => OurYuvRange::Limited,
-        };
-        let wide_out = bit_depth > 8;
-        let mut image = if fd.monochrome {
-            self.aom_mono_to_buffer(&fd, our_range, bit_depth, wide_out, has_alpha)?
-        } else {
-            let resolved = self.resolved_matrix_for_source(&info, source)?;
-            match resolved {
-                ResolvedMatrix::Identity if chroma_sampling == ChromaSampling::Cs444 => {
-                    aom_identity_to_buffer(
-                        &fd,
-                        our_range,
-                        bit_depth,
-                        wide_out,
-                        has_alpha,
-                        self.alloc_pref,
-                    )?
-                }
-                ResolvedMatrix::Identity => {
-                    return Err(at!(Error::Unsupported(
-                        "matrix_coefficients=0 (identity/GBR) requires 4:4:4 chroma; \
-                         subsampled identity has no defined reconstruction"
-                    )));
-                }
-                _ => {
-                    let matrix = resolved
-                        .to_our()
-                        .expect("identity guarded before planar conversion");
-                    let sampling = match chroma_sampling {
-                        ChromaSampling::Cs444 => crate::yuv_convert::ChromaSubsampling::Cs444,
-                        ChromaSampling::Cs422 => crate::yuv_convert::ChromaSubsampling::Cs422,
-                        _ => crate::yuv_convert::ChromaSubsampling::Cs420,
-                    };
-                    aom_planar_to_buffer(
-                        &fd,
-                        sampling,
-                        our_range,
-                        matrix,
-                        bit_depth,
-                        wide_out,
-                        has_alpha,
-                        self.alloc_pref,
-                    )?
-                }
-            }
-        };
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-
-        // Scale native-depth values (0..2^bd-1) to full u16 — same order as
-        // the rav1d path: before alpha attachment so unpremultiply runs on
-        // the correct 16-bit range.
+        let premul = props.premultiplied_alpha;
+        widened_alpha_bits = (!premul).then_some(af.bit_depth as u8);
         if wide_out {
-            scale_pixels_to_u16(&mut image, bit_depth);
+            add_alpha16(
+                &mut image,
+                af.y.chunks(af.width),
+                width,
+                height,
+                alpha_range,
+                af.bit_depth as u8,
+                premul,
+            )?;
+        } else {
+            // Narrow the u16-carried 8-bit alpha samples to the u8 rows
+            // `add_alpha8` consumes (exact: bd8 samples are <= 255).
+            let a8: Vec<u8> = af.y.iter().map(|&s| s as u8).collect();
+            add_alpha8(
+                &mut image,
+                a8.chunks(af.width),
+                width,
+                height,
+                alpha_range,
+                premul,
+            )?;
         }
-
-        // Widened color stays on its code grid unless it gets unpremultiplied.
-        let mut widened_alpha_bits = Some(bit_depth);
-
-        if let Some(af) = fd_alpha {
-            if af.width != width || af.height != height {
-                return Err(at!(Error::Unsupported(
-                    "alpha item dimensions do not match the primary item"
-                )));
-            }
-            let alpha_range = if af.full_range {
-                ColorRange::Full
-            } else {
-                ColorRange::Limited
-            };
-            let premul = self.premultiplied_for(source);
-            widened_alpha_bits = (!premul).then_some(af.bit_depth as u8);
-            if wide_out {
-                add_alpha16(
-                    &mut image,
-                    af.y.chunks(af.width),
-                    width,
-                    height,
-                    alpha_range,
-                    af.bit_depth as u8,
-                    premul,
-                )?;
-            } else {
-                // Narrow the u16-carried 8-bit alpha samples to the u8 rows
-                // `add_alpha8` consumes (exact: bd8 samples are <= 255).
-                let a8: Vec<u8> = af.y.iter().map(|&s| s as u8).collect();
-                add_alpha8(
-                    &mut image,
-                    a8.chunks(af.width),
-                    width,
-                    height,
-                    alpha_range,
-                    premul,
-                )?;
-            }
-        }
-
-        if self.prefer_8bit && bit_depth > 8 {
-            image = downscale_to_8bit(image);
-        } else if wide_out
-            && bit_depth < 16
-            && let Some(alpha_bits) = widened_alpha_bits
-        {
-            state_widened_depth(&mut image, bit_depth, alpha_bits);
-        }
-        let descriptor = crate::convert::descriptor_with_cicp(image.format(), &info);
-        Ok((image.retag(descriptor), info))
     }
 
-    fn aom_mono_to_buffer(
-        &self,
-        fd: &aom_decode::frame::FrameDecode,
-        range: OurYuvRange,
-        bit_depth: u8,
-        wide_out: bool,
-        has_alpha: bool,
-    ) -> Result<PixelBuf> {
-        let (w, h) = (fd.width, fd.height);
-        let px = w.checked_mul(h).ok_or_else(|| at!(Error::OutOfMemory))?;
-        macro_rules! mono {
-            ($pix:ty) => {{
-                let mut out = crate::alloc_util::alloc_zeroed::<$pix>(self.alloc_pref, true, px)?;
-                crate::yuv_convert::yuv400_to_rgbx_strip::<u16, $pix>(
-                    &fd.y, w, w, 0, h, range, bit_depth, &mut out,
-                );
-                crate::pixel::from_pixels(out, w as u32, h as u32)
-                    .map_err(|_| at!(Error::OutOfMemory))
-            }};
-        }
-        match (wide_out, self.native_gray && !has_alpha, has_alpha) {
-            (false, true, _) => mono!(rgb::Gray<u8>),
-            (true, true, _) => mono!(rgb::Gray<u16>),
-            (false, _, true) => mono!(Rgba<u8>),
-            (false, _, false) => mono!(Rgb<u8>),
-            (true, _, true) => mono!(rgb::Rgba<u16>),
-            (true, _, false) => mono!(rgb::Rgb<u16>),
-        }
+    if opts.prefer_8bit && bit_depth > 8 {
+        image = downscale_to_8bit(image);
+    } else if wide_out
+        && bit_depth < 16
+        && let Some(alpha_bits) = widened_alpha_bits
+    {
+        state_widened_depth(&mut image, bit_depth, alpha_bits);
+    }
+    let descriptor = crate::convert::descriptor_with_cicp(image.format(), &info);
+    Ok((image.retag(descriptor), info))
+}
+
+fn aom_mono_to_buffer(
+    fd: &aom_decode::frame::FrameDecode,
+    range: OurYuvRange,
+    bit_depth: u8,
+    wide_out: bool,
+    has_alpha: bool,
+    opts: FrameConvertOpts,
+) -> Result<PixelBuf> {
+    let (w, h) = (fd.width, fd.height);
+    let px = w.checked_mul(h).ok_or_else(|| at!(Error::OutOfMemory))?;
+    macro_rules! mono {
+        ($pix:ty) => {{
+            let mut out = crate::alloc_util::alloc_zeroed::<$pix>(opts.alloc_pref, true, px)?;
+            crate::yuv_convert::yuv400_to_rgbx_strip::<u16, $pix>(
+                &fd.y, w, w, 0, h, range, bit_depth, &mut out,
+            );
+            crate::pixel::from_pixels(out, w as u32, h as u32).map_err(|_| at!(Error::OutOfMemory))
+        }};
+    }
+    match (wide_out, opts.native_gray && !has_alpha, has_alpha) {
+        (false, true, _) => mono!(rgb::Gray<u8>),
+        (true, true, _) => mono!(rgb::Gray<u16>),
+        (false, _, true) => mono!(Rgba<u8>),
+        (false, _, false) => mono!(Rgb<u8>),
+        (true, _, true) => mono!(rgb::Rgba<u16>),
+        (true, _, false) => mono!(rgb::Rgb<u16>),
     }
 }
 

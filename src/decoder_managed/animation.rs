@@ -6,6 +6,8 @@
 //! the reference frames inter prediction needs.
 
 use super::ManagedAvifDecoder;
+#[cfg(feature = "zenav1-aom")]
+use super::frame_backend::DecodedAv1Frame;
 use super::metadata::MetadataSource;
 use crate::config::DecoderConfig;
 use crate::error::{Error, Result, error_from_rav1d};
@@ -68,13 +70,21 @@ impl ManagedAvifDecoder {
                 .frame(i)
                 .map_err(|e| e.map_error(Error::Parse))?;
 
-            let primary_frame = self.decoder.with_decoder(&enough::Unstoppable, |decoder| {
-                Self::decode_anim_frame(
-                    decoder,
-                    &frame_ref.data,
-                    "Failed to decode animation frame",
-                )
-            })?;
+            let primary_frame = self
+                .backend
+                .rav1d_mut()
+                .ok_or_else(|| {
+                    at!(Error::Unsupported(
+                        "ManagedAvifDecoder::decode_animation does not support this backend"
+                    ))
+                })?
+                .with_decoder(&enough::Unstoppable, |decoder| {
+                    Self::decode_anim_frame(
+                        decoder,
+                        &frame_ref.data,
+                        "Failed to decode animation frame",
+                    )
+                })?;
 
             let alpha_frame = match (&mut alpha_decoder, &frame_ref.alpha_data) {
                 (Some(dec), Some(alpha_data)) => Some(Self::decode_anim_frame(
@@ -347,9 +357,9 @@ impl AnimationDecoder {
                 .frame(self.frame_index)
                 .map_err(|e| e.map_error(Error::Parse))?
                 .duration_ms;
-            let (pixels, _info) = self.inner.convert_aom_to_image_from(
-                fd,
-                fd_alpha,
+            let (pixels, _info) = self.inner.convert_backend_frame_from(
+                DecodedAv1Frame::Zenav1Aom(fd),
+                fd_alpha.map(DecodedAv1Frame::Zenav1Aom),
                 MetadataSource::Animation,
                 stop,
             )?;
@@ -369,7 +379,13 @@ impl AnimationDecoder {
 
         let primary_frame = self
             .inner
-            .decoder
+            .backend
+            .rav1d_mut()
+            .ok_or_else(|| {
+                at!(Error::Unsupported(
+                    "AnimationDecoder frame path requires Rav1dSafe backend"
+                ))
+            })?
             .with_decoder(&enough::Unstoppable, |decoder| {
                 ManagedAvifDecoder::decode_anim_frame(
                     decoder,
