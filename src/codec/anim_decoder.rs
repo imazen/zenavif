@@ -68,9 +68,10 @@ pub struct AvifAnimationFrameDecoder {
     pub(super) bake_to: zencodec::Orientation,
     pub(super) crop: Option<super::animation_spatial::AnimationCrop>,
     pub(super) alloc_pref: crate::alloc_util::AllocPref,
-    /// The job's persistent control, keeping one stable `SharedPulse` identity
-    /// across frames while swapping any per-frame stop.
+    /// The job's persistent control, minting per-session / per-frame `SharedPulse`
+    /// views while keeping a monotonic cumulative total across frames.
     pub(super) job_control: Option<crate::cancel::SessionControl>,
+    pub(super) job_session_view: Option<zencodec::SharedPulse>,
     pub(super) failed: bool,
 }
 
@@ -156,7 +157,8 @@ impl AvifAnimationFrameDecoder {
         self.current_frame = None;
         loop {
             if let Some(ref jc) = self.job_control {
-                jc.shared().check().map_err(|e| at!(Error::Cancelled(e)))?;
+                jc.check_session_stops()
+                    .map_err(|e| at!(Error::Cancelled(e)))?;
             }
             if let Some(p) = pulse {
                 p.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -182,10 +184,28 @@ impl AvifAnimationFrameDecoder {
                 .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
             let frame = if let Some(ref jc) = self.job_control {
                 let anim_dec = &mut self.anim_decoder;
-                jc.with_call_pulse(pulse, || {
-                    anim_dec
-                        .next_frame_with_pulse(Some(jc.shared()), &enough::Unstoppable)
-                        .at()
+                let job_session_view = &mut self.job_session_view;
+                jc.with_call_view(pulse, |view| {
+                    if let Some((call_view, _)) = view {
+                        *job_session_view = None;
+                        struct ClearView<'a>(&'a mut crate::AnimationDecoder);
+                        impl Drop for ClearView<'_> {
+                            fn drop(&mut self) {
+                                self.0.clear_pulse();
+                            }
+                        }
+                        let guard = ClearView(anim_dec);
+                        guard
+                            .0
+                            .next_frame_with_pulse(Some(&call_view), &enough::Unstoppable)
+                            .at()
+                    } else {
+                        let session_view =
+                            job_session_view.get_or_insert_with(|| jc.mint_session_view().0);
+                        anim_dec
+                            .next_frame_with_pulse(Some(session_view), &enough::Unstoppable)
+                            .at()
+                    }
                 })?
             } else {
                 struct ClearFramePulse<'a>(&'a mut crate::AnimationDecoder, bool);
@@ -258,8 +278,10 @@ impl AvifAnimationFrameDecoder {
 
             // Animation frames stay on the RGB path (native-gray opt-in is
             // still-image only); no gray claims here.
-            let crop_stop =
-                crate::cancel::Stops(self.job_control.as_ref().map(|jc| jc.shared()), pulse);
+            let crop_stop = crate::cancel::Stops(
+                self.job_control.as_ref().map(|jc| jc as &dyn enough::Stop),
+                pulse,
+            );
             let pixels = match self.crop {
                 Some(crop) => crop.apply(frame.pixels, self.alloc_pref, &crop_stop)?,
                 None => frame.pixels,
@@ -460,7 +482,7 @@ mod tests {
         #[derive(Clone)]
         struct RelayObservingJobPulse {
             arm: Arc<AtomicBool>,
-            observed_control: Arc<Mutex<Option<SharedPulse>>>,
+            observed_control: Arc<Mutex<Option<crate::cancel::SessionControl>>>,
         }
         impl enough::Stop for RelayObservingJobPulse {
             fn check(&self) -> Result<(), enough::StopReason> {
@@ -485,18 +507,20 @@ mod tests {
                 Ok(parts.iter().map(|_| Child::new(self.clone())).collect())
             }
             fn set_total(&self, _: Total) -> Result<(), PlanError> {
-                // Arm non-shareable frame stop inside rav1d kernel, then spin on
-                // SessionControl's SharedPulse until watcher_relay.signal has
+                // Arm non-shareable frame stop inside rav1d kernel, then spin on the
+                // installed call view's SharedPulse until watcher_relay.signal has
                 // published Err(Cancelled) into RelayStop (0% timing race).
                 self.arm.store(true, Ordering::Release);
-                let control = self
+                let call_view = self
                     .observed_control
                     .lock()
                     .unwrap()
-                    .clone()
-                    .expect("job_control installed");
+                    .as_ref()
+                    .expect("job_control installed")
+                    .last_call_view()
+                    .expect("call view installed");
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while control.check().is_ok() {
+                while call_view.check().is_ok() {
                     assert!(
                         Instant::now() < deadline,
                         "with_relayed_stop watcher did not publish cancellation to RelayStop within 2s"
@@ -525,7 +549,6 @@ mod tests {
             anim.job_control
                 .as_ref()
                 .expect("job_control present")
-                .shared()
                 .clone(),
         );
 

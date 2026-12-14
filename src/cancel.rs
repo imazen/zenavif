@@ -108,107 +108,210 @@ pub(crate) fn record_first_stop_reason(
     );
 }
 
-struct CallSlot {
-    active: std::sync::atomic::AtomicBool,
-    epoch: u64,
-    stop: std::sync::Arc<dyn enough::Stop>,
-}
-
-/// Persistent wrapper keeping one stable [`zencodec::SharedPulse`] identity
-/// across repeated backend calls so decoders/encoders (`rav1d-safe`,
-/// `zenrav1e`) retain cumulative progress totals while still enforcing an
-/// owned `Stop` and a transiently swapped per-call stop.
+/// Immutable factory for per-session and per-call [`zencodec::SharedPulse`]
+/// views.
+///
+/// Every call-stop install and post-call restore mints a fresh [`SessionView`]
+/// (`SharedPulse`) with its own `reason_slot` and local total tracker, giving
+/// `rav1d-safe` and `zenrav1e` a distinct pointer identity so stale worker
+/// generations cannot latch stops or clobber new reason slots, while still
+/// accumulating a monotonic global total onto the underlying `owned_pulse`.
 #[derive(Clone)]
 #[allow(dead_code)] // Only built when zencodec/media paths are exercised.
 pub(crate) struct SessionControl {
     inner: std::sync::Arc<SessionControlInner>,
-    shared: zencodec::SharedPulse,
+}
+
+impl enough::Stop for SessionControl {
+    #[track_caller]
+    fn check(&self) -> Result<(), enough::StopReason> {
+        self.check_session_stops()
+    }
+
+    fn may_stop(&self) -> bool {
+        self.inner
+            .owned_pulse
+            .as_ref()
+            .is_some_and(enough::Stop::may_stop)
+            || self
+                .inner
+                .owned_stop
+                .as_ref()
+                .is_some_and(enough::Stop::may_stop)
+    }
 }
 
 struct SessionControlInner {
     owned_pulse: Option<zencodec::SharedPulse>,
     owned_stop: Option<std::sync::Arc<dyn enough::Stop>>,
-    call_epoch: std::sync::atomic::AtomicU64,
-    call_stop: std::sync::Mutex<Option<std::sync::Arc<CallSlot>>>,
-    last_stop_reason: std::sync::atomic::AtomicU8,
+    cumulative_total: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    last_call_view: std::sync::Mutex<Option<zencodec::SharedPulse>>,
 }
 
 #[derive(Clone)]
-struct SessionControlHandle(std::sync::Arc<SessionControlInner>);
+struct SessionView {
+    inner: std::sync::Arc<SessionControlInner>,
+    call_stop: Option<std::sync::Arc<dyn enough::Stop>>,
+    reason_slot: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    last_local_total: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
 
-struct SessionControlStop(std::sync::Arc<SessionControlInner>);
+struct SessionViewStop(SessionView);
 
-impl enough::Stop for SessionControlStop {
+impl enough::Stop for SessionViewStop {
     #[track_caller]
     fn check(&self) -> Result<(), enough::StopReason> {
-        check_session_stops(&self.0)
+        enough::Stop::check(&self.0)
     }
 
     fn may_stop(&self) -> bool {
-        may_session_stop(&self.0)
+        enough::Stop::may_stop(&self.0)
     }
 }
 
-fn check_session_stops(inner: &SessionControlInner) -> Result<(), enough::StopReason> {
-    use enough::Stop as _;
-    use std::sync::atomic::Ordering;
+impl enough::Stop for SessionView {
+    #[track_caller]
+    fn check(&self) -> Result<(), enough::StopReason> {
+        if let Some(ref p) = self.inner.owned_pulse
+            && let Err(reason) = p.check()
+        {
+            record_first_stop_reason(&self.reason_slot, reason);
+            return Err(reason);
+        }
+        if let Some(ref s) = self.inner.owned_stop
+            && let Err(reason) = s.check()
+        {
+            record_first_stop_reason(&self.reason_slot, reason);
+            return Err(reason);
+        }
+        if let Some(ref s) = self.call_stop
+            && let Err(reason) = s.check()
+        {
+            record_first_stop_reason(&self.reason_slot, reason);
+            return Err(reason);
+        }
+        Ok(())
+    }
 
-    if let Some(ref p) = inner.owned_pulse
-        && let Err(reason) = p.check()
-    {
-        record_first_stop_reason(&inner.last_stop_reason, reason);
-        return Err(reason);
-    }
-    if let Some(ref s) = inner.owned_stop
-        && let Err(reason) = s.check()
-    {
-        record_first_stop_reason(&inner.last_stop_reason, reason);
-        return Err(reason);
-    }
-    let slot = {
-        let guard = inner
-            .call_stop
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().map(std::sync::Arc::clone)
-    };
-    if let Some(slot) = slot
-        && slot.active.load(Ordering::Acquire)
-        && inner.call_epoch.load(Ordering::Acquire) == slot.epoch
-        && let Err(reason) = slot.stop.check()
-        && slot.active.load(Ordering::Acquire)
-        && inner.call_epoch.load(Ordering::Acquire) == slot.epoch
-    {
-        record_first_stop_reason(&inner.last_stop_reason, reason);
-        return Err(reason);
-    }
-    Ok(())
-}
-
-fn may_session_stop(inner: &SessionControlInner) -> bool {
-    let slot = {
-        let guard = inner
-            .call_stop
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().map(std::sync::Arc::clone)
-    };
-    inner
-        .owned_pulse
-        .as_ref()
-        .is_some_and(enough::Stop::may_stop)
-        || inner
-            .owned_stop
+    fn may_stop(&self) -> bool {
+        self.inner
+            .owned_pulse
             .as_ref()
             .is_some_and(enough::Stop::may_stop)
-        || slot.is_some_and(|s| {
-            s.active.load(std::sync::atomic::Ordering::Acquire) && s.stop.may_stop()
-        })
+            || self
+                .inner
+                .owned_stop
+                .as_ref()
+                .is_some_and(enough::Stop::may_stop)
+            || self.call_stop.as_ref().is_some_and(|s| s.may_stop())
+    }
 }
 
-fn split_with_session_control<'a>(
+impl SessionView {
+    fn advance_total_mono(
+        &self,
+        local: u64,
+        wrap: impl FnOnce(u64) -> zencodec::how_far::Total,
+    ) -> Result<(), zencodec::how_far::PlanError> {
+        use std::sync::atomic::Ordering;
+
+        let mut prev = self.last_local_total.load(Ordering::Acquire);
+        while local > prev {
+            match self.last_local_total.compare_exchange_weak(
+                prev,
+                local,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let delta = local - prev;
+                    let global = self
+                        .inner
+                        .cumulative_total
+                        .fetch_add(delta, Ordering::AcqRel)
+                        .saturating_add(delta);
+                    return match &self.inner.owned_pulse {
+                        Some(p) => zencodec::Pulse::set_total(p, wrap(global)),
+                        None => Ok(()),
+                    };
+                }
+                Err(actual) => prev = actual,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl zencodec::how_far::Report for SessionView {
+    #[track_caller]
+    fn advance(&self, n: u64) {
+        if let Some(ref p) = self.inner.owned_pulse {
+            p.advance(n);
+        }
+    }
+
+    fn may_report(&self) -> bool {
+        self.inner
+            .owned_pulse
+            .as_ref()
+            .is_some_and(zencodec::how_far::Report::may_report)
+    }
+}
+
+impl zencodec::Pulse for SessionView {
+    #[track_caller]
+    fn record_issue(&self, error: zencodec::how_far::PlanError) {
+        if let Some(ref p) = self.inner.owned_pulse {
+            p.record_issue(error);
+        }
+    }
+
+    fn split(
+        &self,
+        execution: zencodec::how_far::Execution,
+        parts: &[zencodec::how_far::PhaseSpec<'_>],
+    ) -> Result<Vec<zencodec::how_far::Child<'_>>, zencodec::how_far::PlanError> {
+        let base: &dyn zencodec::Pulse = match &self.inner.owned_pulse {
+            Some(p) => p.as_pulse(),
+            None => &zencodec::NoPulse,
+        };
+        split_with_session_view(base, self, execution, parts)
+    }
+
+    fn start(&self) -> Result<(), zencodec::how_far::PlanError> {
+        match &self.inner.owned_pulse {
+            Some(p) => p.start(),
+            None => Ok(()),
+        }
+    }
+
+    fn set_total(
+        &self,
+        total: zencodec::how_far::Total,
+    ) -> Result<(), zencodec::how_far::PlanError> {
+        match total {
+            zencodec::how_far::Total::Exact(local) => {
+                self.advance_total_mono(local, zencodec::how_far::Total::Exact)
+            }
+            zencodec::how_far::Total::Estimated(local) => {
+                self.advance_total_mono(local, zencodec::how_far::Total::Estimated)
+            }
+            other => match &self.inner.owned_pulse {
+                Some(p) => p.set_total(other),
+                None => Ok(()),
+            },
+        }
+    }
+
+    fn share(&self) -> Result<zencodec::SharedPulse, zencodec::how_far::PlanError> {
+        Ok(zencodec::SharedPulse::new(self.clone()))
+    }
+}
+
+fn split_with_session_view<'a>(
     base: &'a (dyn zencodec::Pulse + 'a),
-    inner: &std::sync::Arc<SessionControlInner>,
+    view: &SessionView,
     execution: zencodec::how_far::Execution,
     parts: &[zencodec::how_far::PhaseSpec<'_>],
 ) -> Result<Vec<zencodec::how_far::Child<'a>>, zencodec::how_far::PlanError> {
@@ -216,32 +319,32 @@ fn split_with_session_control<'a>(
     Ok(children
         .into_iter()
         .map(|child| {
-            zencodec::how_far::Child::new(SessionControlChild {
+            zencodec::how_far::Child::new(SessionViewChild {
                 child,
-                inner: std::sync::Arc::clone(inner),
+                view: view.clone(),
             })
         })
         .collect())
 }
 
-struct SessionControlChild<'a> {
+struct SessionViewChild<'a> {
     child: zencodec::how_far::Child<'a>,
-    inner: std::sync::Arc<SessionControlInner>,
+    view: SessionView,
 }
 
-impl enough::Stop for SessionControlChild<'_> {
+impl enough::Stop for SessionViewChild<'_> {
     #[track_caller]
     fn check(&self) -> Result<(), enough::StopReason> {
         (&self.child as &dyn zencodec::Pulse).check()?;
-        check_session_stops(&self.inner)
+        enough::Stop::check(&self.view)
     }
 
     fn may_stop(&self) -> bool {
-        (&self.child as &dyn zencodec::Pulse).may_stop() || may_session_stop(&self.inner)
+        (&self.child as &dyn zencodec::Pulse).may_stop() || enough::Stop::may_stop(&self.view)
     }
 }
 
-impl zencodec::how_far::Report for SessionControlChild<'_> {
+impl zencodec::how_far::Report for SessionViewChild<'_> {
     #[track_caller]
     fn advance(&self, n: u64) {
         (&self.child as &dyn zencodec::Pulse).advance(n);
@@ -252,7 +355,7 @@ impl zencodec::how_far::Report for SessionControlChild<'_> {
     }
 }
 
-impl zencodec::Pulse for SessionControlChild<'_> {
+impl zencodec::Pulse for SessionViewChild<'_> {
     #[track_caller]
     fn record_issue(&self, error: zencodec::how_far::PlanError) {
         (&self.child as &dyn zencodec::Pulse).record_issue(error);
@@ -263,7 +366,7 @@ impl zencodec::Pulse for SessionControlChild<'_> {
         execution: zencodec::how_far::Execution,
         parts: &[zencodec::how_far::PhaseSpec<'_>],
     ) -> Result<Vec<zencodec::how_far::Child<'_>>, zencodec::how_far::PlanError> {
-        split_with_session_control(&self.child, &self.inner, execution, parts)
+        split_with_session_view(&self.child, &self.view, execution, parts)
     }
 
     fn start(&self) -> Result<(), zencodec::how_far::PlanError> {
@@ -279,15 +382,11 @@ impl zencodec::Pulse for SessionControlChild<'_> {
 
     fn share(&self) -> Result<zencodec::SharedPulse, zencodec::how_far::PlanError> {
         let shared_child = (&self.child as &dyn zencodec::Pulse).share()?;
-        zencodec::how_far::WithStop::new(
-            &shared_child,
-            SessionControlStop(std::sync::Arc::clone(&self.inner)),
-        )
-        .share()
+        zencodec::how_far::WithStop::new(&shared_child, SessionViewStop(self.view.clone())).share()
     }
 }
 
-impl zencodec::how_far::ChildPulse for SessionControlChild<'_> {
+impl zencodec::how_far::ChildPulse for SessionViewChild<'_> {
     fn complete_inferred(self: Box<Self>, outcome: zencodec::how_far::Outcome) {
         self.child.complete_inferred(outcome);
     }
@@ -301,75 +400,6 @@ impl zencodec::how_far::ChildPulse for SessionControlChild<'_> {
         outcome: zencodec::how_far::Outcome,
     ) -> Result<(), zencodec::how_far::PlanError> {
         self.child.finish(outcome)
-    }
-}
-
-impl enough::Stop for SessionControlHandle {
-    #[track_caller]
-    fn check(&self) -> Result<(), enough::StopReason> {
-        check_session_stops(&self.0)
-    }
-
-    fn may_stop(&self) -> bool {
-        may_session_stop(&self.0)
-    }
-}
-
-impl zencodec::how_far::Report for SessionControlHandle {
-    #[track_caller]
-    fn advance(&self, n: u64) {
-        if let Some(ref p) = self.0.owned_pulse {
-            p.advance(n);
-        }
-    }
-
-    fn may_report(&self) -> bool {
-        self.0
-            .owned_pulse
-            .as_ref()
-            .is_some_and(zencodec::how_far::Report::may_report)
-    }
-}
-
-impl zencodec::Pulse for SessionControlHandle {
-    #[track_caller]
-    fn record_issue(&self, error: zencodec::how_far::PlanError) {
-        if let Some(ref p) = self.0.owned_pulse {
-            p.record_issue(error);
-        }
-    }
-
-    fn split(
-        &self,
-        execution: zencodec::how_far::Execution,
-        parts: &[zencodec::how_far::PhaseSpec<'_>],
-    ) -> Result<Vec<zencodec::how_far::Child<'_>>, zencodec::how_far::PlanError> {
-        let base: &dyn zencodec::Pulse = match &self.0.owned_pulse {
-            Some(p) => p.as_pulse(),
-            None => &zencodec::NoPulse,
-        };
-        split_with_session_control(base, &self.0, execution, parts)
-    }
-
-    fn start(&self) -> Result<(), zencodec::how_far::PlanError> {
-        match &self.0.owned_pulse {
-            Some(p) => p.start(),
-            None => Ok(()),
-        }
-    }
-
-    fn set_total(
-        &self,
-        total: zencodec::how_far::Total,
-    ) -> Result<(), zencodec::how_far::PlanError> {
-        match &self.0.owned_pulse {
-            Some(p) => p.set_total(total),
-            None => Ok(()),
-        }
-    }
-
-    fn share(&self) -> Result<zencodec::SharedPulse, zencodec::how_far::PlanError> {
-        Ok(zencodec::SharedPulse::new(self.clone()))
     }
 }
 
@@ -390,94 +420,96 @@ impl SessionControl {
         let inner = std::sync::Arc::new(SessionControlInner {
             owned_pulse,
             owned_stop,
-            call_epoch: std::sync::atomic::AtomicU64::new(0),
-            call_stop: std::sync::Mutex::new(None),
-            last_stop_reason: std::sync::atomic::AtomicU8::new(0),
+            cumulative_total: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            last_call_view: std::sync::Mutex::new(None),
         });
-        let shared =
-            zencodec::SharedPulse::new(SessionControlHandle(std::sync::Arc::clone(&inner)));
-        Some(Self { inner, shared })
+        Some(Self { inner })
     }
 
-    pub(crate) fn shared(&self) -> &zencodec::SharedPulse {
-        &self.shared
-    }
-
-    pub(crate) fn take_last_stop_reason(&self) -> Option<enough::StopReason> {
-        decode_stop_reason(
-            self.inner
-                .last_stop_reason
-                .swap(0, std::sync::atomic::Ordering::AcqRel),
-        )
-    }
-
-    pub(crate) fn clear_last_stop_reason(&self) {
-        self.inner
-            .last_stop_reason
-            .store(0, std::sync::atomic::Ordering::Release);
-    }
-
-    pub(crate) fn with_call_stop<T>(
+    fn mint_view(
         &self,
-        stop: Option<std::sync::Arc<dyn enough::Stop>>,
-        f: impl FnOnce() -> T,
-    ) -> T {
-        use std::sync::atomic::Ordering;
+        call_stop: Option<std::sync::Arc<dyn enough::Stop>>,
+    ) -> (
+        zencodec::SharedPulse,
+        std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) {
+        let reason_slot = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let view = SessionView {
+            inner: std::sync::Arc::clone(&self.inner),
+            call_stop,
+            reason_slot: std::sync::Arc::clone(&reason_slot),
+            last_local_total: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        (zencodec::SharedPulse::new(view), reason_slot)
+    }
 
-        struct Clear<'a> {
-            inner: &'a SessionControlInner,
-            slot: std::sync::Arc<CallSlot>,
-        }
-        impl Drop for Clear<'_> {
-            fn drop(&mut self) {
-                self.slot.active.store(false, Ordering::Release);
-                self.inner.call_epoch.fetch_add(1, Ordering::AcqRel);
-                *self
-                    .inner
-                    .call_stop
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            }
-        }
-        if let Some(stop) = stop {
-            let epoch = self
-                .inner
-                .call_epoch
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1);
-            let slot = std::sync::Arc::new(CallSlot {
-                active: std::sync::atomic::AtomicBool::new(true),
-                epoch,
-                stop,
-            });
+    pub(crate) fn mint_session_view(
+        &self,
+    ) -> (
+        zencodec::SharedPulse,
+        std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) {
+        self.mint_view(None)
+    }
+
+    pub(crate) fn mint_call_view(
+        &self,
+        call_stop: std::sync::Arc<dyn enough::Stop>,
+    ) -> (
+        zencodec::SharedPulse,
+        std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) {
+        let out = self.mint_view(Some(call_stop));
+        #[cfg(test)]
+        {
             *self
                 .inner
-                .call_stop
+                .last_call_view
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(std::sync::Arc::clone(&slot));
-            let _clear = Clear {
-                inner: &self.inner,
-                slot,
-            };
-            f()
-        } else {
-            f()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(out.0.clone());
         }
+        out
     }
 
-    pub(crate) fn with_call_pulse<T>(
+    pub(crate) fn with_call_view<T>(
         &self,
         pulse: Option<&dyn zencodec::Pulse>,
-        f: impl FnOnce() -> T,
+        f: impl FnOnce(
+            Option<(
+                zencodec::SharedPulse,
+                std::sync::Arc<std::sync::atomic::AtomicU8>,
+            )>,
+        ) -> T,
     ) -> T {
         let Some(cp) = pulse.filter(|p| p.may_stop()) else {
-            return f();
+            return f(None);
         };
         if let Ok(shared) = cp.share() {
-            return self.with_call_stop(Some(std::sync::Arc::new(shared)), f);
+            return f(Some(self.mint_call_view(std::sync::Arc::new(shared))));
         }
-        with_relayed_stop(cp, |tok| self.with_call_stop(tok, f))
+        with_relayed_stop(cp, |tok| f(tok.map(|t| self.mint_call_view(t))))
+    }
+
+    pub(crate) fn check_session_stops(&self) -> Result<(), enough::StopReason> {
+        use enough::Stop as _;
+
+        if let Some(ref p) = self.inner.owned_pulse {
+            p.check()?;
+        }
+        if let Some(ref s) = self.inner.owned_stop {
+            s.check()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_call_view(&self) -> Option<zencodec::SharedPulse> {
+        self.inner
+            .last_call_view
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -495,90 +527,128 @@ mod stops_tests {
     }
 
     #[test]
-    fn session_control_ignores_stale_cloned_call_stop_after_guard_drops() {
-        use enough::Stop as _;
+    fn session_control_mints_distinct_view_pointer_and_reason_slot_per_call() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct FlagStop(Arc<AtomicBool>);
+        struct FlagStop(Arc<AtomicBool>, enough::StopReason);
         impl enough::Stop for FlagStop {
             fn check(&self) -> Result<(), enough::StopReason> {
                 if self.0.load(Ordering::Acquire) {
-                    Err(enough::StopReason::Cancelled)
+                    Err(self.1)
                 } else {
                     Ok(())
                 }
             }
         }
 
-        let session_flag = Arc::new(AtomicBool::new(false));
         let sc = super::SessionControl::new(
             None,
-            Some(Arc::new(FlagStop(Arc::clone(&session_flag))) as Arc<dyn enough::Stop>),
+            Some(Arc::new(FlagStop(
+                Arc::new(AtomicBool::new(false)),
+                enough::StopReason::Cancelled,
+            )) as Arc<dyn enough::Stop>),
         )
         .unwrap();
 
-        let call1_flag = Arc::new(AtomicBool::new(false));
-        let mut stale_snapshot = None;
-        sc.with_call_stop(
-            Some(Arc::new(FlagStop(Arc::clone(&call1_flag))) as Arc<dyn enough::Stop>),
-            || {
-                stale_snapshot = sc
-                    .inner
-                    .call_stop
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-            },
-        );
+        let (sv0, sr0) = sc.mint_session_view();
+        let (cv1, cr1) = sc.mint_call_view(Arc::new(FlagStop(
+            Arc::new(AtomicBool::new(true)),
+            enough::StopReason::TimedOut,
+        )));
+        let (sv1, sr1) = sc.mint_session_view();
 
-        // Call 1 ended and call1_flag is later cancelled; even if a worker held
-        // a cloned snapshot `Arc<CallSlot>` across the guard drop boundary, calling
-        // after drop must not trip the next call.
-        let stale_slot = stale_snapshot.expect("captured snapshot during call 1");
-        call1_flag.store(true, Ordering::Release);
-        assert!(!stale_slot.active.load(Ordering::Acquire));
-        assert!(stale_slot.stop.check().is_err());
-        assert_ne!(
-            sc.inner.call_epoch.load(Ordering::Acquire),
-            stale_slot.epoch
-        );
+        assert!(!core::ptr::eq(sv0.as_pulse(), cv1.as_pulse()));
+        assert!(!core::ptr::eq(cv1.as_pulse(), sv1.as_pulse()));
+        assert!(!core::ptr::eq(sv0.as_pulse(), sv1.as_pulse()));
 
-        // Starting call 2 with an uncancelled stop keeps the persistent pulse OK.
-        let call2_flag = Arc::new(AtomicBool::new(false));
-        sc.with_call_stop(
-            Some(Arc::new(FlagStop(call2_flag)) as Arc<dyn enough::Stop>),
-            || {
-                assert!(sc.shared().check().is_ok());
-                // Simulate the suspended call-1 check checking the epoch guard.
-                assert_ne!(
-                    sc.inner.call_epoch.load(Ordering::Acquire),
-                    stale_slot.epoch
-                );
-            },
+        // Stale TimedOut recorded in cv1's reason slot never leaks into sv1's slot.
+        assert_eq!(cv1.check(), Err(enough::StopReason::TimedOut));
+        assert_eq!(
+            super::decode_stop_reason(cr1.load(Ordering::Acquire)),
+            Some(enough::StopReason::TimedOut)
+        );
+        assert!(sv1.check().is_ok());
+        assert_eq!(sr0.load(Ordering::Acquire), 0);
+        assert_eq!(sr1.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn session_control_views_accumulate_monotonic_exact_and_estimated_totals() {
+        use std::sync::{Arc, Mutex};
+        use zencodec::how_far::{
+            Child, Execution, PhaseSpec, PlanError, Pulse, Report, SharedPulse, Total,
+        };
+
+        #[derive(Clone, Default)]
+        struct RecordingOwnedPulse {
+            totals: Arc<Mutex<Vec<Total>>>,
+        }
+        impl enough::Stop for RecordingOwnedPulse {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                Ok(())
+            }
+        }
+        impl Report for RecordingOwnedPulse {
+            fn advance(&self, _: u64) {}
+        }
+        impl Pulse for RecordingOwnedPulse {
+            fn split(
+                &self,
+                _: Execution,
+                _: &[PhaseSpec<'_>],
+            ) -> Result<Vec<Child<'_>>, PlanError> {
+                Err(PlanError::NotShareable)
+            }
+            fn set_total(&self, total: Total) -> Result<(), PlanError> {
+                self.totals.lock().unwrap().push(total);
+                Ok(())
+            }
+            fn share(&self) -> Result<SharedPulse, PlanError> {
+                Ok(SharedPulse::new(self.clone()))
+            }
+        }
+
+        let rec = RecordingOwnedPulse::default();
+        let sc = super::SessionControl::new(Some(SharedPulse::new(rec.clone())), None).unwrap();
+
+        let (sv0, _) = sc.mint_session_view();
+        sv0.set_total(Total::Exact(10)).unwrap();
+        sv0.set_total(Total::Exact(25)).unwrap();
+        // Shrinking local total within the same view is ignored.
+        sv0.set_total(Total::Exact(20)).unwrap();
+
+        let (cv1, _) = sc.mint_call_view(Arc::new(enough::Unstoppable));
+        cv1.set_total(Total::Exact(12)).unwrap();
+
+        let (sv1, _) = sc.mint_session_view();
+        sv1.set_total(Total::Estimated(8)).unwrap();
+
+        assert_eq!(
+            *rec.totals.lock().unwrap(),
+            vec![
+                Total::Exact(10),
+                Total::Exact(25),
+                Total::Exact(37),
+                Total::Estimated(45),
+            ]
         );
     }
 
     #[test]
-    fn session_control_check_outside_mutex_does_not_deadlock_on_caller_lock() {
-        use enough::Stop as _;
+    fn session_control_view_check_does_not_hold_locks_across_caller_lock() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct CallerLockStop {
             entered: Arc<std::sync::Barrier>,
             caller_lock: Arc<std::sync::Mutex<()>>,
-            cancelled: Arc<AtomicBool>,
         }
         impl enough::Stop for CallerLockStop {
             fn check(&self) -> Result<(), enough::StopReason> {
                 self.entered.wait();
                 let _guard = self.caller_lock.lock().unwrap();
-                if self.cancelled.load(Ordering::Acquire) {
-                    Err(enough::StopReason::Cancelled)
-                } else {
-                    Ok(())
-                }
+                Err(enough::StopReason::Cancelled)
             }
         }
 
@@ -600,29 +670,31 @@ mod stops_tests {
 
         let entered = Arc::new(std::sync::Barrier::new(2));
         let caller_lock = Arc::new(std::sync::Mutex::new(()));
-        let cancelled = Arc::new(AtomicBool::new(true));
         let call1_stop: Arc<dyn enough::Stop> = Arc::new(CallerLockStop {
             entered: Arc::clone(&entered),
             caller_lock: Arc::clone(&caller_lock),
-            cancelled: Arc::clone(&cancelled),
         });
 
-        let sc_worker = sc.clone();
+        let (cv1, _cr1) = sc.mint_call_view(call1_stop);
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_w = Arc::clone(&worker_done);
+
         std::thread::scope(|scope| {
             let caller_guard = caller_lock.lock().unwrap();
-            let worker_handle = sc.with_call_stop(Some(call1_stop), || {
-                let h = scope.spawn(move || sc_worker.shared().check());
-                // Worker is now inside `call1_stop.check()` attempting to lock `caller_lock`.
-                // `with_call_stop` returns and runs `Clear::drop` while `caller_guard` is STILL held:
-                // this would deadlock if `check_session_stops` held `call_stop` across `Stop::check()`.
-                entered.wait();
-                h
+            let h = scope.spawn(move || {
+                let res = cv1.check();
+                worker_done_w.store(true, Ordering::Release);
+                res
             });
-            // `Clear::drop` completed while `caller_guard` remained held.
+            entered.wait();
+            // Minting a new session view while worker holds no SessionControl locks
+            // succeeds immediately while `caller_guard` is held.
+            let (sv1, _) = sc.mint_session_view();
+            assert!(sv1.check().is_ok());
+            assert!(!worker_done.load(Ordering::Acquire));
             drop(caller_guard);
-            // Worker observed `slot.active == false` after `Clear::drop` and ignored stale cancel.
-            assert!(worker_handle.join().unwrap().is_ok());
-            assert_eq!(sc.take_last_stop_reason(), None);
+            assert_eq!(h.join().unwrap(), Err(enough::StopReason::Cancelled));
+            assert!(sv1.check().is_ok());
         });
     }
 

@@ -2105,16 +2105,26 @@ fn media_decoder_frame_threaded_send_timed_out_survives_to_receive() {
         }
     };
 
-    // One-shot TimedOut pulse: sets TimedOut inside rav1d worker on first set_total(),
-    // then delivers Err(TimedOut) exactly once and returns Ok(()) thereafter, proving
-    // `last_stop_reason` survives across `send` -> `end_input` -> `receive(fresh_pulse)`.
+    let pkt0 = pkt.clone();
+    let mut pkt1 = pkt.clone().with_pts(Timestamp::new(1, tb));
+    let mut pkt2 = pkt.with_pts(Timestamp::new(2, tb));
+
+    // One-shot TimedOut pulse: ignores main_tid so entry checks never steal it, arms inside
+    // set_total() on pkt0, and delivers Err(TimedOut) once inside fc[0]'s worker thread.
+    // Waiting for `delivered` ensures pkt1 doesn't steal it, and sending pkt2 with
+    // `max_frame_delay = 2` waits for `fc[0]` to finish before `receive(fresh)` swaps views.
+    let main_tid = std::thread::current().id();
     #[derive(Clone)]
     struct OneShotWorkerTimeout {
+        main_tid: std::thread::ThreadId,
         tripped_once: Arc<AtomicBool>,
         delivered: Arc<AtomicBool>,
     }
     impl Stop for OneShotWorkerTimeout {
         fn check(&self) -> Result<(), StopReason> {
+            if std::thread::current().id() == self.main_tid {
+                return Ok(());
+            }
             if self.tripped_once.load(Ordering::Acquire)
                 && !self.delivered.swap(true, Ordering::AcqRel)
             {
@@ -2141,6 +2151,7 @@ fn media_decoder_frame_threaded_send_timed_out_survives_to_receive() {
 
     let delivered = Arc::new(AtomicBool::new(false));
     let one_shot = OneShotWorkerTimeout {
+        main_tid,
         tripped_once: Arc::new(AtomicBool::new(false)),
         delivered: Arc::clone(&delivered),
     };
@@ -2152,9 +2163,9 @@ fn media_decoder_frame_threaded_send_timed_out_survives_to_receive() {
         .with_pulse(SharedPulse::new(one_shot));
     dec.configure(&cfg, None).unwrap();
 
-    let mut pkt_copy = pkt;
+    let mut pkt0_copy = pkt0;
     assert_eq!(
-        dec.send(&mut pkt_copy, None).unwrap(),
+        dec.send(&mut pkt0_copy, None).unwrap(),
         SendStatus::Accepted,
         "frame-threaded rav1d send with max_frame_delay=2 must return Accepted"
     );
@@ -2162,15 +2173,28 @@ fn media_decoder_frame_threaded_send_timed_out_survives_to_receive() {
     while !delivered.load(Ordering::Acquire) {
         assert!(
             std::time::Instant::now() < deadline,
-            "frame-threaded rav1d worker never polled one-shot stop"
+            "frame-threaded fc[0] worker never polled one-shot stop"
         );
         std::thread::yield_now();
     }
-    dec.end_input(None).unwrap();
+    assert_eq!(
+        dec.send(&mut pkt1, None).unwrap(),
+        SendStatus::Accepted,
+        "second frame-threaded send must fill fc[1]"
+    );
+    // Sending pkt2 waits synchronously inside `rav1d_submit_frame` until `fc[0]`
+    // finishes (with its latched `TimedOut`), guaranteeing no race before `receive(fresh)`.
+    let third_res = dec.send(&mut pkt2, None);
     let fresh = TrackingPulse::new();
-    let err = dec
-        .receive(Some(&fresh))
-        .expect_err("frame-threaded TimedOut from send must surface in receive");
+    let err = match third_res {
+        Ok(SendStatus::Accepted | SendStatus::ReceivePending) => {
+            dec.end_input(None).unwrap();
+            dec.receive(Some(&fresh))
+                .expect_err("frame-threaded TimedOut from send must surface in receive")
+        }
+        Ok(other) => panic!("unexpected SendStatus {other:?}"),
+        Err(e) => e,
+    };
     assert!(
         matches!(err, SessionError::Cancelled(StopReason::TimedOut)),
         "expected Cancelled(TimedOut) across send->receive boundary, got {err:?}"
@@ -2178,20 +2202,25 @@ fn media_decoder_frame_threaded_send_timed_out_survives_to_receive() {
 }
 
 #[cfg(all(feature = "media", feature = "media-encode"))]
-#[test]
-fn media_decoder_latch_backup_restores_packet_after_prior_cancellable_call() {
-    use zenavif::media::{Av1EncodeSettings, Av1VideoBackend, Av1VideoDecoder, Av1VideoEncoder};
+fn encode_test_av1_packet_and_cfg(
+    w: u32,
+    h: u32,
+) -> (
+    zencodec_media::session::CodecConfig,
+    zencodec_media::packet::Packet,
+    zencodec::time::TimeBase,
+) {
+    use zenavif::media::{Av1EncodeSettings, Av1VideoBackend, Av1VideoEncoder};
     use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneFormat};
     use zencodec::time::{TimeBase, Timestamp};
     use zencodec_media::frame::{
         ColorClaim, Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlanes, PlaneRole,
         Presentation,
     };
-    use zencodec_media::session::{Receive, SendStatus, SessionError, VideoDecoder, VideoEncoder};
+    use zencodec_media::session::{Receive, SendStatus, VideoEncoder};
     use zenpixels::sample::{ChromaSiting, ChromaSubsampling, SampleEncoding};
     use zenpixels::{Cicp, SampleType};
 
-    let (w, h) = (256u32, 256u32);
     let tb = TimeBase::MILLIS;
     let color = Cicp::new(1, 1, 1, false);
     let s = Av1EncodeSettings::new(w, h)
@@ -2252,63 +2281,49 @@ fn media_decoder_latch_backup_restores_packet_after_prior_cancellable_call() {
     );
     assert_eq!(enc.send(&frame, None).unwrap(), SendStatus::Accepted);
     enc.end_input(None).unwrap();
-    let mut pkt0 = loop {
+    let pkt = loop {
         match enc.receive(None).unwrap() {
             Receive::Ready(p) => break p,
             Receive::NeedInput | Receive::Progress { .. } => {}
             other => panic!("unexpected {other:?}"),
         }
     };
+    (cfg, pkt, tb)
+}
 
-    // Report-only session pulse (`may_stop() == false`): exercises `SessionControl` while
-    // leaving `control_may_stop() == false`.
-    type LatchSync = Arc<(Mutex<(bool, bool, bool)>, std::sync::Condvar)>;
-    let mut pkt1 = pkt0.clone();
-    let sync: LatchSync = Arc::new((Mutex::new((false, false, false)), std::sync::Condvar::new()));
-    let entry_calls = Arc::new(AtomicUsize::new(0));
+#[cfg(all(feature = "media", feature = "media-encode"))]
+#[test]
+fn media_decoder_send_none_restores_packet_on_session_owned_cancel() {
+    use std::sync::atomic::AtomicBool;
+    use zenavif::media::Av1VideoDecoder;
+    use zencodec_media::session::{Receive, SendStatus, SessionError, VideoDecoder};
 
+    let (cfg, mut pkt, _) = encode_test_av1_packet_and_cfg(256, 256);
+    let orig_bytes = pkt.bytes().to_vec();
+
+    // Session-owned pulse that trips with TimedOut on the first SB-row progress check inside
+    // synchronous single-threaded rav1d decode (`threads = 1`), then stops tripping after reset.
     #[derive(Clone)]
-    struct ReportOnlyPulse {
-        sync: LatchSync,
+    struct KernelTimeoutOnce {
+        armed: Arc<AtomicBool>,
+        tripped: Arc<AtomicBool>,
     }
-    impl Stop for ReportOnlyPulse {
+    impl Stop for KernelTimeoutOnce {
         fn check(&self) -> Result<(), StopReason> {
-            Ok(())
-        }
-        fn may_stop(&self) -> bool {
-            false
-        }
-    }
-    impl Report for ReportOnlyPulse {
-        fn advance(&self, _: u64) {
-            // Runs on frame worker 0 after SB row 0: wait until `pkt1`'s cancellable call
-            // is active, then proceed to SB row 1 so worker 0 polls `LatchCancelCallPulse`.
-            let (lock, cv) = &*self.sync;
-            let guard = lock.lock().unwrap();
-            if guard.1 {
-                return;
+            if self.armed.load(Ordering::Acquire) && !self.tripped.swap(true, Ordering::AcqRel) {
+                return Err(StopReason::TimedOut);
             }
-            let (mut after, _) = cv
-                .wait_timeout_while(guard, std::time::Duration::from_secs(2), |s| !s.0)
-                .unwrap();
-            assert!(after.0, "pkt1 cancellable call never started");
-            after.1 = true;
-            cv.notify_all();
-        }
-    }
-    impl ChildPulse for ReportOnlyPulse {
-        fn finish(self: Box<Self>, _: Outcome) -> Result<(), PlanError> {
             Ok(())
         }
     }
-    impl Pulse for ReportOnlyPulse {
-        fn split(
-            &self,
-            _: Execution,
-            parts: &[PhaseSpec<'_>],
-        ) -> Result<Vec<Child<'_>>, PlanError> {
-            PhaseSpec::validate_split(parts)?;
-            Ok(parts.iter().map(|_| Child::new(self.clone())).collect())
+    impl Report for KernelTimeoutOnce {
+        fn advance(&self, _: u64) {
+            self.armed.store(true, Ordering::Release);
+        }
+    }
+    impl Pulse for KernelTimeoutOnce {
+        fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
+            Err(PlanError::NotShareable)
         }
         fn set_total(&self, _: Total) -> Result<(), PlanError> {
             Ok(())
@@ -2318,44 +2333,150 @@ fn media_decoder_latch_backup_restores_packet_after_prior_cancellable_call() {
         }
     }
 
+    let mut settings = rav1d_safe::Settings::default();
+    settings.threads = 1;
+    let mut dec = Av1VideoDecoder::with_settings(settings)
+        .unwrap()
+        .with_pulse(SharedPulse::new(KernelTimeoutOnce {
+            armed: Arc::new(AtomicBool::new(false)),
+            tripped: Arc::new(AtomicBool::new(false)),
+        }));
+    dec.configure(&cfg, None).unwrap();
+
+    let err = dec
+        .send(&mut pkt, None)
+        .expect_err("expected synchronous in-kernel TimedOut during send(None)");
+    assert!(
+        matches!(err, SessionError::Cancelled(StopReason::TimedOut)),
+        "got {err:?}"
+    );
+    assert!(
+        !pkt.is_taken(),
+        "packet must be restored on in-kernel cancel"
+    );
+    assert_eq!(pkt.bytes(), orig_bytes.as_slice());
+
+    // Without reset(), further send() must refuse (`needs_reset = true`) and preserve `pkt`.
+    let mut pkt_probe = pkt.clone();
+    assert!(dec.send(&mut pkt_probe, None).is_err());
+    assert_eq!(pkt_probe.bytes(), orig_bytes.as_slice());
+
+    dec.reset(None).unwrap();
+    assert_eq!(dec.send(&mut pkt, None).unwrap(), SendStatus::Accepted);
+    dec.end_input(None).unwrap();
+    let got_frame = loop {
+        match dec.receive(None).unwrap() {
+            Receive::Ready(_) => break true,
+            Receive::NeedInput | Receive::Progress { .. } => {}
+            Receive::EndOfStream => break false,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert!(
+        got_frame,
+        "decoded frame must succeed after reset and retry"
+    );
+}
+
+#[cfg(all(feature = "media", feature = "media-encode"))]
+#[test]
+fn media_decoder_stale_call_stop_rejected_after_guard_drops() {
+    use std::sync::Condvar;
+    use std::sync::atomic::AtomicBool;
+    use zenavif::media::Av1VideoDecoder;
+    use zencodec_media::session::{Receive, SendStatus, VideoDecoder};
+
+    let (cfg, mut pkt0, tb) = encode_test_av1_packet_and_cfg(256, 256);
+    let mut pkt1 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(1, tb));
+
+    // (call1_installed, worker_in_check, call1_exited, worker_returned_err)
+    type SyncState = Arc<(Mutex<(bool, bool, bool, bool)>, Condvar)>;
+    let sync: SyncState = Arc::new((Mutex::new((false, false, false, false)), Condvar::new()));
+    let main_tid = std::thread::current().id();
+
     #[derive(Clone)]
-    struct LatchCancelCallPulse {
-        entry_calls: Arc<AtomicUsize>,
-        sync: LatchSync,
+    struct ReportOnlyGatePulse {
+        sync: SyncState,
+        total_calls: Arc<AtomicUsize>,
     }
-    impl Stop for LatchCancelCallPulse {
+    impl Stop for ReportOnlyGatePulse {
         fn check(&self) -> Result<(), StopReason> {
-            // Call 1 is `with_call_pulse`'s pre-install check before `SessionControl`
-            // holds `call_pulse`; wait on call 2 (inside `send` after `call_pulse` is live).
+            Ok(())
+        }
+        fn may_stop(&self) -> bool {
+            false
+        }
+    }
+    impl Report for ReportOnlyGatePulse {
+        fn advance(&self, _: u64) {
             let (lock, cv) = &*self.sync;
-            let mut g = lock.lock().unwrap();
-            if g.1 && !g.2 {
-                g.2 = true;
-                cv.notify_all();
-                return Err(StopReason::Cancelled);
+            let guard = lock.lock().unwrap();
+            if guard.0 {
+                return;
             }
-            let call = self.entry_calls.fetch_add(1, Ordering::AcqRel) + 1;
-            if call == 1 {
+            let (after, _) = cv
+                .wait_timeout_while(guard, std::time::Duration::from_secs(2), |s| !s.0)
+                .unwrap();
+            assert!(after.0, "call1 never became active");
+        }
+    }
+    impl Pulse for ReportOnlyGatePulse {
+        fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
+            Err(PlanError::NotShareable)
+        }
+        fn set_total(&self, _: Total) -> Result<(), PlanError> {
+            // Call 1 is pkt0; Call 2 is pkt1 inside `dec.send(&mut pkt1, Some(&call1))`
+            // AFTER `SessionView` (wrapping `call1`) is installed on `dec`.
+            if self.total_calls.fetch_add(1, Ordering::AcqRel) + 1 == 2 {
+                let (lock, cv) = &*self.sync;
+                let mut g = lock.lock().unwrap();
+                if !g.0 {
+                    g.0 = true;
+                    cv.notify_all();
+                    let (after, _) = cv
+                        .wait_timeout_while(g, std::time::Duration::from_secs(2), |s| !s.1)
+                        .unwrap();
+                    assert!(after.1, "worker never entered call1 check");
+                }
+            }
+            Ok(())
+        }
+        fn share(&self) -> Result<SharedPulse, PlanError> {
+            Ok(SharedPulse::new(self.clone()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct StaleWorkerParkPulse {
+        sync: SyncState,
+        main_tid: std::thread::ThreadId,
+        parked_once: Arc<AtomicBool>,
+    }
+    impl Stop for StaleWorkerParkPulse {
+        fn check(&self) -> Result<(), StopReason> {
+            if std::thread::current().id() == self.main_tid {
                 return Ok(());
             }
-            if !g.0 {
-                // Submit thread check inside `send(&mut pkt1)` with `call_pulse` installed:
-                // wake worker 0 and wait until worker 0 reaches SB row 1 and trips it.
-                g.0 = true;
+            if !self.parked_once.swap(true, Ordering::AcqRel) {
+                let (lock, cv) = &*self.sync;
+                let mut g = lock.lock().unwrap();
+                g.1 = true;
                 cv.notify_all();
-                let (after, _) = cv
+                let (mut after, _) = cv
                     .wait_timeout_while(g, std::time::Duration::from_secs(2), |s| !s.2)
                     .unwrap();
-                assert!(after.2, "worker 0 did not trip LatchCancelCallPulse");
-                return Ok(());
+                assert!(after.2, "call1 never exited while worker parked");
+                after.3 = true;
+                cv.notify_all();
+                return Err(StopReason::TimedOut);
             }
             Ok(())
         }
     }
-    impl Report for LatchCancelCallPulse {
+    impl Report for StaleWorkerParkPulse {
         fn advance(&self, _: u64) {}
     }
-    impl Pulse for LatchCancelCallPulse {
+    impl Pulse for StaleWorkerParkPulse {
         fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
             Err(PlanError::NotShareable)
         }
@@ -2372,53 +2493,261 @@ fn media_decoder_latch_backup_restores_packet_after_prior_cancellable_call() {
     settings.max_frame_delay = 2;
     let mut dec = Av1VideoDecoder::with_settings(settings)
         .unwrap()
-        .with_pulse(SharedPulse::new(ReportOnlyPulse {
+        .with_pulse(SharedPulse::new(ReportOnlyGatePulse {
             sync: Arc::clone(&sync),
+            total_calls: Arc::new(AtomicUsize::new(0)),
         }));
     dec.configure(&cfg, None).unwrap();
-
-    // Queue pkt0 onto frame worker 0 with uncancelled pulse; worker 0 parks in `set_total`.
     assert_eq!(dec.send(&mut pkt0, None).unwrap(), SendStatus::Accepted);
 
-    // Call 1 sends pkt1 with a cancellable per-call pulse while worker 0 polls and latches
-    // `Cancelled` inside `rav1d`, yet slot 1 accepts `pkt1` (`Accepted`, no error surfaced yet).
-    let call_pulse = LatchCancelCallPulse {
-        entry_calls,
+    let call1 = StaleWorkerParkPulse {
         sync: Arc::clone(&sync),
+        main_tid,
+        parked_once: Arc::new(AtomicBool::new(false)),
     };
     assert_eq!(
-        dec.send(&mut pkt1, Some(&call_pulse)).unwrap(),
+        dec.send(&mut pkt1, Some(&call1)).unwrap(),
         SendStatus::Accepted
     );
+
     {
         let (lock, cv) = &*sync;
-        let g = lock.lock().unwrap();
+        let mut g = lock.lock().unwrap();
+        g.2 = true;
+        cv.notify_all();
         let (after, _) = cv
-            .wait_timeout_while(g, std::time::Duration::from_secs(2), |s| !s.2)
+            .wait_timeout_while(g, std::time::Duration::from_secs(2), |s| !s.3)
             .unwrap();
         assert!(
-            after.2,
-            "frame worker 0 never latched Cancelled on LatchCancelCallPulse"
+            after.3,
+            "stale worker never returned TimedOut after call1 exited"
         );
     }
 
-    // Call 2 passes `None` with report-only session pulse and an invalid packet; rav1d
-    // classifies the error as `Cancelled` from the retained native latch, and
-    // `may_have_native_cancel_latch` must ensure `bad_pkt` is backed up and restored.
-    let bad_bytes = vec![0x12, 0x00, 0xFF, 0xFF];
-    let mut bad_pkt = zencodec_media::packet::Packet::from_vec(bad_bytes.clone())
-        .unwrap()
-        .with_pts(Timestamp::new(2, tb))
-        .with_duration_ticks(1);
-    let err = dec
-        .send(&mut bad_pkt, None)
-        .expect_err("latched cancellation must fail send(None)");
-    assert!(matches!(err, SessionError::Cancelled(_)), "got {err:?}");
-    assert!(
-        !bad_pkt.is_taken(),
-        "packet must be restored even when send(None) follows a prior cancellable call"
+    dec.end_input(None).unwrap();
+    let mut ready_count = 0usize;
+    loop {
+        match dec.receive(None).unwrap() {
+            Receive::Ready(_) => ready_count += 1,
+            Receive::NeedInput | Receive::Progress { .. } => {}
+            Receive::EndOfStream => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        ready_count, 2,
+        "stale call1 TimedOut must be ignored by rav1d"
     );
-    assert_eq!(bad_pkt.bytes(), bad_bytes.as_slice());
+}
+
+#[cfg(all(feature = "media", feature = "media-encode"))]
+#[test]
+fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
+    use std::sync::Condvar;
+    use std::sync::atomic::AtomicBool;
+    use zenavif::media::Av1VideoDecoder;
+    use zencodec_media::session::{Receive, SendStatus, SessionError, VideoDecoder};
+
+    let (cfg, mut pkt0, tb) = encode_test_av1_packet_and_cfg(256, 256);
+    let mut pkt1 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(1, tb));
+    let mut pkt2 = pkt0.clone().with_pts(zencodec::time::Timestamp::new(2, tb));
+
+    // Exercise the temporary `RecordingPulse` path (NO `SessionControl`).
+    // Call 0 (`pkt0`) installs `HoldAdvancePulse` so worker 0 parks in `advance()` after SB row 0.
+    // Call 1 (`pkt1`) installs `StaleTimeoutCallPulse`, signals `call1_installed`, waits until
+    // worker 0 enters `StaleTimeoutCallPulse::check()`, then exits Call 1 (replacing RecordingPulse
+    // with `None` and bumping rav1d's `pulse_gen`). Worker 0 wakes, returns `Err(TimedOut)` into the
+    // orphaned `Arc<AtomicU8>`, and rav1d ignores the stale generation. Call 2 then triggers a real
+    // `Cancelled` stop and must surface `Cancelled`, never the orphaned `TimedOut`.
+    type SyncState = Arc<(Mutex<(bool, bool, bool, bool)>, Condvar)>;
+    let sync: SyncState = Arc::new((Mutex::new((false, false, false, false)), Condvar::new()));
+    let main_tid = std::thread::current().id();
+
+    #[derive(Clone)]
+    struct HoldAdvancePulse {
+        sync: SyncState,
+    }
+    impl Stop for HoldAdvancePulse {
+        fn check(&self) -> Result<(), StopReason> {
+            Ok(())
+        }
+    }
+    impl Report for HoldAdvancePulse {
+        fn advance(&self, _: u64) {
+            let (lock, cv) = &*self.sync;
+            let guard = lock.lock().unwrap();
+            if guard.0 {
+                return;
+            }
+            let (after, _) = cv
+                .wait_timeout_while(guard, std::time::Duration::from_secs(2), |s| !s.0)
+                .unwrap();
+            assert!(after.0, "call1 RecordingPulse never became active");
+        }
+    }
+    impl Pulse for HoldAdvancePulse {
+        fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
+            Err(PlanError::NotShareable)
+        }
+        fn set_total(&self, _: Total) -> Result<(), PlanError> {
+            Ok(())
+        }
+        fn share(&self) -> Result<SharedPulse, PlanError> {
+            Ok(SharedPulse::new(self.clone()))
+        }
+    }
+
+    #[derive(Clone)]
+    struct StaleTimeoutCallPulse {
+        sync: SyncState,
+        main_tid: std::thread::ThreadId,
+        parked_once: Arc<AtomicBool>,
+    }
+    impl Stop for StaleTimeoutCallPulse {
+        fn check(&self) -> Result<(), StopReason> {
+            if std::thread::current().id() == self.main_tid {
+                return Ok(());
+            }
+            if !self.parked_once.swap(true, Ordering::AcqRel) {
+                let (lock, cv) = &*self.sync;
+                let mut g = lock.lock().unwrap();
+                g.1 = true;
+                cv.notify_all();
+                let (mut after, _) = cv
+                    .wait_timeout_while(g, std::time::Duration::from_secs(2), |s| !s.2)
+                    .unwrap();
+                assert!(after.2, "call1 RecordingPulse never exited");
+                after.3 = true;
+                cv.notify_all();
+                return Err(StopReason::TimedOut);
+            }
+            Ok(())
+        }
+    }
+    impl Report for StaleTimeoutCallPulse {
+        fn advance(&self, _: u64) {}
+    }
+    impl Pulse for StaleTimeoutCallPulse {
+        fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
+            Err(PlanError::NotShareable)
+        }
+        fn set_total(&self, _: Total) -> Result<(), PlanError> {
+            let (lock, cv) = &*self.sync;
+            let mut g = lock.lock().unwrap();
+            if !g.0 {
+                g.0 = true;
+                cv.notify_all();
+                let (after, _) = cv
+                    .wait_timeout_while(g, std::time::Duration::from_secs(2), |s| !s.1)
+                    .unwrap();
+                assert!(after.1, "worker never entered StaleTimeoutCallPulse::check");
+            }
+            Ok(())
+        }
+        fn share(&self) -> Result<SharedPulse, PlanError> {
+            Ok(SharedPulse::new(self.clone()))
+        }
+    }
+
+    let mut settings = rav1d_safe::Settings::default();
+    settings.threads = 2;
+    settings.max_frame_delay = 2;
+    let mut dec = Av1VideoDecoder::with_settings(settings).unwrap();
+    dec.configure(&cfg, None).unwrap();
+
+    let hold = HoldAdvancePulse {
+        sync: Arc::clone(&sync),
+    };
+    assert_eq!(
+        dec.send(&mut pkt0, Some(&hold)).unwrap(),
+        SendStatus::Accepted
+    );
+
+    let stale = StaleTimeoutCallPulse {
+        sync: Arc::clone(&sync),
+        main_tid,
+        parked_once: Arc::new(AtomicBool::new(false)),
+    };
+    assert_eq!(
+        dec.send(&mut pkt1, Some(&stale)).unwrap(),
+        SendStatus::Accepted
+    );
+
+    {
+        let (lock, cv) = &*sync;
+        let mut g = lock.lock().unwrap();
+        g.2 = true;
+        cv.notify_all();
+        let (after, _) = cv
+            .wait_timeout_while(g, std::time::Duration::from_secs(2), |s| !s.3)
+            .unwrap();
+        assert!(after.3, "worker never returned TimedOut after call1 exited");
+    }
+
+    dec.end_input(None).unwrap();
+    let mut ready_count = 0usize;
+    loop {
+        match dec.receive(None).unwrap() {
+            Receive::Ready(_) => ready_count += 1,
+            Receive::NeedInput | Receive::Progress { .. } => {}
+            Receive::EndOfStream => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        ready_count, 2,
+        "stale RecordingPulse timeout must not abort frames"
+    );
+
+    // Now start Call 2 with a genuine Cancelled pulse and assert `Cancelled` (never `TimedOut`).
+    dec.reset(None).unwrap();
+    #[derive(Clone)]
+    struct KernelCancelOnAdvance {
+        armed: Arc<AtomicBool>,
+    }
+    impl Stop for KernelCancelOnAdvance {
+        fn check(&self) -> Result<(), StopReason> {
+            if self.armed.load(Ordering::Acquire) {
+                return Err(StopReason::Cancelled);
+            }
+            Ok(())
+        }
+    }
+    impl Report for KernelCancelOnAdvance {
+        fn advance(&self, _: u64) {
+            self.armed.store(true, Ordering::Release);
+        }
+    }
+    impl Pulse for KernelCancelOnAdvance {
+        fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
+            Err(PlanError::NotShareable)
+        }
+        fn set_total(&self, _: Total) -> Result<(), PlanError> {
+            Ok(())
+        }
+        fn share(&self) -> Result<SharedPulse, PlanError> {
+            Ok(SharedPulse::new(self.clone()))
+        }
+    }
+    let cancel_call2 = KernelCancelOnAdvance {
+        armed: Arc::new(AtomicBool::new(false)),
+    };
+    let res = (|| -> Result<(), SessionError<zenavif::media::Av1SessionError>> {
+        let _ = dec.send(&mut pkt2, Some(&cancel_call2))?;
+        dec.end_input(Some(&cancel_call2))?;
+        loop {
+            match dec.receive(Some(&cancel_call2))? {
+                Receive::Ready(_) | Receive::EndOfStream => break,
+                Receive::NeedInput | Receive::Progress { .. } => {}
+                _ => {}
+            }
+        }
+        Ok(())
+    })();
+    assert!(
+        matches!(res, Err(SessionError::Cancelled(StopReason::Cancelled))),
+        "expected genuine Cancelled (never stale TimedOut), got {res:?}"
+    );
 }
 
 #[cfg(all(feature = "encode", feature = "zenav1-aom"))]
@@ -2439,8 +2768,8 @@ fn aom_streaming_grid_and_strip_alpha_cancel_in_kernel() {
     }
     impl Stop for CancelAfterFirstAdvancePulse {
         fn check(&self) -> Result<(), StopReason> {
-            if self.advances.load(Ordering::Acquire) >= 1 {
-                let n = self.checks_after_advance.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.advances.load(Ordering::Acquire) == 1 {
+                let n = self.checks_after_advance.fetch_add(1, Ordering::AcqRel) + 1;
                 if n >= self.trip_after_checks {
                     self.in_kernel_check.store(true, Ordering::Release);
                     return Err(StopReason::Cancelled);
@@ -2477,16 +2806,16 @@ fn aom_streaming_grid_and_strip_alpha_cancel_in_kernel() {
     }
 
     // (a) AOM streaming grid (`streaming.rs` -> `grid.rs:194` where per-tile pulse is `None`).
-    // After tile 0 calls `advance(1)`, the wrapper checks `conv_stop.check()` (#1 in grid.rs),
-    // `stop.check()` (#2 in frame_backend.rs), and `stop.check()` (#3 in decode_resolved_*).
-    // Check >= 4 occurs inside tile 1's `aom_decode` kernel itself.
+    // After tile 0 calls `advance(1)`, arm ONLY while `advances == 1` (not >= 1) and trip
+    // at check #6 (strictly past the 5 wrapper checks before tile 1 enters `aom_decode`),
+    // ensuring cancellation fires inside tile 1's AOM kernel before tile 1 can advance.
     let (_, grid_bytes) = build_sync_animation_and_still_obu();
     let mut cfg = AvifDecoderConfig::new();
     *cfg.inner_mut() = DecoderConfig::new().decode_backend(DecodeBackend::Zenav1Aom);
     let grid_pulse = CancelAfterFirstAdvancePulse {
         advances: Arc::new(AtomicU64::new(0)),
         checks_after_advance: Arc::new(AtomicUsize::new(0)),
-        trip_after_checks: 4,
+        trip_after_checks: 6,
         in_kernel_check: Arc::new(AtomicBool::new(false)),
     };
     let mut stream = cfg
@@ -2510,10 +2839,16 @@ fn aom_streaming_grid_and_strip_alpha_cancel_in_kernel() {
         grid_pulse.in_kernel_check.load(Ordering::Acquire),
         "AOM streaming grid tile must receive active stop inside tile 1 AOM kernel"
     );
-    assert!(
-        grid_pulse.checks_after_advance.load(Ordering::Relaxed) >= 4,
-        "expected cancellation inside tile 1 AOM kernel after the 3 wrapper checks, got {}",
-        grid_pulse.checks_after_advance.load(Ordering::Relaxed)
+    assert_eq!(
+        grid_pulse.advances.load(Ordering::Acquire),
+        1,
+        "tile 1 must cancel inside AOM kernel before advancing tile 1 progress"
+    );
+    assert_eq!(
+        grid_pulse.checks_after_advance.load(Ordering::Acquire),
+        6,
+        "expected cancellation at check #6 inside tile 1 AOM kernel, got {}",
+        grid_pulse.checks_after_advance.load(Ordering::Acquire)
     );
 
     // (b) AOM strip converter still+alpha (`decode_job.rs` -> `sink.rs:386` where alpha_pulse is `None`).
@@ -2536,9 +2871,9 @@ fn aom_streaming_grid_and_strip_alpha_cancel_in_kernel() {
                 let n = self
                     .state
                     .checks_after_output
-                    .fetch_add(1, Ordering::Relaxed)
+                    .fetch_add(1, Ordering::AcqRel)
                     + 1;
-                if n >= 4 {
+                if n >= 6 {
                     self.state.in_kernel_check.store(true, Ordering::Release);
                     return Err(StopReason::Cancelled);
                 }
@@ -2584,7 +2919,7 @@ fn aom_streaming_grid_and_strip_alpha_cancel_in_kernel() {
         }
     }
 
-    let (w, h) = (64u32, 64u32);
+    let (w, h) = (128u32, 128u32);
     let rgba: Vec<u8> = (0..w * h)
         .flat_map(|i| [((i * 5) & 0xff) as u8, 120, 200, ((i * 3) & 0xff) as u8])
         .collect();
@@ -2629,9 +2964,10 @@ fn aom_streaming_grid_and_strip_alpha_cancel_in_kernel() {
         alpha_state.in_kernel_check.load(Ordering::Acquire),
         "AOM strip alpha decode must receive active stop inside AOM kernel"
     );
-    assert!(
-        alpha_state.checks_after_output.load(Ordering::Relaxed) >= 4,
-        "expected cancellation inside AOM alpha kernel after 3 wrapper checks, got {}",
-        alpha_state.checks_after_output.load(Ordering::Relaxed)
+    assert_eq!(
+        alpha_state.checks_after_output.load(Ordering::Acquire),
+        6,
+        "expected cancellation at check #6 inside AOM alpha kernel, got {}",
+        alpha_state.checks_after_output.load(Ordering::Acquire)
     );
 }

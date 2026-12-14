@@ -111,19 +111,14 @@ fn decode_err_standalone(e: whereat::At<rav1d_safe::Error>) -> SessionError<Av1S
 }
 
 fn resolve_cancel_reason_from(
-    session_control: Option<&crate::cancel::SessionControl>,
-    call_cancel_reason: &AtomicU8,
+    installed_reason: &AtomicU8,
+    prior_session_reason: &mut Option<enough::StopReason>,
     call_pulse: Option<&dyn zencodec::Pulse>,
     owned_stop: Option<&Arc<dyn Stop>>,
     owned_pulse: Option<&zencodec::SharedPulse>,
 ) -> enough::StopReason {
     if let Some(reason) =
-        session_control.and_then(crate::cancel::SessionControl::take_last_stop_reason)
-    {
-        return reason;
-    }
-    if let Some(reason) =
-        crate::cancel::decode_stop_reason(call_cancel_reason.swap(0, Ordering::AcqRel))
+        crate::cancel::decode_stop_reason(installed_reason.swap(0, Ordering::AcqRel))
     {
         return reason;
     }
@@ -134,6 +129,9 @@ fn resolve_cancel_reason_from(
         return reason;
     }
     if let Some(Err(reason)) = owned_pulse.map(Stop::check) {
+        return reason;
+    }
+    if let Some(reason) = prior_session_reason.take() {
         return reason;
     }
     enough::StopReason::Cancelled
@@ -217,7 +215,8 @@ pub struct Av1VideoDecoder {
     owned_stop: Option<Arc<dyn Stop>>,
     owned_pulse: Option<zencodec::SharedPulse>,
     session_control: Option<crate::cancel::SessionControl>,
-    call_cancel_reason: Arc<AtomicU8>,
+    installed_reason: Arc<AtomicU8>,
+    prior_session_reason: Option<enough::StopReason>,
     config: Option<Arc<CodecConfig>>,
     max_extent: Option<(u32, u32)>,
     expected_av1c: Option<(u8, Subsampling, ChromaSiting)>,
@@ -388,7 +387,8 @@ impl Av1VideoDecoder {
             owned_stop: None,
             owned_pulse: None,
             session_control: None,
-            call_cancel_reason: Arc::new(AtomicU8::new(0)),
+            installed_reason: Arc::new(AtomicU8::new(0)),
+            prior_session_reason: None,
             config: None,
             max_extent: None,
             expected_av1c: None,
@@ -450,6 +450,7 @@ impl Av1VideoDecoder {
     fn rebuild_session_control(&mut self) {
         self.session_control =
             crate::cancel::SessionControl::new(self.owned_pulse.clone(), self.owned_stop.clone());
+        self.prior_session_reason = None;
         self.restore_session_control();
     }
 
@@ -480,12 +481,12 @@ impl Av1VideoDecoder {
     }
 
     fn resolve_cancel_reason(
-        &self,
+        &mut self,
         call_pulse: Option<&dyn zencodec::Pulse>,
     ) -> enough::StopReason {
         resolve_cancel_reason_from(
-            self.session_control.as_ref(),
-            &self.call_cancel_reason,
+            &self.installed_reason,
+            &mut self.prior_session_reason,
             call_pulse,
             self.owned_stop.as_ref(),
             self.owned_pulse.as_ref(),
@@ -493,7 +494,7 @@ impl Av1VideoDecoder {
     }
 
     fn decode_err(
-        &self,
+        &mut self,
         e: whereat::At<rav1d_safe::Error>,
         call_pulse: Option<&dyn zencodec::Pulse>,
     ) -> SessionError<Av1SessionError> {
@@ -505,9 +506,25 @@ impl Av1VideoDecoder {
         }
     }
 
+    fn snapshot_session_reason_before_swap(&mut self) {
+        if self.session_control.is_some()
+            && self.prior_session_reason.is_none()
+            && let Some(r) =
+                crate::cancel::decode_stop_reason(self.installed_reason.load(Ordering::Acquire))
+        {
+            self.prior_session_reason = Some(r);
+        }
+    }
+
     fn restore_session_control(&mut self) {
-        self.dec
-            .set_pulse(self.session_control.as_ref().map(|sc| sc.shared().clone()));
+        if let Some(sc) = &self.session_control {
+            let (view, reason) = sc.mint_session_view();
+            self.installed_reason = reason;
+            self.dec.set_pulse(Some(view));
+        } else {
+            self.installed_reason = Arc::new(AtomicU8::new(0));
+            self.dec.set_pulse(None);
+        }
     }
 
     fn with_call_pulse<T>(
@@ -531,20 +548,39 @@ impl Av1VideoDecoder {
             p.check()?;
         }
         self.check_owned_cancel()?;
+        if pulse.is_some_and(|p| p.may_stop()) || self.control_may_stop() {
+            self.may_have_native_cancel_latch = true;
+        }
         if let Some(sc) = self.session_control.clone()
             && (self.owned_pulse.is_some() || !pulse.is_some_and(|p| p.live().is_some()))
         {
-            return sc.with_call_pulse(pulse, || f(self));
+            return sc.with_call_view(pulse, |view| {
+                if let Some((call_view, call_reason)) = view {
+                    self.snapshot_session_reason_before_swap();
+                    self.installed_reason = call_reason;
+                    self.dec.set_pulse(Some(call_view));
+                    let guard = Guard {
+                        dec: self,
+                        installed: true,
+                    };
+                    f(guard.dec)
+                } else {
+                    f(self)
+                }
+            });
         }
         let Some(cp) = pulse.filter(|p| p.live().is_some() || p.may_stop()) else {
             return f(self);
         };
         if let Ok(call_shared) = cp.share() {
+            let call_reason = Arc::new(AtomicU8::new(0));
             let combined = combine_call_pulse_with_owned_stop(
                 self.owned_stop.as_ref(),
                 call_shared,
-                &self.call_cancel_reason,
+                &call_reason,
             );
+            self.snapshot_session_reason_before_swap();
+            self.installed_reason = call_reason;
             self.dec.set_pulse(Some(combined));
             let guard = Guard {
                 dec: self,
@@ -553,12 +589,28 @@ impl Av1VideoDecoder {
             return f(guard.dec);
         }
         if let Some(sc) = self.session_control.clone() {
-            return sc.with_call_pulse(Some(cp), || f(self));
+            return sc.with_call_view(Some(cp), |view| {
+                if let Some((call_view, call_reason)) = view {
+                    self.snapshot_session_reason_before_swap();
+                    self.installed_reason = call_reason;
+                    self.dec.set_pulse(Some(call_view));
+                    let guard = Guard {
+                        dec: self,
+                        installed: true,
+                    };
+                    f(guard.dec)
+                } else {
+                    f(self)
+                }
+            });
         }
         crate::cancel::with_relayed_stop(cp, |tok| {
             let installed = if let Some(t) = tok {
+                let call_reason = Arc::new(AtomicU8::new(0));
                 let recorded: Arc<dyn Stop> =
-                    Arc::new(ReasonRecordingStop(t, Arc::clone(&self.call_cancel_reason)));
+                    Arc::new(ReasonRecordingStop(t, Arc::clone(&call_reason)));
+                self.snapshot_session_reason_before_swap();
+                self.installed_reason = call_reason;
                 self.dec.set_stop(Some(recorded));
                 true
             } else {
@@ -826,11 +878,7 @@ impl VideoDecoder for Av1VideoDecoder {
                 p.check()?;
             }
             this.check_owned_cancel()?;
-            let current_may_cancel = pulse.is_some_and(|p| p.may_stop()) || this.control_may_stop();
-            let may_cancel = current_may_cancel || this.may_have_native_cancel_latch;
-            if current_may_cancel {
-                this.may_have_native_cancel_latch = true;
-            }
+            let may_cancel = this.may_have_native_cancel_latch;
             let saved_packet = may_cancel.then(|| packet.clone());
             let saved_prefix = may_cancel.then(|| this.prefix.clone());
             let payload = packet
@@ -893,9 +941,6 @@ impl VideoDecoder for Av1VideoDecoder {
                 return Err(SessionError::Protocol(ProtocolViolation::NotConfigured));
             }
             this.require_reset_clean()?;
-            if pulse.is_some_and(|p| p.may_stop()) || this.control_may_stop() {
-                this.may_have_native_cancel_latch = true;
-            }
             loop {
                 this.tell_end_if_ready(pulse)?;
                 let result = this.dec.receive();
@@ -931,9 +976,6 @@ impl VideoDecoder for Av1VideoDecoder {
     fn end_input(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
         self.with_call_pulse(pulse, |this| {
             this.require_reset_clean()?;
-            if pulse.is_some_and(|p| p.may_stop()) || this.control_may_stop() {
-                this.may_have_native_cancel_latch = true;
-            }
             this.ended = true;
             this.tell_end_if_ready(pulse)
         })
@@ -947,10 +989,7 @@ impl VideoDecoder for Av1VideoDecoder {
         self.dec.reset();
         self.needs_reset = false;
         self.may_have_native_cancel_latch = false;
-        self.call_cancel_reason.store(0, Ordering::Release);
-        if let Some(sc) = &self.session_control {
-            sc.clear_last_stop_reason();
-        }
+        self.prior_session_reason = None;
         self.restore_session_control();
         self.stash = None;
         self.ended = false;
@@ -1339,6 +1378,98 @@ mod tests {
         assert_eq!(dec.send(&mut pkt, None).unwrap(), SendStatus::Accepted);
         dec.end_input(None).unwrap();
         assert!(matches!(dec.receive(None).unwrap(), Receive::Ready(_)));
+    }
+
+    #[test]
+    fn may_have_native_cancel_latch_tracks_cancellable_calls_and_resets() {
+        use zencodec::how_far::{
+            Child, Execution, PhaseSpec, PlanError, Pulse, Report, SharedPulse, Total,
+        };
+        use zencodec_media::session::VideoDecoder as _;
+
+        #[derive(Clone)]
+        struct NonCancellableReportPulse;
+        impl Stop for NonCancellableReportPulse {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                Ok(())
+            }
+            fn may_stop(&self) -> bool {
+                false
+            }
+        }
+        impl Report for NonCancellableReportPulse {
+            fn advance(&self, _: u64) {}
+        }
+        impl Pulse for NonCancellableReportPulse {
+            fn split(
+                &self,
+                _: Execution,
+                _: &[PhaseSpec<'_>],
+            ) -> Result<Vec<Child<'_>>, PlanError> {
+                Err(PlanError::NotShareable)
+            }
+            fn set_total(&self, _: Total) -> Result<(), PlanError> {
+                Ok(())
+            }
+            fn share(&self) -> Result<SharedPulse, PlanError> {
+                Ok(SharedPulse::new(self.clone()))
+            }
+        }
+
+        let cancellable = almost_enough::StopSource::new();
+        let cancellable_pulse =
+            zencodec::how_far::StopOnly::new(almost_enough::StopToken::new(cancellable));
+        let tb = zencodec::time::TimeBase::MILLIS;
+        let av1_cfg = CodecConfig::new(CodecId::Av1, tb);
+        let non_av1_cfg = CodecConfig::new(CodecId::Vp9, tb);
+
+        // 1. Non-cancellable calls leave the latch false.
+        let mut dec = Av1VideoDecoder::new()
+            .unwrap()
+            .with_pulse(SharedPulse::new(NonCancellableReportPulse));
+        assert!(!dec.may_have_native_cancel_latch);
+        dec.configure(&av1_cfg, Some(&NonCancellableReportPulse))
+            .unwrap();
+        assert!(!dec.may_have_native_cancel_latch);
+
+        // 2. Cancellable `configure` with early-error non-AV1 config still arms the latch,
+        //    and `reset()` clears it.
+        assert!(
+            dec.configure(&non_av1_cfg, Some(&cancellable_pulse))
+                .is_err()
+        );
+        assert!(dec.may_have_native_cancel_latch);
+        dec.reset(None).unwrap();
+        assert!(!dec.may_have_native_cancel_latch);
+
+        // 3. Valid `configure` with cancellable pulse arms the latch, cleared on `reset()`.
+        dec.configure(&av1_cfg, Some(&cancellable_pulse)).unwrap();
+        assert!(dec.may_have_native_cancel_latch);
+        dec.reset(None).unwrap();
+        assert!(!dec.may_have_native_cancel_latch);
+
+        // 4. Early-returning `send` (epoch mismatch / empty packet / not configured) with
+        //    cancellable pulse arms the latch, and `reset()` clears it.
+        let mut unconf = Av1VideoDecoder::new().unwrap();
+        let mut empty_pkt = Packet::from_vec(vec![0x12, 0x00]).unwrap();
+        let _ = empty_pkt.take();
+        assert!(
+            unconf
+                .send(&mut empty_pkt, Some(&cancellable_pulse))
+                .is_err()
+        );
+        assert!(unconf.may_have_native_cancel_latch);
+        unconf.reset(None).unwrap();
+        assert!(!unconf.may_have_native_cancel_latch);
+
+        dec.configure(&av1_cfg, None).unwrap();
+        assert!(!dec.may_have_native_cancel_latch);
+        let mismatch_cfg = CodecConfig::new(CodecId::Av1, tb).with_epoch(7);
+        let _ = mismatch_cfg;
+        assert!(dec.send(&mut empty_pkt, Some(&cancellable_pulse)).is_err());
+        assert!(dec.may_have_native_cancel_latch);
+        dec.reset(None).unwrap();
+        assert!(!dec.may_have_native_cancel_latch);
     }
 }
 
@@ -1824,7 +1955,8 @@ mod encode {
         owned_stop: Option<Arc<dyn Stop>>,
         owned_pulse: Option<zencodec::SharedPulse>,
         session_control: Option<crate::cancel::SessionControl>,
-        call_cancel_reason: Arc<AtomicU8>,
+        installed_reason: Arc<AtomicU8>,
+        prior_session_reason: Option<enough::StopReason>,
         /// Timing of frames sent and not yet out, by input frame number.
         queued: BTreeMap<u64, (Timestamp, Option<u64>)>,
         submitted: u64,
@@ -2008,7 +2140,8 @@ mod encode {
                 owned_stop: None,
                 owned_pulse: None,
                 session_control: None,
-                call_cancel_reason: Arc::new(AtomicU8::new(0)),
+                installed_reason: Arc::new(AtomicU8::new(0)),
+                prior_session_reason: None,
                 queued: BTreeMap::new(),
                 submitted: 0,
                 emitted: 0,
@@ -2053,6 +2186,7 @@ mod encode {
                 self.owned_pulse.clone(),
                 self.owned_stop.clone(),
             );
+            self.prior_session_reason = None;
             self.restore_session_control();
         }
 
@@ -2067,9 +2201,12 @@ mod encode {
         }
 
         fn restore_session_control(&mut self) {
-            if let Some(sc) = self.session_control.as_ref().map(|sc| sc.shared().clone()) {
-                self.install_pulse(&sc);
+            if let Some(sc) = &self.session_control {
+                let (view, reason) = sc.mint_session_view();
+                self.installed_reason = reason;
+                self.install_pulse(&view);
             } else {
+                self.installed_reason = Arc::new(AtomicU8::new(0));
                 match &mut self.backend {
                     Backend::U8(c) => c.set_pulse(zencodec::how_far::SharedPulse::default()),
                     Backend::U16(c) => c.set_pulse(zencodec::how_far::SharedPulse::default()),
@@ -2077,6 +2214,16 @@ mod encode {
                         svt.pipeline.stop = almost_enough::StopToken::new(enough::Unstoppable);
                     }
                 }
+            }
+        }
+
+        fn snapshot_session_reason_before_swap(&mut self) {
+            if self.session_control.is_some()
+                && self.prior_session_reason.is_none()
+                && let Some(r) =
+                    crate::cancel::decode_stop_reason(self.installed_reason.load(Ordering::Acquire))
+            {
+                self.prior_session_reason = Some(r);
             }
         }
 
@@ -2091,12 +2238,12 @@ mod encode {
         }
 
         fn resolve_cancel_reason(
-            &self,
+            &mut self,
             call_pulse: Option<&dyn zencodec::Pulse>,
         ) -> enough::StopReason {
             super::resolve_cancel_reason_from(
-                self.session_control.as_ref(),
-                &self.call_cancel_reason,
+                &self.installed_reason,
+                &mut self.prior_session_reason,
                 call_pulse,
                 self.owned_stop.as_ref(),
                 self.owned_pulse.as_ref(),
@@ -2115,13 +2262,11 @@ mod encode {
             }
             impl Drop for Guard<'_> {
                 fn drop(&mut self) {
-                    self.enc.call_cancel_reason.store(0, Ordering::Release);
                     if self.installed {
                         self.enc.restore_session_control();
                     }
                 }
             }
-            self.call_cancel_reason.store(0, Ordering::Release);
             if let Some(p) = pulse {
                 p.check()?;
             }
@@ -2129,17 +2274,33 @@ mod encode {
             if let Some(sc) = self.session_control.clone()
                 && (self.owned_pulse.is_some() || !pulse.is_some_and(|p| p.live().is_some()))
             {
-                return sc.with_call_pulse(pulse, || f(self));
+                return sc.with_call_view(pulse, |view| {
+                    if let Some((call_view, call_reason)) = view {
+                        self.snapshot_session_reason_before_swap();
+                        self.installed_reason = call_reason;
+                        self.install_pulse(&call_view);
+                        let guard = Guard {
+                            enc: self,
+                            installed: true,
+                        };
+                        f(guard.enc)
+                    } else {
+                        f(self)
+                    }
+                });
             }
             let Some(cp) = pulse.filter(|p| p.live().is_some() || p.may_stop()) else {
                 return f(self);
             };
             if let Ok(call_shared) = cp.share() {
+                let call_reason = Arc::new(AtomicU8::new(0));
                 let combined = super::combine_call_pulse_with_owned_stop(
                     self.owned_stop.as_ref(),
                     call_shared,
-                    &self.call_cancel_reason,
+                    &call_reason,
                 );
+                self.snapshot_session_reason_before_swap();
+                self.installed_reason = call_reason;
                 self.install_pulse(&combined);
                 let guard = Guard {
                     enc: self,
@@ -2148,14 +2309,28 @@ mod encode {
                 return f(guard.enc);
             }
             if let Some(sc) = self.session_control.clone() {
-                return sc.with_call_pulse(Some(cp), || f(self));
+                return sc.with_call_view(Some(cp), |view| {
+                    if let Some((call_view, call_reason)) = view {
+                        self.snapshot_session_reason_before_swap();
+                        self.installed_reason = call_reason;
+                        self.install_pulse(&call_view);
+                        let guard = Guard {
+                            enc: self,
+                            installed: true,
+                        };
+                        f(guard.enc)
+                    } else {
+                        f(self)
+                    }
+                });
             }
             crate::cancel::with_relayed_stop(cp, |tok| {
                 let installed = if let Some(t) = tok {
-                    let recorded: Arc<dyn Stop> = Arc::new(super::ReasonRecordingStop(
-                        t,
-                        Arc::clone(&self.call_cancel_reason),
-                    ));
+                    let call_reason = Arc::new(AtomicU8::new(0));
+                    let recorded: Arc<dyn Stop> =
+                        Arc::new(super::ReasonRecordingStop(t, Arc::clone(&call_reason)));
+                    self.snapshot_session_reason_before_swap();
+                    self.installed_reason = call_reason;
                     self.install_stop(recorded);
                     true
                 } else {
