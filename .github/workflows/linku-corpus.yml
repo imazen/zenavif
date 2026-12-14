@@ -51,16 +51,15 @@ jobs:
         uses: actions/cache@v5
         with:
           path: tests/vectors/link-u
-          key: linku-vectors-v2-${{ steps.linku-rev.outputs.sha }}-${{ hashFiles('scripts/download-linku-samples.sh') }}
+          key: linku-vectors-v3-${{ steps.linku-rev.outputs.sha }}-${{ hashFiles('scripts/download-linku-samples.sh') }}
 
       - name: Download link-u samples
         shell: bash
+        env:
+          LINKU_SHA: ${{ steps.linku-rev.outputs.sha }}
         run: |
           set -euo pipefail
           if [ "${{ steps.linku-vectors-cache.outputs.cache-hit }}" != "true" ]; then
-            rm -rf tests/vectors/link-u
-          elif [ ! -d tests/vectors/link-u ] || [ "$(find tests/vectors/link-u -name '*.avif' 2>/dev/null | wc -l)" -le 100 ]; then
-            echo "::warning::Cached tests/vectors/link-u is incomplete; clearing and re-downloading"
             rm -rf tests/vectors/link-u
           fi
           bash scripts/download-linku-samples.sh
@@ -105,16 +104,15 @@ jobs:
         uses: actions/cache@v5
         with:
           path: tests/vectors/link-u
-          key: linku-vectors-v2-${{ steps.linku-rev.outputs.sha }}-${{ hashFiles('scripts/download-linku-samples.sh') }}
+          key: linku-vectors-v3-${{ steps.linku-rev.outputs.sha }}-${{ hashFiles('scripts/download-linku-samples.sh') }}
 
       - name: Download link-u samples
         shell: bash
+        env:
+          LINKU_SHA: ${{ steps.linku-rev.outputs.sha }}
         run: |
           set -euo pipefail
           if [ "${{ steps.linku-vectors-cache.outputs.cache-hit }}" != "true" ]; then
-            rm -rf tests/vectors/link-u
-          elif [ ! -d tests/vectors/link-u ] || [ "$(find tests/vectors/link-u -name '*.avif' 2>/dev/null | wc -l)" -le 100 ]; then
-            echo "::warning::Cached tests/vectors/link-u is incomplete; clearing and re-downloading"
             rm -rf tests/vectors/link-u
           fi
           bash scripts/download-linku-samples.sh
@@ -158,16 +156,15 @@ jobs:
         uses: actions/cache@v5
         with:
           path: tests/vectors/link-u
-          key: linku-vectors-v2-${{ steps.linku-rev.outputs.sha }}-${{ hashFiles('scripts/download-linku-samples.sh') }}
+          key: linku-vectors-v3-${{ steps.linku-rev.outputs.sha }}-${{ hashFiles('scripts/download-linku-samples.sh') }}
 
       - name: Download link-u samples
         shell: bash
+        env:
+          LINKU_SHA: ${{ steps.linku-rev.outputs.sha }}
         run: |
           set -euo pipefail
           if [ "${{ steps.linku-vectors-cache.outputs.cache-hit }}" != "true" ]; then
-            rm -rf tests/vectors/link-u
-          elif [ ! -d tests/vectors/link-u ] || [ "$(find tests/vectors/link-u -name '*.avif' 2>/dev/null | wc -l)" -le 100 ]; then
-            echo "::warning::Cached tests/vectors/link-u is incomplete; clearing and re-downloading"
             rm -rf tests/vectors/link-u
           fi
           bash scripts/download-linku-samples.sh
