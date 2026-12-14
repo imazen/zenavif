@@ -472,7 +472,7 @@ impl ManagedAvifDecoder {
                         sel,
                         "Failed to decode primary frame",
                         p,
-                        stop,
+                        &conv_stop,
                     )
                 })?;
                 conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -482,7 +482,7 @@ impl ManagedAvifDecoder {
                             &a_data,
                             "Failed to decode alpha frame",
                             p,
-                            stop,
+                            &conv_stop,
                         )
                     })?),
                     None => None,
@@ -745,7 +745,7 @@ impl ManagedAvifDecoder {
                                         tile_sel,
                                         "Failed to decode overlay grid tile",
                                         p,
-                                        stop,
+                                        &conv_stop,
                                     )
                                 })?
                             } else {
@@ -797,7 +797,7 @@ impl ManagedAvifDecoder {
                                 sel,
                                 "Failed to decode overlay layer",
                                 p,
-                                stop,
+                                &conv_stop,
                             )
                         })?;
                         let a_frame = if let Some(a_res) = alpha_res {
@@ -807,7 +807,7 @@ impl ManagedAvifDecoder {
                                     &a_data,
                                     "Failed to decode overlay layer alpha",
                                     p,
-                                    stop,
+                                    &conv_stop,
                                 )
                             })?)
                         } else {

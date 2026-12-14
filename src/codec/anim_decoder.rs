@@ -382,4 +382,163 @@ mod tests {
             "should decode exactly {total} frames, got {frames_decoded}"
         );
     }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn rav1d_animation_relays_non_shareable_frame_pulse_deterministically() {
+        use super::{Arc, AvifDecoderConfig};
+        use enough::Stop as _;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        use zencodec::CodecErrorExt as _;
+        use zencodec::decode::{AnimationFrameDecoder as _, DecodeJob as _, DecoderConfig as _};
+        use zencodec::encode::{AnimationFrameEncoder as _, EncodeJob as _, EncoderConfig as _};
+        use zencodec::how_far::{
+            Child, ChildPulse, Execution, Outcome, PhaseSpec, PlanError, Pulse, Report,
+            SharedPulse, Total,
+        };
+
+        // Build a minimal 2-frame animation deterministically without needing external files.
+        let rgb: Vec<u8> = (0..64 * 64)
+            .flat_map(|i| [(i % 251) as u8, ((i * 3) % 251) as u8, 40])
+            .collect();
+        let pv =
+            zenpixels::PixelView::from_bytes(&rgb, 64, 64, &zenpixels::formats::RGB8_SRGB).unwrap();
+        let mut anim_enc = crate::AvifEncoderConfig::new()
+            .with_effort_u32(10)
+            .job()
+            .animation_frame_encoder()
+            .unwrap();
+        anim_enc
+            .push_frame(
+                pv.clone(),
+                zencodec::animation::FrameDuration::from_millis(40),
+                None,
+            )
+            .unwrap();
+        anim_enc
+            .push_frame(
+                pv.clone(),
+                zencodec::animation::FrameDuration::from_millis(40),
+                None,
+            )
+            .unwrap();
+        let anim_bytes = anim_enc.finish(None).unwrap().into_vec();
+
+        struct NonShareableFramePulse {
+            arm: Arc<AtomicBool>,
+        }
+        impl enough::Stop for NonShareableFramePulse {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if self.arm.load(Ordering::Acquire) {
+                    Err(enough::StopReason::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl Report for NonShareableFramePulse {
+            fn advance(&self, _: u64) {}
+        }
+        impl Pulse for NonShareableFramePulse {
+            fn split(
+                &self,
+                _: Execution,
+                _: &[PhaseSpec<'_>],
+            ) -> Result<Vec<Child<'_>>, PlanError> {
+                Err(PlanError::NotShareable)
+            }
+            fn set_total(&self, _: Total) -> Result<(), PlanError> {
+                Ok(())
+            }
+            fn share(&self) -> Result<SharedPulse, PlanError> {
+                Err(PlanError::NotShareable)
+            }
+        }
+
+        #[derive(Clone)]
+        struct RelayObservingJobPulse {
+            arm: Arc<AtomicBool>,
+            observed_control: Arc<Mutex<Option<SharedPulse>>>,
+        }
+        impl enough::Stop for RelayObservingJobPulse {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                Ok(())
+            }
+        }
+        impl Report for RelayObservingJobPulse {
+            fn advance(&self, _: u64) {}
+        }
+        impl ChildPulse for RelayObservingJobPulse {
+            fn finish(self: Box<Self>, _: Outcome) -> Result<(), PlanError> {
+                Ok(())
+            }
+        }
+        impl Pulse for RelayObservingJobPulse {
+            fn split(
+                &self,
+                _: Execution,
+                parts: &[PhaseSpec<'_>],
+            ) -> Result<Vec<Child<'_>>, PlanError> {
+                PhaseSpec::validate_split(parts)?;
+                Ok(parts.iter().map(|_| Child::new(self.clone())).collect())
+            }
+            fn set_total(&self, _: Total) -> Result<(), PlanError> {
+                // Arm non-shareable frame stop inside rav1d kernel, then spin on
+                // SessionControl's SharedPulse until watcher_relay.signal has
+                // published Err(Cancelled) into RelayStop (0% timing race).
+                self.arm.store(true, Ordering::Release);
+                let control = self
+                    .observed_control
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("job_control installed");
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while control.check().is_ok() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "with_relayed_stop watcher did not publish cancellation to RelayStop within 2s"
+                    );
+                    std::thread::yield_now();
+                }
+                Ok(())
+            }
+            fn share(&self) -> Result<SharedPulse, PlanError> {
+                Ok(SharedPulse::new(self.clone()))
+            }
+        }
+
+        let arm = Arc::new(AtomicBool::new(false));
+        let observed_control = Arc::new(Mutex::new(None));
+        let job_pulse = SharedPulse::new(RelayObservingJobPulse {
+            arm: Arc::clone(&arm),
+            observed_control: Arc::clone(&observed_control),
+        });
+        let mut anim = AvifDecoderConfig::new()
+            .job()
+            .with_pulse(job_pulse)
+            .animation_frame_decoder(std::borrow::Cow::Borrowed(&anim_bytes), &[])
+            .unwrap();
+        *observed_control.lock().unwrap() = Some(
+            anim.job_control
+                .as_ref()
+                .expect("job_control present")
+                .shared()
+                .clone(),
+        );
+
+        let frame_pulse = NonShareableFramePulse { arm };
+        let err = anim
+            .render_next_frame(Some(&frame_pulse))
+            .map(|_| ())
+            .expect_err("relayed non-shareable frame stop must cancel inside rav1d kernel");
+        assert_eq!(
+            err.error_category(),
+            Some(zencodec::ErrorCategory::Stopped(
+                enough::StopReason::Cancelled
+            ))
+        );
+    }
 }

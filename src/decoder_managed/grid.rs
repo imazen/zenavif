@@ -79,7 +79,7 @@ impl ManagedAvifDecoder {
                             sel,
                             "Failed to decode grid tile",
                             p,
-                            stop,
+                            &conv_stop,
                         )
                     })?
                 } else {
@@ -196,7 +196,7 @@ impl ManagedAvifDecoder {
                     sel,
                     "Failed to decode grid tile",
                     None,
-                    stop,
+                    &conv_stop,
                 )?;
                 if let Some(p) = pulse {
                     zencodec::how_far::Report::advance(p.as_pulse(), 1);

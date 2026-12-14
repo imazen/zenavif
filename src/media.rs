@@ -207,6 +207,11 @@ fn config_obus(private: &[u8]) -> Option<&[u8]> {
 }
 
 /// rav1d's AV1 decoder as a [`VideoDecoder`] session.
+///
+/// If a native `rav1d` submission, flush, or decode call fails (including
+/// mid-kernel cancellation), the native stream state may be partially advanced;
+/// subsequent `send`, `receive`, and `end_input` calls are refused until
+/// [`VideoDecoder::reset`] runs to clear the native decoder state.
 pub struct Av1VideoDecoder {
     dec: rav1d_safe::Decoder,
     owned_stop: Option<Arc<dyn Stop>>,
@@ -226,6 +231,9 @@ pub struct Av1VideoDecoder {
     /// `end_input` was called; rav1d is told once the stash is empty.
     ended: bool,
     told_end: bool,
+    /// Set after any native `rav1d` submission or receive failure (including
+    /// cancellation) until `reset()` restores clean decoder state.
+    needs_reset: bool,
     next_ordinal: u64,
     info: Option<VideoStreamInfo>,
 }
@@ -389,6 +397,7 @@ impl Av1VideoDecoder {
             stash: None,
             ended: false,
             told_end: false,
+            needs_reset: false,
             next_ordinal: 0,
             info: None,
         })
@@ -451,6 +460,22 @@ impl Av1VideoDecoder {
         Ok(())
     }
 
+    fn control_may_stop(&self) -> bool {
+        self.owned_stop.as_ref().is_some_and(|s| s.may_stop())
+            || self.owned_pulse.as_ref().is_some_and(Stop::may_stop)
+    }
+
+    fn require_reset_clean(&self) -> Res<()> {
+        if self.needs_reset {
+            return Err(SessionError::Codec(Av1SessionError::DecodeTraced(
+                Arc::new(whereat::at!(rav1d_safe::Error::Other(
+                    "rav1d decoder requires reset after previous error or cancellation".into(),
+                ))),
+            )));
+        }
+        Ok(())
+    }
+
     fn resolve_cancel_reason(
         &self,
         call_pulse: Option<&dyn zencodec::Pulse>,
@@ -494,13 +519,11 @@ impl Av1VideoDecoder {
         }
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
-                self.dec.call_cancel_reason.store(0, Ordering::Release);
                 if self.installed {
                     self.dec.restore_session_control();
                 }
             }
         }
-        self.call_cancel_reason.store(0, Ordering::Release);
         if let Some(p) = pulse {
             p.check()?;
         }
@@ -564,7 +587,10 @@ impl Av1VideoDecoder {
             return Ok(true);
         };
         let result = self.dec.send_packet(p);
-        match result.map_err(|e| self.decode_err(e, call_pulse))? {
+        match result.map_err(|e| {
+            self.needs_reset = true;
+            self.decode_err(e, call_pulse)
+        })? {
             rav1d_safe::SendStatus::Accepted => {
                 self.stash = None;
                 Ok(true)
@@ -749,6 +775,7 @@ impl VideoDecoder for Av1VideoDecoder {
             let Some(config) = &this.config else {
                 return Err(SessionError::Protocol(ProtocolViolation::NotConfigured));
             };
+            this.require_reset_clean()?;
             if this.ended {
                 return Err(SessionError::Protocol(ProtocolViolation::SendAfterEnd));
             }
@@ -796,8 +823,9 @@ impl VideoDecoder for Av1VideoDecoder {
                 p.check()?;
             }
             this.check_owned_cancel()?;
-            let saved_packet = packet.clone();
-            let saved_prefix = this.prefix.clone();
+            let may_cancel = pulse.is_some_and(|p| p.may_stop()) || this.control_may_stop();
+            let saved_packet = may_cancel.then(|| packet.clone());
+            let saved_prefix = may_cancel.then(|| this.prefix.clone());
             let payload = packet
                 .take()
                 .ok_or(SessionError::Protocol(ProtocolViolation::EmptyPacket))?;
@@ -820,9 +848,11 @@ impl VideoDecoder for Av1VideoDecoder {
                     .with_offset(ordinal as i64)
                     .with_context(Arc::new(context)),
                 Err(e) => {
-                    if matches!(e.error(), rav1d_safe::Error::Cancelled) {
-                        *packet = saved_packet;
-                        this.prefix = saved_prefix;
+                    if matches!(e.error(), rav1d_safe::Error::Cancelled)
+                        && let (Some(sp), Some(sprefix)) = (saved_packet, saved_prefix)
+                    {
+                        *packet = sp;
+                        this.prefix = sprefix;
                     }
                     return Err(this.decode_err(e, pulse));
                 }
@@ -830,9 +860,12 @@ impl VideoDecoder for Av1VideoDecoder {
             let result = match this.dec.send_packet(&mut p) {
                 Ok(r) => r,
                 Err(e) => {
-                    if matches!(e.error(), rav1d_safe::Error::Cancelled) {
-                        *packet = saved_packet;
-                        this.prefix = saved_prefix;
+                    this.needs_reset = true;
+                    if matches!(e.error(), rav1d_safe::Error::Cancelled)
+                        && let (Some(sp), Some(sprefix)) = (saved_packet, saved_prefix)
+                    {
+                        *packet = sp;
+                        this.prefix = sprefix;
                     }
                     return Err(this.decode_err(e, pulse));
                 }
@@ -852,10 +885,14 @@ impl VideoDecoder for Av1VideoDecoder {
             if this.config.is_none() {
                 return Err(SessionError::Protocol(ProtocolViolation::NotConfigured));
             }
+            this.require_reset_clean()?;
             loop {
                 this.tell_end_if_ready(pulse)?;
                 let result = this.dec.receive();
-                match result.map_err(|e| this.decode_err(e, pulse))? {
+                match result.map_err(|e| {
+                    this.needs_reset = true;
+                    this.decode_err(e, pulse)
+                })? {
                     rav1d_safe::ReceiveStatus::Frame(f) => {
                         return Ok(Receive::Ready(this.frame(f)?));
                     }
@@ -883,6 +920,7 @@ impl VideoDecoder for Av1VideoDecoder {
 
     fn end_input(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
         self.with_call_pulse(pulse, |this| {
+            this.require_reset_clean()?;
             this.ended = true;
             this.tell_end_if_ready(pulse)
         })
@@ -894,6 +932,11 @@ impl VideoDecoder for Av1VideoDecoder {
         }
         self.check_owned_cancel()?;
         self.dec.reset();
+        self.needs_reset = false;
+        self.call_cancel_reason.store(0, Ordering::Release);
+        if let Some(sc) = &self.session_control {
+            sc.clear_last_stop_reason();
+        }
         self.restore_session_control();
         self.stash = None;
         self.ended = false;
@@ -1128,6 +1171,160 @@ mod tests {
         let ct = Cicp::new(9, 1, 9, true);
         assert_eq!(resolve_color(bs, Some(ct)), Cicp::new(9, 16, 9, false));
         assert_eq!(resolve_color(bs, None), bs);
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn rav1d_send_kernel_cancellation_restores_prefix_and_sets_needs_reset() {
+        use std::sync::atomic::AtomicBool;
+        use zencodec::how_far::{
+            Child, Execution, PhaseSpec, PlanError, Pulse, Report, SharedPulse, Total,
+        };
+        use zencodec_media::session::VideoDecoder as _;
+
+        // Encode a 64x64 1-frame AVIF to extract raw sequence header + frame OBUs.
+        let img: imgref::ImgVec<rgb::Rgb<u8>> =
+            imgref::ImgVec::new(vec![rgb::Rgb::new(128u8, 128, 128); 64 * 64], 64, 64);
+        let enc = crate::EncoderConfig::new().speed(10).quality(60.0);
+        let avif_bytes = crate::encode_rgb8(
+            img.as_ref(),
+            &enc,
+            almost_enough::StopToken::new(enough::Unstoppable),
+        )
+        .unwrap()
+        .avif_file;
+        let parser = zenavif_parse::AvifParser::from_bytes(&avif_bytes).unwrap();
+        let raw_obus = parser.primary_data().unwrap();
+
+        let mut seq_obu = Vec::new();
+        let mut non_seq_obus = Vec::new();
+        let mut pos = 0usize;
+        while pos < raw_obus.len() {
+            let hdr = raw_obus[pos];
+            let obu_type = (hdr >> 3) & 0xf;
+            let has_ext = (hdr & 0x4) != 0;
+            let has_size = (hdr & 0x2) != 0;
+            let mut p = pos + 1 + usize::from(has_ext);
+            assert!(has_size);
+            let mut size = 0usize;
+            let mut shift = 0u32;
+            loop {
+                let b = raw_obus[p];
+                p += 1;
+                size |= usize::from(b & 0x7f) << shift;
+                if (b & 0x80) == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            let end = p + size;
+            if obu_type == 1 {
+                seq_obu.extend_from_slice(&raw_obus[pos..end]);
+            } else if obu_type != 2 {
+                non_seq_obus.extend_from_slice(&raw_obus[pos..end]);
+            }
+            pos = end;
+        }
+        let mut av1c = vec![0x81, 0x04, 0x0c, 0x00];
+        av1c.extend_from_slice(&seq_obu);
+        let tb = zencodec::time::TimeBase::MILLIS;
+        let cfg = CodecConfig::new(CodecId::Av1, tb).with_private(Arc::from(av1c));
+
+        #[derive(Clone)]
+        struct SetTotalTimeoutPulse {
+            armed: Arc<AtomicBool>,
+            tripped: Arc<AtomicBool>,
+            saw_set_total: Arc<AtomicBool>,
+        }
+        impl Stop for SetTotalTimeoutPulse {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if self.armed.load(Ordering::Acquire) && self.tripped.load(Ordering::Acquire) {
+                    Err(enough::StopReason::TimedOut)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl Report for SetTotalTimeoutPulse {
+            fn advance(&self, _: u64) {}
+        }
+        impl Pulse for SetTotalTimeoutPulse {
+            fn split(
+                &self,
+                _: Execution,
+                _: &[PhaseSpec<'_>],
+            ) -> Result<Vec<Child<'_>>, PlanError> {
+                Err(PlanError::NotShareable)
+            }
+            fn set_total(&self, _: Total) -> Result<(), PlanError> {
+                self.saw_set_total.store(true, Ordering::Release);
+                if self.armed.load(Ordering::Acquire) {
+                    self.tripped.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+            fn share(&self) -> Result<SharedPulse, PlanError> {
+                Ok(SharedPulse::new(self.clone()))
+            }
+        }
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let tripped = Arc::new(AtomicBool::new(false));
+        let saw_set_total = Arc::new(AtomicBool::new(false));
+        let pulse = SetTotalTimeoutPulse {
+            armed: Arc::clone(&armed),
+            tripped: Arc::clone(&tripped),
+            saw_set_total: Arc::clone(&saw_set_total),
+        };
+        let mut settings = rav1d_safe::Settings::default();
+        settings.threads = 1;
+        let mut dec = Av1VideoDecoder::with_settings(settings)
+            .unwrap()
+            .with_pulse(SharedPulse::new(pulse));
+        dec.configure(&cfg, None).unwrap();
+        assert!(dec.prefix.is_some());
+
+        let mut pkt = Packet::from_vec(non_seq_obus.clone())
+            .unwrap()
+            .with_pts(Timestamp::new(0, tb))
+            .with_duration_ticks(1);
+        let err = dec.send(&mut pkt, None).unwrap_err();
+        assert!(
+            saw_set_total.load(Ordering::Acquire),
+            "cancellation must happen inside rav1d send_packet after packet/prefix take"
+        );
+        assert!(matches!(
+            err,
+            SessionError::Cancelled(enough::StopReason::TimedOut)
+        ));
+        assert!(dec.needs_reset);
+        assert!(
+            dec.prefix.is_some(),
+            "av1C prefix must be restored before reset() when rav1d send_packet cancels"
+        );
+        assert_eq!(pkt.bytes(), non_seq_obus.as_slice());
+
+        // Disarming cancellation alone must still refuse until reset() runs.
+        armed.store(false, Ordering::Release);
+        tripped.store(false, Ordering::Release);
+        assert!(matches!(
+            dec.send(&mut pkt, None),
+            Err(SessionError::Codec(Av1SessionError::DecodeTraced(_)))
+        ));
+        assert!(matches!(
+            dec.receive(None),
+            Err(SessionError::Codec(Av1SessionError::DecodeTraced(_)))
+        ));
+        assert!(matches!(
+            dec.end_input(None),
+            Err(SessionError::Codec(Av1SessionError::DecodeTraced(_)))
+        ));
+
+        dec.reset(None).unwrap();
+        assert!(!dec.needs_reset);
+        assert_eq!(dec.send(&mut pkt, None).unwrap(), SendStatus::Accepted);
+        dec.end_input(None).unwrap();
+        assert!(matches!(dec.receive(None).unwrap(), Receive::Ready(_)));
     }
 }
 

@@ -376,19 +376,23 @@ impl ManagedAvifDecoder {
 
             conv_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-            let alpha_pulse = if self.backend.is_single_frame() {
-                None
-            } else {
-                pulse
-            };
             let alpha_frame = if let Some(alpha_result) = self.parser.alpha_data() {
                 let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
-                Some(self.backend.decode_frame_with_pulse(
-                    &alpha_data,
-                    "Failed to decode alpha frame",
-                    alpha_pulse,
-                    stop,
-                )?)
+                if self.backend.is_single_frame() {
+                    Some(self.backend.decode_frame_with_pulse(
+                        &alpha_data,
+                        "Failed to decode alpha frame",
+                        None,
+                        &conv_stop,
+                    )?)
+                } else {
+                    Some(self.backend.decode_frame_with_pulse(
+                        &alpha_data,
+                        "Failed to decode alpha frame",
+                        pulse,
+                        stop,
+                    )?)
+                }
             } else {
                 None
             };
@@ -624,7 +628,7 @@ impl ManagedAvifDecoder {
                             sel0,
                             "Failed to decode grid tile",
                             p,
-                            stop,
+                            &conv_stop,
                         )
                     })?
                 } else {
@@ -695,7 +699,7 @@ impl ManagedAvifDecoder {
                                     sel,
                                     "Failed to decode grid tile",
                                     p,
-                                    stop,
+                                    &conv_stop,
                                 )
                             })?
                         } else {
@@ -780,7 +784,7 @@ impl ManagedAvifDecoder {
                                 sel,
                                 "Failed to decode grid tile",
                                 p,
-                                stop,
+                                &conv_stop,
                             )
                         })?
                     } else {

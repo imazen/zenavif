@@ -771,7 +771,8 @@ impl AnimationDecoder {
             stream_count,
             "stream",
         );
-        let base_aom = crate::decode_av1::aom_config_from(&config).with_stop(&stop);
+        let aom_stop = crate::cancel::Stops(pulse, Some(stop));
+        let base_aom = crate::decode_av1::aom_config_from(&config).with_stop(&aom_stop);
         let color = batch.next_item(|p| {
             let cfg = if let Some(p) = p {
                 base_aom.clone().with_pulse(p)

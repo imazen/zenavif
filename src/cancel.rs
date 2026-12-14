@@ -151,15 +151,13 @@ fn check_session_stops(inner: &SessionControlInner) -> Result<(), enough::StopRe
             .store(encode_stop_reason(reason), Ordering::Release);
         return Err(reason);
     }
-    let entry = inner
+    let guard = inner
         .call_stop
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if let Some((epoch, s)) = entry
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((epoch, ref s)) = *guard
         && inner.call_epoch.load(Ordering::Acquire) == epoch
         && let Err(reason) = s.check()
-        && inner.call_epoch.load(Ordering::Acquire) == epoch
     {
         inner
             .last_stop_reason
@@ -391,6 +389,12 @@ impl SessionControl {
         )
     }
 
+    pub(crate) fn clear_last_stop_reason(&self) {
+        self.inner
+            .last_stop_reason
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn with_call_stop<T>(
         &self,
         stop: Option<std::sync::Arc<dyn enough::Stop>>,
@@ -401,26 +405,28 @@ impl SessionControl {
         struct Clear<'a>(&'a SessionControlInner);
         impl Drop for Clear<'_> {
             fn drop(&mut self) {
-                self.0.call_epoch.fetch_add(1, Ordering::AcqRel);
-                *self
+                let mut slot = self
                     .0
                     .call_stop
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.0.call_epoch.fetch_add(1, Ordering::AcqRel);
+                *slot = None;
             }
         }
-        self.inner.last_stop_reason.store(0, Ordering::Release);
         if let Some(s) = stop {
+            let mut slot = self
+                .inner
+                .call_stop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let epoch = self
                 .inner
                 .call_epoch
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
-            *self
-                .inner
-                .call_stop
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((epoch, s));
+            *slot = Some((epoch, s));
+            drop(slot);
             let _clear = Clear(&self.inner);
             f()
         } else {
@@ -512,6 +518,73 @@ mod stops_tests {
                 assert_ne!(sc.inner.call_epoch.load(Ordering::Acquire), stale_epoch);
             },
         );
+    }
+
+    #[test]
+    fn session_control_lock_prevents_stale_call_stop_race_on_drop() {
+        use enough::Stop as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BarrierStop {
+            entered: Arc<std::sync::Barrier>,
+            proceed: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+            cancelled: Arc<AtomicBool>,
+        }
+        impl enough::Stop for BarrierStop {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                self.entered.wait();
+                let (lock, cv) = &*self.proceed;
+                let guard = lock.lock().unwrap();
+                drop(cv.wait_while(guard, |go| !*go).unwrap());
+                if self.cancelled.load(Ordering::Acquire) {
+                    Err(enough::StopReason::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let sc = super::SessionControl::new(
+            None,
+            Some(Arc::new(BarrierStop {
+                entered: Arc::new(std::sync::Barrier::new(1)),
+                proceed: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }) as Arc<dyn enough::Stop>),
+        )
+        .unwrap();
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let proceed = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let call1_stop: Arc<dyn enough::Stop> = Arc::new(BarrierStop {
+            entered: Arc::clone(&entered),
+            proceed: Arc::clone(&proceed),
+            cancelled: Arc::clone(&cancelled),
+        });
+
+        let sc_worker = sc.clone();
+        std::thread::scope(|scope| {
+            let worker_handle = sc.with_call_stop(Some(call1_stop), || {
+                let h = scope.spawn(move || sc_worker.shared().check());
+                // Wait until worker is inside `call1_stop.check()` holding `call_stop` lock.
+                entered.wait();
+                // Allow worker's check to finish, while we exit `with_call_stop` and enter
+                // `Clear::drop`, which must block on `call_stop` lock until worker completes.
+                {
+                    let (lock, cv) = &*proceed;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                h
+            });
+            // After `Clear::drop` returns, worker's `check()` already finished under call 1,
+            // and call 2 has no residual call_stop lock contention or stale stop.
+            assert!(worker_handle.join().unwrap().is_err());
+            let _ = sc.take_last_stop_reason();
+            assert!(sc.shared().check().is_ok());
+        });
     }
 }
 
