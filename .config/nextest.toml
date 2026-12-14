@@ -9,3 +9,15 @@
 # deliberately left alone.
 [profile.coverage]
 fail-fast = false
+
+[profile.ci]
+fail-fast = false
+status-level = "fail"
+final-status-level = "flaky"
+
+[test-groups.timing-sensitive]
+max-threads = 1
+
+[[profile.ci.overrides]]
+filter = 'test(cancel::native::tests)'
+test-group = "timing-sensitive"

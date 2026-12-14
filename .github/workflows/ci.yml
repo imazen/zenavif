@@ -25,11 +25,13 @@ env:
   # corpus-gated tests skip via the caller (no-graceful-skips policy).
   ZENAVIF_NO_CODEC_CORPUS: "1"
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
   CI: true
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test Core (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -44,7 +46,10 @@ jobs:
       - uses: ./.github/actions/clone-siblings
       - uses: ./.github/actions/setup-ffmpeg
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: core-${{ matrix.os }}
       # Some integration tests read libavif vectors fail-loud; the larger
       # ones live outside git, so provision them here (cached per OS).
       - name: Cache test vectors
@@ -66,13 +71,87 @@ jobs:
           bash scripts/download-avif-test-vectors.sh
           bash scripts/download-linku-samples.sh
       - name: Test (workspace, default features)
-        run: cargo test --workspace
-      - name: Test (no default features)
-        run: cargo test --no-default-features
+        run: |
+          cargo nextest run --profile ci --workspace
+          cargo test --workspace --doc
+      # `default = ["avx512"]` only toggles x86-64 AVX-512 YUV SIMD dispatch.
+      # Run the full `--no-default-features` suite on `ubuntu-latest`, and on
+      # `windows-latest` run `--lib` plus the YUV-accuracy / pixel-verification
+      # targets where AVX-512 dispatch actually differs; on ARM64 `avx512` is
+      # a compile-time no-op and `feature-check` still compiles `--no-default-features`.
+      - name: Test (no default features — full suite on Linux x86-64)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo nextest run --profile ci --no-default-features
+      - name: Test (no default features — YUV SIMD dispatch on Windows x86-64)
+        if: matrix.os == 'windows-latest'
+        run: cargo nextest run --profile ci --no-default-features --lib --test test_yuv_accuracy --test yuv_upstream_bilinear --test pixel_verification
       - name: Test zenavif-parse feature permutations
         run: |
-          cargo test -p zenavif-parse --features eager
-          cargo test -p zenavif-parse --all-features
+          cargo nextest run --profile ci -p zenavif-parse --features eager
+          cargo nextest run --profile ci -p zenavif-parse --all-features
+      - name: Inventory disabled without the feature
+        run: cargo nextest run --profile ci --test inventory_feature
+      - name: Test media sessions (zencodec-media AV1 decoder; zenrav1e and zenav1-svt encoders)
+        run: |
+          cargo nextest run --profile ci --features media-encode --test media_session --lib -E 'binary(media_session) | test(media::)'
+          cargo nextest run --profile ci --features media-encode,zenav1-svt --test media_session
+      # The `cargo semver-checks` substitute. That tool cannot run on this
+      # crate at all, and an in-crate test structurally CANNOT observe a
+      # `#[non_exhaustive]` break — the attribute has no effect inside the
+      # defining crate — so only an out-of-crate consumer can. This also
+      # catches a refusal message that names the wrong cargo feature or the
+      # wrong backend, which is a defect that shipped on 2026-09-02 and was
+      # found by compiling a consumer, not by any test here.
+      #
+      # ONE platform on purpose: it is a separate workspace with its own
+      # feature unification, so it rebuilds the dependency graph rather than
+      # reusing this job's artifacts. Running it on all five would buy
+      # nothing — the break it detects is platform-independent.
+      - name: Downstream consumer compiles and runs (semver-checks substitute)
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: dev/downstream-probe
+        run: cargo run --locked
+
+  test-backends:
+    name: Test Backends (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # zenavif-parse's corpus tests read the av1-avif and link-u
+          # submodules fail-loud (same as its pre-absorb CI).
+          submodules: recursive
+      - uses: ./.github/actions/clone-siblings
+      - uses: ./.github/actions/setup-ffmpeg
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: backends-${{ matrix.os }}
+      # Some integration tests read libavif vectors fail-loud; the larger
+      # ones live outside git, so provision them here (cached per OS).
+      - name: Cache test vectors
+        id: vectors-cache
+        uses: actions/cache@v5
+        with:
+          path: tests/vectors
+          key: avif-test-vectors-v2-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh', 'tests/vectors/zenavif/*.avif', 'tests/vectors/libavif/*.avif') }}
+        # The cache holds download-only vectors; committed fixtures always come
+        # from the checkout (a stale macOS cache once shadowed re-authored ICC
+        # fixtures and failed color_context_decode on that runner only).
+      - name: Restore committed fixtures over the vector cache
+        shell: bash
+        run: git checkout -- tests/vectors/zenavif tests/vectors/libavif
+      - name: Download test vectors
+        if: steps.vectors-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          bash scripts/download-avif-test-vectors.sh
+          bash scripts/download-linku-samples.sh
       # The AV1 backend seams were previously built by NOTHING in CI: neither
       # `zenav1-aom` nor `zenav1-svt` appeared anywhere in this workflow, so
       # tests/product_aom_backend.rs, tests/cross_backend_decode.rs and
@@ -93,15 +172,8 @@ jobs:
       # for BOTH the zenravif and zenav1-svt backends, not just the new one —
       # had never been built by any CI job. Adding it here runs 455 tests
       # (up from 448) with no new failures.
-      - name: Inventory disabled without the feature
-        run: cargo test --test inventory_feature
-      - name: Test media sessions (zencodec-media AV1 decoder; zenrav1e and zenav1-svt encoders)
-        run: |
-          cargo test --features media-encode --test media_session
-          cargo test --features media-encode,zenav1-svt --test media_session
-          cargo test --features media-encode --lib media::
       - name: Test (AV1 backend seams — aom decode + svt-rs encode + aom encode)
-        run: cargo test --features inventory,zenav1-aom,zenav1-aom-encode,encode,encode-imazen,zenav1-svt,target-quality,encode-mono
+        run: cargo nextest run --profile ci --features inventory,zenav1-aom,zenav1-aom-encode,encode,encode-imazen,zenav1-svt,target-quality,encode-mono --no-fail-fast
       - name: Assert the aom encode gate actually ran
         shell: bash
         run: |
@@ -138,8 +210,10 @@ jobs:
       # feature-off refusal lives (tests/deprecated_backend_aliases.rs
       # `without_zenav1_aom_encode_gray8_names_the_feature`); the seam step
       # above has both features ON, so only this step can observe it.
+      # Scoped to `--lib` and the targets affected by these features so
+      # unrelated integration tests are not recompiled/re-run here.
       - name: Test (diffmap closed loops — butteraugli + zensim)
-        run: cargo test --features two-pass-butteraugli,two-pass-zensim,auto-tune,encode-mono
+        run: cargo nextest run --profile ci --features two-pass-butteraugli,two-pass-zensim,auto-tune,encode-mono --lib --test two_pass --test zensim_loop --test sb_q_scale_hint --test target_quality --test tiny_bake --test backend_tuner_integration --test deprecated_backend_aliases --test animation_encode_hints --test control_ownership
       # Lives HERE and not in `feature-check` because `--lib` includes
       # `decode_av1::tests::{decode_gain_map_from_avif_test_file,
       # raw_obu_422_matches_the_container_path}`, which read
@@ -150,26 +224,10 @@ jobs:
       # `cargo check --features __expert` lines stay in `feature-check`: they
       # compile, they do not run tests, and they need no vectors.
       - name: Test --features __expert (the sweep fingerprint gates)
-        # `--include-ignored`: the two vector-backed decode_av1 tests are
+        # `--run-ignored all`: the two vector-backed decode_av1 tests are
         # `#[ignore]`d so bare `cargo test` stays green on unprovisioned
         # checkouts (#47); this job downloads the vectors, so it runs them.
-        run: cargo test --features __expert,encode,encode-imazen,zenav1-svt,zenav1-aom,zenav1-aom-encode --lib -- --include-ignored
-      # The `cargo semver-checks` substitute. That tool cannot run on this
-      # crate at all, and an in-crate test structurally CANNOT observe a
-      # `#[non_exhaustive]` break — the attribute has no effect inside the
-      # defining crate — so only an out-of-crate consumer can. This also
-      # catches a refusal message that names the wrong cargo feature or the
-      # wrong backend, which is a defect that shipped on 2026-09-02 and was
-      # found by compiling a consumer, not by any test here.
-      #
-      # ONE platform on purpose: it is a separate workspace with its own
-      # feature unification, so it rebuilds the dependency graph rather than
-      # reusing this job's artifacts. Running it on all six would buy
-      # nothing — the break it detects is platform-independent.
-      - name: Downstream consumer compiles and runs (semver-checks substitute)
-        if: matrix.os == 'ubuntu-latest'
-        working-directory: dev/downstream-probe
-        run: cargo run --locked
+        run: cargo nextest run --profile ci --features __expert,encode,encode-imazen,zenav1-svt,zenav1-aom,zenav1-aom-encode --lib --run-ignored all
 
   resolve-standalone:
     # GATE: zenavif must resolve for someone who does NOT run clone-siblings.
@@ -429,6 +487,7 @@ jobs:
       - uses: ./.github/actions/setup-ffmpeg
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
       # llvm-cov runs the integration tests; the now-always-built zencodec
       # decode tests read downloaded vectors, so provision them here too.
@@ -451,7 +510,7 @@ jobs:
           bash scripts/download-avif-test-vectors.sh
           bash scripts/download-linku-samples.sh
       - name: Generate coverage
-        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+        run: cargo llvm-cov nextest --profile ci --workspace --lcov --output-path lcov.info
       - name: Upload coverage
         uses: codecov/codecov-action@v5
         with:

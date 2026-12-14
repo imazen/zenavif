@@ -22,6 +22,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
   CI: true
 
 jobs:
@@ -40,7 +42,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Cache link-u samples
+        id: linku-vectors-cache
+        uses: actions/cache@v5
+        with:
+          path: tests/vectors/link-u
+          key: linku-vectors-v1-${{ hashFiles('scripts/download-linku-samples.sh') }}
+
       - name: Download link-u samples
+        if: steps.linku-vectors-cache.outputs.cache-hit != 'true'
         shell: bash
         run: bash scripts/download-linku-samples.sh
 
@@ -68,12 +78,32 @@ jobs:
           sudo apt-get install -y libavif-bin
 
       - name: Show avifdec version
-        run: avifdec --version || true
+        id: avifdec-ver
+        run: |
+          avifdec --version || true
+          pkg=$(dpkg-query -W -f='${Version}' libavif-bin 2>/dev/null || echo unknown)
+          echo "version=${pkg}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache link-u samples
+        id: linku-vectors-cache
+        uses: actions/cache@v5
+        with:
+          path: tests/vectors/link-u
+          key: linku-vectors-v1-${{ hashFiles('scripts/download-linku-samples.sh') }}
 
       - name: Download link-u samples
+        if: steps.linku-vectors-cache.outputs.cache-hit != 'true'
         run: bash scripts/download-linku-samples.sh
 
+      - name: Cache libavif reference PNGs
+        id: linku-refs-cache
+        uses: actions/cache@v5
+        with:
+          path: tests/linku-references
+          key: linku-refs-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.avifdec-ver.outputs.version }}-${{ hashFiles('scripts/download-linku-samples.sh', 'scripts/generate-linku-references.sh') }}
+
       - name: Generate libavif reference PNGs
+        if: steps.linku-refs-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p tests/linku-references
           VECTORS_DIR=tests/vectors/link-u REFERENCES_DIR=tests/linku-references \
@@ -97,7 +127,15 @@ jobs:
         with:
           key: cross-i686-linku
 
+      - name: Cache link-u samples
+        id: linku-vectors-cache
+        uses: actions/cache@v5
+        with:
+          path: tests/vectors/link-u
+          key: linku-vectors-v1-${{ hashFiles('scripts/download-linku-samples.sh') }}
+
       - name: Download link-u samples
+        if: steps.linku-vectors-cache.outputs.cache-hit != 'true'
         run: bash scripts/download-linku-samples.sh
 
       - name: Decode all link-u samples (i686)
