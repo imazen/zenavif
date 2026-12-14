@@ -52,7 +52,7 @@ mod encoder;
 mod gain_map;
 #[cfg(feature = "encode")]
 mod gain_map_encode;
-mod grid_crop;
+pub(crate) mod grid_crop;
 mod incremental;
 mod info;
 #[cfg(feature = "inventory")]

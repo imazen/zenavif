@@ -55,9 +55,71 @@ fn chroma_from_av1c(cfg: &AV1Config) -> ChromaSampling {
     }
 }
 
-/// Returns `true` when an `iovl`'s canvas pixels are guaranteed neutral if
-/// every monochrome layer decodes neutral (using exact coordinate-compressed
-/// 2D coverage across all layers in z-order).
+/// Invert `meta`'s outer `pre_transforms` and `clap` back into `iovl` canvas
+/// coordinates `(x0, y0, x1, y1)`, falling back to the full canvas if no crop
+/// applies or if an outer `clap` is deferred/invalid.
+fn overlay_visible_canvas_rect(meta: &SparseAvifMeta, apply_clap: bool) -> (i64, i64, i64, i64) {
+    let Some(ovl) = meta.overlay_config() else {
+        return (0, 0, 0, 0);
+    };
+    let (cw, ch) = (ovl.output_width, ovl.output_height);
+    if !apply_clap || (meta.clean_aperture().is_none() && meta.pre_transforms().is_empty()) {
+        return (0, 0, i64::from(cw), i64::from(ch));
+    }
+
+    let mut steps = Vec::with_capacity(meta.pre_transforms().len());
+    let (mut w, mut h) = (cw, ch);
+    for tx in meta.pre_transforms() {
+        let crop = match tx
+            .clean_aperture
+            .map(|c| CleanApertureCrop::resolve(w, h, c, None))
+            .transpose()
+        {
+            Ok(c) => c,
+            Err(_) => return (0, 0, i64::from(cw), i64::from(ch)),
+        };
+        let (post_cw, post_ch) = crop.map_or((w, h), |c| (c.width, c.height));
+        let orient = avif_to_orientation(tx.rotation.as_ref(), tx.mirror.as_ref());
+        (w, h) = orient.output_dimensions(post_cw, post_ch);
+        steps.push((crop, orient, post_cw, post_ch));
+    }
+
+    let outer_crop = match meta
+        .clean_aperture()
+        .copied()
+        .map(|c| CleanApertureCrop::resolve(w, h, c, None))
+        .transpose()
+    {
+        Ok(c) => c,
+        Err(_) => return (0, 0, i64::from(cw), i64::from(ch)),
+    };
+
+    let (mut vx0, mut vy0, mut vx1, mut vy1) = match outer_crop {
+        Some(c) => (c.x, c.y, c.x + c.width, c.y + c.height),
+        None => (0, 0, w, h),
+    };
+    for (crop, orient, post_cw, post_ch) in steps.into_iter().rev() {
+        (vx0, vy0, vx1, vy1) = crate::codec::grid_crop::invert_orientation_rect(
+            vx0, vy0, vx1, vy1, post_cw, post_ch, orient,
+        );
+        if let Some(c) = crop {
+            vx0 = vx0.saturating_add(c.x);
+            vy0 = vy0.saturating_add(c.y);
+            vx1 = vx1.saturating_add(c.x);
+            vy1 = vy1.saturating_add(c.y);
+        }
+    }
+    (
+        i64::from(vx0),
+        i64::from(vy0),
+        i64::from(vx1),
+        i64::from(vy1),
+    )
+}
+
+/// Returns `true` when an `iovl`'s visible post-`clap` canvas pixels are guaranteed
+/// neutral if every monochrome layer decodes neutral (using a Y-band 1D sweep
+/// across all layers in z-order with no fixed layer-count cap).
 pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_clap: bool) -> bool {
     let Some(ovl) = meta.overlay_config() else {
         return false;
@@ -68,15 +130,22 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
     if fill_neutral && layer_count == 0 {
         return true;
     }
-    let cw = i64::from(ovl.output_width);
-    let ch = i64::from(ovl.output_height);
-    if cw <= 0 || ch <= 0 {
+
+    let (vx0, vy0, vx1, vy1) = overlay_visible_canvas_rect(meta, apply_clap);
+    if vx1 <= vx0 || vy1 <= vy0 {
         return false;
     }
-    const MAX_GRID_LAYERS: usize = 64;
-    const MAX_GRID_CELLS: usize = 4096;
-    if layer_count > MAX_GRID_LAYERS {
-        return false;
+
+    // Fast path: when canvas fill is neutral and every layer is monochrome, the
+    // composited result is neutral regardless of layer count or geometry.
+    if fill_neutral
+        && (0..layer_count).all(|i| {
+            meta.overlay_layer(i)
+                .and_then(|l| l.av1_config().or_else(|| l.tile_av1_config()))
+                .is_some_and(|c| c.monochrome)
+        })
+    {
+        return true;
     }
 
     struct LayerRect {
@@ -89,12 +158,9 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
     }
 
     let mut rects = Vec::with_capacity(layer_count);
-    let mut xs = Vec::with_capacity(2 + layer_count * 2);
     let mut ys = Vec::with_capacity(2 + layer_count * 2);
-    xs.push(0);
-    xs.push(cw);
-    ys.push(0);
-    ys.push(ch);
+    ys.push(vy0);
+    ys.push(vy1);
 
     for i in 0..layer_count {
         let Some(layer) = meta.overlay_layer(i) else {
@@ -120,13 +186,11 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
             return false;
         };
         let (ox, oy) = ovl.layer_offsets.get(i).copied().unwrap_or((0, 0));
-        let x0 = i64::from(ox).clamp(0, cw);
-        let y0 = i64::from(oy).clamp(0, ch);
-        let x1 = i64::from(ox).saturating_add(i64::from(lw)).clamp(0, cw);
-        let y1 = i64::from(oy).saturating_add(i64::from(lh)).clamp(0, ch);
+        let x0 = i64::from(ox).clamp(vx0, vx1);
+        let y0 = i64::from(oy).clamp(vy0, vy1);
+        let x1 = i64::from(ox).saturating_add(i64::from(lw)).clamp(vx0, vx1);
+        let y1 = i64::from(oy).saturating_add(i64::from(lh)).clamp(vy0, vy1);
         if x1 > x0 && y1 > y0 {
-            xs.push(x0);
-            xs.push(x1);
             ys.push(y0);
             ys.push(y1);
             rects.push(LayerRect {
@@ -140,38 +204,53 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
         }
     }
 
-    xs.sort_unstable();
-    xs.dedup();
-    ys.sort_unstable();
-    ys.dedup();
-    let nx = xs.len().saturating_sub(1);
-    let ny = ys.len().saturating_sub(1);
-    if nx == 0 || ny == 0 || nx.saturating_mul(ny) > MAX_GRID_CELLS {
-        return false;
+    if fill_neutral && rects.iter().all(|r| r.monochrome) {
+        return true;
     }
 
-    let mut cells = vec![fill_neutral; nx * ny];
-    for r in rects {
-        let ix0 = xs.partition_point(|&x| x < r.x0);
-        let ix1 = xs.partition_point(|&x| x < r.x1);
-        let iy0 = ys.partition_point(|&y| y < r.y0);
-        let iy1 = ys.partition_point(|&y| y < r.y1);
-        if !r.monochrome {
-            for iy in iy0..iy1 {
-                for ix in ix0..ix1 {
-                    cells[iy * nx + ix] = false;
-                }
-            }
-        } else if !r.has_alpha {
-            for iy in iy0..iy1 {
-                for ix in ix0..ix1 {
-                    cells[iy * nx + ix] = true;
-                }
+    ys.sort_unstable();
+    ys.dedup();
+    let mut xs = Vec::new();
+    let mut row = Vec::new();
+    for band in ys.windows(2) {
+        let (by0, by1) = (band[0], band[1]);
+        if by1 <= by0 {
+            continue;
+        }
+        xs.clear();
+        xs.push(vx0);
+        xs.push(vx1);
+        for r in &rects {
+            if r.y0 <= by0 && r.y1 >= by1 {
+                xs.push(r.x0);
+                xs.push(r.x1);
             }
         }
-        // Monochrome + alpha preserves each cell's existing neutrality.
+        xs.sort_unstable();
+        xs.dedup();
+        let nx = xs.len().saturating_sub(1);
+        if nx == 0 {
+            continue;
+        }
+        row.clear();
+        row.resize(nx, fill_neutral);
+        for r in &rects {
+            if r.y0 > by0 || r.y1 < by1 {
+                continue;
+            }
+            let ix0 = xs.partition_point(|&x| x < r.x0);
+            let ix1 = xs.partition_point(|&x| x < r.x1);
+            if !r.monochrome {
+                row[ix0..ix1].fill(false);
+            } else if !r.has_alpha {
+                row[ix0..ix1].fill(true);
+            }
+        }
+        if row.iter().any(|&c| !c) {
+            return false;
+        }
     }
-    cells.into_iter().all(|c| c)
+    true
 }
 
 /// Apply a single container transform step (`clap` -> `irot` -> `imir`) to pixels.

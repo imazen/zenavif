@@ -2145,10 +2145,21 @@ fn read_avif_meta_scoped_inner(
                 }
                 saw_idat = true;
                 if copy_idat {
-                    if let Some(t) = tracker.as_deref_mut() {
-                        t.reserve(b.bytes_left())?;
-                    }
-                    idat = Some(b.read_into_try_vec().map_err(|e| at!(Error::from(e)))?);
+                    let idat_size = b.bytes_left();
+                    let buf = if let Some(t) = tracker.as_deref_mut() {
+                        t.reserve(idat_size)?;
+                        let v = b
+                            .read_into_try_vec_with_prealloc(idat_size)
+                            .map_err(|e| at!(Error::from(e)))?;
+                        let actual = v.len() as u64;
+                        if actual < idat_size {
+                            t.release(idat_size - actual);
+                        }
+                        v
+                    } else {
+                        b.read_into_try_vec().map_err(|e| at!(Error::from(e)))?
+                    };
+                    idat = Some(buf);
                 } else {
                     skip_box_content(&mut b)?;
                 }

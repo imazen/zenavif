@@ -3839,25 +3839,57 @@ struct BMFFBox<'a, 'r> {
 
 impl BMFFBox<'_, '_> {
     fn read_into_try_vec(&mut self) -> std::io::Result<TryVec<u8>> {
+        const MAX_PREALLOC: u64 = 256 * 1024 * 1024;
+        self.read_into_try_vec_with_prealloc(MAX_PREALLOC)
+    }
+
+    fn read_into_try_vec_with_prealloc(&mut self, prealloc_cap: u64) -> std::io::Result<TryVec<u8>> {
+        self.read_into_vec_with_prealloc(prealloc_cap).map(Into::into)
+    }
+
+    fn read_into_vec_with_prealloc(&mut self, prealloc_cap: u64) -> std::io::Result<std::vec::Vec<u8>> {
         let limit = self.content.limit();
         // For size=0 boxes, size is set to u64::MAX, but after subtracting offset
         // (8 or 16 bytes), the limit will be slightly less. Check for values very
         // close to u64::MAX to detect these cases.
-        // Cap pre-allocation to 256 MB — the actual read_to_end will
-        // grow as needed if the box really is larger, and return early
-        // if the underlying reader has less data than claimed.
-        const MAX_PREALLOC: u64 = 256 * 1024 * 1024;
-        let mut vec = if limit >= u64::MAX - RawBoxHeader::MIN_LARGE_SIZE {
-            // Unknown size (size=0 box), read without pre-allocation
-            std::vec::Vec::new()
-        } else {
-            let mut v = std::vec::Vec::new();
-            v.try_reserve_exact(limit.min(MAX_PREALLOC) as usize)
-                .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
-            v
-        };
-        self.content.read_to_end(&mut vec)?; // The default impl
-        Ok(vec.into())
+        if limit >= u64::MAX - RawBoxHeader::MIN_LARGE_SIZE {
+            let mut vec = std::vec::Vec::new();
+            self.content.read_to_end(&mut vec)?;
+            return Ok(vec);
+        }
+
+        let target_prealloc = usize::try_from(limit.min(prealloc_cap))
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        let mut vec = std::vec::Vec::new();
+        vec.try_reserve_exact(target_prealloc)
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+
+        // When `limit <= prealloc_cap`, fill the exact-reserved buffer directly without
+        // `read_to_end` doubling past `limit` (important when `limit > 256 MiB`).
+        if limit <= prealloc_cap {
+            let mut tmp = [0u8; 64 * 1024];
+            loop {
+                let n = self.content.read(&mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                let needed = vec
+                    .len()
+                    .checked_add(n)
+                    .ok_or(std::io::ErrorKind::OutOfMemory)?;
+                if needed > vec.capacity() {
+                    vec.try_reserve_exact(needed - vec.len())
+                        .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+                }
+                vec.extend_from_slice(&tmp[..n]);
+            }
+            return Ok(vec);
+        }
+
+        // Untracked large-claim fallback (`limit > prealloc_cap`): read without pre-allocating
+        // `limit`, growing by bounded steps up to what the stream actually contains.
+        self.content.read_to_end(&mut vec)?;
+        Ok(vec)
     }
 }
 
@@ -5227,6 +5259,11 @@ fn read_trak(
             sidecars: sidecars.unwrap_or_default(),
         }))
     } else {
+        if let Some(t) = tracker
+            && let Some(idat_bytes) = sidecars.as_ref().and_then(|s| s.idat.as_ref())
+        {
+            t.release(idat_bytes.len() as u64);
+        }
         Ok(None)
     }
 }
@@ -6388,8 +6425,147 @@ mod sidecar_extent_tests {
 
         let cfg_ok =
             DecodeConfig::unlimited().with_peak_memory_limit((220 * KIB) as u64);
+        let parsed_ok =
+            SeekableAnimationParser::new(std::io::Cursor::new(&avif[..]), &cfg_ok, &Unstoppable)
+                .expect("220 KiB fits moov (120 KiB) + idat (100 KiB)");
+        let idat_retained = parsed_ok.animation_data.sidecars.idat.unwrap();
+        assert_eq!(idat_retained.len(), idat_payload_len);
+    }
+
+    #[test]
+    fn read_into_try_vec_with_exact_cap_never_doubles_past_limit() {
+        // Simulates `idat` exceeding an arbitrary smaller prealloc threshold: passing the full
+        // `limit` as `prealloc_cap` reserves `exact == len` without `read_to_end`'s 2x doubling.
+        let payload = vec![0xA5u8; 1024];
+        let mut slice = payload.as_slice();
+        let tmp = &mut OffsetReader::new(&mut slice);
+        let mut src = BMFFBox {
+            head: RawBoxHeader { name: BoxType::ItemDataBox, size: 1024, offset: 0, uuid: None },
+            content: <_ as Read>::take(tmp as &mut dyn BoxRead, 1024),
+        };
+        let buf = src.read_into_vec_with_prealloc(1024).unwrap();
+        assert_eq!(buf.len(), 1024);
+        assert_eq!(buf.capacity(), 1024);
+    }
+
+    #[test]
+    fn seekable_animation_releases_idat_when_track_without_sample_table_returns_none() {
+        const KIB: usize = 1024;
+        let orig = include_bytes!("../tests/colors-animated-8bpc.avif");
+
+        // Locate top-level `moov` and extract its existing `trak` box.
+        let mut pos = 0usize;
+        let mut moov_start = 0usize;
+        let mut moov_end = 0usize;
+        while pos + 8 <= orig.len() {
+            let sz = u32::from_be_bytes(orig[pos..pos + 4].try_into().unwrap()) as usize;
+            if &orig[pos + 4..pos + 8] == b"moov" {
+                moov_start = pos;
+                moov_end = pos + sz;
+                break;
+            }
+            pos += sz;
+        }
+        let orig_moov = &orig[moov_start + 8..moov_end];
+        let mut inner_pos = 0usize;
+        let mut trak_start = 0usize;
+        let mut trak_end = 0usize;
+        while inner_pos + 8 <= orig_moov.len() {
+            let sz =
+                u32::from_be_bytes(orig_moov[inner_pos..inner_pos + 4].try_into().unwrap())
+                    as usize;
+            if &orig_moov[inner_pos + 4..inner_pos + 8] == b"trak" {
+                trak_start = inner_pos;
+                trak_end = inner_pos + sz;
+                break;
+            }
+            inner_pos += sz;
+        }
+        let orig_trak = &orig_moov[trak_start..trak_end];
+
+        let make_track_meta = |idat_len: usize| -> std::vec::Vec<u8> {
+            let mut idat_box = std::vec::Vec::with_capacity(8 + idat_len);
+            idat_box.extend_from_slice(&u32::try_from(8 + idat_len).unwrap().to_be_bytes());
+            idat_box.extend_from_slice(b"idat");
+            idat_box.resize(8 + idat_len, 0x3Cu8);
+
+            let hdlr_payload: [u8; 25] = [
+                0, 0, 0, 0, 0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0,
+            ];
+            let mut hdlr = std::vec::Vec::new();
+            hdlr.extend_from_slice(&u32::try_from(8 + hdlr_payload.len()).unwrap().to_be_bytes());
+            hdlr.extend_from_slice(b"hdlr");
+            hdlr.extend_from_slice(&hdlr_payload);
+
+            let mut iinf = std::vec::Vec::new();
+            iinf.extend_from_slice(&14u32.to_be_bytes());
+            iinf.extend_from_slice(b"iinf");
+            iinf.extend_from_slice(&[0u8; 6]);
+
+            let mut iloc = std::vec::Vec::new();
+            iloc.extend_from_slice(&16u32.to_be_bytes());
+            iloc.extend_from_slice(b"iloc");
+            iloc.extend_from_slice(&[0u8; 8]);
+
+            let inner_len = 4 + hdlr.len() + iinf.len() + iloc.len() + idat_box.len();
+            let mut meta = std::vec::Vec::with_capacity(8 + inner_len);
+            meta.extend_from_slice(&u32::try_from(8 + inner_len).unwrap().to_be_bytes());
+            meta.extend_from_slice(b"meta");
+            meta.extend_from_slice(&[0u8; 4]);
+            meta.extend_from_slice(&hdlr);
+            meta.extend_from_slice(&iinf);
+            meta.extend_from_slice(&iloc);
+            meta.extend_from_slice(&idat_box);
+            meta
+        };
+
+        // Track 1: `meta` with 100 KiB `idat` and NO `mdia`/`stbl` -> `read_trak` returns `Ok(None)`
+        // and MUST release its 100 KiB `idat` reservation before Track 2 is parsed.
+        let trak1_meta = make_track_meta(100 * KIB);
+        let mut trak1 = std::vec::Vec::with_capacity(8 + trak1_meta.len());
+        trak1.extend_from_slice(&u32::try_from(8 + trak1_meta.len()).unwrap().to_be_bytes());
+        trak1.extend_from_slice(b"trak");
+        trak1.extend_from_slice(&trak1_meta);
+
+        // Track 2: original valid track + `meta` with 100 KiB `idat`.
+        let trak2_meta = make_track_meta(100 * KIB);
+        let mut trak2 = std::vec::Vec::with_capacity(orig_trak.len() + trak2_meta.len());
+        trak2.extend_from_slice(orig_trak);
+        trak2.extend_from_slice(&trak2_meta);
+        let trak2_len = u32::try_from(trak2.len()).unwrap();
+        trak2[..4].copy_from_slice(&trak2_len.to_be_bytes());
+
+        let mut moov_payload = std::vec::Vec::new();
+        moov_payload.extend_from_slice(&orig_moov[..trak_start]);
+        moov_payload.extend_from_slice(&trak1);
+        moov_payload.extend_from_slice(&trak2);
+        moov_payload.extend_from_slice(&orig_moov[trak_end..]);
+        let moov_len = moov_payload.len() as u64;
+
+        let mut avif = std::vec::Vec::new();
+        avif.extend_from_slice(&orig[..moov_start]);
+        avif.extend_from_slice(&u32::try_from(8 + moov_payload.len()).unwrap().to_be_bytes());
+        avif.extend_from_slice(b"moov");
+        avif.extend_from_slice(&moov_payload);
+        avif.extend_from_slice(&orig[moov_end..]);
+
+        // Peak with proper Track 1 release is `moov_len + 100 KiB` (NOT `moov_len + 200 KiB`).
+        let cap_exact = moov_len + (100 * KIB) as u64;
+        let cfg_ok = DecodeConfig::unlimited().with_peak_memory_limit(cap_exact);
         SeekableAnimationParser::new(std::io::Cursor::new(&avif[..]), &cfg_ok, &Unstoppable)
-            .expect("220 KiB fits moov (120 KiB) + idat (100 KiB)");
+            .expect("released track-1 idat must allow track-2 idat within moov + 100 KiB");
+
+        let cfg_fail = DecodeConfig::unlimited().with_peak_memory_limit(cap_exact - 1);
+        let err = match SeekableAnimationParser::new(
+            std::io::Cursor::new(&avif[..]),
+            &cfg_fail,
+            &Unstoppable,
+        ) {
+            Ok(_) => panic!("expected moov + 100 KiB - 1 to reject"),
+            Err(e) => e,
+        };
+        assert!(matches!(err.error(), Error::ResourceLimitExceeded(_)));
     }
 
     #[test]

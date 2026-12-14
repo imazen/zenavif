@@ -43,7 +43,7 @@ pub(super) struct GridTileSubset {
 
 /// Map a rectangle `[ox0..ox1) x [oy0..oy1)` from post-orientation output space
 /// back into pre-orientation stored space `(stored_w, stored_h)`.
-pub(super) fn invert_orientation_rect(
+pub(crate) fn invert_orientation_rect(
     ox0: u32,
     oy0: u32,
     ox1: u32,
