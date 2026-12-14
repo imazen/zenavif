@@ -9,3 +9,16 @@
 # deliberately left alone.
 [profile.coverage]
 fail-fast = false
+
+[[profile.default.overrides]]
+filter = 'test(cancel::native::tests)'
+threads-required = "num-cpus"
+
+[profile.ci]
+fail-fast = false
+status-level = "fail"
+final-status-level = "flaky"
+
+[[profile.ci.overrides]]
+filter = 'test(cancel::native::tests)'
+threads-required = "num-cpus"
