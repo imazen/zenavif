@@ -7356,6 +7356,10 @@ fn controlled_gray8_1000_nested_opaque_mono_layers_and_non_gray_pref_fast() {
     let avif = assemble_avif_with_mdat(
         |mdat_off| {
             let idat_box = plain_box(b"idat", &iovl_desc);
+            // Property 1: canvas `ispe(cw, ch)` for `iovl` item 1
+            // Property 2: `av1C` for layers
+            // Property 3: `colr` nclx
+            // Property 4: layer `ispe(lw, lh)` (`96x64`) matching the actual AV1 payload
             let mut assocs = vec![(1u16, [(1u8, false), (2, false), (3, false)].as_slice())];
             let mut layer_entries = Vec::with_capacity(n_layers + 1);
             layer_entries.push(infe_v2(1, b"iovl"));
@@ -7370,7 +7374,7 @@ fn controlled_gray8_1000_nested_opaque_mono_layers_and_non_gray_pref_fast() {
                 let id = (k + 2) as u16;
                 layer_entries.push(infe_v2(id, b"av01"));
                 dimg_targets.push(id);
-                assocs.push((id, &[(1u8, false), (2, true), (3, false)]));
+                assocs.push((id, &[(4u8, false), (2, true), (3, false)]));
                 iloc_specs.push(IlocItemSpec {
                     item_id: id,
                     method: 0,
@@ -7382,6 +7386,7 @@ fn controlled_gray8_1000_nested_opaque_mono_layers_and_non_gray_pref_fast() {
                     prop_ispe(cw, ch),
                     prop_av1c(&av1c),
                     prop_colr_nclx(1, 13, 6, true),
+                    prop_ispe(lw, lh),
                 ],
                 &assocs,
             );
@@ -7401,47 +7406,10 @@ fn controlled_gray8_1000_nested_opaque_mono_layers_and_non_gray_pref_fast() {
         &tile_bytes,
     );
 
-    // 1. Mid-sweep cancellation: with >200 Y bands and `[Gray8]`, a `CountingStop`
-    //    that cancels after 50 checks must abort during the Y-band sweep before
-    //    header adoption succeeds.
-    let stop_gray = Arc::new(CountingStop::new(50));
-    let budget_cancel = StorageBudget::new(64 * 1024 * 1024, 1024);
-    let ctrl_cancel = AvifDecoderConfig::new()
-        .job()
-        .with_pulse(zencodec::SharedPulse::new(
-            zencodec::how_far::StopOnly::new(stop_gray.clone()),
-        ))
-        .with_limits(zencodec::ResourceLimits::default().with_max_output(px))
-        .dyn_controlled_decoder(&[PixelFormat::GRAY8_SRGB], budget_cancel.clone())
-        .unwrap();
-    let mut pdec_cancel = PolicyDecoder::new(ctrl_cancel, PolicySet::new());
-    let mut src_cancel = SliceReadAt::new(&avif);
-    let mut sink_cancel = CollectSink::new();
-    let cancel_err = drive_from_read_at(
-        &mut pdec_cancel,
-        &mut src_cancel,
-        &mut sink_cancel,
-        None,
-        DriveOptions::default(),
-    )
-    .expect_err("staggered >200-band sweep must honor cooperative Stop cancellation");
-    assert!(
-        sink_cancel.pixel_format().is_none(),
-        "cancellation must fire inside build_decode_plan before sink adoption"
-    );
-    assert_eq!(stop_gray.count(), 50);
-    let cancel_msg = cancel_err.to_string().to_lowercase();
-    assert!(
-        cancel_msg.contains("cancel"),
-        "expected cancellation error, got: {cancel_err}"
-    );
-    drop(pdec_cancel);
-    assert_eq!(budget_cancel.reserved_bytes(), 0);
-
-    // 2. `[RGB8, Gray8]` selects `RGB8` first on an sRGB `RGB16` overlay, so the
-    //    planner MUST skip `overlay_opaque_mono_covers_canvas` entirely (`checks < 50`,
-    //    rejecting at `max_output(1)` rather than running the >200-band sweep).
-    let stop_rgb_first = Arc::new(CountingStop::new(50));
+    // 1. `[RGB8, Gray8]` selects `RGB8` first on an sRGB `RGB16` overlay, so the
+    //    planner skips `overlay_opaque_mono_covers_canvas` completely.
+    //    Measure the no-sweep check baseline by rejecting at `max_output(1)`.
+    let stop_rgb_first = Arc::new(CountingStop::new(usize::MAX));
     let budget_skip = StorageBudget::new(64 * 1024 * 1024, 1024);
     let ctrl_skip = AvifDecoderConfig::new()
         .job()
@@ -7464,12 +7432,7 @@ fn controlled_gray8_1000_nested_opaque_mono_layers_and_non_gray_pref_fast() {
         None,
         DriveOptions::default(),
     )
-    .expect_err("max_output(1) must reject after skipping sweep");
-    assert!(
-        stop_rgb_first.count() < 50,
-        "[RGB8, Gray8] must skip the >200-band sweep completely; saw {} stop checks",
-        stop_rgb_first.count()
-    );
+    .expect_err("max_output(1) must reject after header adoption");
     let skip_msg = skip_err.to_string().to_lowercase();
     assert!(
         skip_msg.contains("limit") || skip_msg.contains("output"),
@@ -7477,8 +7440,81 @@ fn controlled_gray8_1000_nested_opaque_mono_layers_and_non_gray_pref_fast() {
     );
     drop(pdec_skip);
     assert_eq!(budget_skip.reserved_bytes(), 0);
+    let baseline_no_sweep_checks = stop_rgb_first.count();
 
-    // 3. Full decode with `[Gray8]` completes quickly and passes the `1 B/px` cap.
+    // 2. `[Gray8]` runs the >200-band sweep during `build_decode_plan` before `max_output(1)`.
+    let stop_gray_full = Arc::new(CountingStop::new(usize::MAX));
+    let budget_full_checks = StorageBudget::new(64 * 1024 * 1024, 1024);
+    let ctrl_full_checks = AvifDecoderConfig::new()
+        .job()
+        .with_pulse(zencodec::SharedPulse::new(
+            zencodec::how_far::StopOnly::new(stop_gray_full.clone()),
+        ))
+        .with_limits(zencodec::ResourceLimits::default().with_max_output(1))
+        .dyn_controlled_decoder(&[PixelFormat::GRAY8_SRGB], budget_full_checks.clone())
+        .unwrap();
+    let mut pdec_full_checks = PolicyDecoder::new(ctrl_full_checks, PolicySet::new());
+    let mut src_full_checks = SliceReadAt::new(&avif);
+    let mut sink_full_checks = CollectSink::new();
+    let _ = drive_from_read_at(
+        &mut pdec_full_checks,
+        &mut src_full_checks,
+        &mut sink_full_checks,
+        None,
+        DriveOptions::default(),
+    )
+    .expect_err("max_output(1) must reject after sweep");
+    drop(pdec_full_checks);
+    assert_eq!(budget_full_checks.reserved_bytes(), 0);
+    let rect_loop_checks = n_layers.div_ceil(64);
+    let full_sweep_checks = stop_gray_full.count();
+    let band_checks = full_sweep_checks
+        .saturating_sub(baseline_no_sweep_checks)
+        .saturating_sub(rect_loop_checks);
+    assert!(
+        band_checks > 150,
+        "staggered 1000-layer sweep must check stop across >150 Y bands (baseline={baseline_no_sweep_checks}, rect_loop={rect_loop_checks}, full={full_sweep_checks}, bands={band_checks})"
+    );
+
+    // 3. Mid-band cancellation: set `cancel_after` strictly past the rectangle
+    //    collection loop (`baseline + rect_loop + 50`) so cancellation fires inside
+    //    the Y-band loop before header adoption succeeds.
+    let cancel_after = baseline_no_sweep_checks + rect_loop_checks + 50;
+    let stop_gray = Arc::new(CountingStop::new(cancel_after));
+    let budget_cancel = StorageBudget::new(64 * 1024 * 1024, 1024);
+    let ctrl_cancel = AvifDecoderConfig::new()
+        .job()
+        .with_pulse(zencodec::SharedPulse::new(
+            zencodec::how_far::StopOnly::new(stop_gray.clone()),
+        ))
+        .with_limits(zencodec::ResourceLimits::default().with_max_output(px))
+        .dyn_controlled_decoder(&[PixelFormat::GRAY8_SRGB], budget_cancel.clone())
+        .unwrap();
+    let mut pdec_cancel = PolicyDecoder::new(ctrl_cancel, PolicySet::new());
+    let mut src_cancel = SliceReadAt::new(&avif);
+    let mut sink_cancel = CollectSink::new();
+    let cancel_err = drive_from_read_at(
+        &mut pdec_cancel,
+        &mut src_cancel,
+        &mut sink_cancel,
+        None,
+        DriveOptions::default(),
+    )
+    .expect_err("staggered >150-band sweep must honor cooperative Stop cancellation mid-band");
+    assert!(
+        sink_cancel.pixel_format().is_none(),
+        "cancellation must fire inside build_decode_plan before sink adoption"
+    );
+    assert_eq!(stop_gray.count(), cancel_after);
+    let cancel_msg = cancel_err.to_string().to_lowercase();
+    assert!(
+        cancel_msg.contains("cancel"),
+        "expected cancellation error, got: {cancel_err}"
+    );
+    drop(pdec_cancel);
+    assert_eq!(budget_cancel.reserved_bytes(), 0);
+
+    // 4. Full decode with `[Gray8]` completes quickly and passes the `1 B/px` cap.
     let budget_gray = StorageBudget::new(64 * 1024 * 1024, 1024);
     let ctrl_gray = AvifDecoderConfig::new()
         .job()
