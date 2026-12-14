@@ -202,20 +202,6 @@ pub(crate) struct FfiDecodedFrame {
     picture: DecodedPicture,
 }
 
-impl FfiDecodedFrame {
-    pub(crate) fn dimensions(&self) -> (u32, u32) {
-        self.picture.dimensions()
-    }
-
-    pub(crate) fn bit_depth(&self) -> u8 {
-        self.picture.bit_depth()
-    }
-
-    pub(crate) fn is_monochrome(&self) -> bool {
-        self.picture.layout() == DAV1D_PIXEL_LAYOUT_I400
-    }
-}
-
 /// Safe `pub(crate)` FFI frame decoder handle.
 pub(crate) struct FfiFrameDecoder {
     config: DecoderConfig,
@@ -686,13 +672,22 @@ impl AvifDecoder {
             {
                 return Err(at!(Error::ImageTooLarge { width, height }));
             }
+            let rows = usize::from(grid.rows);
+            let cols = usize::from(grid.columns);
             let count = crate::decoder_managed::grid::check_grid_tile_count(
-                usize::from(grid.rows),
-                usize::from(grid.columns),
+                rows,
+                cols,
                 self.parser.grid_tile_count(),
             )?;
-            let mut tiles =
-                crate::alloc_util::vec_with_capacity(self.config.alloc_pref, true, count)?;
+            let mut stitcher = crate::decoder_managed::grid::GridOverlayStitcher::new(
+                rows,
+                cols,
+                width as usize,
+                height as usize,
+                self.config.alloc_pref,
+                self.config.max_memory_bytes,
+                0,
+            );
             let mut first_tile_info: Option<ImageInfo> = None;
             for i in 0..count {
                 stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -700,21 +695,16 @@ impl AvifDecoder {
                     .parser
                     .tile_data(i)
                     .map_err(|e| e.map_error(Error::Parse))?;
+                let sel = crate::layer_select::LayerSelection::from_parser_tile(&self.parser, i)?;
                 let (tile_px, tile_info) =
-                    self.decode_coded_item(&data, FrameSupplements::default(), false, stop)?;
+                    self.decode_coded_item(&data, sel, FrameSupplements::default(), false, stop)?;
                 if first_tile_info.is_none() {
                     first_tile_info = Some(tile_info);
                 }
-                tiles.push(tile_px);
+                stitcher.push_tile(tile_px, ChromaSampling::Cs420)?;
             }
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-            let mut stitched = crate::decoder_managed::grid::stitch_tile_images(
-                tiles,
-                usize::from(grid.columns),
-                width as usize,
-                height as usize,
-                self.config.alloc_pref,
-            )?;
+            let (mut stitched, _) = stitcher.finish()?;
             let (out_w, out_h) = if let Some(ref mut info) = first_tile_info {
                 if !self.parser.pre_transforms().is_empty() {
                     stitched = crate::overlay::apply_pre_transforms(
@@ -762,8 +752,10 @@ impl AvifDecoder {
             depth_map: self.info.depth_map.clone(),
         };
         let has_pre = !self.parser.pre_transforms().is_empty();
+        let sel = crate::layer_select::LayerSelection::from_parser_primary(&self.parser)?;
         let (mut pixels, mut info) = self.decode_coded_item(
             &primary_data,
+            sel,
             sup,
             self.config.apply_clean_aperture && !has_pre,
             stop,
@@ -798,17 +790,19 @@ impl AvifDecoder {
     fn decode_coded_item(
         &self,
         data: &[u8],
+        sel: crate::layer_select::LayerSelection,
         sup: FrameSupplements,
         apply_clean_aperture: bool,
         stop: &(impl Stop + ?Sized),
     ) -> Result<(PixelBuf, ImageInfo)> {
-        let mut ffi_dec = FfiFrameDecoder::new(&self.config);
-        let primary = ffi_dec.decode_frame(data)?;
+        let mut backend =
+            crate::decoder_managed::frame_backend::Av1FrameBackend::new_ffi(&self.config);
+        let primary = backend.decode_frame_with_selection(data, sel, stop)?;
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
         let alpha = if let Some(alpha_result) = self.parser.alpha_data() {
             let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
-            Some(ffi_dec.decode_frame(&alpha_data)?)
+            Some(backend.decode_frame(&alpha_data, stop)?)
         } else {
             None
         };
@@ -820,7 +814,9 @@ impl AvifDecoder {
             apply_clean_aperture,
             alloc_pref: self.config.alloc_pref,
         };
-        convert_ffi_to_image(primary, alpha, props, sup, opts, stop)
+        crate::decoder_managed::frame_backend::FfiFrameBackend::convert_to_image(
+            primary, alpha, props, sup, opts, stop,
+        )
     }
 }
 
@@ -1669,5 +1665,188 @@ mod tests {
             ffi_g.info().mastering_display,
             managed_g_info.mastering_display
         );
+    }
+
+    #[test]
+    fn ffi_decoder_filters_a1op_and_lsel_with_managed_parity() {
+        // Every vector here is git-tracked (clean checkout safe).
+        let v0 = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
+        let v1 = std::fs::read("tests/vectors/libavif/kodim23_yuv420_8bpc.avif").unwrap();
+        let p0 = zenavif_parse::AvifParser::from_bytes(&v0).unwrap();
+        let p1 = zenavif_parse::AvifParser::from_bytes(&v1).unwrap();
+        let obu0 = p0.primary_data().unwrap();
+        let obu1 = p1.primary_data().unwrap();
+
+        fn tag_obus_spatial(data: &[u8], spatial_id: u8, force_inter: bool) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            while pos < data.len() {
+                let b0 = data[pos];
+                let has_ext = (b0 & 0x04) != 0;
+                let has_size = (b0 & 0x02) != 0;
+                let obu_type = (b0 >> 3) & 0x0F;
+                let mut cur = pos + 1;
+                if has_ext {
+                    cur += 1;
+                }
+                let end = if has_size {
+                    let mut sz = 0usize;
+                    let mut shift = 0u32;
+                    loop {
+                        let byte = data[cur];
+                        cur += 1;
+                        sz |= usize::from(byte & 0x7F) << shift;
+                        if (byte & 0x80) == 0 {
+                            break;
+                        }
+                        shift += 7;
+                    }
+                    cur + sz
+                } else {
+                    data.len()
+                };
+                if matches!(obu_type, 1 | 2) {
+                    if spatial_id == 0 {
+                        out.extend_from_slice(&data[pos..end]);
+                    }
+                } else {
+                    let new_b0 = b0 | 0x04;
+                    out.push(new_b0);
+                    if has_ext {
+                        out.push((data[pos + 1] & !0x18) | ((spatial_id & 3) << 3));
+                    } else {
+                        out.push((spatial_id & 3) << 3);
+                    }
+                    let hdr_end = pos + 1 + usize::from(has_ext);
+                    if force_inter && matches!(obu_type, 3 | 6) && cur < end {
+                        out.extend_from_slice(&data[hdr_end..cur]);
+                        // Clear show_existing_frame=0, set frame_type=1 (INTER_FRAME, bits 6..5 = 01).
+                        out.push((data[cur] & 0x1F) | 0x20);
+                        out.extend_from_slice(&data[cur + 1..end]);
+                    } else {
+                        out.extend_from_slice(&data[hdr_end..end]);
+                    }
+                }
+                pos = end;
+            }
+            out
+        }
+
+        fn mk_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn mk_full(fourcc: &[u8; 4], v: u8, f: [u8; 3], payload: &[u8]) -> Vec<u8> {
+            let mut p = Vec::with_capacity(4 + payload.len());
+            p.push(v);
+            p.extend_from_slice(&f);
+            p.extend_from_slice(payload);
+            mk_box(fourcc, &p)
+        }
+        let build_avif = |payload: &[u8], a1op_idx: u8, lsel_id: u16, layer0_len: u32| {
+            let ftyp = mk_box(b"ftyp", b"avif\0\0\0\0avifmif1");
+            let hdlr = mk_full(
+                b"hdlr",
+                0,
+                [0; 3],
+                &[
+                    0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            );
+            let pitm = mk_full(b"pitm", 0, [0; 3], &1u16.to_be_bytes());
+            let infe = mk_full(b"infe", 2, [0; 3], &[0, 1, 0, 0, b'a', b'v', b'0', b'1', 0]);
+            let mut iinf_p = vec![0u8, 1];
+            iinf_p.extend_from_slice(&infe);
+            let iinf = mk_full(b"iinf", 0, [0; 3], &iinf_p);
+            let ispe = mk_full(b"ispe", 0, [0; 3], &[0, 0, 3, 0, 0, 0, 2, 0]); // 768x512
+            let av1c = mk_box(b"av1C", &[0x81, 0x00, 0x0C, 0x00]); // 8-bit 4:2:0
+            let a1op = mk_box(b"a1op", &[a1op_idx]);
+            let lsel = mk_box(b"lsel", &lsel_id.to_be_bytes());
+            let mut a1lx_p = vec![1u8]; // large=1 (u32 sizes)
+            a1lx_p.extend_from_slice(&layer0_len.to_be_bytes());
+            a1lx_p.extend_from_slice(&0u32.to_be_bytes());
+            a1lx_p.extend_from_slice(&0u32.to_be_bytes());
+            let a1lx = mk_box(b"a1lx", &a1lx_p);
+            let ipco = mk_box(b"ipco", &[ispe, av1c, a1op, lsel, a1lx].concat());
+            let ipma = mk_full(
+                b"ipma",
+                0,
+                [0; 3],
+                &[0, 0, 0, 1, 0, 1, 5, 0x81, 0x82, 0x83, 0x84, 0x05],
+            );
+            let iprp = mk_box(b"iprp", &[ipco, ipma].concat());
+            let build_meta = |mdat_off: u32| {
+                let mut iloc_p = vec![0x44, 0x00, 0, 1];
+                iloc_p.extend_from_slice(&1u16.to_be_bytes());
+                iloc_p.extend_from_slice(&0u16.to_be_bytes());
+                iloc_p.extend_from_slice(&0u16.to_be_bytes());
+                iloc_p.extend_from_slice(&1u16.to_be_bytes());
+                iloc_p.extend_from_slice(&mdat_off.to_be_bytes());
+                iloc_p.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                let iloc = mk_full(b"iloc", 1, [0; 3], &iloc_p);
+                mk_full(
+                    b"meta",
+                    0,
+                    [0; 3],
+                    &[hdlr.clone(), pitm.clone(), iloc, iinf.clone(), iprp.clone()].concat(),
+                )
+            };
+            let mdat_off = (ftyp.len() + build_meta(0).len() + 8) as u32;
+            [ftyp, build_meta(mdat_off), mk_box(b"mdat", payload)].concat()
+        };
+
+        let mut combined = tag_obus_spatial(&obu0, 0, false);
+        let layer0_len = combined.len() as u32;
+        combined.extend_from_slice(&tag_obus_spatial(&obu1, 1, false));
+
+        // 1. `a1op > 0` must return Unsupported rather than decoding operating point 0.
+        let avif_op1 = build_avif(&combined, 1, 1, layer0_len);
+        let mut ffi_op1 = AvifDecoder::new(&avif_op1, &DecoderConfig::default()).unwrap();
+        let err_op1 = ffi_op1.decode(&enough::Unstoppable).unwrap_err();
+        assert!(
+            matches!(err_op1.error(), Error::Unsupported(_)),
+            "expected Unsupported for a1op > 0 on FFI AvifDecoder, got {err_op1}"
+        );
+
+        // 2. Dependent multi-layer (`lsel=1` non-keyframe) must return Unsupported on FFI decoder.
+        //    Use `colors-animated-8bpc.avif` (git-tracked, `reduced_still_picture_header = 0`).
+        let anim = std::fs::read("zenavif-parse/tests/colors-animated-8bpc.avif").unwrap();
+        let p_anim = zenavif_parse::AvifParser::from_bytes(&anim).unwrap();
+        let obu_anim = p_anim.primary_data().unwrap();
+        let mut dep_payload = tag_obus_spatial(&obu_anim, 0, false);
+        let dep_l0 = dep_payload.len() as u32;
+        dep_payload.extend_from_slice(&tag_obus_spatial(&obu_anim, 1, true));
+        let avif_dep = build_avif(&dep_payload, 0, 1, dep_l0);
+        let mut ffi_dep = AvifDecoder::new(&avif_dep, &DecoderConfig::default()).unwrap();
+        let err_dep = ffi_dep.decode(&enough::Unstoppable).unwrap_err();
+        assert!(
+            matches!(err_dep.error(), Error::Unsupported(_)),
+            "expected Unsupported for dependent multi-layer on FFI AvifDecoder, got {err_dep}"
+        );
+
+        // 3. Independent 2-layer (`kodim03` at sid=0 + `kodim23` keyframe at sid=1, `a1op=0, lsel=1`):
+        //    FFI `AvifDecoder` must strip layer 0 and decode layer 1 (`kodim23`) bit-identically to
+        //    both `ManagedAvifDecoder` and standalone `kodim23` (and distinct from `kodim03`).
+        let avif = build_avif(&combined, 0, 1, layer0_len);
+        let mut managed = crate::ManagedAvifDecoder::new(&avif, &DecoderConfig::default()).unwrap();
+        let managed_px = managed.decode(&enough::Unstoppable).unwrap();
+        let mut ffi = AvifDecoder::new(&avif, &DecoderConfig::default()).unwrap();
+        let ffi_px = ffi.decode(&enough::Unstoppable).unwrap();
+        let mut ref_k23 = crate::ManagedAvifDecoder::new(&v1, &DecoderConfig::default()).unwrap();
+        let ref_px = ref_k23.decode(&enough::Unstoppable).unwrap();
+        assert_eq!(
+            (ffi_px.width(), ffi_px.height()),
+            (managed_px.width(), managed_px.height())
+        );
+        let fv = ffi_px.as_view();
+        let mv = managed_px.as_view();
+        let rv = ref_px.as_view();
+        for y in 0..ffi_px.height() {
+            assert_eq!(fv.row(y), mv.row(y), "managed parity row {y} mismatch");
+            assert_eq!(fv.row(y), rv.row(y), "kodim23 parity row {y} mismatch");
+        }
     }
 }

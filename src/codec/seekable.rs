@@ -43,9 +43,7 @@ use crate::convert::descriptor_with_cicp;
 use crate::decoder_managed::cicp_map::color_fields_from_container;
 use crate::decoder_managed::frame_backend::{Av1FrameBackend, DecodedAv1Frame};
 use crate::decoder_managed::frame_convert::{ContainerProps, FrameConvertOpts, FrameSupplements};
-pub(super) use crate::decoder_managed::grid::{
-    check_grid_tile_count, check_grid_tile_uniformity, validate_grid_row_coverage,
-};
+pub(super) use crate::decoder_managed::grid::{check_grid_tile_count, validate_grid_row_coverage};
 use crate::error::{Error, Result};
 use crate::image::{
     AvifDepthMap, AvifGainMap, ChromaSampling, ColorPrimaries, ColorRange,
@@ -311,7 +309,7 @@ pub(super) fn plan_item_read_with_limit(
     }
 }
 
-fn check_location_to_end_bounds(
+pub(super) fn check_location_to_end_bounds(
     loc: &ItemLocation,
     mdat_ranges: &[MdatRange],
     total_len: Option<u64>,
@@ -1365,6 +1363,14 @@ pub(super) fn finalize_whole_image(
     } else {
         negotiate_format(pixels, preferred, mono_source)
     };
+    if super::orientation::will_auto_orient(job.orientation)
+        && !super::orientation::intrinsic_orientation(native_info).is_identity()
+    {
+        let cur_bytes = u64::from(pixels.width())
+            .saturating_mul(u64::from(pixels.height()))
+            .saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
+        check_memory_limit(&job.limits, cur_bytes.saturating_mul(2))?;
+    }
     let (baked, _orientation, _w, _h) = bake_orientation(pixels, native_info, job.orientation)?;
     Ok(FinalizedImage {
         pixels: baked,
@@ -1985,6 +1991,7 @@ fn push_decoder_from_source_inner(
                 &cfg,
                 &mut av1,
                 gain_map,
+                super::orientation::will_auto_orient(job.orientation),
                 stop,
             )?
         } else if meta.is_grid() {
@@ -2004,7 +2011,7 @@ fn push_decoder_from_source_inner(
                 cfg.apply_clean_aperture,
                 job.crop_hint,
             )?;
-            let mut stitched = if job.crop_hint.is_some() || crop_plan.has_any_crop {
+            let tile_subset = if job.crop_hint.is_some() || crop_plan.has_any_crop {
                 let (tile_w, tile_h) = if let Some(ispe) = meta
                     .tile_spatial_extents()
                     .filter(|s| s.width > 0 && s.height > 0)
@@ -2028,147 +2035,39 @@ fn push_decoder_from_source_inner(
                     (0, 0)
                 };
                 if tile_w > 0 && tile_h > 0 {
-                    let sub = crop_plan.tile_subset(rows, cols, tile_w, tile_h)?;
-                    let mut expected_tile: Option<(u32, u32, PixelFormat)> = None;
-                    let mut decoded_tiles = Vec::new();
-                    for row in sub.row_start..sub.row_end {
-                        for col in sub.col_start..sub.col_end {
-                            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-                            let tile_idx = row * cols + col;
-                            let sel = crate::layer_select::LayerSelection::from_sparse_tile(
-                                &meta, tile_idx,
-                            )?;
-                            let loc = meta
-                                .tile_extents(tile_idx)
-                                .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
-                                .clone();
-                            let bytes = read_item_for_layer(
-                                source,
-                                &loc,
-                                &mdat_ranges,
-                                idat_range,
-                                &mut total_len,
-                                &job.limits,
-                                cfg.alloc_pref,
-                                &sel,
-                            )?;
-                            let frame = av1.decode_frame_with_selection(
-                                &bytes,
-                                sel,
-                                "Failed to decode grid tile",
-                                stop,
-                            )?;
-                            let (tw, th, tbd, tmono) = frame.dims_depth_mono();
-                            let ch = if tmono && tile_opts.native_gray {
-                                1u64
-                            } else {
-                                3
-                            };
-                            let conv_bpp = if tbd > 8 {
-                                if tile_opts.prefer_8bit {
-                                    ch * 3
-                                } else {
-                                    ch * 2
-                                }
-                            } else {
-                                ch
-                            };
-                            check_memory_limit(
-                                &job.limits,
-                                u64::from(tw)
-                                    .saturating_mul(u64::from(th))
-                                    .saturating_mul(conv_bpp),
-                            )?;
-                            let (tile_px, _) =
-                                convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
-                            check_grid_tile_uniformity(&mut expected_tile, &tile_px)?;
-                            if tile_px.width() != sub.tile_w || tile_px.height() != sub.tile_h {
-                                return Err(at!(Error::Malformed(
-                                    "grid tiles decoded to non-uniform dimensions"
-                                )));
-                            }
-                            decoded_tiles.push((row, col, tile_px));
-                        }
-                    }
-                    let fallback = super::grid_crop::grid_native_descriptor(
-                        &probe_native,
-                        cfg.prefer_8bit,
-                        &native_source_color(&probe_native),
-                    );
-                    crate::decoder_managed::grid::stitch_sparse_grid_tiles(
-                        &decoded_tiles,
-                        sub.tile_w as usize,
-                        sub.tile_h as usize,
-                        grid.output_width as usize,
-                        grid.output_height as usize,
-                        &fallback,
-                        cfg.alloc_pref,
-                    )?
+                    Some(crop_plan.tile_subset(rows, cols, tile_w, tile_h)?)
                 } else {
-                    let mut tile_images = Vec::with_capacity(rows * cols);
-                    for i in 0..(rows * cols) {
-                        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-                        let sel = crate::layer_select::LayerSelection::from_sparse_tile(&meta, i)?;
-                        let loc = meta
-                            .tile_extents(i)
-                            .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
-                            .clone();
-                        let bytes = read_item_for_layer(
-                            source,
-                            &loc,
-                            &mdat_ranges,
-                            idat_range,
-                            &mut total_len,
-                            &job.limits,
-                            cfg.alloc_pref,
-                            &sel,
-                        )?;
-                        let frame = av1.decode_frame_with_selection(
-                            &bytes,
-                            sel,
-                            "Failed to decode grid tile",
-                            stop,
-                        )?;
-                        let (tw, th, tbd, tmono) = frame.dims_depth_mono();
-                        let ch = if tmono && tile_opts.native_gray {
-                            1u64
-                        } else {
-                            3
-                        };
-                        let conv_bpp = if tbd > 8 {
-                            if tile_opts.prefer_8bit {
-                                ch * 3
-                            } else {
-                                ch * 2
-                            }
-                        } else {
-                            ch
-                        };
-                        check_memory_limit(
-                            &job.limits,
-                            u64::from(tw)
-                                .saturating_mul(u64::from(th))
-                                .saturating_mul(conv_bpp),
-                        )?;
-                        let (tile_px, _) =
-                            convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
-                        tile_images.push(tile_px);
-                    }
-                    crate::decoder_managed::grid::stitch_tile_images(
-                        tile_images,
-                        cols,
-                        grid.output_width as usize,
-                        grid.output_height as usize,
-                        cfg.alloc_pref,
-                    )?
+                    None
                 }
             } else {
-                let mut tile_images = Vec::with_capacity(rows * cols);
-                for i in 0..(rows * cols) {
+                None
+            };
+
+            let mut stitcher = crate::decoder_managed::grid::GridOverlayStitcher::new(
+                rows,
+                cols,
+                grid.output_width as usize,
+                grid.output_height as usize,
+                cfg.alloc_pref,
+                job.limits.max_memory_bytes,
+                0,
+            )
+            .with_native_gray(tile_opts.native_gray);
+            if let Some(sub) = tile_subset {
+                stitcher = stitcher.with_required_tile_dims(sub.tile_w, sub.tile_h);
+            }
+            let (row_range, col_range) = match tile_subset {
+                Some(sub) => (sub.row_start..sub.row_end, sub.col_start..sub.col_end),
+                None => (0..rows, 0..cols),
+            };
+            for row in row_range {
+                for col in col_range.clone() {
                     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-                    let sel = crate::layer_select::LayerSelection::from_sparse_tile(&meta, i)?;
+                    let tile_idx = row * cols + col;
+                    let sel =
+                        crate::layer_select::LayerSelection::from_sparse_tile(&meta, tile_idx)?;
                     let loc = meta
-                        .tile_extents(i)
+                        .tile_extents(tile_idx)
                         .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
                         .clone();
                     let bytes = read_item_for_layer(
@@ -2188,38 +2087,45 @@ fn push_decoder_from_source_inner(
                         stop,
                     )?;
                     let (tw, th, tbd, tmono) = frame.dims_depth_mono();
-                    let ch = if tmono && tile_opts.native_gray {
-                        1u64
-                    } else {
-                        3
-                    };
-                    let conv_bpp = if tbd > 8 {
-                        if tile_opts.prefer_8bit {
-                            ch * 3
-                        } else {
-                            ch * 2
-                        }
-                    } else {
-                        ch
-                    };
-                    check_memory_limit(
-                        &job.limits,
-                        u64::from(tw)
-                            .saturating_mul(u64::from(th))
-                            .saturating_mul(conv_bpp),
+                    stitcher.precheck_decoded_tile_with_mono(
+                        tw,
+                        th,
+                        tbd,
+                        tmono,
+                        tile_opts.prefer_8bit,
                     )?;
-                    let (tile_px, _) =
+                    let (tile_px, tile_info) =
                         convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
-                    tile_images.push(tile_px);
+                    stitcher.push_tile_at(row, col, tile_px, tile_info.chroma_sampling)?;
                 }
-                crate::decoder_managed::grid::stitch_tile_images(
-                    tile_images,
-                    cols,
-                    grid.output_width as usize,
-                    grid.output_height as usize,
-                    cfg.alloc_pref,
-                )?
+            }
+            let mut stitched = if tile_subset.is_some() {
+                let fallback = super::grid_crop::grid_native_descriptor(
+                    &probe_native,
+                    cfg.prefer_8bit,
+                    &native_source_color(&probe_native),
+                );
+                stitcher.finish_sparse(&fallback)?
+            } else {
+                stitcher.finish()?.0
             };
+            if !meta.pre_transforms().is_empty() || crop_plan.clap_crop.is_some() {
+                crate::overlay::check_iovl_transform_budget(
+                    stitched.width(),
+                    stitched.height(),
+                    stitched.format().layout().bytes_per_pixel() as u64,
+                    Some(probe_native.chroma_sampling),
+                    meta.pre_transforms(),
+                    crop_plan
+                        .clap_crop
+                        .and_then(|_| meta.clean_aperture().copied()),
+                    None,
+                    None,
+                    cfg.apply_clean_aperture,
+                    0,
+                    job.limits.max_memory_bytes,
+                )?;
+            }
             if !meta.pre_transforms().is_empty() {
                 stitched = crate::overlay::apply_pre_transforms(
                     stitched,
@@ -2666,6 +2572,7 @@ fn decode_overlay_from_source(
     cfg: &crate::config::DecoderConfig,
     av1: &mut Av1FrameBackend,
     gain_map: Option<AvifGainMap>,
+    bake_outer_orient: bool,
     stop: &(impl Stop + ?Sized),
 ) -> Result<(PixelBuf, NativeImageInfo)> {
     use crate::pixel::PixelBufExt as _;
@@ -2701,6 +2608,29 @@ fn decode_overlay_from_source(
         initial_output_16,
         cfg.prefer_8bit,
         cfg.alloc_pref,
+        limits.max_memory_bytes,
+    )?;
+    let outer_rot = if bake_outer_orient {
+        meta.rotation()
+    } else {
+        None
+    };
+    let outer_mir = if bake_outer_orient {
+        meta.mirror()
+    } else {
+        None
+    };
+    crate::overlay::check_iovl_transform_budget(
+        overlay.output_width,
+        overlay.output_height,
+        canvas.dst_bpp() as u64,
+        Some(ChromaSampling::Cs444),
+        meta.pre_transforms(),
+        meta.clean_aperture().copied(),
+        outer_rot,
+        outer_mir,
+        cfg.apply_clean_aperture,
+        0,
         limits.max_memory_bytes,
     )?;
 
@@ -2927,6 +2857,19 @@ fn decode_overlay_from_source(
     }
 
     let mut pixels = canvas.into_pixel_buf()?;
+    crate::overlay::check_iovl_transform_budget(
+        pixels.width(),
+        pixels.height(),
+        pixels.format().layout().bytes_per_pixel() as u64,
+        Some(ChromaSampling::Cs444),
+        meta.pre_transforms(),
+        meta.clean_aperture().copied(),
+        outer_rot,
+        outer_mir,
+        cfg.apply_clean_aperture,
+        0,
+        limits.max_memory_bytes,
+    )?;
     if !meta.pre_transforms().is_empty() {
         pixels = crate::overlay::apply_pre_transforms(
             pixels,

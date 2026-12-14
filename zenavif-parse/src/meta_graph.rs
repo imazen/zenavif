@@ -527,35 +527,138 @@ impl<'a> IlocResolveState<'a> {
 
     #[inline]
     fn charge_work(&mut self) -> Result<()> {
-        if self.remaining_work == 0 {
+        self.charge_work_n(1)
+    }
+
+    #[inline]
+    fn charge_work_n(&mut self, units: usize) -> Result<()> {
+        if units > self.remaining_work {
+            self.remaining_work = 0;
             return Err(at!(Error::InvalidData(
                 "iloc construction_method=2 resolved work budget exceeded",
             )));
         }
-        self.remaining_work -= 1;
+        self.remaining_work -= units;
         Ok(())
     }
 }
 
-fn record_to_end_bound(
-    bounds_vec: &mut TryVec<(u64, u64)>,
+/// Accumulator for open-ended `ToEnd` anchor bounds `(anchor, required_end)`.
+///
+/// Reuses the parent's `Arc<[(u64, u64)]>` in O(1) when inherited unchanged
+/// (stored sorted by `anchor` with unique anchors) and promotes to a `BTreeMap`
+/// only when merging multiple sources or adding/tightening a bound, avoiding
+/// O(N^2) linear-scan deduplication.
+enum ToEndBoundsAcc {
+    Empty,
+    Shared(std::sync::Arc<[(u64, u64)]>),
+    Map(std::collections::BTreeMap<u64, u64>),
+}
+
+fn insert_bound_in_map(
+    map: &mut std::collections::BTreeMap<u64, u64>,
     anchor: u64,
     req_end: u64,
 ) -> Result<()> {
-    for (existing_anchor, existing_end) in bounds_vec.iter_mut() {
-        if *existing_anchor == anchor {
-            *existing_end = (*existing_end).max(req_end);
-            return Ok(());
+    use std::collections::btree_map::Entry;
+    let len = map.len();
+    match map.entry(anchor) {
+        Entry::Occupied(mut e) => {
+            *e.get_mut() = (*e.get()).max(req_end);
+            Ok(())
+        }
+        Entry::Vacant(e) => {
+            if len >= MAX_RESOLVED_EXTENTS {
+                return Err(at!(Error::InvalidData(
+                    "iloc item_offset resolved extent count exceeds limit",
+                )));
+            }
+            e.insert(req_end);
+            Ok(())
         }
     }
-    if bounds_vec.len() >= MAX_RESOLVED_EXTENTS {
-        return Err(at!(Error::InvalidData(
-            "iloc item_offset resolved extent count exceeds limit",
-        )));
+}
+
+impl ToEndBoundsAcc {
+    fn inherit_from(
+        &mut self,
+        src: &std::sync::Arc<[(u64, u64)]>,
+        state: &mut IlocResolveState<'_>,
+    ) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        // Charge proportional to inherited anchors BEFORE touching or copying them.
+        state.charge_work_n(src.len())?;
+        match self {
+            Self::Empty => {
+                *self = Self::Shared(std::sync::Arc::clone(src));
+                return Ok(());
+            }
+            Self::Shared(existing) => {
+                if std::sync::Arc::ptr_eq(existing, src) {
+                    return Ok(());
+                }
+                state.charge_work_n(existing.len())?;
+                let map: std::collections::BTreeMap<u64, u64> = existing.iter().copied().collect();
+                *self = Self::Map(map);
+            }
+            Self::Map(_) => {}
+        }
+        let Self::Map(map) = self else {
+            unreachable!();
+        };
+        for &(anchor, req_end) in src.iter() {
+            insert_bound_in_map(map, anchor, req_end)?;
+        }
+        Ok(())
     }
-    bounds_vec
-        .push((anchor, req_end))
-        .map_err(|e| at!(Error::from(e)))
+
+    fn record(
+        &mut self,
+        anchor: u64,
+        req_end: u64,
+        state: &mut IlocResolveState<'_>,
+    ) -> Result<()> {
+        state.charge_work()?;
+        match self {
+            Self::Empty => {
+                let mut map = std::collections::BTreeMap::new();
+                map.insert(anchor, req_end);
+                *self = Self::Map(map);
+                Ok(())
+            }
+            Self::Shared(existing) => {
+                if let Ok(idx) = existing.binary_search_by_key(&anchor, |&(a, _)| a)
+                    && existing[idx].1 >= req_end
+                {
+                    return Ok(());
+                }
+                state.charge_work_n(existing.len())?;
+                let mut map: std::collections::BTreeMap<u64, u64> =
+                    existing.iter().copied().collect();
+                insert_bound_in_map(&mut map, anchor, req_end)?;
+                *self = Self::Map(map);
+                Ok(())
+            }
+            Self::Map(map) => insert_bound_in_map(map, anchor, req_end),
+        }
+    }
+
+    fn into_arc(self) -> Result<std::sync::Arc<[(u64, u64)]>> {
+        match self {
+            Self::Empty => Ok(std::sync::Arc::default()),
+            Self::Shared(arc) => Ok(arc),
+            Self::Map(map) => {
+                let mut vec =
+                    TryVec::with_capacity(map.len()).map_err(|e| at!(Error::from(e)))?;
+                for pair in map {
+                    vec.push(pair).map_err(|e| at!(Error::from(e)))?;
+                }
+                Ok(vec.as_slice().into())
+            }
+        }
+    }
 }
 
 fn check_to_end_bounds_against_state(
@@ -578,12 +681,10 @@ fn slice_resolved_extents(
     source: &ItemExtents,
     slice: &ExtentRange,
     out: &mut TryVec<ResolvedExtent>,
-    out_bounds: &mut TryVec<(u64, u64)>,
+    out_bounds: &mut ToEndBoundsAcc,
     state: &mut IlocResolveState<'_>,
 ) -> Result<()> {
-    for &(anchor, req_end) in source.to_end_bounds.iter() {
-        record_to_end_bound(out_bounds, anchor, req_end)?;
-    }
+    out_bounds.inherit_from(&source.to_end_bounds, state)?;
 
     let req_start = slice.start();
     let req_len = match slice {
@@ -724,7 +825,7 @@ fn slice_resolved_extents(
                             .checked_add(rem)
                             .ok_or_else(|| at!(Error::InvalidData("iloc end overflow")))?;
                         if !is_idat {
-                            record_to_end_bound(out_bounds, rf.start, req_end)?;
+                            out_bounds.record(rf.start, req_end, state)?;
                         }
                         if rem > 0 {
                             let ext = if is_idat {
@@ -744,7 +845,7 @@ fn slice_resolved_extents(
                     }
                     None => {
                         if !is_idat {
-                            record_to_end_bound(out_bounds, rf.start, take_start)?;
+                            out_bounds.record(rf.start, take_start, state)?;
                         }
                         let ext = if is_idat {
                             ExtentRange::ToEnd(take_start..)
@@ -777,7 +878,7 @@ fn slice_resolved_extents(
                             .checked_add(rem)
                             .ok_or_else(|| at!(Error::InvalidData("iloc end overflow")))?;
                         let new_req_end = (*required_end).max(end);
-                        record_to_end_bound(out_bounds, *source_start, new_req_end)?;
+                        out_bounds.record(*source_start, new_req_end, state)?;
                         if rem > 0 {
                             push_ext(
                                 ExtentRange::ToEndBounded {
@@ -795,7 +896,7 @@ fn slice_resolved_extents(
                     }
                     None => {
                         let new_req_end = (*required_end).max(take_start);
-                        record_to_end_bound(out_bounds, *source_start, new_req_end)?;
+                        out_bounds.record(*source_start, new_req_end, state)?;
                         push_ext(
                             ExtentRange::ToEndBounded {
                                 source_start: *source_start,
@@ -820,7 +921,7 @@ fn slice_resolved_extents(
                     .checked_add(*src_len)
                     .ok_or_else(|| at!(Error::InvalidData("iloc end overflow")))?;
                 let parent_req_end = (*required_end).max(src_end);
-                record_to_end_bound(out_bounds, *source_start, parent_req_end)?;
+                out_bounds.record(*source_start, parent_req_end, state)?;
                 if skip >= *src_len {
                     skip -= *src_len;
                     continue;
@@ -915,7 +1016,7 @@ fn try_get_item_extents_depth(
 
     let result = (|| -> Result<ItemExtents> {
         let mut extents = TryVec::new();
-        let mut to_end_bounds = TryVec::new();
+        let mut to_end_bounds = ToEndBoundsAcc::Empty;
         match item.construction_method {
             ConstructionMethod::File => {
                 for ext in &item.extents {
@@ -976,9 +1077,9 @@ fn try_get_item_extents_depth(
                 }
             }
         }
-        check_to_end_bounds_against_state(&to_end_bounds, state.bounds)?;
+        let bounds_arc = to_end_bounds.into_arc()?;
+        check_to_end_bounds_against_state(&bounds_arc, state.bounds)?;
         let arc: std::sync::Arc<[ResolvedExtent]> = extents.as_slice().into();
-        let bounds_arc: std::sync::Arc<[(u64, u64)]> = to_end_bounds.as_slice().into();
         Ok(ItemExtents {
             extents: arc,
             to_end_bounds: bounds_arc,
@@ -3710,5 +3811,123 @@ mod tests {
             assert_eq!(ext.extents.len(), 1);
         }
         assert!(state.remaining_work > 0);
+    }
+
+    #[test]
+    fn iloc_nested_to_end_bounds_reuse_arc_and_enforce_work_budget() {
+        // 1. Single-extent child slice inherits sorted `to_end_bounds` via Arc::clone without copying.
+        let mut meta = make_empty_meta();
+        let anchor_count = 400u32;
+        let mut combine_exts = TryVec::new();
+        for k in 0..anchor_count {
+            let file_id = 100 + k;
+            let mut fexts = TryVec::new();
+            fexts
+                .push(ItemLocationBoxExtent {
+                    extent_index: None,
+                    extent_range: ExtentRange::ToEnd(u64::from(1000 + k * 64)..),
+                })
+                .unwrap();
+            meta.iloc_items
+                .push(ItemLocationBoxItem {
+                    item_id: file_id,
+                    construction_method: ConstructionMethod::File,
+                    extents: fexts,
+                })
+                .unwrap();
+            meta.item_references
+                .push(SingleItemTypeReferenceBox {
+                    item_type: FourCC { value: *b"iloc" },
+                    from_item_id: 1,
+                    to_item_id: file_id,
+                    reference_index: k as u16,
+                })
+                .unwrap();
+            combine_exts
+                .push(ItemLocationBoxExtent {
+                    extent_index: Some(u64::from(k) + 1),
+                    extent_range: ExtentRange::WithLength(0..16),
+                })
+                .unwrap();
+        }
+        meta.iloc_items
+            .push(ItemLocationBoxItem {
+                item_id: 1,
+                construction_method: ConstructionMethod::Item,
+                extents: combine_exts,
+            })
+            .unwrap();
+
+        // Item 2 slices 0..8 of Item 1 (bounds satisfied by Item 1's (anchor, anchor+16)).
+        meta.item_references
+            .push(SingleItemTypeReferenceBox {
+                item_type: FourCC { value: *b"iloc" },
+                from_item_id: 2,
+                to_item_id: 1,
+                reference_index: 0,
+            })
+            .unwrap();
+        let mut exts2 = TryVec::new();
+        exts2
+            .push(ItemLocationBoxExtent {
+                extent_index: Some(1),
+                extent_range: ExtentRange::WithLength(0..8),
+            })
+            .unwrap();
+        meta.iloc_items
+            .push(ItemLocationBoxItem {
+                item_id: 2,
+                construction_method: ConstructionMethod::Item,
+                extents: exts2,
+            })
+            .unwrap();
+
+        let mut state = IlocResolveState::new(&meta, ExtentBounds::default()).unwrap();
+        let ext1 = get_item_extents_with_state(&meta, 1, &mut state).unwrap();
+        let ext2 = get_item_extents_with_state(&meta, 2, &mut state).unwrap();
+        assert_eq!(ext1.to_end_bounds.len(), anchor_count as usize);
+        assert!(
+            std::sync::Arc::ptr_eq(&ext1.to_end_bounds, &ext2.to_end_bounds),
+            "single-source slice with satisfied bounds must reuse parent's Arc"
+        );
+
+        // 2. Repeated small slices hammering `to_end_bounds` must charge work
+        // proportional to inherited anchors BEFORE touching/copying and trip MAX_ILOC_WORK_BUDGET.
+        for slice_id in 2000..2200u32 {
+            meta.item_references
+                .push(SingleItemTypeReferenceBox {
+                    item_type: FourCC { value: *b"iloc" },
+                    from_item_id: slice_id,
+                    to_item_id: 1,
+                    reference_index: 0,
+                })
+                .unwrap();
+            let mut exts = TryVec::new();
+            exts.push(ItemLocationBoxExtent {
+                extent_index: Some(1),
+                extent_range: ExtentRange::WithLength(0..1),
+            })
+            .unwrap();
+            meta.iloc_items
+                .push(ItemLocationBoxItem {
+                    item_id: slice_id,
+                    construction_method: ConstructionMethod::Item,
+                    extents: exts,
+                })
+                .unwrap();
+        }
+        let mut state_hammer = IlocResolveState::new(&meta, ExtentBounds::default()).unwrap();
+        let mut rejected = false;
+        for slice_id in 2000..2200u32 {
+            if let Err(e) = get_item_extents_with_state(&meta, slice_id, &mut state_hammer) {
+                assert!(matches!(e.error(), Error::InvalidData(_)));
+                rejected = true;
+                break;
+            }
+        }
+        assert!(
+            rejected,
+            "repeated small slices inheriting 400 to_end_bounds each must exhaust MAX_ILOC_WORK_BUDGET"
+        );
     }
 }

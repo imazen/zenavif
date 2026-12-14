@@ -668,8 +668,19 @@ impl AvifDecodeJob {
                 preferred,
                 native_info.monochrome && !native_info.has_alpha,
             );
-            let (baked, _orientation, w, h) =
-                bake_orientation(pixels, &native_info, self.orientation)?;
+            let (baked, _orientation, w, h) = {
+                if will_auto_orient(self.orientation)
+                    && !intrinsic_orientation(&native_info).is_identity()
+                {
+                    let cur_bytes = u64::from(pixels.width())
+                        .saturating_mul(u64::from(pixels.height()))
+                        .saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
+                    self.limits
+                        .check_memory(cur_bytes.saturating_mul(2))
+                        .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
+                }
+                bake_orientation(pixels, &native_info, self.orientation)?
+            };
             let strip_descriptor = baked.format().clone();
             let info = apply_reported_orientation(
                 convert_native_info(&native_info),

@@ -3361,3 +3361,827 @@ fn zenav1_aom_animation_rejects_oversized_obu_instead_of_consuming_next_sample()
         err.error()
     );
 }
+
+#[test]
+fn whole_image_grid_stitches_incrementally_under_tight_max_memory_bytes() {
+    // 2x2 grid of 150x150 tiles (1 tile = 67,500 B, stitched = 270,000 B) wrapped in
+    // a no-op `iden` item so seekable/incremental/controlled take the whole-image grid path.
+    // Peak with incremental stitching = stitched + 1 tile = 337,500 B (vs 540,000 B retaining all 4).
+    let anim = std::fs::read("zenavif-parse/tests/colors-animated-8bpc.avif").unwrap();
+    let anim_p = AvifParser::from_bytes(&anim).unwrap();
+    let tile_bytes = anim_p.primary_data().unwrap().into_owned();
+    let av1c = anim_p.av1_config().cloned().unwrap();
+
+    let grid_desc = grid_descriptor(2, 2, 300, 300);
+    let avif_grid = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &grid_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(300, 300),            // 1
+                    prop_ispe(150, 150),            // 2
+                    prop_av1c(&av1c),               // 3
+                    prop_colr_nclx(1, 13, 6, true), // 4
+                ],
+                &[
+                    (1, &[(1, false), (4, false)]),
+                    (2, &[(1, false), (4, false)]),
+                    (3, &[(2, false), (3, true), (4, false)]),
+                    (4, &[(2, false), (3, true), (4, false)]),
+                    (5, &[(2, false), (3, true), (4, false)]),
+                    (6, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[
+                iref_single(b"dimg", 1, &[2]),
+                iref_single(b"dimg", 2, &[3, 4, 5, 6]),
+            ]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 1,
+                    extents: vec![(0, 0, grid_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 4,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 5,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 6,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"iden"),
+                    infe_v2(2, b"grid"),
+                    infe_v2(3, b"av01"),
+                    infe_v2(4, b"av01"),
+                    infe_v2(5, b"av01"),
+                    infe_v2(6, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_bytes,
+    );
+
+    let expected_cat = zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+        zencodec::errors::LimitKind::Memory,
+    ));
+    let below_stitched = zencodec::ResourceLimits::default().with_max_memory(269_999);
+    let exact_peak = zencodec::ResourceLimits::default().with_max_memory(337_500);
+
+    // Below stitched (269,999 B) must fail cleanly across all paths.
+    let err_buf = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_stitched)
+        .decoder(Cow::Borrowed(&avif_grid), &[])
+        .unwrap()
+        .decode()
+        .unwrap_err();
+    assert_eq!(err_buf.error().category(), expected_cat);
+
+    use zencodec::CodecErrorExt as _;
+    let mut shim_fail = ReadAtShim(SpyReadAt::new(avif_grid.clone()));
+    let mut sink_fail = CollectSink::new();
+    let err_seek = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_stitched)
+        .push_decoder_from_source(&mut shim_fail, &mut sink_fail, &[])
+        .unwrap_err();
+    assert_eq!(err_seek.error_category(), Some(expected_cat));
+
+    let mut inc_fail = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_stitched)
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut src_inc_fail = SpyReadAt::new(avif_grid.clone());
+    let mut sink_inc_fail = CollectSink::new();
+    let err_inc = drive_from_read_at(
+        &mut *inc_fail,
+        &mut src_inc_fail,
+        &mut sink_inc_fail,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_inc.error_category(), Some(expected_cat));
+
+    let budget_fail = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl_fail = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_stitched)
+        .dyn_controlled_decoder(&[], budget_fail.clone())
+        .unwrap();
+    let mut pdec_fail = PolicyDecoder::new(ctrl_fail, PolicySet::new());
+    let mut src_ctrl_fail = SliceReadAt::new(&avif_grid);
+    let mut sink_ctrl_fail = CollectSink::new();
+    let err_ctrl = drive_from_read_at(
+        &mut pdec_fail,
+        &mut src_ctrl_fail,
+        &mut sink_ctrl_fail,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_ctrl.error_category(), Some(expected_cat));
+    drop(pdec_fail);
+    assert_eq!(budget_fail.reserved_bytes(), 0);
+    assert_eq!(budget_fail.reserved_objects(), 0);
+
+    // At stitched + 1 tile (337,500 B), all 4 paths must succeed!
+    AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_peak)
+        .decoder(Cow::Borrowed(&avif_grid), &[])
+        .unwrap()
+        .decode()
+        .expect("buffered grid must succeed at stitched + 1 tile");
+
+    let mut shim_ok = ReadAtShim(SpyReadAt::new(avif_grid.clone()));
+    let mut sink_ok = CollectSink::new();
+    AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_peak)
+        .push_decoder_from_source(&mut shim_ok, &mut sink_ok, &[])
+        .expect("seekable whole-image grid must succeed at stitched + 1 tile");
+
+    let mut inc_ok = AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_peak)
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut src_inc_ok = SpyReadAt::new(avif_grid.clone());
+    let mut sink_inc_ok = CollectSink::new();
+    drive_from_read_at(
+        &mut *inc_ok,
+        &mut src_inc_ok,
+        &mut sink_inc_ok,
+        None,
+        DriveOptions::default(),
+    )
+    .expect("incremental whole-image grid must succeed at stitched + 1 tile");
+
+    let budget_ok = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl_ok = AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_peak)
+        .dyn_controlled_decoder(&[], budget_ok.clone())
+        .unwrap();
+    let mut pdec_ok = PolicyDecoder::new(ctrl_ok, PolicySet::new());
+    let mut src_ctrl_ok = SliceReadAt::new(&avif_grid);
+    let mut sink_ctrl_ok = CollectSink::new();
+    drive_from_read_at(
+        &mut pdec_ok,
+        &mut src_ctrl_ok,
+        &mut sink_ctrl_ok,
+        None,
+        DriveOptions::default(),
+    )
+    .expect("controlled whole-image grid must succeed at stitched + 1 tile");
+    drop(pdec_ok);
+    assert_eq!(budget_ok.reserved_bytes(), 0);
+    assert_eq!(budget_ok.reserved_objects(), 0);
+}
+
+#[test]
+fn iovl_outer_clap_and_irot_budget_post_composite_peak() {
+    // Small 5x3 layer (45 B RGB8) composited onto a 200x200 RGB8 iovl canvas (120,000 B).
+    // Layer compositing peaks at ~120,045 B, but post-composite outer transforms allocate
+    // a second canvas raster while the 120,000 B canvas is live:
+    // - Case A (`iden` with `irot=90` wrapping `iovl`, or outer `irot=90` + Correct): 240,000 B
+    // - Case B (outer `clap` 160x160 on 200x200 `iovl`): 120,000 + 76,800 = 196,800 B
+    let mono = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+    let mono_p = AvifParser::from_bytes(&mono).unwrap();
+    let layer_data = mono_p.primary_data().unwrap().into_owned();
+    let av1c = mono_p.av1_config().cloned().unwrap();
+    let iovl_desc = iovl_descriptor(0, [0, 0, 0, u16::MAX], 200, 200, &[(0, 0)]);
+
+    // Case A: `iden` (item 1, imir=0) -> `iden` (item 2, irot=90) -> `iovl` (item 3) -> `av01` (item 4)
+    // Item 2 sits in `pre_transforms`, so all decoders execute `irot=90` post-composite.
+    let avif_irot = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &iovl_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(200, 200),            // 1
+                    prop_ispe(5, 3),                // 2
+                    prop_av1c(&av1c),               // 3
+                    prop_colr_nclx(1, 13, 6, true), // 4
+                    prop_irot(90),                  // 5
+                    prop_imir(0),                   // 6
+                ],
+                &[
+                    (1, &[(1, false), (4, false), (6, true)]),
+                    (2, &[(1, false), (4, false), (5, true)]),
+                    (3, &[(1, false), (4, false)]),
+                    (4, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[
+                iref_single(b"dimg", 1, &[2]),
+                iref_single(b"dimg", 2, &[3]),
+                iref_single(b"dimg", 3, &[4]),
+            ]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 1,
+                    extents: vec![(0, 0, iovl_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 4,
+                    method: 0,
+                    extents: vec![(0, mdat_off, layer_data.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"iden"),
+                    infe_v2(2, b"iden"),
+                    infe_v2(3, b"iovl"),
+                    infe_v2(4, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &layer_data,
+    );
+
+    // Case C: `iovl` (item 1) with direct outer `irot=90` under OrientationHint::Correct
+    let avif_outer_irot = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &iovl_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(200, 200),            // 1
+                    prop_ispe(5, 3),                // 2
+                    prop_av1c(&av1c),               // 3
+                    prop_colr_nclx(1, 13, 6, true), // 4
+                    prop_irot(90),                  // 5
+                ],
+                &[
+                    (1, &[(1, false), (4, false), (5, true)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, iovl_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, layer_data.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[infe_v2(1, b"iovl"), infe_v2(2, b"av01")]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &layer_data,
+    );
+
+    // Case B: `iovl` (item 1) with outer `clap` 160x160 -> `av01` (item 2)
+    let avif_clap = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &iovl_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(200, 200),                   // 1
+                    prop_ispe(5, 3),                       // 2
+                    prop_av1c(&av1c),                      // 3
+                    prop_colr_nclx(1, 13, 6, true),        // 4
+                    prop_clap(160, 1, 160, 1, 0, 1, 0, 1), // 5
+                ],
+                &[
+                    (1, &[(1, false), (4, false), (5, true)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, iovl_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, layer_data.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[infe_v2(1, b"iovl"), infe_v2(2, b"av01")]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &layer_data,
+    );
+
+    let expected_cat = zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+        zencodec::errors::LimitKind::Memory,
+    ));
+    let mid_cap = zencodec::ResourceLimits::default().with_max_memory(150_000);
+    let fit_irot = zencodec::ResourceLimits::default().with_max_memory(240_000);
+    let fit_clap = zencodec::ResourceLimits::default().with_max_memory(196_800);
+
+    for (label, bytes, orient, fit_limits) in [
+        ("iovl_irot", &avif_irot, OrientationHint::Preserve, fit_irot),
+        ("iovl_clap", &avif_clap, OrientationHint::Preserve, fit_clap),
+        (
+            "iovl_outer_irot_correct",
+            &avif_outer_irot,
+            OrientationHint::Correct,
+            fit_irot,
+        ),
+    ] {
+        let err_buf = AvifDecoderConfig::new()
+            .job()
+            .with_limits(mid_cap)
+            .with_orientation(orient)
+            .decoder(Cow::Borrowed(bytes), &[])
+            .unwrap()
+            .decode()
+            .unwrap_err();
+        assert_eq!(err_buf.error().category(), expected_cat, "{label} buffered");
+
+        let err_stream = AvifDecoderConfig::new()
+            .job()
+            .with_limits(mid_cap)
+            .with_orientation(orient)
+            .streaming_decoder(Cow::Borrowed(bytes), &[])
+            .err()
+            .unwrap_or_else(|| panic!("{label} streaming must reject under 150KB"));
+        assert_eq!(
+            err_stream.error().category(),
+            expected_cat,
+            "{label} stream"
+        );
+
+        use zencodec::CodecErrorExt as _;
+        let mut shim = ReadAtShim(SpyReadAt::new(bytes.clone()));
+        let mut sink = CollectSink::new();
+        let err_seek = AvifDecoderConfig::new()
+            .job()
+            .with_limits(mid_cap)
+            .with_orientation(orient)
+            .push_decoder_from_source(&mut shim, &mut sink, &[])
+            .unwrap_err();
+        assert_eq!(
+            err_seek.error_category(),
+            Some(expected_cat),
+            "{label} seek"
+        );
+
+        let mut inc = AvifDecoderConfig::new()
+            .job()
+            .with_limits(mid_cap)
+            .with_orientation(orient)
+            .dyn_incremental_decoder(&[])
+            .unwrap();
+        let mut src_inc = SpyReadAt::new(bytes.clone());
+        let mut sink_inc = CollectSink::new();
+        let err_inc = drive_from_read_at(
+            &mut *inc,
+            &mut src_inc,
+            &mut sink_inc,
+            None,
+            DriveOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err_inc.error_category(), Some(expected_cat), "{label} inc");
+
+        let budget = StorageBudget::new(16 * 1024 * 1024, 1024);
+        let ctrl = AvifDecoderConfig::new()
+            .job()
+            .with_limits(mid_cap)
+            .with_orientation(orient)
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut pdec = PolicyDecoder::new(ctrl, PolicySet::new());
+        let mut src_c = SliceReadAt::new(bytes);
+        let mut sink_c = CollectSink::new();
+        let err_ctrl = drive_from_read_at(
+            &mut pdec,
+            &mut src_c,
+            &mut sink_c,
+            None,
+            DriveOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_ctrl.error_category(),
+            Some(expected_cat),
+            "{label} ctrl"
+        );
+        drop(pdec);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+
+        // Exact fit succeeds across buffered, seekable, and incremental.
+        AvifDecoderConfig::new()
+            .job()
+            .with_limits(fit_limits)
+            .with_orientation(orient)
+            .decoder(Cow::Borrowed(bytes), &[])
+            .unwrap()
+            .decode()
+            .unwrap_or_else(|e| panic!("{label} must succeed at exact fit: {e}"));
+    }
+}
+
+#[test]
+fn incremental_grid_batch_reader_validates_inherited_to_end_bounds() {
+    // 1x2 grid of small tiles (< 64 KiB total so incremental uses `read_tile_row_batched`),
+    // where each tile slices 0..tile_len of an intermediate method-2 item (id 11) that
+    // itself requested 0..500_000 of an open-ended File item (id 10) inside mdat!
+    let mono = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+    let mono_p = AvifParser::from_bytes(&mono).unwrap();
+    let tile_data = mono_p.primary_data().unwrap().into_owned();
+    let av1c = mono_p.av1_config().cloned().unwrap();
+    let grid_desc = grid_descriptor(1, 2, 10, 3);
+
+    let bad_grid = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &grid_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(10, 3),
+                    prop_ispe(5, 3),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                ],
+                &[
+                    (1, &[(1, false), (4, false)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                    (3, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[
+                iref_single(b"dimg", 1, &[2, 3]),
+                iref_single(b"iloc", 11, &[10]),
+                iref_single(b"iloc", 2, &[11]),
+                iref_single(b"iloc", 3, &[11]),
+            ]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, grid_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 10,
+                    method: 0,
+                    extents: vec![(0, mdat_off, 0)], // open-ended to end of mdat!
+                },
+                IlocItemSpec {
+                    item_id: 11,
+                    method: 2,
+                    extents: vec![(1, 0, 500_000)], // escapes mdat!
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 2,
+                    extents: vec![(1, 0, tile_data.len() as u64)], // child slice fits mdat!
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 2,
+                    extents: vec![(1, 0, tile_data.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"grid"),
+                    infe_v2(2, b"av01"),
+                    infe_v2(3, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_data,
+    );
+
+    // Buffered must reject
+    assert!(
+        ManagedAvifDecoder::new(&bad_grid, &DecoderConfig::default())
+            .and_then(|mut d| d.decode(&Unstoppable))
+            .is_err(),
+        "buffered decoder must reject grid tile inheriting out-of-bounds to_end_bounds"
+    );
+
+    // Seekable must reject
+    let mut shim = ReadAtShim(SpyReadAt::new(bad_grid.clone()));
+    let mut sink_s = CollectSink::new();
+    assert!(
+        AvifDecoderConfig::new()
+            .job()
+            .push_decoder_from_source(&mut shim, &mut sink_s, &[])
+            .is_err(),
+        "seekable decoder must reject grid tile inheriting out-of-bounds to_end_bounds"
+    );
+
+    // Incremental batch reader (`read_tile_row_batched`) MUST reject identically!
+    let mut inc = AvifDecoderConfig::new()
+        .job()
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut src_i = SpyReadAt::new(bad_grid.clone());
+    let mut sink_i = CollectSink::new();
+    assert!(
+        drive_from_read_at(
+            &mut *inc,
+            &mut src_i,
+            &mut sink_i,
+            None,
+            DriveOptions::default(),
+        )
+        .is_err(),
+        "incremental batch grid reader must reject inherited out-of-bounds to_end_anchor_bounds"
+    );
+
+    // Controlled must reject and release StorageBudget
+    let budget = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl = AvifDecoderConfig::new()
+        .job()
+        .dyn_controlled_decoder(&[], budget.clone())
+        .unwrap();
+    let mut pdec = PolicyDecoder::new(ctrl, PolicySet::new());
+    let mut src_c = SliceReadAt::new(&bad_grid);
+    let mut sink_c = CollectSink::new();
+    assert!(
+        drive_from_read_at(
+            &mut pdec,
+            &mut src_c,
+            &mut sink_c,
+            None,
+            DriveOptions::default(),
+        )
+        .is_err(),
+        "controlled decoder must reject grid tile inheriting out-of-bounds to_end_bounds"
+    );
+    drop(pdec);
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(budget.reserved_objects(), 0);
+}
+
+#[test]
+fn controlled_single_pass_obu_pruning_enforces_storage_budget() {
+    // 2-layer AVIF with `a1op = 0, lsel = 0` (no `a1lx`), so the entire primary item
+    // is read into `StorageBudget` and OBU pruning allocates a second buffer for layer 0.
+    // Confirm that pruning charges `StorageBudget` (so a tight budget fails with
+    // `Storage(Bytes` instead of bypassing `StorageBudget` via unbudgeted `Vec`).
+    // Use `mono_5x3_8b_full.avif` (5x3 -> 45 B output strip) so `write_rows` only needs
+    // 45 B in `StorageBudget` while `payload.len() + layer0_len` (~4.2 KiB) dominates!
+    let mono = std::fs::read("tests/vectors/zenavif/mono_5x3_8b_full.avif").unwrap();
+    let anim_p = AvifParser::from_bytes(&mono).unwrap();
+    let anim0 = anim_p.primary_data().unwrap().into_owned();
+    let av1c = anim_p.av1_config().cloned().unwrap();
+
+    // Build payload: layer 0 (SeqHdr + Frame(sid=0)) + padded layer 1 Frame(sid=1, ~4 KiB)
+    let mut payload = Vec::new();
+    let mut pos = 0usize;
+    while pos < anim0.len() {
+        let b0 = anim0[pos];
+        let obu_type = (b0 >> 3) & 0x0F;
+        let has_ext = (b0 & 0x04) != 0;
+        let has_size = (b0 & 0x02) != 0;
+        let mut cur = pos + 1 + usize::from(has_ext);
+        let end = if has_size {
+            let mut sz = 0usize;
+            for i in 0..8u32 {
+                let byte = anim0[cur];
+                cur += 1;
+                sz |= usize::from(byte & 0x7F) << (i * 7);
+                if (byte & 0x80) == 0 {
+                    break;
+                }
+            }
+            cur + sz
+        } else {
+            anim0.len()
+        };
+        if obu_type == 1 || obu_type == 2 {
+            payload.extend_from_slice(&anim0[pos..end]);
+        } else if obu_type == 6 {
+            let body = &anim0[cur..end];
+            payload.push((b0 & !0x04) | 0x06);
+            payload.push(0x00); // sid=0
+            let mut s = body.len();
+            loop {
+                let mut byte = (s & 0x7F) as u8;
+                s >>= 7;
+                if s != 0 {
+                    byte |= 0x80;
+                }
+                payload.push(byte);
+                if s == 0 {
+                    break;
+                }
+            }
+            payload.extend_from_slice(body);
+        }
+        pos = end;
+    }
+    let layer0_len = payload.len();
+    // Append a large spatial_id=1 frame OBU (4096 bytes) so pruning is required.
+    let sid1_payload_len = 4096usize;
+    payload.push(0x36); // obu_type=6, ext=1, size=1
+    payload.push(1 << 3); // spatial_id=1
+    payload.push((sid1_payload_len & 0x7F) as u8 | 0x80);
+    payload.push((sid1_payload_len >> 7) as u8);
+    payload.push(0x10); // show_frame=1, keyframe
+    payload.resize(payload.len() + sid1_payload_len - 1, 0xAA);
+
+    let avif = assemble_avif_with_mdat(
+        |mdat_off| {
+            let props = iprp_box(
+                &[
+                    prop_ispe(5, 3),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                    prop_a1op(0),
+                    prop_lsel(0),
+                ],
+                &[(
+                    1,
+                    &[(1, false), (2, true), (3, false), (4, true), (5, true)],
+                )],
+            );
+            let iloc = iloc_v1_u32(&[IlocItemSpec {
+                item_id: 1,
+                method: 0,
+                extents: vec![(0, mdat_off, payload.len() as u64)],
+            }]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iloc,
+                iinf_v0(&[infe_v2(1, b"av01")]),
+                props,
+            ]
+            .concat()
+        },
+        &payload,
+    );
+
+    // Budget can hold baseline + full payload (`payload.len()`), but NOT `payload.len() + layer0_len`!
+    // Pin remaining headroom right after AdoptInterpretation-ready (`Final` boundary) so
+    // reading `primary_buf` succeeds and allocating the pruned buffer hits `Storage(Bytes)`.
+    use zencodec::decode::{BoundaryAction, Event};
+    use zencodec_io::{ControlledEvent, ControlledStepper, ReadAtCursor, Yield};
+
+    let total_budget = 512 * 1024usize;
+    let budget = StorageBudget::new(total_budget, 256);
+    let dec = AvifDecoderConfig::new()
+        .job()
+        .dyn_controlled_decoder(&[], budget.clone())
+        .unwrap();
+    let mut src = SliceReadAt::new(&avif);
+    let mut sink = CollectSink::new();
+    let mut stepper = ControlledStepper::new(dec, &mut sink);
+    let mut cursor = ReadAtCursor::new(DriveOptions::default());
+
+    let boundary = loop {
+        match cursor.next(&mut src, &mut stepper, None).unwrap() {
+            Yield::Output(ControlledEvent::Suspended(b)) => match b.facts().state {
+                zencodec::decode::InterpretationState::Provisional => {
+                    stepper
+                        .resume(b.id(), BoundaryAction::ContinueReading, None)
+                        .unwrap();
+                }
+                zencodec::decode::InterpretationState::Final => break b,
+                other => panic!("unexpected boundary state {other:?}"),
+            },
+            Yield::Output(ControlledEvent::Decode(_)) => continue,
+            other => panic!("unexpected event before Final: {other:?}"),
+        }
+    };
+
+    let avail = total_budget - budget.reserved_bytes();
+    // Leave `payload.len() + layer0_len - 1`: enough for `primary_buf` (`payload.len()`),
+    // 1 byte too small for simultaneous `primary_buf + pruned_buf`!
+    let _pin = budget
+        .bytes(avail - (payload.len() + layer0_len - 1))
+        .unwrap();
+    stepper
+        .resume(boundary.id(), BoundaryAction::AdoptInterpretation, None)
+        .unwrap();
+    let err = loop {
+        match cursor.next(&mut src, &mut stepper, None) {
+            Ok(Yield::Output(ControlledEvent::Decode(_))) => continue,
+            Ok(Yield::Finished(_)) => {
+                panic!(
+                    "pruning must charge StorageBudget and fail 1 byte short of payload + pruned"
+                )
+            }
+            Err(e) => break format!("{e:?}"),
+            Ok(other) => panic!("unexpected event: {other:?}"),
+        }
+    };
+    assert!(
+        err.contains("Storage(Bytes") && err.contains(&format!("requested: {layer0_len}")),
+        "expected Storage(Bytes {{ requested: {layer0_len} }}) when pruned OBU buffer exceeds StorageBudget, got: {err}"
+    );
+    drop(stepper);
+    drop(_pin);
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(budget.reserved_objects(), 0);
+
+    // With exact `payload.len() + layer0_len` headroom, controlled decode succeeds!
+    let budget_ok = StorageBudget::new(total_budget, 256);
+    let dec_ok = AvifDecoderConfig::new()
+        .job()
+        .dyn_controlled_decoder(&[], budget_ok.clone())
+        .unwrap();
+    let mut src_ok = SliceReadAt::new(&avif);
+    let mut sink_ok = CollectSink::new();
+    let mut stepper_ok = ControlledStepper::new(dec_ok, &mut sink_ok);
+    let mut cursor_ok = ReadAtCursor::new(DriveOptions::default());
+    let b_ok = loop {
+        match cursor_ok.next(&mut src_ok, &mut stepper_ok, None).unwrap() {
+            Yield::Output(ControlledEvent::Suspended(b)) => match b.facts().state {
+                zencodec::decode::InterpretationState::Provisional => {
+                    stepper_ok
+                        .resume(b.id(), BoundaryAction::ContinueReading, None)
+                        .unwrap();
+                }
+                zencodec::decode::InterpretationState::Final => break b,
+                other => panic!("unexpected boundary state {other:?}"),
+            },
+            Yield::Output(ControlledEvent::Decode(_)) => continue,
+            other => panic!("unexpected event: {other:?}"),
+        }
+    };
+    let avail_ok = total_budget - budget_ok.reserved_bytes();
+    let _pin_ok = budget_ok
+        .bytes(avail_ok - (payload.len() + layer0_len))
+        .unwrap();
+    stepper_ok
+        .resume(b_ok.id(), BoundaryAction::AdoptInterpretation, None)
+        .unwrap();
+    loop {
+        match cursor_ok.next(&mut src_ok, &mut stepper_ok, None).unwrap() {
+            Yield::Output(ControlledEvent::Decode(_)) => continue,
+            Yield::Finished(ControlledEvent::Decode(Event::Done(info))) => {
+                assert_eq!((info.width, info.height), (5, 3));
+                break;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    drop(stepper_ok);
+    drop(_pin_ok);
+    assert_eq!(budget_ok.reserved_bytes(), 0);
+    assert_eq!(budget_ok.reserved_objects(), 0);
+}

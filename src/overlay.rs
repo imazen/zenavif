@@ -632,6 +632,10 @@ impl IovlCanvas {
         self.canvas.len() as u64
     }
 
+    pub(crate) fn dst_bpp(&self) -> usize {
+        self.dst_bpp
+    }
+
     fn upgrade_format_if_needed(
         &mut self,
         layer: &PixelBuf,

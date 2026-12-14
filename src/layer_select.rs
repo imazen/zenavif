@@ -3,12 +3,13 @@
 #![forbid(unsafe_code)]
 
 use crate::error::{Error, Result};
-use std::borrow::Cow;
-use whereat::at;
+use std::ops::Deref;
+use whereat::{At, at};
 use zenavif_parse::{
     AV1LayeredImageIndexing, AvifParser, LayerSelector, OperatingPointSelector, OverlayLayerRef,
     SparseAvifMeta, SparseOverlayLayer,
 };
+use zencodec::storage::{BudgetError, OwnedStorage, StorageBudget};
 
 /// Resolved operating-point and spatial-layer selection for an AV1 coded item.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,19 +23,59 @@ pub(crate) struct LayerSelection {
     pub(crate) a1lx: Option<AV1LayeredImageIndexing>,
 }
 
+/// Backing storage for [`ResolvedLayerData::bytes`]: zero-copy borrow,
+/// `AllocPref`-backed `Vec<u8>`, or `StorageBudget`-admitted [`OwnedStorage`].
+pub(crate) enum LayerBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+    Admitted(OwnedStorage<u8>),
+}
+
+impl LayerBytes<'_> {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(v) => v.as_slice(),
+            Self::Admitted(o) => o.as_slice(),
+        }
+    }
+}
+
+impl Deref for LayerBytes<'_> {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+/// Error from budgeted layer OBU resolution (native codec error or `StorageBudget` exhaustion).
+pub(crate) enum LayerResolveError {
+    Native(At<Error>),
+    Budget(BudgetError),
+}
+
+impl From<At<Error>> for LayerResolveError {
+    fn from(err: At<Error>) -> Self {
+        Self::Native(err)
+    }
+}
+
+impl From<BudgetError> for LayerResolveError {
+    fn from(err: BudgetError) -> Self {
+        Self::Budget(err)
+    }
+}
+
 /// Bitstream data and spatial metadata resolved for a [`LayerSelection`].
 pub(crate) struct ResolvedLayerData<'a> {
-    pub(crate) bytes: Cow<'a, [u8]>,
+    pub(crate) bytes: LayerBytes<'a>,
     pub(crate) visible_spatial_ids: VisibleSpatialIds,
-    #[cfg_attr(
-        not(any(feature = "zenav1-aom", feature = "unsafe-asm")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) has_a1lx_bound: bool,
-    #[cfg_attr(
-        not(any(feature = "zenav1-aom", feature = "unsafe-asm")),
-        allow(dead_code)
-    )]
+    #[allow(dead_code)]
     pub(crate) target_is_independent_keyframe: bool,
 }
 
@@ -437,31 +478,54 @@ fn scan_obus(
 
 #[derive(Clone, Copy)]
 enum PruneMode {
-    #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
     OperatingPointOnly,
     UpTo(u8),
-    #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
     Exact(u8),
 }
 
-fn prune_obus_budgeted(
-    sliced: &[u8],
+#[derive(Clone, Copy)]
+struct PrunePlan {
     op_index: u8,
     initial_op_idc: u16,
     kept_bytes: usize,
     mode: PruneMode,
     alloc_pref: crate::alloc_util::AllocPref,
     max_memory_bytes: Option<u64>,
-) -> Result<Vec<u8>> {
-    if let Some(limit) = max_memory_bytes
-        && (kept_bytes as u64) > limit
+}
+
+fn prune_obus_budgeted<'a>(
+    sliced: &[u8],
+    plan: PrunePlan,
+    storage: Option<&StorageBudget>,
+) -> std::result::Result<LayerBytes<'a>, LayerResolveError> {
+    if let Some(limit) = plan.max_memory_bytes
+        && (plan.kept_bytes as u64) > limit
     {
         return Err(at!(Error::ResourceLimit(format!(
-            "layer OBU pruning requires {kept_bytes} bytes, exceeding max_memory_bytes {limit}"
-        ))));
+            "layer OBU pruning requires {} bytes, exceeding max_memory_bytes {limit}",
+            plan.kept_bytes
+        )))
+        .into());
     }
-    let mut filtered = crate::alloc_util::vec_with_capacity::<u8>(alloc_pref, true, kept_bytes)?;
-    let mut op_idc = initial_op_idc;
+    enum OutBuf {
+        Vec(Vec<u8>),
+        Admitted {
+            buf: OwnedStorage<u8>,
+            write_pos: usize,
+        },
+    }
+    let mut out = match storage {
+        Some(budget) => OutBuf::Admitted {
+            buf: budget.bytes(plan.kept_bytes)?,
+            write_pos: 0,
+        },
+        None => OutBuf::Vec(crate::alloc_util::vec_with_capacity::<u8>(
+            plan.alloc_pref,
+            true,
+            plan.kept_bytes,
+        )?),
+    };
+    let mut op_idc = plan.initial_op_idc;
     let mut pos = 0usize;
     while pos < sliced.len() {
         let Some(obu) = parse_obu_span(sliced, pos) else {
@@ -469,25 +533,37 @@ fn prune_obus_budgeted(
         };
         if obu.obu_type == 1
             && let Some((idc, _)) =
-                parse_seq_hdr_op_info(&sliced[obu.payload_start..obu.end], op_index)
+                parse_seq_hdr_op_info(&sliced[obu.payload_start..obu.end], plan.op_index)
         {
             op_idc = idc;
         }
         let in_op = obu_in_operating_point(obu, op_idc);
-        let spatial_ok = match mode {
-            #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
+        let spatial_ok = match plan.mode {
             PruneMode::OperatingPointOnly => true,
             PruneMode::UpTo(t) => obu.spatial_id <= t,
-            #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
             PruneMode::Exact(t) => obu.spatial_id == t,
         };
         let keep = matches!(obu.obu_type, 1 | 2) || (in_op && spatial_ok);
         if keep {
-            filtered.extend_from_slice(&sliced[obu.start..obu.end]);
+            let span = &sliced[obu.start..obu.end];
+            match &mut out {
+                OutBuf::Vec(v) => v.extend_from_slice(span),
+                OutBuf::Admitted { buf, write_pos } => {
+                    let end = *write_pos + span.len();
+                    buf.as_mut_slice()[*write_pos..end].copy_from_slice(span);
+                    *write_pos = end;
+                }
+            }
         }
         pos = obu.end;
     }
-    Ok(filtered)
+    Ok(match out {
+        OutBuf::Vec(v) => LayerBytes::Owned(v),
+        OutBuf::Admitted { buf, write_pos } => {
+            debug_assert_eq!(write_pos, plan.kept_bytes);
+            LayerBytes::Admitted(buf)
+        }
+    })
 }
 
 impl LayerSelection {
@@ -678,12 +754,93 @@ impl LayerSelection {
         alloc_pref: crate::alloc_util::AllocPref,
         max_memory_bytes: Option<u64>,
     ) -> Result<ResolvedLayerData<'a>> {
+        self.resolve_inner(data, false, alloc_pref, max_memory_bytes, None)
+            .map_err(|e| match e {
+                LayerResolveError::Native(err) => err,
+                LayerResolveError::Budget(err) => at!(Error::ResourceLimit(err.to_string())),
+            })
+    }
+
+    /// Resolve a bitstream for a single-frame AV1 decoder (`Rav1dFfi`):
+    /// prunes OBUs excluded by `operating_point[op_index]`, and when `lsel`
+    /// selects a higher independently-decodable `KEY_FRAME` layer, strips lower
+    /// non-selected layers in a single pass so only the selected layer's OBU sequence remains.
+    #[cfg(feature = "unsafe-asm")]
+    pub(crate) fn resolve_for_single_frame_decoder<'a>(
+        &self,
+        data: &'a [u8],
+        alloc_pref: crate::alloc_util::AllocPref,
+        max_memory_bytes: Option<u64>,
+    ) -> Result<ResolvedLayerData<'a>> {
+        self.resolve_inner(data, true, alloc_pref, max_memory_bytes, None)
+            .map_err(|e| match e {
+                LayerResolveError::Native(err) => err,
+                LayerResolveError::Budget(err) => at!(Error::ResourceLimit(err.to_string())),
+            })
+    }
+
+    /// Resolve layer OBUs in a single pass, charging any pruned output buffer
+    /// against `StorageBudget` (when `Some`) and `max_memory_bytes`.
+    pub(crate) fn resolve_for_backend_with_storage<'a>(
+        &self,
+        single_frame_only: bool,
+        data: &'a [u8],
+        alloc_pref: crate::alloc_util::AllocPref,
+        max_memory_bytes: Option<u64>,
+        storage: Option<&StorageBudget>,
+    ) -> std::result::Result<ResolvedLayerData<'a>, LayerResolveError> {
+        self.resolve_inner(
+            data,
+            single_frame_only,
+            alloc_pref,
+            max_memory_bytes,
+            storage,
+        )
+    }
+
+    fn resolve_inner<'a>(
+        &self,
+        data: &'a [u8],
+        single_frame_only: bool,
+        alloc_pref: crate::alloc_util::AllocPref,
+        max_memory_bytes: Option<u64>,
+        storage: Option<&StorageBudget>,
+    ) -> std::result::Result<ResolvedLayerData<'a>, LayerResolveError> {
         let Some(target) = self.target_layer else {
-            // Default / lsel=None/0xFFFF decodes never filter layers or index
-            // `visible_spatial_ids`, so bypass OBU scanning completely.
+            if !single_frame_only {
+                // Default / lsel=None/0xFFFF decodes on multi-layer decoders never filter
+                // layers or index `visible_spatial_ids`, so bypass OBU scanning completely.
+                return Ok(ResolvedLayerData {
+                    bytes: LayerBytes::Borrowed(data),
+                    visible_spatial_ids: VisibleSpatialIds::new(),
+                    has_a1lx_bound: true,
+                    target_is_independent_keyframe: false,
+                });
+            }
+            let scanned = scan_obus(data, self.op_index, None, true)?;
+            if !scanned.needs_pruning {
+                return Ok(ResolvedLayerData {
+                    bytes: LayerBytes::Borrowed(data),
+                    visible_spatial_ids: scanned.visible_spatial_ids,
+                    has_a1lx_bound: true,
+                    target_is_independent_keyframe: false,
+                });
+            }
+            let filtered = prune_obus_budgeted(
+                data,
+                PrunePlan {
+                    op_index: self.op_index,
+                    initial_op_idc: scanned.op_idc,
+                    kept_bytes: scanned.kept_bytes,
+                    mode: PruneMode::OperatingPointOnly,
+                    alloc_pref,
+                    max_memory_bytes,
+                },
+                storage,
+            )?;
             return Ok(ResolvedLayerData {
-                bytes: Cow::Borrowed(data),
-                visible_spatial_ids: VisibleSpatialIds::new(),
+                bytes: filtered,
+                visible_spatial_ids: scanned.visible_spatial_ids,
                 has_a1lx_bound: true,
                 target_is_independent_keyframe: false,
             });
@@ -694,13 +851,15 @@ impl LayerSelection {
             return Err(at!(Error::Decode {
                 code: -1,
                 msg: "lsel target spatial layer not present in bitstream",
-            }));
+            })
+            .into());
         }
         let Some(ord) = scanned.all_spatial_ordinal(target) else {
             return Err(at!(Error::Decode {
                 code: -1,
                 msg: "lsel target spatial layer not present in bitstream",
-            }));
+            })
+            .into());
         };
         let total_layers = usize::from(scanned.all_spatial_len);
 
@@ -728,7 +887,8 @@ impl LayerSelection {
                     if n > data.len() {
                         return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
                             "a1lx prefix length exceeds item byte length",
-                        ))));
+                        )))
+                        .into());
                     }
                     (&data[..n], true)
                 } else if idx.layer_sizes[ord] == 0 && ord + 1 == total_layers {
@@ -747,16 +907,31 @@ impl LayerSelection {
             (data, false)
         };
 
-        // Re-scan if `a1lx` truncated `data`, and prune any OBUs excluded by
-        // `op_idc` (`!in_op`) or above `target`.
+        // Re-scan if `a1lx` truncated `data`, then prune in a SINGLE pass.
         let final_scan = if sliced.len() == data.len() {
             scanned
         } else {
             scan_obus(sliced, self.op_index, Some(target), true)?
         };
-        if !final_scan.needs_pruning {
+
+        let exact_only = single_frame_only && final_scan.target_is_independent_keyframe;
+        let (mode, kept_bytes, needs_prune) = if exact_only {
+            (
+                PruneMode::Exact(target),
+                final_scan.kept_target_only_bytes,
+                final_scan.needs_pruning || final_scan.kept_target_only_bytes < sliced.len(),
+            )
+        } else {
+            (
+                PruneMode::UpTo(target),
+                final_scan.kept_bytes,
+                final_scan.needs_pruning,
+            )
+        };
+
+        if !needs_prune {
             return Ok(ResolvedLayerData {
-                bytes: Cow::Borrowed(sliced),
+                bytes: LayerBytes::Borrowed(sliced),
                 visible_spatial_ids: final_scan.visible_spatial_ids,
                 has_a1lx_bound,
                 target_is_independent_keyframe: final_scan.target_is_independent_keyframe,
@@ -765,86 +940,23 @@ impl LayerSelection {
 
         let filtered = prune_obus_budgeted(
             sliced,
-            self.op_index,
-            final_scan.op_idc,
-            final_scan.kept_bytes,
-            PruneMode::UpTo(target),
-            alloc_pref,
-            max_memory_bytes,
+            PrunePlan {
+                op_index: self.op_index,
+                initial_op_idc: final_scan.op_idc,
+                kept_bytes,
+                mode,
+                alloc_pref,
+                max_memory_bytes,
+            },
+            storage,
         )?;
-        let pruned_scan = scan_obus(&filtered, self.op_index, Some(target), true)?;
+        let pruned_scan = scan_obus(filtered.as_slice(), self.op_index, Some(target), true)?;
         Ok(ResolvedLayerData {
-            bytes: Cow::Owned(filtered),
+            bytes: filtered,
             visible_spatial_ids: pruned_scan.visible_spatial_ids,
             has_a1lx_bound,
             target_is_independent_keyframe: pruned_scan.target_is_independent_keyframe,
         })
-    }
-
-    /// Resolve a bitstream for a single-frame AV1 decoder (`Zenav1Aom` / `Rav1dFfi`):
-    /// prunes OBUs excluded by `operating_point[op_index]`, and when `lsel`
-    /// selects a higher independently-decodable `KEY_FRAME` layer, strips lower
-    /// non-selected layers so only the selected layer's OBU sequence remains.
-    #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
-    pub(crate) fn resolve_for_single_frame_decoder<'a>(
-        &self,
-        data: &'a [u8],
-        alloc_pref: crate::alloc_util::AllocPref,
-        max_memory_bytes: Option<u64>,
-    ) -> Result<ResolvedLayerData<'a>> {
-        if self.target_layer.is_none() {
-            let scanned = scan_obus(data, self.op_index, None, true)?;
-            if !scanned.needs_pruning {
-                return Ok(ResolvedLayerData {
-                    bytes: Cow::Borrowed(data),
-                    visible_spatial_ids: scanned.visible_spatial_ids,
-                    has_a1lx_bound: true,
-                    target_is_independent_keyframe: false,
-                });
-            }
-            let filtered = prune_obus_budgeted(
-                data,
-                self.op_index,
-                scanned.op_idc,
-                scanned.kept_bytes,
-                PruneMode::OperatingPointOnly,
-                alloc_pref,
-                max_memory_bytes,
-            )?;
-            let pruned_scan = scan_obus(&filtered, self.op_index, None, true)?;
-            return Ok(ResolvedLayerData {
-                bytes: Cow::Owned(filtered),
-                visible_spatial_ids: pruned_scan.visible_spatial_ids,
-                has_a1lx_bound: true,
-                target_is_independent_keyframe: false,
-            });
-        }
-
-        let resolved = self.resolve_data_for_layer_with(data, alloc_pref, max_memory_bytes)?;
-        if let Some(target) = self.target_layer
-            && resolved.target_is_independent_keyframe
-        {
-            let rescan = scan_obus(resolved.bytes.as_ref(), self.op_index, Some(target), true)?;
-            if rescan.kept_target_only_bytes < resolved.bytes.len() {
-                let filtered = prune_obus_budgeted(
-                    resolved.bytes.as_ref(),
-                    self.op_index,
-                    rescan.op_idc,
-                    rescan.kept_target_only_bytes,
-                    PruneMode::Exact(target),
-                    alloc_pref,
-                    max_memory_bytes,
-                )?;
-                let pruned_scan = scan_obus(&filtered, self.op_index, Some(target), true)?;
-                return Ok(ResolvedLayerData {
-                    bytes: Cow::Owned(filtered),
-                    visible_spatial_ids: pruned_scan.visible_spatial_ids,
-                    has_a1lx_bound: resolved.has_a1lx_bound,
-                    target_is_independent_keyframe: pruned_scan.target_is_independent_keyframe,
-                });
-            }
-        }
-        Ok(resolved)
     }
 }
 
@@ -958,7 +1070,7 @@ mod tests {
         // Default selection skips OBU scanning completely and borrows directly.
         let def = LayerSelection::default();
         let res_def = def.resolve_data_for_layer(&payload).unwrap();
-        assert!(matches!(res_def.bytes, Cow::Borrowed(_)));
+        assert!(matches!(res_def.bytes, LayerBytes::Borrowed(_)));
         assert_eq!(res_def.bytes.len(), payload.len());
         assert!(res_def.visible_spatial_ids.as_slice().is_empty());
 
@@ -996,7 +1108,7 @@ mod tests {
                 Some(128),
             )
             .expect("pruning budget must check kept bytes, not full payload len");
-        let Cow::Owned(owned) = res.bytes else {
+        let LayerBytes::Owned(owned) = res.bytes else {
             panic!("expected Owned pruned buffer");
         };
         assert_eq!(owned.len(), kept_expected);
@@ -1013,7 +1125,6 @@ mod tests {
         assert!(matches!(err.error(), Error::ResourceLimit(_)));
     }
 
-    #[cfg(any(feature = "zenav1-aom", feature = "unsafe-asm"))]
     #[test]
     fn single_frame_decoder_prunes_lower_layer_with_no_higher_obu() {
         // Case A: op_idc=0 allows all layers, lsel=1 selects independently decodable
@@ -1033,16 +1144,83 @@ mod tests {
             }),
         };
         let resolved = sel
-            .resolve_for_single_frame_decoder(
+            .resolve_for_backend_with_storage(
+                true,
                 &payload,
                 crate::alloc_util::AllocPref::Fallible,
                 None,
+                None,
             )
+            .ok()
             .unwrap();
         assert_eq!(resolved.visible_spatial_ids.as_slice(), &[1]);
         assert_eq!(
             resolved.bytes.len(),
             2 + make_2op_seq_obu().len() + frame1.len()
         );
+    }
+
+    #[test]
+    fn single_pass_pruning_respects_tight_storage_budget_and_single_object_slot() {
+        // 3 layers: spatial_id 0 (large 2 KiB), spatial_id 1 (small keyframe 64 B),
+        // spatial_id 2 (large 2 KiB). With single_frame_only=true, lsel=1 must prune
+        // BOTH lower layer 0 AND higher layer 2 in ONE pass, reserving at most
+        // 1 object slot and `kept_target_only_bytes` in StorageBudget.
+        let mut payload = vec![0x12, 0x00];
+        let seq = make_2op_seq_obu();
+        payload.extend_from_slice(&seq);
+        let frame0 = make_frame_obu(0, 2048);
+        let frame1 = make_frame_obu(1, 64);
+        let frame2 = make_frame_obu(2, 2048);
+        payload.extend_from_slice(&frame0);
+        payload.extend_from_slice(&frame1);
+        payload.extend_from_slice(&frame2);
+
+        let expected_kept = 2 + seq.len() + frame1.len();
+        let sel = LayerSelection {
+            op_index: 0,
+            target_layer: Some(1),
+            a1lx: None,
+        };
+
+        // Tight budget: exact `expected_kept` bytes and ONLY 1 object slot!
+        // Two-pass pruning would fail both on bytes (needed UpTo ~2.1 KiB first) and object slots.
+        let exact_budget = StorageBudget::new(expected_kept, 1);
+        let resolved = sel
+            .resolve_for_backend_with_storage(
+                true,
+                &payload,
+                crate::alloc_util::AllocPref::Fallible,
+                None,
+                Some(&exact_budget),
+            )
+            .ok()
+            .expect("single-pass Exact pruning must fit within exact kept bytes and 1 object slot");
+        assert!(matches!(resolved.bytes, LayerBytes::Admitted(_)));
+        assert_eq!(resolved.bytes.len(), expected_kept);
+        assert_eq!(exact_budget.reserved_bytes(), expected_kept);
+        assert_eq!(exact_budget.reserved_objects(), 1);
+        drop(resolved);
+        assert_eq!(exact_budget.reserved_bytes(), 0);
+        assert_eq!(exact_budget.reserved_objects(), 0);
+
+        // One byte short -> BudgetError::Bytes before allocating.
+        let under_budget = StorageBudget::new(expected_kept - 1, 1);
+        let err = sel
+            .resolve_for_backend_with_storage(
+                true,
+                &payload,
+                crate::alloc_util::AllocPref::Fallible,
+                None,
+                Some(&under_budget),
+            )
+            .err()
+            .expect("budget 1 byte below kept_bytes must fail");
+        assert!(matches!(
+            err,
+            LayerResolveError::Budget(BudgetError::Bytes { .. })
+        ));
+        assert_eq!(under_budget.reserved_bytes(), 0);
+        assert_eq!(under_budget.reserved_objects(), 0);
     }
 }

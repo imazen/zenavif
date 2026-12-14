@@ -299,6 +299,21 @@ impl ManagedAvifDecoder {
         if self.parser.grid_config().is_some() {
             let mut info = self.probe_info()?;
             let mut pixels = self.decode_grid(stop)?;
+            if !self.parser.pre_transforms().is_empty() || self.apply_clean_aperture {
+                crate::overlay::check_iovl_transform_budget(
+                    pixels.width(),
+                    pixels.height(),
+                    pixels.format().layout().bytes_per_pixel() as u64,
+                    Some(info.chroma_sampling),
+                    self.parser.pre_transforms(),
+                    self.parser.clean_aperture().copied(),
+                    None,
+                    None,
+                    self.apply_clean_aperture,
+                    0,
+                    self.max_memory_bytes,
+                )?;
+            }
             if !self.parser.pre_transforms().is_empty() {
                 pixels = crate::overlay::apply_pre_transforms(
                     pixels,
@@ -434,6 +449,19 @@ impl ManagedAvifDecoder {
             initial_output_16,
             self.prefer_8bit,
             self.alloc_pref,
+            self.max_memory_bytes,
+        )?;
+        crate::overlay::check_iovl_transform_budget(
+            overlay.output_width,
+            overlay.output_height,
+            canvas.dst_bpp() as u64,
+            Some(crate::image::ChromaSampling::Cs444),
+            self.parser.pre_transforms(),
+            self.parser.clean_aperture().copied(),
+            None,
+            None,
+            self.apply_clean_aperture,
+            0,
             self.max_memory_bytes,
         )?;
 
@@ -630,6 +658,19 @@ impl ManagedAvifDecoder {
         }
 
         let mut pixels = canvas.into_pixel_buf()?;
+        crate::overlay::check_iovl_transform_budget(
+            pixels.width(),
+            pixels.height(),
+            pixels.format().layout().bytes_per_pixel() as u64,
+            Some(crate::image::ChromaSampling::Cs444),
+            self.parser.pre_transforms(),
+            self.parser.clean_aperture().copied(),
+            None,
+            None,
+            self.apply_clean_aperture,
+            0,
+            self.max_memory_bytes,
+        )?;
         if !self.parser.pre_transforms().is_empty() {
             pixels = crate::overlay::apply_pre_transforms(
                 pixels,

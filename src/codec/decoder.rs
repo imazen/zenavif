@@ -251,8 +251,19 @@ impl AvifDecoder<'_> {
         // `Preserve` (default) keeps stored orientation and reports the
         // intrinsic tag + stored dims. `convert_native_info` already reports the
         // preserve view, so only the bake path rewrites it.
-        let (pixels, _orientation, _w, _h) =
-            bake_orientation(pixels, &native_info, self.orientation)?;
+        let (pixels, _orientation, _w, _h) = {
+            if super::orientation::will_auto_orient(self.orientation)
+                && !super::orientation::intrinsic_orientation(&native_info).is_identity()
+            {
+                let cur_bytes = u64::from(pixels.width())
+                    .saturating_mul(u64::from(pixels.height()))
+                    .saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
+                self.limits
+                    .check_memory(cur_bytes.saturating_mul(2))
+                    .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
+            }
+            bake_orientation(pixels, &native_info, self.orientation)?
+        };
         let output_bytes = u64::from(pixels.width())
             .saturating_mul(u64::from(pixels.height()))
             .saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
