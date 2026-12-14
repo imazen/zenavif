@@ -7035,3 +7035,99 @@ fn mixed_bitdepth_iovl_prefer_8bit_budgets_3bpp_canvas() {
     );
     assert_eq!(sink_inc.bytes(), sink_seek.bytes());
 }
+
+#[test]
+fn controlled_gray8_two_opaque_mono_layers_covering_colored_fill_with_1bpp_output_cap() {
+    let mono10 = std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").unwrap();
+    let p = AvifParser::from_bytes(&mono10).unwrap();
+    let tile_bytes = p.primary_data().unwrap().into_owned();
+    let av1c = p.av1_config().cloned().unwrap();
+    let ispe = p.spatial_extents().unwrap();
+    let (lw, lh) = (ispe.width, ispe.height);
+    let (w, h) = (lw * 2, lh);
+    let px = u64::from(w) * u64::from(h);
+    let pref = [PixelFormat::GRAY8_SRGB];
+
+    // Two half-width opaque 10-bit monochrome layers (left + right) covering a colored
+    // `canvas_fill_value`: joint 2D coverage guarantees neutral `Gray8` output, so controlled
+    // decode adopts `Gray8` (`1 B/px`) cleanly and fits `.with_max_output(1 * px)`.
+    let iovl_desc = iovl_descriptor(
+        0,
+        [u16::MAX, 0, 0, u16::MAX],
+        w,
+        h,
+        &[(0, 0), (lw as i32, 0)],
+    );
+    let avif = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &iovl_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(w, h),
+                    prop_ispe(lw, lh),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                ],
+                &[
+                    (1, &[(1, false), (3, false), (4, false)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                    (3, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2, 3])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, iovl_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"iovl"),
+                    infe_v2(2, b"av01"),
+                    infe_v2(3, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_bytes,
+    );
+
+    let ctrl_budget = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_output(px))
+        .dyn_controlled_decoder(&pref, ctrl_budget.clone())
+        .unwrap();
+    let mut pdec = PolicyDecoder::new(ctrl, PolicySet::new());
+    let mut src = SliceReadAt::new(&avif);
+    let mut sink = CollectSink::new();
+    drive_from_read_at(&mut pdec, &mut src, &mut sink, None, DriveOptions::default()).expect(
+        "controlled [Gray8] with two opaque mono layers covering colored fill must adopt Gray8 and pass 1 B/px cap",
+    );
+    assert_eq!(
+        sink.pixel_format().unwrap().layout(),
+        PixelFormat::GRAY8_SRGB.layout()
+    );
+    assert_eq!(sink.bytes().len(), px as usize);
+    drop(pdec);
+    assert_eq!(ctrl_budget.reserved_bytes(), 0);
+    assert_eq!(ctrl_budget.reserved_objects(), 0);
+}

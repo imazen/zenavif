@@ -2047,7 +2047,7 @@ pub(crate) fn read_avif_meta(
     src: &mut BMFFBox<'_, '_>,
     options: &ParseOptions,
 ) -> Result<AvifInternalMeta> {
-    read_avif_meta_scoped_inner(src, options, true, true)
+    read_avif_meta_scoped_inner(src, options, true, true, None)
 }
 
 /// Parse a top-level `meta` box without copying `idat` payload bytes.
@@ -2055,17 +2055,29 @@ pub(crate) fn read_avif_meta_sparse(
     src: &mut BMFFBox<'_, '_>,
     options: &ParseOptions,
 ) -> Result<AvifInternalMeta> {
-    read_avif_meta_scoped_inner(src, options, true, false)
+    read_avif_meta_scoped_inner(src, options, true, false, None)
 }
 
 /// Track-local `meta` need not identify a primary image; its descriptive items
 /// belong to the track. Keep primary-image validation for the top-level `meta`.
+#[cfg(test)]
 pub(crate) fn read_avif_meta_scoped(
     src: &mut BMFFBox<'_, '_>,
     options: &ParseOptions,
     require_primary: bool,
 ) -> Result<AvifInternalMeta> {
-    read_avif_meta_scoped_inner(src, options, require_primary, true)
+    read_avif_meta_scoped_inner(src, options, require_primary, true, None)
+}
+
+/// Track-local `meta` parser that reserves retained `idat` bytes on `tracker`
+/// before allocating the `idat` buffer.
+pub(crate) fn read_avif_meta_scoped_tracked(
+    src: &mut BMFFBox<'_, '_>,
+    options: &ParseOptions,
+    require_primary: bool,
+    tracker: Option<&mut ResourceTracker<'_>>,
+) -> Result<AvifInternalMeta> {
+    read_avif_meta_scoped_inner(src, options, require_primary, true, tracker)
 }
 
 fn read_avif_meta_scoped_inner(
@@ -2073,6 +2085,7 @@ fn read_avif_meta_scoped_inner(
     options: &ParseOptions,
     require_primary: bool,
     copy_idat: bool,
+    mut tracker: Option<&mut ResourceTracker<'_>>,
 ) -> Result<AvifInternalMeta> {
     let version = read_fullbox_version_no_flags(src, options)?;
 
@@ -2132,6 +2145,9 @@ fn read_avif_meta_scoped_inner(
                 }
                 saw_idat = true;
                 if copy_idat {
+                    if let Some(t) = tracker.as_deref_mut() {
+                        t.reserve(b.bytes_left())?;
+                    }
                     idat = Some(b.read_into_try_vec().map_err(|e| at!(Error::from(e)))?);
                 } else {
                     skip_box_content(&mut b)?;

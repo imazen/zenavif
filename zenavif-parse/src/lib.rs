@@ -33,7 +33,8 @@ use meta_graph::{
     AvifInternalMeta, ExtentBounds, ExtentRange, InternalItemTransform, ItemExtents, ItemLayering,
     ResolvedExtent, extract_meta_items_with_bounds, get_item_extents, parse_grid_descriptor,
     parse_iovl_descriptor, parse_tone_map_image, read_amve, read_av1c, read_avif_meta,
-    read_avif_meta_scoped, read_avif_meta_sparse, read_cclv, read_clap, read_clli, read_colr,
+    read_avif_meta_scoped_tracked, read_avif_meta_sparse, read_cclv, read_clap, read_clli,
+    read_colr,
     read_hdlr, read_imir, read_irot, read_mdcv, read_pasp, resolve_grid_layout,
     retain_color_property,
 };
@@ -2144,7 +2145,7 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
         reader.seek(SeekFrom::Start(0)).map_err(|e| at!(Error::from(e)))?;
 
         let parse_opts = ParseOptions { lenient: config.lenient };
-        let tracker = ResourceTracker::new(config);
+        let mut tracker = ResourceTracker::new(config);
         let mut offset = 0u64;
         let mut major_brand = None;
         let mut compatible_brands = std::vec::Vec::new();
@@ -2208,27 +2209,46 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
             } else {
                 match &box_hdr.fourcc().value {
                     b"moov" => {
+                        tracker.reserve(payload_len)?;
                         let moov_bytes = read_box_payload_seekable(
                             &mut reader,
                             payload_off,
                             payload_len,
                             config.peak_memory_limit,
                         )?;
-                        let mut cur = std::io::Cursor::new(&moov_bytes[..]);
-                        let mut off_r = OffsetReader::new(&mut cur);
-                        let mut b = BMFFBox {
-                            head: RawBoxHeader {
-                                name: BoxType::MovieBox,
-                                size: box_hdr.size(),
-                                offset: 0,
-                                uuid: None,
-                            },
-                            content: <_ as Read>::take(&mut off_r as &mut dyn BoxRead, payload_len),
-                        };
-                        let tracks = read_moov(&mut b, stop, &parse_opts)?;
-                        if !tracks.is_empty() {
-                            parsed_anim = Some(associate_tracks(tracks)?);
+                        {
+                            let mut cur = std::io::Cursor::new(&moov_bytes[..]);
+                            let mut off_r = OffsetReader::new(&mut cur);
+                            let mut b = BMFFBox {
+                                head: RawBoxHeader {
+                                    name: BoxType::MovieBox,
+                                    size: box_hdr.size(),
+                                    offset: 0,
+                                    uuid: None,
+                                },
+                                content: <_ as Read>::take(&mut off_r as &mut dyn BoxRead, payload_len),
+                            };
+                            let tracks = read_moov(&mut b, stop, &parse_opts, Some(&mut tracker))?;
+                            let total_track_idat: u64 = tracks
+                                .iter()
+                                .filter_map(|t| t.sidecars.idat.as_ref())
+                                .map(|v| v.len() as u64)
+                                .sum();
+                            if !tracks.is_empty() {
+                                let anim = associate_tracks(tracks)?;
+                                let retained_idat = anim
+                                    .sidecars
+                                    .idat
+                                    .as_ref()
+                                    .map_or(0u64, |v| v.len() as u64);
+                                tracker.release(total_track_idat.saturating_sub(retained_idat));
+                                parsed_anim = Some(anim);
+                            } else {
+                                tracker.release(total_track_idat);
+                            }
                         }
+                        drop(moov_bytes);
+                        tracker.release(payload_len);
                     }
                     b"mdat" if payload_len > 0 => {
                         mdat_bounds
@@ -2628,7 +2648,7 @@ impl<'data> AvifParser<'data> {
                     meta = Some(read_avif_meta(&mut b, &parse_opts)?);
                 }
                 BoxType::MovieBox => {
-                    let tracks = read_moov(&mut b, stop, &parse_opts)?;
+                    let tracks = read_moov(&mut b, stop, &parse_opts, None)?;
                     if !tracks.is_empty() {
                         animation_data = Some(associate_tracks(tracks)?);
                     }
@@ -4079,9 +4099,7 @@ fn skip_box_remain(src: &mut BMFFBox<'_, '_>) -> Result<()> {
 
 struct ResourceTracker<'a> {
     config: &'a DecodeConfig,
-    #[cfg(feature = "eager")]
     current_memory: u64,
-    #[cfg(feature = "eager")]
     peak_memory: u64,
 }
 
@@ -4089,14 +4107,11 @@ impl<'a> ResourceTracker<'a> {
     fn new(config: &'a DecodeConfig) -> Self {
         Self {
             config,
-            #[cfg(feature = "eager")]
             current_memory: 0,
-            #[cfg(feature = "eager")]
             peak_memory: 0,
         }
     }
 
-    #[cfg(feature = "eager")]
     fn reserve(&mut self, bytes: u64) -> Result<()> {
         self.current_memory = self.current_memory.saturating_add(bytes);
         self.peak_memory = self.peak_memory.max(self.current_memory);
@@ -4109,7 +4124,6 @@ impl<'a> ResourceTracker<'a> {
         Ok(())
     }
 
-    #[cfg(feature = "eager")]
     fn release(&mut self, bytes: u64) {
         self.current_memory = self.current_memory.saturating_sub(bytes);
     }
@@ -4207,9 +4221,23 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
                 meta = Some(read_avif_meta(&mut b, &parse_opts)?);
             },
             BoxType::MovieBox => {
-                let tracks = read_moov(&mut b, stop, &parse_opts)?;
+                let tracks = read_moov(&mut b, stop, &parse_opts, Some(&mut tracker))?;
+                let total_track_idat: u64 = tracks
+                    .iter()
+                    .filter_map(|t| t.sidecars.idat.as_ref())
+                    .map(|v| v.len() as u64)
+                    .sum();
                 if !tracks.is_empty() {
-                    animation_data = Some(associate_tracks(tracks)?);
+                    let anim = associate_tracks(tracks)?;
+                    let retained_idat = anim
+                        .sidecars
+                        .idat
+                        .as_ref()
+                        .map_or(0u64, |v| v.len() as u64);
+                    tracker.release(total_track_idat.saturating_sub(retained_idat));
+                    animation_data = Some(anim);
+                } else {
+                    tracker.release(total_track_idat);
                 }
             },
             BoxType::MediaDataBox => {
@@ -5098,7 +5126,12 @@ fn repetition_play_count(track_duration: u64, edit: Option<(bool, u64)>) -> Resu
 
 /// Parse animation from moov box.
 /// Returns all parsed tracks.
-fn read_moov(src: &mut BMFFBox<'_, '_>, stop: &dyn Stop, options: &ParseOptions) -> Result<TryVec<ParsedTrack>> {
+fn read_moov(
+    src: &mut BMFFBox<'_, '_>,
+    stop: &dyn Stop,
+    options: &ParseOptions,
+    mut tracker: Option<&mut ResourceTracker<'_>>,
+) -> Result<TryVec<ParsedTrack>> {
     let mut tracks = TryVec::new();
 
     let mut iter = src.box_iter();
@@ -5108,7 +5141,7 @@ fn read_moov(src: &mut BMFFBox<'_, '_>, stop: &dyn Stop, options: &ParseOptions)
                 let _mvhd = read_mvhd(&mut b)?;
             }
             BoxType::TrackBox => {
-                if let Some(track) = read_trak(&mut b, stop, options)? {
+                if let Some(track) = read_trak(&mut b, stop, options, tracker.as_deref_mut())? {
                     tracks.push(track).map_err(|e| at!(Error::from(e)))?;
                 }
             }
@@ -5123,7 +5156,12 @@ fn read_moov(src: &mut BMFFBox<'_, '_>, stop: &dyn Stop, options: &ParseOptions)
 
 /// Parse track box (trak).
 /// Returns a ParsedTrack if this track has a valid sample table.
-fn read_trak(src: &mut BMFFBox<'_, '_>, stop: &dyn Stop, options: &ParseOptions) -> Result<Option<ParsedTrack>> {
+fn read_trak(
+    src: &mut BMFFBox<'_, '_>,
+    stop: &dyn Stop,
+    options: &ParseOptions,
+    mut tracker: Option<&mut ResourceTracker<'_>>,
+) -> Result<Option<ParsedTrack>> {
     let mut sidecars = None;
     let mut track_id = 0u32;
     let mut references = TryVec::new();
@@ -5139,7 +5177,7 @@ fn read_trak(src: &mut BMFFBox<'_, '_>, stop: &dyn Stop, options: &ParseOptions)
                 if sidecars.is_some() {
                     return Err(at!(Error::InvalidData("duplicate track meta box")));
                 }
-                let meta = read_avif_meta_scoped(&mut b, options, false)?;
+                let meta = read_avif_meta_scoped_tracked(&mut b, options, false, tracker.as_deref_mut())?;
                 let mut result = TrackSidecars::default();
                 for info in &meta.item_infos {
                     if info.item_type == b"Exif" && result.exif.is_none() {
@@ -6211,6 +6249,150 @@ mod sidecar_extent_tests {
     }
 
     #[test]
+    fn seekable_animation_constructor_charges_moov_plus_idat_peak() {
+        const KIB: usize = 1024;
+        let orig = include_bytes!("../tests/colors-animated-8bpc.avif");
+
+        // Locate top-level `moov` and its first `trak` box in the fixture.
+        let mut pos = 0usize;
+        let mut moov_start = 0usize;
+        let mut moov_end = 0usize;
+        while pos + 8 <= orig.len() {
+            let sz = u32::from_be_bytes(orig[pos..pos + 4].try_into().unwrap()) as usize;
+            if &orig[pos + 4..pos + 8] == b"moov" {
+                moov_start = pos;
+                moov_end = pos + sz;
+                break;
+            }
+            pos += sz;
+        }
+        assert!(moov_end > moov_start);
+
+        let mut moov_payload = orig[moov_start + 8..moov_end].to_vec();
+        // Append a synthetic track `meta` box containing `hdlr("pict")`, `iinf`, and a 100 KiB `idat`,
+        // plus a `free` pad so total `moov` payload is ~120 KiB while retaining original `trak`.
+        let idat_payload_len = 100 * KIB;
+        let idat_box = {
+            let mut v = std::vec::Vec::with_capacity(8 + idat_payload_len);
+            v.extend_from_slice(&u32::try_from(8 + idat_payload_len).unwrap().to_be_bytes());
+            v.extend_from_slice(b"idat");
+            v.resize(8 + idat_payload_len, 0x5Au8);
+            v
+        };
+        let hdlr_box = {
+            let payload: [u8; 25] = [
+                0, 0, 0, 0, // version + flags
+                0, 0, 0, 0, // pre_defined
+                b'p', b'i', b'c', b't', // handler_type
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // reserved
+                0, // empty name
+            ];
+            let mut v = std::vec::Vec::new();
+            v.extend_from_slice(&u32::try_from(8 + payload.len()).unwrap().to_be_bytes());
+            v.extend_from_slice(b"hdlr");
+            v.extend_from_slice(&payload);
+            v
+        };
+        let iinf_box = {
+            let payload = [0u8, 0, 0, 0, 0, 0]; // version=0, flags=0, entry_count=0
+            let mut v = std::vec::Vec::new();
+            v.extend_from_slice(&u32::try_from(8 + payload.len()).unwrap().to_be_bytes());
+            v.extend_from_slice(b"iinf");
+            v.extend_from_slice(&payload);
+            v
+        };
+        let iloc_box = {
+            let payload = [0u8, 0, 0, 0, 0, 0, 0, 0]; // version=0, flags=0, sizes=0, item_count=0
+            let mut v = std::vec::Vec::new();
+            v.extend_from_slice(&u32::try_from(8 + payload.len()).unwrap().to_be_bytes());
+            v.extend_from_slice(b"iloc");
+            v.extend_from_slice(&payload);
+            v
+        };
+        let track_meta_box = {
+            let inner_len = 4 + hdlr_box.len() + iinf_box.len() + iloc_box.len() + idat_box.len();
+            let mut v = std::vec::Vec::with_capacity(8 + inner_len);
+            v.extend_from_slice(&u32::try_from(8 + inner_len).unwrap().to_be_bytes());
+            v.extend_from_slice(b"meta");
+            v.extend_from_slice(&[0u8; 4]); // FullBox header
+            v.extend_from_slice(&hdlr_box);
+            v.extend_from_slice(&iinf_box);
+            v.extend_from_slice(&iloc_box);
+            v.extend_from_slice(&idat_box);
+            v
+        };
+
+        // Splice `track_meta_box` + `free` box inside the existing `trak` box so `moov` payload
+        // reaches 120 KiB while holding a 100 KiB `idat`.
+        let mut inner_pos = 0usize;
+        let mut trak_start = 0usize;
+        let mut trak_end = 0usize;
+        while inner_pos + 8 <= moov_payload.len() {
+            let sz = u32::from_be_bytes(moov_payload[inner_pos..inner_pos + 4].try_into().unwrap())
+                as usize;
+            if &moov_payload[inner_pos + 4..inner_pos + 8] == b"trak" {
+                trak_start = inner_pos;
+                trak_end = inner_pos + sz;
+                break;
+            }
+            inner_pos += sz;
+        }
+        assert!(trak_end > trak_start);
+
+        let target_moov_payload_len = 120 * KIB;
+        let extra_pad_len = target_moov_payload_len - moov_payload.len() - track_meta_box.len();
+        assert!(extra_pad_len >= 8);
+        let free_pad = {
+            let mut v = std::vec::Vec::with_capacity(extra_pad_len);
+            v.extend_from_slice(&u32::try_from(extra_pad_len).unwrap().to_be_bytes());
+            v.extend_from_slice(b"free");
+            v.resize(extra_pad_len, 0);
+            v
+        };
+
+        let mut new_trak = moov_payload[trak_start..trak_end].to_vec();
+        new_trak.extend_from_slice(&track_meta_box);
+        new_trak.extend_from_slice(&free_pad);
+        let new_trak_len = u32::try_from(new_trak.len()).unwrap();
+        new_trak[..4].copy_from_slice(&new_trak_len.to_be_bytes());
+
+        let mut new_moov_payload = std::vec::Vec::with_capacity(target_moov_payload_len);
+        new_moov_payload.extend_from_slice(&moov_payload[..trak_start]);
+        new_moov_payload.extend_from_slice(&new_trak);
+        new_moov_payload.extend_from_slice(&moov_payload[trak_end..]);
+        moov_payload = new_moov_payload;
+        assert_eq!(moov_payload.len(), target_moov_payload_len);
+
+        let mut avif = std::vec::Vec::new();
+        avif.extend_from_slice(&orig[..moov_start]);
+        avif.extend_from_slice(&u32::try_from(8 + moov_payload.len()).unwrap().to_be_bytes());
+        avif.extend_from_slice(b"moov");
+        avif.extend_from_slice(&moov_payload);
+        // Append trailing mdat after moov (keeping it before any original meta is irrelevant for SeekableAnimationParser).
+        avif.extend_from_slice(&orig[moov_end..]);
+
+        // Live peak during `SeekableAnimationParser::new` is `120 KiB (moov) + 100 KiB (idat) = 220 KiB`:
+        // 150 KiB and 219 KiB MUST reject (`ResourceLimitExceeded`), while 220 KiB MUST succeed.
+        for limit in [150 * KIB, 219 * KIB] {
+            let cfg_fail = DecodeConfig::unlimited().with_peak_memory_limit(limit as u64);
+            let err = match SeekableAnimationParser::new(
+                std::io::Cursor::new(&avif[..]),
+                &cfg_fail,
+                &Unstoppable,
+            ) {
+                Ok(_) => panic!("expected moov + idat peak to reject at {limit} bytes"),
+                Err(e) => e,
+            };
+            assert!(matches!(err.error(), Error::ResourceLimitExceeded(_)));
+        }
+
+        let cfg_ok =
+            DecodeConfig::unlimited().with_peak_memory_limit((220 * KIB) as u64);
+        SeekableAnimationParser::new(std::io::Cursor::new(&avif[..]), &cfg_ok, &Unstoppable)
+            .expect("220 KiB fits moov (120 KiB) + idat (100 KiB)");
+    }
+
+    #[test]
     fn missing_optional_sidecar_iloc_skips_exif_and_xmp_gracefully() {
         let orig = include_bytes!("../tests/colors-animated-8bpc-alpha-exif-xmp.avif");
         let parsed = AvifParser::from_bytes(orig).unwrap();
@@ -6337,7 +6519,7 @@ mod sidecar_extent_tests {
             },
             content: <_ as Read>::take(&mut reader as &mut dyn BoxRead, payload_len),
         };
-        read_avif_meta_scoped(&mut bmff, &ParseOptions::default(), false).unwrap()
+        meta_graph::read_avif_meta_scoped(&mut bmff, &ParseOptions::default(), false).unwrap()
     }
 
     #[test]

@@ -56,15 +56,16 @@ fn chroma_from_av1c(cfg: &AV1Config) -> ChromaSampling {
 }
 
 /// Returns `true` when an `iovl`'s canvas pixels are guaranteed neutral if
-/// every monochrome layer decodes neutral (either neutral `canvas_fill_value`,
-/// or an opaque monochrome layer covering the full output canvas).
+/// every monochrome layer decodes neutral (using exact coordinate-compressed
+/// 2D coverage across all layers in z-order).
 pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_clap: bool) -> bool {
     let Some(ovl) = meta.overlay_config() else {
         return false;
     };
-    if ovl.canvas_fill_value[0] == ovl.canvas_fill_value[1]
-        && ovl.canvas_fill_value[1] == ovl.canvas_fill_value[2]
-    {
+    let fill_neutral = ovl.canvas_fill_value[0] == ovl.canvas_fill_value[1]
+        && ovl.canvas_fill_value[1] == ovl.canvas_fill_value[2];
+    let layer_count = meta.overlay_layer_count();
+    if fill_neutral && layer_count == 0 {
         return true;
     }
     let cw = i64::from(ovl.output_width);
@@ -72,19 +73,36 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
     if cw <= 0 || ch <= 0 {
         return false;
     }
-    for i in 0..meta.overlay_layer_count() {
+    const MAX_GRID_LAYERS: usize = 64;
+    const MAX_GRID_CELLS: usize = 4096;
+    if layer_count > MAX_GRID_LAYERS {
+        return false;
+    }
+
+    struct LayerRect {
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        monochrome: bool,
+        has_alpha: bool,
+    }
+
+    let mut rects = Vec::with_capacity(layer_count);
+    let mut xs = Vec::with_capacity(2 + layer_count * 2);
+    let mut ys = Vec::with_capacity(2 + layer_count * 2);
+    xs.push(0);
+    xs.push(cw);
+    ys.push(0);
+    ys.push(ch);
+
+    for i in 0..layer_count {
         let Some(layer) = meta.overlay_layer(i) else {
-            continue;
+            return false;
         };
-        if layer.alpha_extents().is_some() {
-            continue;
-        }
         let Some(av1c) = layer.av1_config().or_else(|| layer.tile_av1_config()) else {
-            continue;
+            return false;
         };
-        if !av1c.monochrome {
-            continue;
-        }
         let raw_dims = layer
             .grid_config()
             .map(|g| (g.output_width, g.output_height))
@@ -99,18 +117,61 @@ pub(crate) fn overlay_opaque_mono_covers_canvas(meta: &SparseAvifMeta, apply_cla
             layer.mirror(),
             apply_clap,
         ) else {
-            continue;
+            return false;
         };
         let (ox, oy) = ovl.layer_offsets.get(i).copied().unwrap_or((0, 0));
-        if ox <= 0
-            && oy <= 0
-            && i64::from(ox).saturating_add(i64::from(lw)) >= cw
-            && i64::from(oy).saturating_add(i64::from(lh)) >= ch
-        {
-            return true;
+        let x0 = i64::from(ox).clamp(0, cw);
+        let y0 = i64::from(oy).clamp(0, ch);
+        let x1 = i64::from(ox).saturating_add(i64::from(lw)).clamp(0, cw);
+        let y1 = i64::from(oy).saturating_add(i64::from(lh)).clamp(0, ch);
+        if x1 > x0 && y1 > y0 {
+            xs.push(x0);
+            xs.push(x1);
+            ys.push(y0);
+            ys.push(y1);
+            rects.push(LayerRect {
+                x0,
+                y0,
+                x1,
+                y1,
+                monochrome: av1c.monochrome,
+                has_alpha: layer.alpha_extents().is_some(),
+            });
         }
     }
-    false
+
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    let nx = xs.len().saturating_sub(1);
+    let ny = ys.len().saturating_sub(1);
+    if nx == 0 || ny == 0 || nx.saturating_mul(ny) > MAX_GRID_CELLS {
+        return false;
+    }
+
+    let mut cells = vec![fill_neutral; nx * ny];
+    for r in rects {
+        let ix0 = xs.partition_point(|&x| x < r.x0);
+        let ix1 = xs.partition_point(|&x| x < r.x1);
+        let iy0 = ys.partition_point(|&y| y < r.y0);
+        let iy1 = ys.partition_point(|&y| y < r.y1);
+        if !r.monochrome {
+            for iy in iy0..iy1 {
+                for ix in ix0..ix1 {
+                    cells[iy * nx + ix] = false;
+                }
+            }
+        } else if !r.has_alpha {
+            for iy in iy0..iy1 {
+                for ix in ix0..ix1 {
+                    cells[iy * nx + ix] = true;
+                }
+            }
+        }
+        // Monochrome + alpha preserves each cell's existing neutrality.
+    }
+    cells.into_iter().all(|c| c)
 }
 
 /// Apply a single container transform step (`clap` -> `irot` -> `imir`) to pixels.
