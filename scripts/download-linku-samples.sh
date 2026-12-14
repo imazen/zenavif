@@ -4,7 +4,8 @@ shopt -s nullglob dotglob
 
 count_avif_files() {
     local dir="$1"
-    find -H "$dir" -maxdepth 1 \( -type f -o -type l \) \( -name '*.avif' -o -name '*.avifs' \) -exec printf '%.0s1' {} + | wc -c | tr -d ' '
+    # Match tests/linku_corpus.rs extension discovery: include regular files, dotfiles, symlinks, and dirs.
+    find "$dir" -mindepth 1 -maxdepth 1 \( -name '*.avif' -o -name '*.avifs' \) -exec printf '%.0s1' {} + | wc -c | tr -d ' '
 }
 
 VERIFY_ONLY=0
@@ -139,12 +140,22 @@ if [ "${#src_files[@]}" -le 100 ]; then
 fi
 
 # Clear only our own marker files before copying; never delete $VECTORS_DIR or unrelated files.
+if [ -L "$VECTORS_DIR" ]; then
+    echo "ERROR: refusing to write into symlink destination $VECTORS_DIR" >&2
+    exit 1
+fi
 rm -f "$VECTORS_DIR/.complete" "$VECTORS_DIR/.manifest"
 
 manifest_names=()
 for f in "${src_files[@]}"; do
-    cp -f -- "$f" "$VECTORS_DIR/"
-    manifest_names+=("${f##*/}")
+    name="${f##*/}"
+    dest="$VECTORS_DIR/$name"
+    if [ -L "$dest" ] || [ -d "$dest" ]; then
+        echo "ERROR: refusing to overwrite existing symlink or directory at $dest" >&2
+        exit 1
+    fi
+    cp -f -- "$f" "$dest"
+    manifest_names+=("$name")
 done
 
 disk_count=$(count_avif_files "$VECTORS_DIR")
