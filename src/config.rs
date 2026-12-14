@@ -44,6 +44,8 @@ pub struct DecoderConfig {
     /// Whether container `clap` (clean aperture) cropping is applied during
     /// still-image decode and probe. Defaults to `true` (per MIAF §7.3.6.7).
     pub(crate) apply_clean_aperture: bool,
+    /// Optional total input byte limit enforced by seekable parsers before scanning boxes.
+    pub(crate) max_input_bytes: Option<u64>,
 }
 
 impl Default for DecoderConfig {
@@ -72,6 +74,7 @@ impl Default for DecoderConfig {
             decode_backend: crate::DecodeBackend::Rav1dSafe,
             alloc_pref: crate::alloc_util::AllocPref::CodecDefault,
             apply_clean_aperture: true,
+            max_input_bytes: None,
         }
     }
 }

@@ -337,11 +337,23 @@ impl ManagedAvifDecoder {
             TransferCharacteristics(metadata.transfer_characteristics),
         );
 
+        let tx_chroma = if parser.is_overlay() {
+            ChromaSampling::Cs444
+        } else {
+            chroma_sampling
+        };
+        let (width, height) = crate::overlay::apply_transforms_to_dims(
+            width,
+            height,
+            parser.pre_transforms(),
+            tx_chroma,
+            apply_clean_aperture,
+        )?;
         let (width, height, _) = crate::clap::CleanApertureCrop::resolve_dims(
             width,
             height,
             parser.clean_aperture().copied(),
-            chroma_sampling,
+            tx_chroma,
             apply_clean_aperture,
         )?;
 
@@ -465,6 +477,18 @@ impl ManagedAvifDecoder {
     #[allow(dead_code)]
     pub(crate) fn is_grid(&self) -> bool {
         self.parser.grid_config().is_some()
+    }
+
+    /// Whether this image is an `iovl` overlay item.
+    #[allow(dead_code)]
+    pub(crate) fn is_overlay(&self) -> bool {
+        self.parser.is_overlay()
+    }
+
+    /// Earlier `iden` transform steps preceding outer `clap`/`irot`/`imir`.
+    #[allow(dead_code)]
+    pub(crate) fn pre_transforms(&self) -> &[zenavif_parse::ItemTransform] {
+        self.parser.pre_transforms()
     }
 
     /// Grid configuration, if this is a grid image.

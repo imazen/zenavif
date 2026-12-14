@@ -302,7 +302,23 @@ pub struct AnimationDecoder {
 }
 
 #[cfg(feature = "zenav1-aom")]
-fn parse_obu_header_span(data: &[u8]) -> Option<(u8, usize)> {
+fn write_uleb128(out: &mut Vec<u8>, mut value: usize) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+/// Returns `(obu_type, has_ext, has_size, payload_rel_start, total_span)`.
+#[cfg(feature = "zenav1-aom")]
+fn parse_obu_header_detail(data: &[u8]) -> Option<(u8, bool, bool, usize, usize)> {
     let b0 = *data.first()?;
     let has_ext = (b0 & 0x04) != 0;
     let has_size = (b0 & 0x02) != 0;
@@ -312,32 +328,40 @@ fn parse_obu_header_span(data: &[u8]) -> Option<(u8, usize)> {
         return None;
     }
     if !has_size {
-        return Some((obu_type, data.len()));
+        return Some((obu_type, has_ext, false, pos, data.len()));
     }
-    let mut size: usize = 0;
-    for shift in (0..8).map(|i| i * 7) {
+    let mut size: u64 = 0;
+    for i in 0..8u32 {
         let byte = *data.get(pos)?;
         pos += 1;
-        size |= usize::from(byte & 0x7F) << shift;
+        size |= u64::from(byte & 0x7F) << (i * 7);
         if (byte & 0x80) == 0 {
-            let end = pos.checked_add(size)?;
-            return (end <= data.len()).then_some((obu_type, end));
+            let size_usize = usize::try_from(size).ok()?;
+            let end = pos.checked_add(size_usize)?;
+            return (end <= data.len()).then_some((obu_type, has_ext, true, pos, end));
         }
     }
     None
 }
 
 #[cfg(feature = "zenav1-aom")]
-fn extract_sequence_header_obu(data: &[u8]) -> Option<Vec<u8>> {
-    let mut pos = 0usize;
-    while pos < data.len() {
-        let (obu_type, len) = parse_obu_header_span(&data[pos..])?;
-        if obu_type == 1 {
-            return Some(data[pos..pos + len].to_vec());
+fn append_normalized_obu(
+    out: &mut Vec<u8>,
+    obu: &[u8],
+    has_ext: bool,
+    has_size: bool,
+    hdr_end: usize,
+) {
+    if has_size {
+        out.extend_from_slice(obu);
+    } else {
+        out.push(obu[0] | 0x02);
+        if has_ext {
+            out.push(obu[1]);
         }
-        pos += len;
+        write_uleb128(out, obu.len() - hdr_end);
+        out.extend_from_slice(&obu[hdr_end..]);
     }
-    None
 }
 
 #[cfg(feature = "zenav1-aom")]
@@ -346,19 +370,51 @@ fn prepare_keyframe_obus_with_seq<'a>(
     cached_seq: &mut Option<Vec<u8>>,
     scratch: &'a mut Vec<u8>,
 ) -> &'a [u8] {
-    if let Some(seq) = extract_sequence_header_obu(data) {
-        if cached_seq.is_none() {
-            *cached_seq = Some(seq);
+    let mut pos = 0usize;
+    let mut has_seq = false;
+    let mut needs_size_patch = false;
+    while pos < data.len() {
+        let Some((obu_type, has_ext, has_size, hdr_end, len)) =
+            parse_obu_header_detail(&data[pos..])
+        else {
+            break;
+        };
+        if !has_size {
+            needs_size_patch = true;
         }
+        if obu_type == 1 {
+            has_seq = true;
+            if cached_seq.is_none() {
+                let mut seq = Vec::new();
+                append_normalized_obu(&mut seq, &data[pos..pos + len], has_ext, has_size, hdr_end);
+                *cached_seq = Some(seq);
+            }
+        }
+        pos += len;
+    }
+
+    if has_seq && !needs_size_patch {
         return data;
     }
-    if let Some(seq) = cached_seq.as_ref() {
-        scratch.clear();
-        scratch.extend_from_slice(seq);
-        scratch.extend_from_slice(data);
-        return scratch.as_slice();
+    if !has_seq && cached_seq.is_none() && !needs_size_patch {
+        return data;
     }
-    data
+
+    scratch.clear();
+    if !has_seq && let Some(seq) = cached_seq.as_ref() {
+        scratch.extend_from_slice(seq);
+    }
+    let mut cur = 0usize;
+    while cur < data.len() {
+        let Some((_, has_ext, has_size, hdr_end, len)) = parse_obu_header_detail(&data[cur..])
+        else {
+            scratch.extend_from_slice(&data[cur..]);
+            break;
+        };
+        append_normalized_obu(scratch, &data[cur..cur + len], has_ext, has_size, hdr_end);
+        cur += len;
+    }
+    scratch.as_slice()
 }
 
 fn is_aom_backend(backend: crate::DecodeBackend) -> bool {
@@ -448,9 +504,10 @@ impl AnimationDecoder {
             parse_config = parse_config.with_max_animation_frames(frames);
         }
 
-        let mut parser = zenavif_parse::SeekableAnimationParser::new(
+        let mut parser = zenavif_parse::SeekableAnimationParser::new_with_max_input_bytes(
             reader,
             &parse_config,
+            config.max_input_bytes,
             &enough::Unstoppable,
         )
         .map_err(|e| e.map_error(Error::Parse))?;

@@ -87,6 +87,7 @@ impl AvifDecodeJob {
         // default) keeps each site's own default fallibility. The AV1 frame/tile
         // buffers are owned by `rav1d-safe` and are not affected.
         cfg.alloc_pref = self.limits.prefer_fallible_allocations.into();
+        cfg.max_input_bytes = self.limits.max_input_bytes;
         cfg
     }
 
@@ -629,6 +630,7 @@ impl AvifDecodeJob {
                 grid_cols: 0,
                 current_grid_row: 0,
                 grid_coded_y: 0,
+                grid_coded_width: 0,
                 grid_coded_height: 0,
                 grid_clap: None,
                 expected_tile: None,
@@ -653,7 +655,10 @@ impl AvifDecodeJob {
         // fixed-height strips. Mirrors `Decode::decode`'s buffer pipeline. The
         // preserve path (default) falls through to the low-memory grid / strip-
         // converter streaming below, unchanged.
-        if will_auto_orient(self.orientation) {
+        if will_auto_orient(self.orientation)
+            || decoder.is_overlay()
+            || !decoder.pre_transforms().is_empty()
+        {
             let (pixels, native_info) = decoder.decode_full(&pulse)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
@@ -685,6 +690,7 @@ impl AvifDecodeJob {
                 grid_cols: 0,
                 current_grid_row: 0,
                 grid_coded_y: 0,
+                grid_coded_width: 0,
                 grid_coded_height: 0,
                 grid_clap: None,
                 expected_tile: None,
@@ -755,6 +761,7 @@ impl AvifDecodeJob {
                 grid_cols: grid.columns as u32,
                 current_grid_row: 0,
                 grid_coded_y: 0,
+                grid_coded_width: grid.output_width,
                 grid_coded_height: grid.output_height,
                 grid_clap,
                 expected_tile: None,
@@ -798,6 +805,7 @@ impl AvifDecodeJob {
             grid_cols: 0,
             current_grid_row: 0,
             grid_coded_y: 0,
+            grid_coded_width: 0,
             grid_coded_height: 0,
             grid_clap: None,
             expected_tile: None,

@@ -387,13 +387,23 @@ pub(crate) struct ExtractedMeta {
 
 const MAX_ILOC_DEPTH: usize = 16;
 const MAX_RESOLVED_EXTENTS: usize = 4096;
+const MAX_ILOC_WORK_BUDGET: usize = 65_536;
 const MAX_ITEM_GRAPH_DEPTH: usize = 16;
 const MAX_ITEM_GRAPH_NODES: usize = 4096;
+
+fn clone_item_extents(src: &ItemExtents) -> Result<ItemExtents> {
+    let mut extents = TryVec::with_capacity(src.extents.len()).map_err(|e| at!(Error::from(e)))?;
+    for ext in &src.extents {
+        extents.push(ext.clone()).map_err(|e| at!(Error::from(e)))?;
+    }
+    Ok(ItemExtents { extents })
+}
 
 fn slice_resolved_extents(
     source: &[ResolvedExtent],
     slice: &ExtentRange,
     out: &mut TryVec<ResolvedExtent>,
+    remaining_work: &mut usize,
 ) -> Result<()> {
     let req_start = slice.start();
     let req_len = match slice {
@@ -413,7 +423,13 @@ fn slice_resolved_extents(
             ResolvedExtent::File(r) => (false, r),
             ResolvedExtent::Idat(r) => (true, r),
         };
-        let push_ext = |ext: ExtentRange, out: &mut TryVec<ResolvedExtent>| -> Result<()> {
+        let mut push_ext = |ext: ExtentRange, out: &mut TryVec<ResolvedExtent>| -> Result<()> {
+            if *remaining_work == 0 {
+                return Err(at!(Error::InvalidData(
+                    "iloc construction_method=2 resolved work budget exceeded",
+                )));
+            }
+            *remaining_work -= 1;
             if out.len() >= MAX_RESOLVED_EXTENTS {
                 return Err(at!(Error::InvalidData(
                     "iloc item_offset resolved extent count exceeds limit",
@@ -503,15 +519,32 @@ fn try_get_item_extents_depth(
     meta: &AvifInternalMeta,
     item_id: u32,
     visiting: &mut ArrayVec<u32, MAX_ILOC_DEPTH>,
+    cache: &mut std::collections::BTreeMap<u32, Option<ItemExtents>>,
+    remaining_work: &mut usize,
 ) -> Result<Option<ItemExtents>> {
     if visiting.contains(&item_id) {
         return Err(at!(Error::InvalidData(
             "iloc construction_method=2 reference cycle",
         )));
     }
+    if let Some(cached) = cache.get(&item_id) {
+        if *remaining_work == 0 {
+            return Err(at!(Error::InvalidData(
+                "iloc construction_method=2 resolved work budget exceeded",
+            )));
+        }
+        *remaining_work -= 1;
+        return cached.as_ref().map(clone_item_extents).transpose();
+    }
     let Some(item) = meta.iloc_items.iter().find(|item| item.item_id == item_id) else {
+        cache.insert(item_id, None);
         return Ok(None);
     };
+    if cache.len() >= MAX_ITEM_GRAPH_NODES {
+        return Err(at!(Error::InvalidData(
+            "iloc construction_method=2 node count exceeds limit",
+        )));
+    }
     visiting
         .try_push(item_id)
         .map_err(|_| at!(Error::InvalidData("iloc construction_method=2 depth exceeds limit")))?;
@@ -521,6 +554,17 @@ fn try_get_item_extents_depth(
         match item.construction_method {
             ConstructionMethod::File => {
                 for ext in &item.extents {
+                    if *remaining_work == 0 {
+                        return Err(at!(Error::InvalidData(
+                            "iloc construction_method=2 resolved work budget exceeded",
+                        )));
+                    }
+                    *remaining_work -= 1;
+                    if extents.len() >= MAX_RESOLVED_EXTENTS {
+                        return Err(at!(Error::InvalidData(
+                            "iloc item_offset resolved extent count exceeds limit",
+                        )));
+                    }
                     extents
                         .push(ResolvedExtent::File(ext.extent_range.clone()))
                         .map_err(|e| at!(Error::from(e)))?;
@@ -528,6 +572,17 @@ fn try_get_item_extents_depth(
             }
             ConstructionMethod::Idat => {
                 for ext in &item.extents {
+                    if *remaining_work == 0 {
+                        return Err(at!(Error::InvalidData(
+                            "iloc construction_method=2 resolved work budget exceeded",
+                        )));
+                    }
+                    *remaining_work -= 1;
+                    if extents.len() >= MAX_RESOLVED_EXTENTS {
+                        return Err(at!(Error::InvalidData(
+                            "iloc item_offset resolved extent count exceeds limit",
+                        )));
+                    }
                     extents
                         .push(ResolvedExtent::Idat(ext.extent_range.clone()))
                         .map_err(|e| at!(Error::from(e)))?;
@@ -559,15 +614,24 @@ fn try_get_item_extents_depth(
                             "iloc extent_index references missing iref 'iloc' target",
                         ))
                     })?;
-                    let target =
-                        try_get_item_extents_depth(meta, target_id, visiting)?.ok_or_else(
-                            || {
-                                at!(Error::InvalidData(
-                                    "iloc construction_method=2 target item not found in iloc",
-                                ))
-                            },
-                        )?;
-                    slice_resolved_extents(&target.extents, &ext.extent_range, &mut extents)?;
+                    let target = try_get_item_extents_depth(
+                        meta,
+                        target_id,
+                        visiting,
+                        cache,
+                        remaining_work,
+                    )?
+                    .ok_or_else(|| {
+                        at!(Error::InvalidData(
+                            "iloc construction_method=2 target item not found in iloc",
+                        ))
+                    })?;
+                    slice_resolved_extents(
+                        &target.extents,
+                        &ext.extent_range,
+                        &mut extents,
+                        remaining_work,
+                    )?;
                 }
             }
         }
@@ -575,7 +639,14 @@ fn try_get_item_extents_depth(
     })();
 
     let _ = visiting.pop();
-    result.map(Some)
+    match result {
+        Ok(resolved) => {
+            let cached = clone_item_extents(&resolved)?;
+            cache.insert(item_id, Some(cached));
+            Ok(Some(resolved))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Try to get flattened item extents (`File` / `Idat`) from parsed `iloc` items,
@@ -586,7 +657,9 @@ pub(crate) fn try_get_item_extents(
     item_id: u32,
 ) -> Result<Option<ItemExtents>> {
     let mut visiting = ArrayVec::new();
-    try_get_item_extents_depth(meta, item_id, &mut visiting)
+    let mut cache = std::collections::BTreeMap::new();
+    let mut remaining_work = MAX_ILOC_WORK_BUDGET;
+    try_get_item_extents_depth(meta, item_id, &mut visiting, &mut cache, &mut remaining_work)
 }
 
 /// Get flattened item extents from parsed `iloc` items.
@@ -2851,4 +2924,132 @@ pub(crate) fn parse_tone_map_image(data: &[u8]) -> Result<GainMapMetadata> {
         alternate_hdr_headroom_d,
         channels,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_empty_meta() -> AvifInternalMeta {
+        AvifInternalMeta {
+            item_references: TryVec::new(),
+            properties: TryVec::new(),
+            primary_item_id: 1,
+            iloc_items: TryVec::new(),
+            item_infos: TryVec::new(),
+            idat: None,
+            entity_groups: TryVec::new(),
+        }
+    }
+
+    #[test]
+    fn iloc_method2_dag_memoization_avoids_exponential_blowup() {
+        // 15-level DAG (depth <= MAX_ILOC_DEPTH = 16) where each node references
+        // the previous node 4 times via `extent_index = 1` taking [0..16].
+        // Without memoization this triggers 4^14 = 268M recursive visits; with
+        // memoization it resolves linearly in O(V + E).
+        let mut meta = make_empty_meta();
+
+        let mut base_extents = TryVec::new();
+        base_extents
+            .push(ItemLocationBoxExtent {
+                extent_index: None,
+                extent_range: ExtentRange::WithLength(0..64),
+            })
+            .unwrap();
+        meta.iloc_items
+            .push(ItemLocationBoxItem {
+                item_id: 1,
+                construction_method: ConstructionMethod::File,
+                extents: base_extents,
+            })
+            .unwrap();
+
+        for id in 2..=15u32 {
+            meta.item_references
+                .push(SingleItemTypeReferenceBox {
+                    item_type: FourCC { value: *b"iloc" },
+                    from_item_id: id,
+                    to_item_id: id - 1,
+                    reference_index: 0,
+                })
+                .unwrap();
+            let mut exts = TryVec::new();
+            for _ in 0..4 {
+                exts.push(ItemLocationBoxExtent {
+                    extent_index: Some(1),
+                    extent_range: ExtentRange::WithLength(0..16),
+                })
+                .unwrap();
+            }
+            meta.iloc_items
+                .push(ItemLocationBoxItem {
+                    item_id: id,
+                    construction_method: ConstructionMethod::Item,
+                    extents: exts,
+                })
+                .unwrap();
+        }
+
+        let resolved = get_item_extents(&meta, 15).expect("DAG iloc resolves cleanly");
+        assert_eq!(resolved.extents.len(), 4);
+        for ext in &resolved.extents {
+            assert_eq!(*ext, ResolvedExtent::File(ExtentRange::WithLength(0..16)));
+        }
+    }
+
+    #[test]
+    fn iloc_method2_dag_caps_exponential_extent_amplification() {
+        // Each level duplicates the entire previous item twice (`2^14 = 16384`
+        // extents > MAX_RESOLVED_EXTENTS = 4096), bounded without blowup.
+        let mut meta = make_empty_meta();
+
+        let mut base_extents = TryVec::new();
+        base_extents
+            .push(ItemLocationBoxExtent {
+                extent_index: None,
+                extent_range: ExtentRange::WithLength(0..4),
+            })
+            .unwrap();
+        meta.iloc_items
+            .push(ItemLocationBoxItem {
+                item_id: 1,
+                construction_method: ConstructionMethod::File,
+                extents: base_extents,
+            })
+            .unwrap();
+
+        for id in 2..=15u32 {
+            meta.item_references
+                .push(SingleItemTypeReferenceBox {
+                    item_type: FourCC { value: *b"iloc" },
+                    from_item_id: id,
+                    to_item_id: id - 1,
+                    reference_index: 0,
+                })
+                .unwrap();
+            let span = 4u64 << (id - 2);
+            let mut exts = TryVec::new();
+            for _ in 0..2 {
+                exts.push(ItemLocationBoxExtent {
+                    extent_index: Some(1),
+                    extent_range: ExtentRange::WithLength(0..span),
+                })
+                .unwrap();
+            }
+            meta.iloc_items
+                .push(ItemLocationBoxItem {
+                    item_id: id,
+                    construction_method: ConstructionMethod::Item,
+                    extents: exts,
+                })
+                .unwrap();
+        }
+
+        let err = get_item_extents(&meta, 15).unwrap_err();
+        assert!(
+            matches!(err.error(), Error::InvalidData(_)),
+            "expected InvalidData extent cap, got {err}"
+        );
+    }
 }

@@ -179,96 +179,302 @@ fn blend_straight_over(src: u64, sa: u64, dst: u64, da: u64, max_v: u64) -> (u64
     (out_c.min(max_v), out_a.min(max_v))
 }
 
-/// Composite decoded `iovl` layers onto a `canvas_fill_value`-initialized
-/// canvas (ISO/IEC 23008-12 § 6.6.2.4) in `dimg` order with signed offset clipping.
-pub(crate) fn composite_iovl(
+/// Check whether an `iovl` layer placement rectangle `[h_off .. h_off + lw) x [v_off .. v_off + lh)`
+/// is completely outside the `[0 .. output_width) x [0 .. output_height)` canvas.
+pub(crate) fn is_iovl_rect_off_canvas(
     overlay: &ImageOverlay,
-    layers: &[PixelBuf],
+    layer_idx: usize,
+    layer_w: u32,
+    layer_h: u32,
+) -> bool {
+    let Some(&(h_off, v_off)) = overlay.layer_offsets.get(layer_idx) else {
+        return true;
+    };
+    let x0 = i64::from(h_off);
+    let y0 = i64::from(v_off);
+    let dst_x0 = x0.max(0);
+    let dst_y0 = y0.max(0);
+    let dst_x1 = x0
+        .saturating_add(i64::from(layer_w))
+        .min(i64::from(overlay.output_width));
+    let dst_y1 = y0
+        .saturating_add(i64::from(layer_h))
+        .min(i64::from(overlay.output_height));
+    dst_x0 >= dst_x1 || dst_y0 >= dst_y1
+}
+
+/// Compute an overlay layer's post-transform dimensions `(w, h)` from container metadata,
+/// validating all `clap` properties along the transform chain.
+///
+/// Returns `Ok(None)` if raw dimensions are missing or if `clap` chroma parity
+/// cannot be checked without `av1C`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn overlay_layer_post_transform_dims(
+    raw_dims: Option<(u32, u32)>,
+    av1c: Option<&zenavif_parse::AV1Config>,
+    pre_transforms: &[ItemTransform],
+    outer_clap: Option<zenavif_parse::CleanAperture>,
+    outer_rot: Option<&zenavif_parse::ImageRotation>,
+    outer_mir: Option<&zenavif_parse::ImageMirror>,
+    apply_clap: bool,
+) -> Result<Option<(u32, u32)>> {
+    let Some((rw, rh)) = raw_dims.filter(|&(w, h)| w > 0 && h > 0) else {
+        return Ok(None);
+    };
+    let has_any_clap = apply_clap
+        && (outer_clap.is_some() || pre_transforms.iter().any(|t| t.clean_aperture.is_some()));
+    let chroma = if let Some(c) = av1c {
+        if c.monochrome {
+            ChromaSampling::Monochrome
+        } else if c.chroma_subsampling_x != 0 && c.chroma_subsampling_y != 0 {
+            ChromaSampling::Cs420
+        } else if c.chroma_subsampling_x != 0 {
+            ChromaSampling::Cs422
+        } else {
+            ChromaSampling::Cs444
+        }
+    } else if !has_any_clap {
+        ChromaSampling::Cs444
+    } else {
+        return Ok(None);
+    };
+    let (w, h) = apply_transforms_to_dims(rw, rh, pre_transforms, chroma, apply_clap)?;
+    let (w, h, _) = CleanApertureCrop::resolve_dims(w, h, outer_clap, chroma, apply_clap)?;
+    let ori = avif_to_orientation(outer_rot, outer_mir);
+    Ok(Some(ori.output_dimensions(w, h)))
+}
+
+fn check_iovl_memory_budget(max_memory_bytes: Option<u64>, bytes: u64) -> Result<()> {
+    if let Some(limit) = max_memory_bytes
+        && bytes > limit
+    {
+        return Err(at!(Error::ResourceLimit(format!(
+            "iovl canvas requires {bytes} bytes, exceeding max_memory_bytes {limit}"
+        ))));
+    }
+    Ok(())
+}
+
+fn compute_canvas_format(
+    has_alpha: bool,
+    output_16: bool,
     base_descriptor_hint: Option<&PixelFormat>,
-    prefer_8bit: bool,
-    alloc_pref: AllocPref,
-    stop: &(impl Stop + ?Sized),
-) -> Result<PixelBuf> {
-    if layers.len() != overlay.layer_offsets.len() {
-        return Err(at!(Error::Malformed(
-            "iovl layer count does not match offset count",
-        )));
-    }
-    let cw = overlay.output_width as usize;
-    let ch = overlay.output_height as usize;
-    if cw == 0 || ch == 0 {
-        return Err(at!(Error::Malformed(
-            "iovl output dimensions must be non-zero"
-        )));
-    }
-
-    let has_alpha = overlay.canvas_fill_value[3] < u16::MAX
-        || layers
-            .iter()
-            .any(|l| l.format().layout().order().has_alpha_slot());
-    let output_16 = !prefer_8bit
-        && layers
-            .iter()
-            .any(|l| matches!(l.format().layout().sample(), SampleType::U16));
-
+) -> PixelFormat {
     let base_fmt = match (output_16, has_alpha) {
         (false, false) => PixelFormat::RGB8_SRGB,
         (false, true) => PixelFormat::RGBA8_SRGB,
         (true, false) => PixelFormat::RGB16_SRGB,
         (true, true) => PixelFormat::RGBA16_SRGB,
     };
-    let canvas_fmt = if let Some(hint) = base_descriptor_hint {
+    if let Some(hint) = base_descriptor_hint {
         PixelFormat::new(base_fmt.layout(), hint.color().clone()).unwrap_or(base_fmt)
     } else {
         base_fmt
-    };
-    let dst_channels = canvas_fmt.layout().channels();
-    let dst_bpp = canvas_fmt.layout().bytes_per_pixel();
-    let dst_stride = cw
-        .checked_mul(dst_bpp)
-        .ok_or_else(|| at!(Error::OutOfMemory))?;
-    let total_bytes = ch
-        .checked_mul(dst_stride)
-        .ok_or_else(|| at!(Error::OutOfMemory))?;
+    }
+}
 
-    let mut canvas = crate::alloc_util::alloc_zeroed::<u8>(alloc_pref, true, total_bytes)?;
+/// Incremental `iovl` canvas buffer that composites one decoded layer at a time
+/// so peak memory is `canvas + 1 layer` instead of `canvas + N layers`.
+pub(crate) struct IovlCanvas {
+    overlay: ImageOverlay,
+    base_descriptor_hint: Option<PixelFormat>,
+    prefer_8bit: bool,
+    alloc_pref: AllocPref,
+    has_alpha: bool,
+    output_16: bool,
+    canvas_fmt: PixelFormat,
+    dst_channels: usize,
+    dst_bpp: usize,
+    dst_stride: usize,
+    canvas: Vec<u8>,
+}
 
-    // Initialize canvas with `canvas_fill_value` [R, G, B, A].
-    if output_16 {
-        let [r, g, b, a] = overlay.canvas_fill_value;
-        let rn = r.to_ne_bytes();
-        let gn = g.to_ne_bytes();
-        let bn = b.to_ne_bytes();
-        let an = a.to_ne_bytes();
-        for px in canvas.chunks_exact_mut(dst_bpp) {
-            px[0..2].copy_from_slice(&rn);
-            px[2..4].copy_from_slice(&gn);
-            px[4..6].copy_from_slice(&bn);
-            if has_alpha {
-                px[6..8].copy_from_slice(&an);
+impl IovlCanvas {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        overlay: ImageOverlay,
+        expected_layers: usize,
+        base_descriptor_hint: Option<&PixelFormat>,
+        initial_has_alpha: bool,
+        initial_output_16: bool,
+        prefer_8bit: bool,
+        alloc_pref: AllocPref,
+        max_memory_bytes: Option<u64>,
+    ) -> Result<Self> {
+        if expected_layers != overlay.layer_offsets.len() {
+            return Err(at!(Error::Malformed(
+                "iovl layer count does not match offset count",
+            )));
+        }
+        let cw = overlay.output_width as usize;
+        let ch = overlay.output_height as usize;
+        if cw == 0 || ch == 0 {
+            return Err(at!(Error::Malformed(
+                "iovl output dimensions must be non-zero"
+            )));
+        }
+
+        let has_alpha = overlay.canvas_fill_value[3] < u16::MAX || initial_has_alpha;
+        let output_16 = !prefer_8bit && initial_output_16;
+        let canvas_fmt = compute_canvas_format(has_alpha, output_16, base_descriptor_hint);
+        let dst_channels = canvas_fmt.layout().channels();
+        let dst_bpp = canvas_fmt.layout().bytes_per_pixel();
+        let dst_stride = cw
+            .checked_mul(dst_bpp)
+            .ok_or_else(|| at!(Error::OutOfMemory))?;
+        let total_bytes = ch
+            .checked_mul(dst_stride)
+            .ok_or_else(|| at!(Error::OutOfMemory))?;
+
+        check_iovl_memory_budget(max_memory_bytes, total_bytes as u64)?;
+        let mut canvas = crate::alloc_util::alloc_zeroed::<u8>(alloc_pref, true, total_bytes)?;
+
+        if output_16 {
+            let [r, g, b, a] = overlay.canvas_fill_value;
+            let rn = r.to_ne_bytes();
+            let gn = g.to_ne_bytes();
+            let bn = b.to_ne_bytes();
+            let an = a.to_ne_bytes();
+            for px in canvas.chunks_exact_mut(dst_bpp) {
+                px[0..2].copy_from_slice(&rn);
+                px[2..4].copy_from_slice(&gn);
+                px[4..6].copy_from_slice(&bn);
+                if has_alpha {
+                    px[6..8].copy_from_slice(&an);
+                }
+            }
+        } else {
+            let r = scale_u16_to_u8(overlay.canvas_fill_value[0]);
+            let g = scale_u16_to_u8(overlay.canvas_fill_value[1]);
+            let b = scale_u16_to_u8(overlay.canvas_fill_value[2]);
+            let a = scale_u16_to_u8(overlay.canvas_fill_value[3]);
+            for px in canvas.chunks_exact_mut(dst_bpp) {
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+                if has_alpha {
+                    px[3] = a;
+                }
             }
         }
-    } else {
-        let r = scale_u16_to_u8(overlay.canvas_fill_value[0]);
-        let g = scale_u16_to_u8(overlay.canvas_fill_value[1]);
-        let b = scale_u16_to_u8(overlay.canvas_fill_value[2]);
-        let a = scale_u16_to_u8(overlay.canvas_fill_value[3]);
-        for px in canvas.chunks_exact_mut(dst_bpp) {
-            px[0] = r;
-            px[1] = g;
-            px[2] = b;
-            if has_alpha {
-                px[3] = a;
-            }
-        }
+
+        Ok(Self {
+            overlay,
+            base_descriptor_hint: base_descriptor_hint.cloned(),
+            prefer_8bit,
+            alloc_pref,
+            has_alpha,
+            output_16,
+            canvas_fmt,
+            dst_channels,
+            dst_bpp,
+            dst_stride,
+            canvas,
+        })
     }
 
-    let cw_i = i64::from(overlay.output_width);
-    let ch_i = i64::from(overlay.output_height);
+    pub(crate) fn byte_len(&self) -> u64 {
+        self.canvas.len() as u64
+    }
 
-    for (layer, &(h_off, v_off)) in layers.iter().zip(overlay.layer_offsets.iter()) {
+    fn upgrade_format_if_needed(
+        &mut self,
+        layer: &PixelBuf,
+        max_memory_bytes: Option<u64>,
+    ) -> Result<()> {
+        let new_alpha = self.has_alpha || layer.format().layout().order().has_alpha_slot();
+        let new_16 = self.output_16
+            || (!self.prefer_8bit && matches!(layer.format().layout().sample(), SampleType::U16));
+        if new_alpha == self.has_alpha && new_16 == self.output_16 {
+            return Ok(());
+        }
+        let cw = self.overlay.output_width as usize;
+        let ch = self.overlay.output_height as usize;
+        let new_fmt = compute_canvas_format(new_alpha, new_16, self.base_descriptor_hint.as_ref());
+        let new_channels = new_fmt.layout().channels();
+        let new_bpp = new_fmt.layout().bytes_per_pixel();
+        let new_stride = cw
+            .checked_mul(new_bpp)
+            .ok_or_else(|| at!(Error::OutOfMemory))?;
+        let new_total = ch
+            .checked_mul(new_stride)
+            .ok_or_else(|| at!(Error::OutOfMemory))?;
+        check_iovl_memory_budget(
+            max_memory_bytes,
+            (self.canvas.len() as u64).saturating_add(new_total as u64),
+        )?;
+        let mut upgraded = crate::alloc_util::alloc_zeroed::<u8>(self.alloc_pref, true, new_total)?;
+        for (src_px, dst_px) in self
+            .canvas
+            .chunks_exact(self.dst_bpp)
+            .zip(upgraded.chunks_exact_mut(new_bpp))
+        {
+            if new_16 {
+                let [r, g, b, a] = if self.output_16 {
+                    let r = u16::from_ne_bytes([src_px[0], src_px[1]]);
+                    let g = u16::from_ne_bytes([src_px[2], src_px[3]]);
+                    let b = u16::from_ne_bytes([src_px[4], src_px[5]]);
+                    let a = if self.has_alpha {
+                        u16::from_ne_bytes([src_px[6], src_px[7]])
+                    } else {
+                        u16::MAX
+                    };
+                    [r, g, b, a]
+                } else {
+                    let a = if self.has_alpha {
+                        u16::from(src_px[3]) * 257
+                    } else {
+                        u16::MAX
+                    };
+                    [
+                        u16::from(src_px[0]) * 257,
+                        u16::from(src_px[1]) * 257,
+                        u16::from(src_px[2]) * 257,
+                        a,
+                    ]
+                };
+                dst_px[0..2].copy_from_slice(&r.to_ne_bytes());
+                dst_px[2..4].copy_from_slice(&g.to_ne_bytes());
+                dst_px[4..6].copy_from_slice(&b.to_ne_bytes());
+                if new_alpha {
+                    dst_px[6..8].copy_from_slice(&a.to_ne_bytes());
+                }
+            } else {
+                dst_px[0] = src_px[0];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[2];
+                if new_alpha {
+                    dst_px[3] = if self.has_alpha { src_px[3] } else { 255 };
+                }
+            }
+        }
+        self.has_alpha = new_alpha;
+        self.output_16 = new_16;
+        self.canvas_fmt = new_fmt;
+        self.dst_channels = new_channels;
+        self.dst_bpp = new_bpp;
+        self.dst_stride = new_stride;
+        self.canvas = upgraded;
+        Ok(())
+    }
+
+    pub(crate) fn composite_layer(
+        &mut self,
+        layer_idx: usize,
+        layer: &PixelBuf,
+        max_memory_bytes: Option<u64>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<()> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        let Some(&(h_off, v_off)) = self.overlay.layer_offsets.get(layer_idx) else {
+            return Err(at!(Error::Malformed(
+                "iovl layer index exceeds offset count",
+            )));
+        };
+        self.upgrade_format_if_needed(layer, max_memory_bytes)?;
 
+        let cw_i = i64::from(self.overlay.output_width);
+        let ch_i = i64::from(self.overlay.output_height);
         let lw = i64::from(layer.width());
         let lh = i64::from(layer.height());
         let x0 = i64::from(h_off);
@@ -279,7 +485,7 @@ pub(crate) fn composite_iovl(
         let dst_x1 = x0.saturating_add(lw).min(cw_i);
         let dst_y1 = y0.saturating_add(lh).min(ch_i);
         if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
-            continue;
+            return Ok(());
         }
 
         let src_x0 = (dst_x0 - x0) as usize;
@@ -301,20 +507,21 @@ pub(crate) fn composite_iovl(
 
         for dy in 0..copy_h {
             let src_row = src_view.row((src_y0 + dy) as u32);
-            let dst_row = &mut canvas[(dy0 + dy) * dst_stride..(dy0 + dy + 1) * dst_stride];
+            let dst_row =
+                &mut self.canvas[(dy0 + dy) * self.dst_stride..(dy0 + dy + 1) * self.dst_stride];
             for dx in 0..copy_w {
                 let sx = src_x0 + dx;
-                let dst_px_off = (dx0 + dx) * dst_bpp;
-                if output_16 {
+                let dst_px_off = (dx0 + dx) * self.dst_bpp;
+                if self.output_16 {
                     let [sr, sg, sb, sa] = read_row_rgba_u16(src_row, sx, src_is_u16, src_channels);
                     if sa == 0 {
                         continue;
                     }
-                    if !has_alpha || sa == u16::MAX {
+                    if !self.has_alpha || sa == u16::MAX {
                         dst_row[dst_px_off..dst_px_off + 2].copy_from_slice(&sr.to_ne_bytes());
                         dst_row[dst_px_off + 2..dst_px_off + 4].copy_from_slice(&sg.to_ne_bytes());
                         dst_row[dst_px_off + 4..dst_px_off + 6].copy_from_slice(&sb.to_ne_bytes());
-                        if dst_channels == 4 {
+                        if self.dst_channels == 4 {
                             dst_row[dst_px_off + 6..dst_px_off + 8]
                                 .copy_from_slice(&u16::MAX.to_ne_bytes());
                         }
@@ -362,11 +569,11 @@ pub(crate) fn composite_iovl(
                     if sa == 0 {
                         continue;
                     }
-                    if !has_alpha || sa == 255 {
+                    if !self.has_alpha || sa == 255 {
                         dst_row[dst_px_off] = sr;
                         dst_row[dst_px_off + 1] = sg;
                         dst_row[dst_px_off + 2] = sb;
-                        if dst_channels == 4 {
+                        if self.dst_channels == 4 {
                             dst_row[dst_px_off + 3] = 255;
                         }
                     } else {
@@ -404,13 +611,16 @@ pub(crate) fn composite_iovl(
                 }
             }
         }
+        Ok(())
     }
 
-    PixelBuf::from_bytes(
-        canvas,
-        overlay.output_width,
-        overlay.output_height,
-        canvas_fmt,
-    )
-    .map_err(|_| at!(Error::OutOfMemory))
+    pub(crate) fn into_pixel_buf(self) -> Result<PixelBuf> {
+        PixelBuf::from_bytes(
+            self.canvas,
+            self.overlay.output_width,
+            self.overlay.output_height,
+            self.canvas_fmt,
+        )
+        .map_err(|_| at!(Error::OutOfMemory))
+    }
 }

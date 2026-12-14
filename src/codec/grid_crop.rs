@@ -24,6 +24,7 @@ pub(super) struct GridCropPlan {
     pub(super) stored_w: u32,
     pub(super) stored_h: u32,
     pub(super) clap_crop: Option<CleanApertureCrop>,
+    pub(super) has_any_crop: bool,
     /// Coded-space `[x0..x1) x [y0..y1)` region that needs tile decoding, or
     /// `None` when `crop_hint` has empty intersection with the output canvas.
     pub(super) active_coded_rect: Option<(u32, u32, u32, u32)>,
@@ -86,12 +87,63 @@ impl GridCropPlan {
         orientation_applied: Orientation,
         will_bake: bool,
     ) -> Result<Self> {
+        Self::new_with_transforms(
+            coded_w,
+            coded_h,
+            &[],
+            clap,
+            chroma,
+            apply_clean_aperture,
+            crop_hint,
+            orientation_applied,
+            will_bake,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_transforms(
+        coded_w: u32,
+        coded_h: u32,
+        pre_transforms: &[zenavif_parse::ItemTransform],
+        clap: Option<zenavif_parse::CleanAperture>,
+        chroma: ChromaSampling,
+        apply_clean_aperture: bool,
+        crop_hint: Option<PixelRect>,
+        orientation_applied: Orientation,
+        will_bake: bool,
+    ) -> Result<Self> {
+        let mut stages: Vec<(u32, u32, u32, u32, Orientation)> =
+            Vec::with_capacity(pre_transforms.len());
+        let (mut cur_w, mut cur_h) = (coded_w, coded_h);
+        let mut has_pre_clap = false;
+        for tx in pre_transforms {
+            let (cw, ch, tx_clap) = CleanApertureCrop::resolve_dims(
+                cur_w,
+                cur_h,
+                tx.clean_aperture,
+                chroma,
+                apply_clean_aperture,
+            )?;
+            if tx_clap.is_some() {
+                has_pre_clap = true;
+            }
+            let cx = tx_clap.map_or(0, |c| c.x);
+            let cy = tx_clap.map_or(0, |c| c.y);
+            let ori = crate::codec::orientation::avif_to_orientation(
+                tx.rotation.as_ref(),
+                tx.mirror.as_ref(),
+            );
+            stages.push((cw, ch, cx, cy, ori));
+            (cur_w, cur_h) = ori.output_dimensions(cw, ch);
+        }
+
         let (stored_w, stored_h, clap_crop) =
-            CleanApertureCrop::resolve_dims(coded_w, coded_h, clap, chroma, apply_clean_aperture)?;
+            CleanApertureCrop::resolve_dims(cur_w, cur_h, clap, chroma, apply_clean_aperture)?;
         let clap_x = clap_crop.map_or(0, |c| c.x);
         let clap_y = clap_crop.map_or(0, |c| c.y);
+        let has_any_crop = has_pre_clap || clap_crop.is_some();
 
-        let active_coded_rect = match crop_hint {
+        let post_pre_rect = match crop_hint {
             None => Some((clap_x, clap_y, clap_x + stored_w, clap_y + stored_h)),
             Some(rect) => {
                 let (out_w, out_h) = if will_bake {
@@ -124,12 +176,24 @@ impl GridCropPlan {
             }
         };
 
+        let active_coded_rect = post_pre_rect.map(|(mut rx0, mut ry0, mut rx1, mut ry1)| {
+            for &(cw, ch, cx, cy, ori) in stages.iter().rev() {
+                (rx0, ry0, rx1, ry1) = invert_orientation_rect(rx0, ry0, rx1, ry1, cw, ch, ori);
+                rx0 += cx;
+                ry0 += cy;
+                rx1 += cx;
+                ry1 += cy;
+            }
+            (rx0, ry0, rx1, ry1)
+        });
+
         Ok(Self {
             coded_w,
             coded_h,
             stored_w,
             stored_h,
             clap_crop,
+            has_any_crop,
             active_coded_rect,
         })
     }

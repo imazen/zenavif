@@ -2102,8 +2102,27 @@ fn read_box_payload_seekable<R: Read + Seek>(
 impl<R: Read + Seek> SeekableAnimationParser<R> {
     /// Walk top-level boxes via `Seek`, parsing only `ftyp` + `moov` without
     /// reading any `mdat` payloads.
-    pub fn new(mut reader: R, config: &DecodeConfig, stop: &dyn Stop) -> Result<Self> {
+    pub fn new(reader: R, config: &DecodeConfig, stop: &dyn Stop) -> Result<Self> {
+        Self::new_with_max_input_bytes(reader, config, None, stop)
+    }
+
+    /// Walk top-level boxes via `Seek`, enforcing an optional `max_input_bytes`
+    /// limit before scanning boxes and parsing only `ftyp` + `moov` without
+    /// reading any `mdat` payloads.
+    pub fn new_with_max_input_bytes(
+        mut reader: R,
+        config: &DecodeConfig,
+        max_input_bytes: Option<u64>,
+        stop: &dyn Stop,
+    ) -> Result<Self> {
         let total_len = reader.seek(SeekFrom::End(0)).map_err(|e| at!(Error::from(e)))?;
+        if let Some(limit) = max_input_bytes
+            && total_len > limit
+        {
+            return Err(at!(Error::ResourceLimitExceeded(
+                "input size exceeds max_input_bytes",
+            )));
+        }
         reader.seek(SeekFrom::Start(0)).map_err(|e| at!(Error::from(e)))?;
 
         let parse_opts = ParseOptions { lenient: config.lenient };

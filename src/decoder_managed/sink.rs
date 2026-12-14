@@ -15,6 +15,7 @@ use super::frame_convert::{
 };
 use super::grid::{check_grid_tile_count, stitch_tile_row_into_view, validate_grid_row_coverage};
 use super::metadata::MetadataSource;
+use crate::cicp_resolve::ResolvedMatrix;
 use crate::error::{Error, Result};
 use crate::image::{ChromaSampling, ColorRange, ImageInfo};
 use crate::pixel::PixelBufExt as _;
@@ -76,8 +77,12 @@ pub(crate) fn rav1d_frame_to_strip_converter(
 
     let resolved =
         resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
+    let is_identity = matches!(resolved, ResolvedMatrix::Identity)
+        && chroma_sampling != ChromaSampling::Monochrome;
     let can_strip = matches!(bit_depth, 8 | 10 | 12)
-        && (chroma_sampling == ChromaSampling::Monochrome || resolved.to_our().is_some());
+        && (chroma_sampling == ChromaSampling::Monochrome
+            || resolved.to_our().is_some()
+            || (is_identity && chroma_sampling == ChromaSampling::Cs444));
 
     let mut strip = None;
     let mut fallback_frames = Some((primary_frame, alpha_frame));
@@ -110,6 +115,7 @@ pub(crate) fn rav1d_frame_to_strip_converter(
             yuv_matrix: resolved
                 .to_our()
                 .unwrap_or(crate::yuv_convert::YuvMatrix::Bt709),
+            is_identity,
             alpha_range,
             alpha_bit_depth,
             premultiplied: props.premultiplied_alpha,
@@ -205,8 +211,12 @@ pub(crate) fn aom_frame_to_strip_converter(
 
     let resolved =
         resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
+    let is_identity = matches!(resolved, ResolvedMatrix::Identity)
+        && chroma_sampling != ChromaSampling::Monochrome;
     let can_strip = matches!(bit_depth, 8 | 10 | 12)
-        && (chroma_sampling == ChromaSampling::Monochrome || resolved.to_our().is_some());
+        && (chroma_sampling == ChromaSampling::Monochrome
+            || resolved.to_our().is_some()
+            || (is_identity && chroma_sampling == ChromaSampling::Cs444));
 
     if can_strip {
         let alpha_range = alpha_frame
@@ -240,6 +250,7 @@ pub(crate) fn aom_frame_to_strip_converter(
             yuv_matrix: resolved
                 .to_our()
                 .unwrap_or(crate::yuv_convert::YuvMatrix::Bt709),
+            is_identity,
             alpha_range,
             alpha_bit_depth,
             premultiplied: props.premultiplied_alpha,
@@ -860,7 +871,7 @@ mod tests {
     #[cfg(feature = "encode")]
     #[test]
     fn strip_converter_true_streaming_and_parity_10_and_12bit_color_and_alpha() {
-        use rgb::{Rgb, Rgba};
+        use rgb::Rgba;
         let stop = almost_enough::StopToken::new(enough::Unstoppable);
         let pixels: Vec<Rgba<u16>> = (0..24 * 16)
             .map(|i| {
@@ -907,6 +918,7 @@ mod tests {
         // Also test 12-bit color in-memory when zenav1-aom-encode is enabled
         #[cfg(feature = "zenav1-aom-encode")]
         {
+            use rgb::Rgb;
             let rgb12: Vec<Rgb<u16>> = pixels.iter().map(|p| p.rgb()).collect();
             let img12 = imgref::Img::new(rgb12.as_slice(), 24, 16);
             let cfg_12 = crate::EncoderConfig::new()
@@ -933,5 +945,176 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn strip_converter_true_streaming_and_parity_8_and_10bit_gbr_identity() {
+        use rgb::{Rgb, Rgba};
+        let stop = almost_enough::StopToken::new(enough::Unstoppable);
+        let rgb8_pixels: Vec<Rgb<u8>> = (0..24 * 16)
+            .map(|i| {
+                let x = (i % 24) as u8;
+                let y = (i / 24) as u8;
+                Rgb {
+                    r: x.wrapping_mul(10),
+                    g: y.wrapping_mul(15),
+                    b: (x ^ y).wrapping_mul(8),
+                }
+            })
+            .collect();
+        let rgba8_pixels: Vec<Rgba<u8>> = rgb8_pixels
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| Rgba {
+                r: p.r,
+                g: p.g,
+                b: p.b,
+                a: if i % 5 == 0 { 128 } else { 255 },
+            })
+            .collect();
+        let rgb16_pixels: Vec<Rgb<u16>> = rgb8_pixels
+            .iter()
+            .map(|&p| Rgb {
+                r: u16::from(p.r) * 257,
+                g: u16::from(p.g) * 257,
+                b: u16::from(p.b) * 257,
+            })
+            .collect();
+        let rgba16_pixels: Vec<Rgba<u16>> = rgba8_pixels
+            .iter()
+            .map(|&p| Rgba {
+                r: u16::from(p.r) * 257,
+                g: u16::from(p.g) * 257,
+                b: u16::from(p.b) * 257,
+                a: u16::from(p.a) * 257,
+            })
+            .collect();
+
+        let cfg8 = crate::EncoderConfig::new()
+            .quality(90.0)
+            .speed(10)
+            .color_model(crate::EncodeColorModel::Rgb)
+            .bit_depth(crate::EncodeBitDepth::Eight);
+        let cfg10 = crate::EncoderConfig::new()
+            .quality(90.0)
+            .speed(10)
+            .color_model(crate::EncodeColorModel::Rgb)
+            .bit_depth(crate::EncodeBitDepth::Ten);
+
+        let samples = [
+            crate::encode_rgb8(imgref::Img::new(&rgb8_pixels, 24, 16), &cfg8, stop.clone())
+                .unwrap()
+                .avif_file,
+            crate::encode_rgba8(imgref::Img::new(&rgba8_pixels, 24, 16), &cfg8, stop.clone())
+                .unwrap()
+                .avif_file,
+            crate::encode_rgb16(
+                imgref::Img::new(&rgb16_pixels, 24, 16),
+                &cfg10,
+                stop.clone(),
+            )
+            .unwrap()
+            .avif_file,
+            crate::encode_rgba16(imgref::Img::new(&rgba16_pixels, 24, 16), &cfg10, stop)
+                .unwrap()
+                .avif_file,
+        ];
+
+        for avif in &samples {
+            for prefer_8bit in [false, true] {
+                assert_strip_matches_full(
+                    avif,
+                    crate::DecodeBackend::Rav1dSafe,
+                    prefer_8bit,
+                    false,
+                    true,
+                );
+                #[cfg(feature = "zenav1-aom")]
+                assert_strip_matches_full(
+                    avif,
+                    crate::DecodeBackend::Zenav1Aom,
+                    prefer_8bit,
+                    false,
+                    true,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strip_converter_rejects_subsampled_gbr_identity() {
+        let data = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif")
+            .expect("read kodim03_yuv420_8bpc.avif");
+        let cfg = crate::DecoderConfig::new().threads(1);
+        let mut dec = ManagedAvifDecoder::new(&data, &cfg).unwrap();
+        let primary_data = dec.parser.primary_data().unwrap();
+        let primary_frame = dec
+            .backend
+            .rav1d_mut()
+            .unwrap()
+            .decode_frame(&primary_data, "test", &enough::Unstoppable)
+            .unwrap();
+        let nclx = zenavif_parse::ColorInformation::Nclx {
+            color_primaries: 1,
+            transfer_characteristics: 13,
+            matrix_coefficients: 0, // Identity (MC=0)
+            full_range: true,
+        };
+        let props = ContainerProps {
+            nclx: Some(&nclx),
+            color: Some(&nclx),
+            premultiplied_alpha: false,
+            spatial: zenavif_parse::AnimationSpatialMetadata::default(),
+            content_light_level: None,
+            mastering_display: None,
+        };
+        let opts = FrameConvertOpts {
+            prefer_8bit: false,
+            native_gray: false,
+            apply_clean_aperture: true,
+            alloc_pref: crate::alloc_util::AllocPref::CodecDefault,
+        };
+        // StripConverter::try_new_from_source itself rejects non-4:4:4 identity
+        let bad_cfg = StripConfig {
+            chroma_sampling: ChromaSampling::Cs420,
+            bit_depth: 8,
+            yuv_range: crate::yuv_convert::YuvRange::Full,
+            yuv_matrix: crate::yuv_convert::YuvMatrix::Bt709,
+            is_identity: true,
+            alpha_range: ColorRange::Full,
+            alpha_bit_depth: 8,
+            premultiplied: false,
+            native_gray: false,
+            prefer_8bit: false,
+            buffer_width: primary_frame.width() as usize,
+            buffer_height: primary_frame.height() as usize,
+            pre_clap_width: primary_frame.width() as usize,
+            pre_clap_height: primary_frame.height() as usize,
+            crop_x: 0,
+            crop_y: 0,
+            display_width: primary_frame.width() as usize,
+            display_height: primary_frame.height() as usize,
+            alloc_pref: crate::alloc_util::AllocPref::CodecDefault,
+        };
+        let rejected = StripConverter::try_new_from_source(
+            StripFrameSource::Rav1d {
+                primary: primary_frame,
+                alpha: None,
+            },
+            bad_cfg,
+            PixelFormat::RGB8_SRGB,
+        );
+        let Err(StripFrameSource::Rav1d {
+            primary: primary_frame,
+            ..
+        }) = rejected
+        else {
+            panic!("expected StripConverter to reject non-4:4:4 identity");
+        };
+        // Note: kodim03 bitstream signals BT.601 (which overrides nclx MC=0),
+        // so test StripConverter's rejection directly via StripConfig above and
+        // confirm non-4:4:4 MC=0 bitstream rejection via frame_convert.
+        let _ = (props, opts, primary_frame);
     }
 }

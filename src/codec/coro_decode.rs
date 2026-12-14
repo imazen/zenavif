@@ -644,6 +644,55 @@ async fn read_item_coro<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn read_item_coro_for_layer<S: DecodeBufStrategy>(
+    ctx: &mut CoroutineContext,
+    strategy: &S,
+    loc: &ItemLocation,
+    mdat_ranges: &[MdatRange],
+    idat_range: Option<IdatFileRange>,
+    known_total: &AtomicU64,
+    total_len: &mut Option<u64>,
+    limits: &ResourceLimits,
+    job_pulse: Option<&zencodec::SharedPulse>,
+    mut peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
+    sel: &crate::layer_select::LayerSelection,
+) -> Result<S::Bytes, S::Error> {
+    let candidates = sel.a1lx_prefix_candidates()?;
+    for &limit in &candidates {
+        let buf = read_item_coro_limited(
+            ctx,
+            strategy,
+            loc,
+            mdat_ranges,
+            idat_range,
+            known_total,
+            total_len,
+            limits,
+            job_pulse,
+            peek_cache.as_deref_mut(),
+            Some(limit),
+        )
+        .await?;
+        if sel.prefix_satisfies_target(S::as_slice(&buf)) {
+            return Ok(buf);
+        }
+    }
+    read_item_coro(
+        ctx,
+        strategy,
+        loc,
+        mdat_ranges,
+        idat_range,
+        known_total,
+        total_len,
+        limits,
+        job_pulse,
+        peek_cache,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn read_item_coro_limited<S: DecodeBufStrategy>(
     ctx: &mut CoroutineContext,
     strategy: &S,
@@ -743,9 +792,10 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
                 *total_len = Some(len);
             }
             let tile_sel = crate::layer_select::LayerSelection::from_sparse_tile(meta, tile_idx)?;
+            let candidates = tile_sel.a1lx_prefix_candidates()?;
             let (off, raw_len) =
                 resolve_extent_range(&loc.extents()[0], mdat_ranges, idat_range, *total_len)?;
-            let len = match tile_sel.prefix_byte_limit {
+            let len = match candidates.first().copied() {
                 Some(lim) if lim <= raw_len => lim,
                 _ => raw_len,
             };
@@ -788,6 +838,36 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
                 ctx.read_many_at(&mut reqs).await?;
             }
         }
+        for (col_off, col) in col_range.enumerate() {
+            let tile_idx = row * cols + col;
+            let tile_sel = crate::layer_select::LayerSelection::from_sparse_tile(meta, tile_idx)?;
+            if tile_sel.target_layer.is_some()
+                && !tile_sel.prefix_satisfies_target(S::as_slice(&buffers[col_off]))
+            {
+                let loc = meta
+                    .tile_extents(tile_idx)
+                    .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
+                    .clone();
+                buffers[col_off] = read_item_coro_for_layer(
+                    ctx,
+                    strategy,
+                    &loc,
+                    mdat_ranges,
+                    idat_range,
+                    known_total,
+                    total_len,
+                    limits,
+                    job_pulse,
+                    if row == 0 && col == 0 {
+                        Some(peek_cache)
+                    } else {
+                        None
+                    },
+                    &tile_sel,
+                )
+                .await?;
+            }
+        }
         return Ok(buffers);
     }
 
@@ -800,7 +880,7 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
             .tile_extents(tile_idx)
             .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
             .clone();
-        let bytes = read_item_coro_limited(
+        let bytes = read_item_coro_for_layer(
             ctx,
             strategy,
             &loc,
@@ -815,7 +895,7 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
             } else {
                 None
             },
-            tile_sel.prefix_byte_limit,
+            &tile_sel,
         )
         .await?;
         buffers.push(bytes);
@@ -887,7 +967,7 @@ async fn decode_grid_tile_row<S: DecodeBufStrategy>(
                 .tile_extents(tile_idx)
                 .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
                 .clone();
-            let tile_buf = read_item_coro_limited(
+            let tile_buf = read_item_coro_for_layer(
                 ctx,
                 strategy,
                 &loc,
@@ -902,7 +982,7 @@ async fn decode_grid_tile_row<S: DecodeBufStrategy>(
                 } else {
                     None
                 },
-                tile_sel.prefix_byte_limit,
+                &tile_sel,
             )
             .await?;
             let frame = av1.decode_frame_with_selection(
@@ -1685,9 +1765,10 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             let cols = grid.columns as usize;
             let rows = grid.rows as usize;
             check_grid_tile_count(rows, cols, meta.grid_tile_count())?;
-            let crop_plan = super::grid_crop::GridCropPlan::new(
+            let crop_plan = super::grid_crop::GridCropPlan::new_with_transforms(
                 grid.output_width,
                 grid.output_height,
+                meta.pre_transforms(),
                 meta.clean_aperture().copied(),
                 probe_native.chroma_sampling,
                 cfg.apply_clean_aperture,
@@ -1695,7 +1776,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 plan.orientation_applied,
                 plan.will_bake,
             )?;
-            let mut stitched = if job.crop_hint.is_some() || crop_plan.clap_crop.is_some() {
+            let mut stitched = if job.crop_hint.is_some() || crop_plan.has_any_crop {
                 let (tile_w, tile_h) = if let Some(ispe) = meta
                     .tile_spatial_extents()
                     .filter(|s| s.width > 0 && s.height > 0)
@@ -1849,18 +1930,8 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                     cfg.alloc_pref,
                     stop,
                 )?;
-                if cfg.apply_clean_aperture
-                    && let Some(clap) = meta.clean_aperture().copied()
-                {
-                    let crop = crate::clap::CleanApertureCrop::resolve(
-                        stitched.width(),
-                        stitched.height(),
-                        clap,
-                        Some(probe_native.chroma_sampling),
-                    )?;
-                    stitched = crop.apply(stitched, cfg.alloc_pref, stop)?;
-                }
-            } else if let Some(crop) = crop_plan.clap_crop {
+            }
+            if let Some(crop) = crop_plan.clap_crop {
                 stitched = crop.apply(stitched, cfg.alloc_pref, stop)?;
             }
             let mut info = probe_native;
@@ -1870,7 +1941,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             (stitched, info)
         } else {
             let sel = crate::layer_select::LayerSelection::from_sparse_primary(&meta)?;
-            let primary_buf = read_item_coro_limited(
+            let primary_buf = read_item_coro_for_layer(
                 &mut ctx,
                 &strategy,
                 meta.primary_extents(),
@@ -1881,7 +1952,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 &job.limits,
                 job_pulse.as_ref(),
                 Some(&mut peek_cache),
-                sel.prefix_byte_limit,
+                &sel,
             )
             .await?;
             avif_probe = build_avif_probe(&meta, S::as_slice(&primary_buf), saw_moov);
@@ -2261,7 +2332,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
 
     // 7. Streaming Preserve path: Single-frame via `StripConverter`.
     let sel = crate::layer_select::LayerSelection::from_sparse_primary(&meta)?;
-    let primary_buf = read_item_coro_limited(
+    let primary_buf = read_item_coro_for_layer(
         &mut ctx,
         &strategy,
         meta.primary_extents(),
@@ -2272,7 +2343,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         &job.limits,
         job_pulse.as_ref(),
         Some(&mut peek_cache),
-        sel.prefix_byte_limit,
+        &sel,
     )
     .await?;
     let avif_probe = build_avif_probe(&meta, S::as_slice(&primary_buf), saw_moov);
@@ -2403,6 +2474,33 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
     let overlay = meta
         .overlay_config()
         .ok_or_else(|| at!(Error::Malformed("missing iovl overlay config")))?;
+    let layer_count = meta.overlay_layer_count();
+    let mut initial_has_alpha = false;
+    let mut initial_output_16 = probe_native.bit_depth > 8;
+    for i in 0..layer_count {
+        let layer = meta
+            .overlay_layer(i)
+            .ok_or_else(|| at!(Error::Malformed("overlay layer index out of bounds")))?;
+        if layer.alpha_extents().is_some() {
+            initial_has_alpha = true;
+        }
+        if layer.av1_config().is_some_and(|c| c.bit_depth > 8) {
+            initial_output_16 = true;
+        }
+    }
+
+    let hint = descriptor_with_cicp(&PixelFormat::RGB8_SRGB, probe_native);
+    let mut canvas = crate::overlay::IovlCanvas::new(
+        overlay.clone(),
+        layer_count,
+        Some(&hint),
+        initial_has_alpha,
+        initial_output_16,
+        cfg.prefer_8bit,
+        cfg.alloc_pref,
+        limits.max_memory_bytes,
+    )?;
+
     let props_fallback = ContainerProps::from_sparse(meta);
     let base_opts = FrameConvertOpts {
         prefer_8bit: cfg.prefer_8bit,
@@ -2410,22 +2508,79 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
         apply_clean_aperture: false,
         alloc_pref: cfg.alloc_pref,
     };
-    let mut decoded_layers = Vec::with_capacity(meta.overlay_layer_count());
 
-    for i in 0..meta.overlay_layer_count() {
+    for i in 0..layer_count {
         check_job_pulse(job_pulse)?;
         let layer = meta
             .overlay_layer(i)
             .ok_or_else(|| at!(Error::Malformed("overlay layer index out of bounds")))?;
-        let layer_props = ContainerProps::from_sparse_overlay_layer(layer, props_fallback);
 
-        let (layer_px, layer_chroma) = if let Some(grid) = layer.grid_config().cloned() {
+        // Validate container metadata/caps before off-canvas culling.
+        if let Some(grid) = layer.grid_config() {
             if layer.alpha_extents().is_some() || layer.alpha_tile_extents(0).is_some() {
                 return Err(at!(Error::Unsupported(
                     "grid overlay layer with alpha auxiliary items is not supported",
                 ))
                 .into());
             }
+            let tile_count = check_grid_tile_count(
+                grid.rows as usize,
+                grid.columns as usize,
+                layer.grid_tile_count(),
+            )?;
+            for t in 0..tile_count {
+                let _ = crate::layer_select::LayerSelection::from_sparse_overlay_tile(layer, t)?;
+            }
+        } else {
+            let _ = crate::layer_select::LayerSelection::from_sparse_overlay_layer(layer)?;
+        }
+
+        let raw_dims = layer
+            .grid_config()
+            .filter(|g| g.output_width > 0 && g.output_height > 0)
+            .map(|g| (g.output_width, g.output_height))
+            .or_else(|| layer.spatial_extents().map(|s| (s.width, s.height)));
+        if let Some((rw, rh)) = raw_dims.filter(|&(w, h)| w > 0 && h > 0) {
+            limits.check_dimensions(rw, rh).map_err(|_| {
+                at!(Error::ImageTooLarge {
+                    width: rw,
+                    height: rh,
+                })
+            })?;
+        }
+        let post_dims = crate::overlay::overlay_layer_post_transform_dims(
+            raw_dims,
+            layer.av1_config(),
+            layer.pre_transforms(),
+            layer.clean_aperture().copied(),
+            layer.rotation(),
+            layer.mirror(),
+            cfg.apply_clean_aperture,
+        )?;
+        if let Some((lw, lh)) = post_dims {
+            if crate::overlay::is_iovl_rect_off_canvas(overlay, i, lw, lh) {
+                continue;
+            }
+            let layer_has_alpha = layer.alpha_extents().is_some();
+            let layer_bd = layer
+                .av1_config()
+                .map_or(probe_native.bit_depth, |c| c.bit_depth);
+            let layer_bpp = if layer_bd > 8 && !cfg.prefer_8bit {
+                if layer_has_alpha { 8u64 } else { 6 }
+            } else if layer_has_alpha {
+                4
+            } else {
+                3
+            };
+            let est_layer_bytes = u64::from(lw)
+                .saturating_mul(u64::from(lh))
+                .saturating_mul(layer_bpp);
+            check_memory_limit(limits, canvas.byte_len().saturating_add(est_layer_bytes))?;
+        }
+
+        let layer_props = ContainerProps::from_sparse_overlay_layer(layer, props_fallback);
+
+        let (layer_px, layer_chroma) = if let Some(grid) = layer.grid_config().cloned() {
             let rows = grid.rows as usize;
             let cols = grid.columns as usize;
             let tile_count = check_grid_tile_count(rows, cols, layer.grid_tile_count())?;
@@ -2439,7 +2594,7 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
                     .tile_extents(t)
                     .ok_or_else(|| at!(Error::Malformed("overlay tile index out of bounds")))?
                     .clone();
-                let tile_buf = read_item_coro_limited(
+                let tile_buf = read_item_coro_for_layer(
                     ctx,
                     strategy,
                     &loc,
@@ -2450,7 +2605,7 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
                     limits,
                     job_pulse,
                     None,
-                    tile_sel.prefix_byte_limit,
+                    &tile_sel,
                 )
                 .await?;
                 let frame = av1.decode_frame_with_selection(
@@ -2495,7 +2650,7 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
             (stitched, first_chroma)
         } else {
             let sel = crate::layer_select::LayerSelection::from_sparse_overlay_layer(layer)?;
-            let primary_buf = read_item_coro_limited(
+            let primary_buf = read_item_coro_for_layer(
                 ctx,
                 strategy,
                 layer.primary_extents(),
@@ -2506,7 +2661,7 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
                 limits,
                 job_pulse,
                 None,
-                sel.prefix_byte_limit,
+                &sel,
             )
             .await?;
             let p_frame = av1.decode_frame_with_selection(
@@ -2569,18 +2724,14 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
             cfg.alloc_pref,
             stop,
         )?;
-        decoded_layers.push(layer_px);
+        let actual_layer_bytes = u64::from(layer_px.width())
+            .saturating_mul(u64::from(layer_px.height()))
+            .saturating_mul(layer_px.format().layout().bytes_per_pixel() as u64);
+        check_memory_limit(limits, canvas.byte_len().saturating_add(actual_layer_bytes))?;
+        canvas.composite_layer(i, &layer_px, limits.max_memory_bytes, stop)?;
     }
 
-    let hint = descriptor_with_cicp(&PixelFormat::RGB8_SRGB, probe_native);
-    let mut pixels = crate::overlay::composite_iovl(
-        overlay,
-        &decoded_layers,
-        Some(&hint),
-        cfg.prefer_8bit,
-        cfg.alloc_pref,
-        stop,
-    )?;
+    let mut pixels = canvas.into_pixel_buf()?;
     if !meta.pre_transforms().is_empty() {
         pixels = crate::overlay::apply_pre_transforms(
             pixels,

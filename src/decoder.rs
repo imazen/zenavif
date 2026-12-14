@@ -702,9 +702,19 @@ impl AvifDecoder {
                 self.config.alloc_pref,
             )?;
             let (out_w, out_h) = if let Some(ref mut info) = first_tile_info {
+                if !self.parser.pre_transforms().is_empty() {
+                    stitched = crate::overlay::apply_pre_transforms(
+                        stitched,
+                        self.parser.pre_transforms(),
+                        Some(info.chroma_sampling),
+                        self.config.apply_clean_aperture,
+                        self.config.alloc_pref,
+                        stop,
+                    )?;
+                }
                 let (cw, ch, clap_crop) = crate::clap::CleanApertureCrop::resolve_dims(
-                    width,
-                    height,
+                    stitched.width(),
+                    stitched.height(),
                     self.parser.clean_aperture().copied(),
                     info.chroma_sampling,
                     self.config.apply_clean_aperture,
@@ -737,8 +747,36 @@ impl AvifDecoder {
             gain_map: self.info.gain_map.clone(),
             depth_map: self.info.depth_map.clone(),
         };
-        let (pixels, info) =
-            self.decode_coded_item(&primary_data, sup, self.config.apply_clean_aperture, stop)?;
+        let has_pre = !self.parser.pre_transforms().is_empty();
+        let (mut pixels, mut info) = self.decode_coded_item(
+            &primary_data,
+            sup,
+            self.config.apply_clean_aperture && !has_pre,
+            stop,
+        )?;
+        if has_pre {
+            pixels = crate::overlay::apply_pre_transforms(
+                pixels,
+                self.parser.pre_transforms(),
+                Some(info.chroma_sampling),
+                self.config.apply_clean_aperture,
+                self.config.alloc_pref,
+                stop,
+            )?;
+            if self.config.apply_clean_aperture
+                && let Some(clap) = self.parser.clean_aperture().copied()
+            {
+                let crop = crate::clap::CleanApertureCrop::resolve(
+                    pixels.width(),
+                    pixels.height(),
+                    clap,
+                    Some(info.chroma_sampling),
+                )?;
+                pixels = crop.apply(pixels, self.config.alloc_pref, stop)?;
+            }
+            info.width = pixels.width();
+            info.height = pixels.height();
+        }
         self.info = info;
         Ok(pixels)
     }

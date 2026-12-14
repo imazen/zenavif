@@ -122,7 +122,8 @@ impl Av1FrameBackend {
         stop: &(impl Stop + ?Sized),
     ) -> Result<DecodedAv1Frame> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-        let data = sel.slice_for_layer(data)?;
+        let resolved = sel.resolve_data_for_layer(data)?;
+        let data = resolved.bytes.as_ref();
         match self {
             Self::Rav1dSafe {
                 rav1d,
@@ -147,8 +148,14 @@ impl Av1FrameBackend {
                             .at()
                     })?;
                     let mut temp = ManagedRav1d::new(decoder);
-                    temp.decode_layered_frame(data, sel.target_layer, context, stop)
-                        .map(DecodedAv1Frame::Rav1dSafe)
+                    temp.decode_layered_frame(
+                        data,
+                        sel.target_layer,
+                        &resolved.visible_spatial_ids,
+                        context,
+                        stop,
+                    )
+                    .map(DecodedAv1Frame::Rav1dSafe)
                 }
             }
             #[cfg(feature = "zenav1-aom")]
@@ -161,7 +168,7 @@ impl Av1FrameBackend {
                         "a1op operating point > 0 is not supported on Zenav1Aom backend"
                     )));
                 }
-                if sel.target_layer.is_some() && sel.prefix_byte_limit.is_none() {
+                if sel.target_layer.is_some() && !resolved.has_a1lx_bound {
                     return Err(at!(Error::Unsupported(
                         "lsel layer selection without a1lx indexing requires Rav1dSafe backend"
                     )));
@@ -171,9 +178,7 @@ impl Av1FrameBackend {
             }
             #[cfg(feature = "unsafe-asm")]
             Self::Rav1dFfi(ffi) => {
-                if sel.op_index > 0
-                    || (sel.target_layer.is_some() && sel.prefix_byte_limit.is_none())
-                {
+                if sel.op_index > 0 || (sel.target_layer.is_some() && !resolved.has_a1lx_bound) {
                     return Err(at!(Error::Unsupported(
                         "a1op/lsel layered selection without a1lx requires safe Rav1dSafe backend"
                     )));

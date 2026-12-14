@@ -82,11 +82,12 @@ impl ManagedRav1d {
         &mut self,
         data: &[u8],
         target_layer: Option<u8>,
+        visible_spatial_ids: &[u8],
         context: &'static str,
         stop: &(impl Stop + ?Sized),
     ) -> Result<Frame> {
         self.with_decoder(stop, |decoder| {
-            decode_rav1d_layered_inner(decoder, data, target_layer, context)
+            decode_rav1d_layered_inner(decoder, data, target_layer, visible_spatial_ids, context)
         })
     }
 }
@@ -402,7 +403,34 @@ impl ManagedAvifDecoder {
             )));
         }
 
+        let mut info = self.probe_info()?;
         let layer_count = self.parser.overlay_layer_count();
+        let mut initial_has_alpha = false;
+        let mut initial_output_16 = info.bit_depth > 8;
+        for idx in 0..layer_count {
+            let layer = self
+                .parser
+                .overlay_layer(idx)
+                .ok_or_else(|| at!(Error::Malformed("overlay layer index out of bounds")))?;
+            if layer.alpha_data().is_some() {
+                initial_has_alpha = true;
+            }
+            if layer.av1_config().is_some_and(|c| c.bit_depth > 8) {
+                initial_output_16 = true;
+            }
+        }
+        let hint = crate::convert::descriptor_with_cicp(&zenpixels::PixelFormat::RGB8_SRGB, &info);
+        let mut canvas = crate::overlay::IovlCanvas::new(
+            overlay.clone(),
+            layer_count,
+            Some(&hint),
+            initial_has_alpha,
+            initial_output_16,
+            self.prefer_8bit,
+            self.alloc_pref,
+            None,
+        )?;
+
         let props_fallback = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
         let base_opts = FrameConvertOpts {
             prefer_8bit: self.prefer_8bit,
@@ -410,7 +438,6 @@ impl ManagedAvifDecoder {
             apply_clean_aperture: false,
             alloc_pref: self.alloc_pref,
         };
-        let mut decoded_layers = Vec::with_capacity(layer_count);
 
         for idx in 0..layer_count {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -418,14 +445,49 @@ impl ManagedAvifDecoder {
                 .parser
                 .overlay_layer(idx)
                 .ok_or_else(|| at!(Error::Malformed("overlay layer index out of bounds")))?;
-            let layer_props = ContainerProps::from_overlay_layer(&layer, props_fallback);
 
-            let (layer_px, layer_chroma) = if let Some(grid) = layer.grid_config().cloned() {
+            if let Some(grid) = layer.grid_config() {
                 if layer.alpha_data().is_some() || layer.alpha_tile_data(0).is_some() {
                     return Err(at!(Error::Unsupported(
                         "grid overlay layer with alpha auxiliary items is not supported",
                     )));
                 }
+                let tile_count = super::grid::check_grid_tile_count(
+                    grid.rows as usize,
+                    grid.columns as usize,
+                    layer.grid_tile_count(),
+                )?;
+                for t in 0..tile_count {
+                    let _ =
+                        crate::layer_select::LayerSelection::from_parser_overlay_tile(&layer, t)?;
+                }
+            } else {
+                let _ = crate::layer_select::LayerSelection::from_parser_overlay_layer(&layer)?;
+            }
+
+            let raw_dims = layer
+                .grid_config()
+                .filter(|g| g.output_width > 0 && g.output_height > 0)
+                .map(|g| (g.output_width, g.output_height))
+                .or_else(|| layer.spatial_extents().map(|s| (s.width, s.height)));
+            let post_dims = crate::overlay::overlay_layer_post_transform_dims(
+                raw_dims,
+                layer.av1_config(),
+                layer.pre_transforms(),
+                layer.clean_aperture().copied(),
+                layer.rotation(),
+                layer.mirror(),
+                self.apply_clean_aperture,
+            )?;
+            if let Some((lw, lh)) = post_dims
+                && crate::overlay::is_iovl_rect_off_canvas(&overlay, idx, lw, lh)
+            {
+                continue;
+            }
+
+            let layer_props = ContainerProps::from_overlay_layer(&layer, props_fallback);
+
+            let (layer_px, layer_chroma) = if let Some(grid) = layer.grid_config().cloned() {
                 let rows = grid.rows as usize;
                 let cols = grid.columns as usize;
                 let tile_count =
@@ -520,19 +582,10 @@ impl ManagedAvifDecoder {
                 self.alloc_pref,
                 stop,
             )?;
-            decoded_layers.push(layer_px);
+            canvas.composite_layer(idx, &layer_px, None, stop)?;
         }
 
-        let mut info = self.probe_info()?;
-        let hint = crate::convert::descriptor_with_cicp(&zenpixels::PixelFormat::RGB8_SRGB, &info);
-        let mut pixels = crate::overlay::composite_iovl(
-            &overlay,
-            &decoded_layers,
-            Some(&hint),
-            self.prefer_8bit,
-            self.alloc_pref,
-            stop,
-        )?;
+        let mut pixels = canvas.into_pixel_buf()?;
         if !self.parser.pre_transforms().is_empty() {
             pixels = crate::overlay::apply_pre_transforms(
                 pixels,
@@ -563,11 +616,12 @@ impl ManagedAvifDecoder {
 }
 
 /// Decode a single AV1 temporal unit with `all_layers = true` (or custom `operating_point`)
-/// and pick the requested spatial layer frame.
+/// and pick the requested spatial layer frame by matching its AV1 `spatial_id`.
 fn decode_rav1d_layered_inner(
     decoder: &mut Rav1dDecoder,
     data: &[u8],
     target_layer: Option<u8>,
+    visible_spatial_ids: &[u8],
     context: &'static str,
 ) -> Result<Frame> {
     let mut frames = Vec::new();
@@ -590,10 +644,31 @@ fn decode_rav1d_layered_inner(
             msg: context,
         }));
     }
-    match target_layer {
-        Some(k) if (k as usize) < frames.len() => Ok(frames.swap_remove(k as usize)),
-        _ => Ok(frames.pop().expect("checked non-empty")),
+    let Some(target) = target_layer else {
+        return Ok(frames.pop().expect("checked non-empty"));
+    };
+    if frames.len() == visible_spatial_ids.len() {
+        if let Some((frame, _)) = frames
+            .into_iter()
+            .zip(visible_spatial_ids.iter().copied())
+            .rfind(|&(_, sid)| sid == target)
+        {
+            return Ok(frame);
+        }
+        return Err(at!(Error::Decode {
+            code: -1,
+            msg: "lsel target spatial layer not present in decoded frames",
+        }));
     }
+    if let Some(pos) = visible_spatial_ids.iter().rposition(|&sid| sid == target)
+        && pos < frames.len()
+    {
+        return Ok(frames.swap_remove(pos));
+    }
+    Err(at!(Error::Decode {
+        code: -1,
+        msg: "lsel target spatial layer not present in decoded frames",
+    }))
 }
 
 /// Decode a single AV1 frame on a `Rav1dDecoder`, handling progressive/multi-layer
@@ -659,5 +734,52 @@ mod tests {
             managed.decode(&enough::Unstoppable).unwrap_err().error(),
             Error::InvalidState(_)
         ));
+    }
+
+    #[test]
+    fn decode_rav1d_layered_selects_by_spatial_id_not_output_index() {
+        // Synthesize a 2-layer AV1 temporal unit with non-consecutive spatial IDs [1, 2]
+        // (no spatial_id 0): Layer 1 is 5x3 (mono_5x3_8b_full), Layer 2 is 5x3 with
+        // modified pixel payload or same dimensions; `lsel = 1` must match spatial_id 1
+        // (frames[0]), NOT output index 1 (frames[1] = spatial_id 2).
+        let base = include_bytes!("../../tests/vectors/zenavif/mono_5x3_8b_full.avif");
+        let parser = zenavif_parse::AvifParser::from_bytes(base).unwrap();
+        let primary = parser.primary_data().unwrap();
+        // primary is TD(0..2) + SeqHdr(2..9) + Frame(9..44)
+        let td_seq = &primary[..9];
+        let frame_raw = &primary[9..];
+        let b0 = frame_raw[0];
+        assert_eq!((b0 >> 3) & 0x0F, 6);
+        assert_eq!(b0 & 0x04, 0);
+
+        let mut tu = Vec::new();
+        tu.extend_from_slice(td_seq);
+        // Frame with spatial_id = 1 (extension byte = 1 << 3 = 0x08)
+        tu.push(b0 | 0x04);
+        tu.push(0x08);
+        tu.extend_from_slice(&frame_raw[1..]);
+        // Frame with spatial_id = 2 (extension byte = 2 << 3 = 0x10)
+        tu.push(b0 | 0x04);
+        tu.push(0x10);
+        tu.extend_from_slice(&frame_raw[1..]);
+
+        let mut settings = rav1d_safe::Settings::default();
+        settings.threads = 1;
+        settings.all_layers = true;
+        let mut decoder = Rav1dDecoder::with_settings(settings).unwrap();
+        let picked =
+            decode_rav1d_layered_inner(&mut decoder, &tu, Some(1), &[1, 2], "layered test")
+                .unwrap();
+        assert_eq!((picked.width(), picked.height()), (5, 3));
+
+        // Requesting spatial_id 0 (absent from [1, 2]) must fail rather than returning sid=1.
+        let mut settings2 = rav1d_safe::Settings::default();
+        settings2.threads = 1;
+        settings2.all_layers = true;
+        let mut decoder2 = Rav1dDecoder::with_settings(settings2).unwrap();
+        assert!(
+            decode_rav1d_layered_inner(&mut decoder2, &tu, Some(0), &[1, 2], "missing sid")
+                .is_err()
+        );
     }
 }

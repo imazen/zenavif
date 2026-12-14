@@ -530,33 +530,75 @@ pub(crate) struct YuvScratch {
     float: Vec<f32>,
 }
 
-fn scratch_len(chroma_width: usize, width: usize) -> usize {
+fn scratch_len(chroma_width: usize, width: usize) -> Option<usize> {
     chroma_width
         .checked_mul(2)
         .and_then(|n| width.checked_mul(2).and_then(|m| n.checked_add(m)))
-        .expect("YUV row workspace size overflow")
 }
 
 impl YuvScratch {
+    pub(crate) fn try_prepare(
+        &mut self,
+        width: usize,
+        bit_depth: u8,
+        pref: crate::alloc_util::AllocPref,
+    ) -> crate::error::Result<()> {
+        let n = scratch_len(width.div_ceil(2), width)
+            .ok_or_else(|| whereat::at!(crate::error::Error::OutOfMemory))?;
+        let fallible = crate::alloc_util::resolve_fallible(pref, true);
+        if bit_depth <= 12 {
+            if fallible {
+                self.int
+                    .try_reserve(n.saturating_sub(self.int.len()))
+                    .map_err(|_| {
+                        whereat::at!(crate::error::Error::ResourceLimit(format!(
+                            "out of memory allocating {} bytes",
+                            n.saturating_mul(core::mem::size_of::<u16>())
+                        )))
+                    })?;
+            }
+            self.int.resize(n, 0);
+        } else {
+            if fallible {
+                self.float
+                    .try_reserve(n.saturating_sub(self.float.len()))
+                    .map_err(|_| {
+                        whereat::at!(crate::error::Error::ResourceLimit(format!(
+                            "out of memory allocating {} bytes",
+                            n.saturating_mul(core::mem::size_of::<f32>())
+                        )))
+                    })?;
+            }
+            self.float.resize(n, 0.0);
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_prepare_8(
         &mut self,
         width: usize,
     ) -> Result<(), std::collections::TryReserveError> {
-        let n = scratch_len(width.div_ceil(2), width);
+        let n = scratch_len(width.div_ceil(2), width).expect("YUV row workspace size overflow");
         self.int.try_reserve(n.saturating_sub(self.int.len()))?;
         self.int.resize(n, 0);
         Ok(())
     }
 
     fn int_rows(&mut self, cw: usize, width: usize) -> (&mut [u16], &mut [u16], &mut [u16]) {
-        self.int.resize(scratch_len(cw, width), 0);
+        let n = scratch_len(cw, width).expect("YUV row workspace size overflow");
+        if self.int.len() != n {
+            self.int.resize(n, 0);
+        }
         let (mid, full) = self.int.split_at_mut(2 * cw);
         let (u, v) = full.split_at_mut(width);
         (mid, u, v)
     }
 
     fn float_rows(&mut self, cw: usize, width: usize) -> (&mut [f32], &mut [f32], &mut [f32]) {
-        self.float.resize(scratch_len(cw, width), 0.0);
+        let n = scratch_len(cw, width).expect("YUV row workspace size overflow");
+        if self.float.len() != n {
+            self.float.resize(n, 0.0);
+        }
         let (mid, full) = self.float.split_at_mut(2 * cw);
         let (u, v) = full.split_at_mut(width);
         (mid, u, v)

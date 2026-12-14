@@ -50,6 +50,7 @@ pub struct AvifStreamingDecoder {
     pub(super) grid_cols: u32,
     pub(super) current_grid_row: u32,
     pub(super) grid_coded_y: u32,
+    pub(super) grid_coded_width: u32,
     pub(super) grid_coded_height: u32,
     pub(super) grid_clap: Option<crate::clap::CleanApertureCrop>,
     pub(super) expected_tile: Option<(u32, u32, PixelFormat)>,
@@ -222,15 +223,12 @@ impl AvifStreamingDecoder {
                         &self.pulse,
                     )?;
 
-                let coded_w = self
-                    .grid_clap
-                    .map_or(self.output_width as usize, |c| (c.x + c.width) as usize);
                 crate::decoder_managed::grid::validate_grid_row_coverage(
                     &tiles,
                     &mut self.expected_tile,
                     self.grid_rows as usize,
                     self.grid_cols as usize,
-                    coded_w,
+                    self.grid_coded_width as usize,
                     self.grid_coded_height as usize,
                 )?;
 
@@ -310,6 +308,7 @@ mod tests {
             grid_cols: 2,
             current_grid_row: 0,
             grid_coded_y: 0,
+            grid_coded_width: 8,
             grid_coded_height: 4,
             grid_clap: None,
             expected_tile: None,

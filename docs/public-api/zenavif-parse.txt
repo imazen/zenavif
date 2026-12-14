@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif-parse.txt 445 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 48 lines (48 hidden + 0 excluded-feature)
+# files: zenavif-parse.txt 446 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 48 lines (48 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -14,7 +14,7 @@
 #   pub types (struct/enum/trait/alias)        43
 #   pub consts/statics                         14
 #   free functions                              3
-#   inherent methods                          193
+#   inherent methods                          194
 #   struct fields                             129
 #   enum variants                              13
 #   re-exports                                  3
@@ -23,9 +23,9 @@
 #   auto-trait exceptions                       2
 #
 # per-module pub lines:
-#   (root)                          399
+#   (root)                          400
 
-## items (399 lines)
+## items (400 lines)
 
 pub mod zenavif_parse
 pub use Stop
@@ -336,6 +336,7 @@ pub fn SeekableAnimationParser<R>::frame_timing(&self, usize) -> Result<Animatio
 pub fn SeekableAnimationParser<R>::is_sync_frame(&self, usize) -> bool
 pub fn SeekableAnimationParser<R>::major_brand(&self) -> &[u8; 4]
 pub fn SeekableAnimationParser<R>::new(R, &DecodeConfig, &dyn enough::Stop) -> Result<Self>
+pub fn SeekableAnimationParser<R>::new_with_max_input_bytes(R, &DecodeConfig, core::option::Option<u64>, &dyn enough::Stop) -> Result<Self>
 pub fn SeekableAnimationParser<R>::read_frame(&mut self, usize) -> Result<OwnedAnimationFrame>
 pub struct SparseAvifMeta
 pub fn SparseAvifMeta::alpha_extents(&self) -> core::option::Option<&ItemLocation>

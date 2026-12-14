@@ -43,6 +43,7 @@ pub(crate) struct StripConfig {
     pub(crate) bit_depth: u8,
     pub(crate) yuv_range: YuvRange,
     pub(crate) yuv_matrix: YuvMatrix,
+    pub(crate) is_identity: bool,
     pub(crate) alpha_range: ColorRange,
     pub(crate) alpha_bit_depth: u8,
     pub(crate) premultiplied: bool,
@@ -91,6 +92,9 @@ impl StripConverter {
         descriptor: PixelFormat,
     ) -> Result<Self, StripFrameSource> {
         if !matches!(cfg.bit_depth, 8 | 10 | 12) {
+            return Err(source);
+        }
+        if cfg.is_identity && cfg.chroma_sampling != ChromaSampling::Cs444 {
             return Err(source);
         }
         if !validate_source_planes(&source, cfg.bit_depth, cfg.chroma_sampling) {
@@ -250,8 +254,12 @@ fn validate_source_planes(
         }
         #[cfg(feature = "zenav1-aom")]
         StripFrameSource::Aom { primary, alpha } => {
-            let _ = (primary, alpha);
-            true
+            let _ = alpha;
+            matches!(chroma, ChromaSampling::Monochrome)
+                || (!matches!(chroma, ChromaSampling::Cs444)
+                    || (primary.width_uv >= primary.width
+                        && primary.u.len() >= primary.width_uv * primary.height
+                        && primary.v.len() >= primary.width_uv * primary.height))
         }
     }
 }
@@ -543,6 +551,27 @@ fn downscale_cropped_rows<Src: Copy, Dst: bytemuck::Pod + zenpixels::PixelElemen
     Ok(())
 }
 
+fn expand_identity_8(v: u16, limited: bool) -> u16 {
+    if limited {
+        let c = u32::from(v.saturating_sub(16)).min(219);
+        ((c * 255 + 109) / 219) as u16
+    } else {
+        v
+    }
+}
+
+fn expand_identity_16(v: u16, bit_depth: u8, limited: bool) -> u16 {
+    if limited {
+        let max = (1u32 << bit_depth) - 1;
+        let smin = 16u32 << (bit_depth - 8);
+        let span = 219u32 << (bit_depth - 8);
+        let c = u32::from(v).saturating_sub(smin).min(span);
+        ((c * max + span / 2) / span) as u16
+    } else {
+        v
+    }
+}
+
 fn yuv8_to_pixels<P: yuv_convert::StripPixel>(
     source: &StripFrameSource,
     cfg: StripConfig,
@@ -551,6 +580,7 @@ fn yuv8_to_pixels<P: yuv_convert::StripPixel>(
     strip_height: usize,
     out: &mut [P],
 ) -> Result<()> {
+    let limited = matches!(cfg.yuv_range, YuvRange::Limited);
     match source {
         StripFrameSource::Rav1d { primary, .. } => {
             let Planes::Depth8(planes) = primary.planes() else {
@@ -579,10 +609,26 @@ fn yuv8_to_pixels<P: yuv_convert::StripPixel>(
             let v_view = planes
                 .v()
                 .ok_or_else(|| at!(Error::Malformed("Missing V plane")))?;
+            if cfg.is_identity {
+                let w = cfg.buffer_width;
+                for row in 0..strip_height {
+                    let g_row = &y_view.row(y_start + row)[..w];
+                    let b_row = &u_view.row(y_start + row)[..w];
+                    let r_row = &v_view.row(y_start + row)[..w];
+                    let out_row = &mut out[row * w..][..w];
+                    for x in 0..w {
+                        out_row[x] = P::from_rgb16(
+                            expand_identity_8(u16::from(r_row[x]), limited),
+                            expand_identity_8(u16::from(g_row[x]), limited),
+                            expand_identity_8(u16::from(b_row[x]), limited),
+                            255,
+                        );
+                    }
+                }
+                return Ok(());
+            }
             if !matches!(sampling, ChromaSubsampling::Cs444) {
-                scratch
-                    .try_prepare_8(cfg.buffer_width)
-                    .map_err(|_| at!(Error::OutOfMemory))?;
+                scratch.try_prepare(cfg.buffer_width, 8, cfg.alloc_pref)?;
             }
             yuv_convert::yuv8_to_rgbx_strip_with_scratch::<P>(
                 sampling,
@@ -618,6 +664,29 @@ fn yuv8_to_pixels<P: yuv_convert::StripPixel>(
                 );
                 return Ok(());
             };
+            if cfg.is_identity {
+                let w = cfg.buffer_width;
+                let uv_stride = primary.width_uv;
+                for row in 0..strip_height {
+                    let sy = y_start + row;
+                    let g_row = &primary.y[sy * w..][..w];
+                    let b_row = &primary.u[sy * uv_stride..][..w];
+                    let r_row = &primary.v[sy * uv_stride..][..w];
+                    let out_row = &mut out[row * w..][..w];
+                    for x in 0..w {
+                        out_row[x] = P::from_rgb16(
+                            expand_identity_8(r_row[x], limited) & 0xFF,
+                            expand_identity_8(g_row[x], limited) & 0xFF,
+                            expand_identity_8(b_row[x], limited) & 0xFF,
+                            255,
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            if !matches!(sampling, ChromaSubsampling::Cs444) {
+                scratch.try_prepare(cfg.buffer_width, 8, cfg.alloc_pref)?;
+            }
             yuv_convert::yuv16_to_rgbx_strip_with_scratch::<P>(
                 sampling,
                 &primary.y,
@@ -649,6 +718,8 @@ fn yuv16_to_pixels<P: yuv_convert::StripPixel>(
     strip_height: usize,
     out: &mut [P],
 ) -> Result<()> {
+    let limited = matches!(cfg.yuv_range, YuvRange::Limited);
+    let max = ((1u32 << cfg.bit_depth) - 1) as u16;
     match source {
         StripFrameSource::Rav1d { primary, .. } => {
             let Planes::Depth16(planes) = primary.planes() else {
@@ -677,6 +748,27 @@ fn yuv16_to_pixels<P: yuv_convert::StripPixel>(
             let v_view = planes
                 .v()
                 .ok_or_else(|| at!(Error::Malformed("Missing V plane")))?;
+            if cfg.is_identity {
+                let w = cfg.buffer_width;
+                for row in 0..strip_height {
+                    let g_row = &y_view.row(y_start + row)[..w];
+                    let b_row = &u_view.row(y_start + row)[..w];
+                    let r_row = &v_view.row(y_start + row)[..w];
+                    let out_row = &mut out[row * w..][..w];
+                    for x in 0..w {
+                        out_row[x] = P::from_rgb16(
+                            expand_identity_16(r_row[x], cfg.bit_depth, limited),
+                            expand_identity_16(g_row[x], cfg.bit_depth, limited),
+                            expand_identity_16(b_row[x], cfg.bit_depth, limited),
+                            max,
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            if !matches!(sampling, ChromaSubsampling::Cs444) {
+                scratch.try_prepare(cfg.buffer_width, cfg.bit_depth, cfg.alloc_pref)?;
+            }
             yuv_convert::yuv16_to_rgbx_strip_with_scratch::<P>(
                 sampling,
                 y_view.as_slice(),
@@ -712,6 +804,29 @@ fn yuv16_to_pixels<P: yuv_convert::StripPixel>(
                 );
                 return Ok(());
             };
+            if cfg.is_identity {
+                let w = cfg.buffer_width;
+                let uv_stride = primary.width_uv;
+                for row in 0..strip_height {
+                    let sy = y_start + row;
+                    let g_row = &primary.y[sy * w..][..w];
+                    let b_row = &primary.u[sy * uv_stride..][..w];
+                    let r_row = &primary.v[sy * uv_stride..][..w];
+                    let out_row = &mut out[row * w..][..w];
+                    for x in 0..w {
+                        out_row[x] = P::from_rgb16(
+                            expand_identity_16(r_row[x], cfg.bit_depth, limited),
+                            expand_identity_16(g_row[x], cfg.bit_depth, limited),
+                            expand_identity_16(b_row[x], cfg.bit_depth, limited),
+                            max,
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            if !matches!(sampling, ChromaSubsampling::Cs444) {
+                scratch.try_prepare(cfg.buffer_width, cfg.bit_depth, cfg.alloc_pref)?;
+            }
             yuv_convert::yuv16_to_rgbx_strip_with_scratch::<P>(
                 sampling,
                 &primary.y,
