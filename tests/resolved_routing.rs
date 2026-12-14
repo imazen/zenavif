@@ -614,10 +614,7 @@ fn film_grain_is_queried_encoded_replayed_and_never_dropped() {
     };
     table.scaling_points_y[0] = [0, 80];
     table.scaling_points_y[1] = [255, 80];
-    let grain = SvtFilmGrainConfig {
-        table: Some(table),
-        ..Default::default()
-    };
+    let grain = SvtFilmGrainConfig::new().with_table(table);
     let cfg = config(Av1Backend::Zenav1Svt).with_svt_film_grain(grain);
     let source = PlanInput::rgb8(32, 32);
     let route = cfg
@@ -685,10 +682,8 @@ fn film_grain_is_queried_encoded_replayed_and_never_dropped() {
         )
         .is_err()
     );
-    let invalid = config(Av1Backend::Zenav1Svt).with_svt_film_grain(SvtFilmGrainConfig {
-        denoise_strength: 51,
-        ..Default::default()
-    });
+    let invalid =
+        config(Av1Backend::Zenav1Svt).with_svt_film_grain(SvtFilmGrainConfig::denoise(51));
     assert!(
         invalid
             .resolve_route(RoutingRequest::default(), source)

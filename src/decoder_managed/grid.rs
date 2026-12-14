@@ -53,11 +53,15 @@ impl ManagedAvifDecoder {
         )
         .with_native_gray(self.native_gray);
 
-        let tile_pulse = if self.backend.is_single_frame() {
-            None
-        } else {
-            pulse
-        };
+        let is_single_frame = self.backend.is_single_frame();
+        let mut tile_batch = super::frame_backend::AomBatchPulse::new(
+            is_single_frame
+                .then_some(pulse)
+                .flatten()
+                .map(|p| p.as_pulse()),
+            tile_count,
+            "tile",
+        );
         let loop_res: Result<()> = (|| {
             for i in 0..tile_count {
                 stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -67,13 +71,25 @@ impl ManagedAvifDecoder {
                     .tile_data(i)
                     .map_err(|e| e.map_error(Error::Parse))?;
                 let sel = crate::layer_select::LayerSelection::from_parser_tile(&self.parser, i)?;
-                let frame = self.backend.decode_frame_with_selection_pulse(
-                    &tile_data,
-                    sel,
-                    "Failed to decode grid tile",
-                    tile_pulse,
-                    stop,
-                )?;
+                let frame = if is_single_frame {
+                    tile_batch.next_item(|p| {
+                        self.backend.decode_frame_with_selection_borrowed_pulse(
+                            &tile_data,
+                            sel,
+                            "Failed to decode grid tile",
+                            p,
+                            stop,
+                        )
+                    })?
+                } else {
+                    self.backend.decode_frame_with_selection_pulse(
+                        &tile_data,
+                        sel,
+                        "Failed to decode grid tile",
+                        pulse,
+                        stop,
+                    )?
+                };
                 let (tile_w, tile_h, tile_bd, tile_mono) = frame.dims_depth_mono();
                 stitcher.precheck_decoded_tile_with_mono(
                     tile_w,
@@ -149,11 +165,12 @@ impl ManagedAvifDecoder {
         stop: &(impl Stop + ?Sized),
     ) -> Result<()> {
         self.reject_grid_alpha()?;
-        let tile_pulse = if self.backend.is_single_frame() {
-            None
-        } else {
-            pulse
-        };
+        let is_single_frame = self.backend.is_single_frame();
+        let total_tiles = self
+            .parser
+            .grid_config()
+            .map(|g| usize::from(g.rows).saturating_mul(usize::from(g.columns)))
+            .unwrap_or(cols);
         for col in 0..cols {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
             let tile_idx = grid_row * cols + col;
@@ -163,13 +180,35 @@ impl ManagedAvifDecoder {
                 .map_err(|e| e.map_error(Error::Parse))?;
             let sel =
                 crate::layer_select::LayerSelection::from_parser_tile(&self.parser, tile_idx)?;
-            let frame = self.backend.decode_frame_with_selection_pulse(
-                &tile_data,
-                sel,
-                "Failed to decode grid tile",
-                tile_pulse,
-                stop,
-            )?;
+            let frame = if is_single_frame {
+                if let Some(p) = pulse
+                    && grid_row == 0
+                    && col == 0
+                {
+                    let _ = p
+                        .as_pulse()
+                        .set_total(zencodec::how_far::Total::Estimated(total_tiles as u64));
+                }
+                let f = self.backend.decode_frame_with_selection_pulse(
+                    &tile_data,
+                    sel,
+                    "Failed to decode grid tile",
+                    None,
+                    stop,
+                )?;
+                if let Some(p) = pulse {
+                    zencodec::how_far::Report::advance(p.as_pulse(), 1);
+                }
+                f
+            } else {
+                self.backend.decode_frame_with_selection_pulse(
+                    &tile_data,
+                    sel,
+                    "Failed to decode grid tile",
+                    pulse,
+                    stop,
+                )?
+            };
             let (tw, th, tbd, tmono) = frame.dims_depth_mono();
             stitcher.precheck_decoded_tile(tw, th, tbd, tmono, self.prefer_8bit)?;
             let pixels = self.convert_tile_frame(frame, stop)?;

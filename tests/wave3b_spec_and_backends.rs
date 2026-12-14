@@ -1033,6 +1033,7 @@ fn iovl_multi_layer_negative_offsets_alpha_fill_and_parity() {
 
     #[cfg(feature = "zenav1-aom")]
     {
+        use std::sync::atomic::{AtomicU64, Ordering};
         let (_, _, _, aom_bytes) = assert_all_paths_identical(
             &avif_iovl,
             DecodeBackend::Zenav1Aom,
@@ -1040,6 +1041,70 @@ fn iovl_multi_layer_negative_offsets_alpha_fill_and_parity() {
             "iovl_composite_aom",
         );
         assert_eq!(aom_bytes, all_bytes);
+
+        #[derive(Clone, Default)]
+        struct OverlayPulse(std::sync::Arc<AtomicU64>);
+        impl enough::Stop for OverlayPulse {
+            fn check(&self) -> std::result::Result<(), enough::StopReason> {
+                Ok(())
+            }
+        }
+        impl zencodec::how_far::Report for OverlayPulse {
+            fn advance(&self, completed: u64) {
+                self.0.fetch_add(completed, Ordering::Relaxed);
+            }
+        }
+        impl zencodec::how_far::ChildPulse for OverlayPulse {
+            fn finish(
+                self: Box<Self>,
+                _outcome: zencodec::how_far::Outcome,
+            ) -> std::result::Result<(), zencodec::how_far::PlanError> {
+                Ok(())
+            }
+        }
+        impl zencodec::how_far::Pulse for OverlayPulse {
+            fn split(
+                &self,
+                _execution: zencodec::how_far::Execution,
+                parts: &[zencodec::how_far::PhaseSpec<'_>],
+            ) -> std::result::Result<Vec<zencodec::how_far::Child<'_>>, zencodec::how_far::PlanError>
+            {
+                zencodec::how_far::PhaseSpec::validate_split(parts)?;
+                Ok(parts
+                    .iter()
+                    .map(|_| zencodec::how_far::Child::new(self.clone()))
+                    .collect())
+            }
+            fn set_total(
+                &self,
+                _total: zencodec::how_far::Total,
+            ) -> std::result::Result<(), zencodec::how_far::PlanError> {
+                Ok(())
+            }
+            fn share(
+                &self,
+            ) -> std::result::Result<zencodec::SharedPulse, zencodec::how_far::PlanError>
+            {
+                Ok(zencodec::SharedPulse::new(self.clone()))
+            }
+        }
+
+        let count = std::sync::Arc::new(AtomicU64::new(0));
+        let pulse = zencodec::SharedPulse::new(OverlayPulse(std::sync::Arc::clone(&count)));
+        let mut cfg = AvifDecoderConfig::new();
+        *cfg.inner_mut() = DecoderConfig::new().decode_backend(DecodeBackend::Zenav1Aom);
+        let out = cfg
+            .job()
+            .with_pulse(pulse)
+            .decoder(std::borrow::Cow::Borrowed(&avif_iovl), &[])
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!((out.width(), out.height()), (24, 20));
+        assert!(
+            count.load(Ordering::Relaxed) > 0,
+            "AOM iovl overlay decode must report non-zero progress"
+        );
     }
 }
 

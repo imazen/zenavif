@@ -440,6 +440,16 @@ impl AnimationDecoder {
     ///
     /// Returns [`Error::Unsupported`] / [`Error::InvalidParameters`] if the file is not animated.
     pub fn new(data: &[u8], config: &DecoderConfig) -> Result<Self> {
+        Self::new_with_pulse(data, config, None, &enough::Unstoppable)
+    }
+
+    pub(crate) fn new_with_pulse(
+        data: &[u8],
+        config: &DecoderConfig,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<Self> {
+        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
         let inner = ManagedAvifDecoder::new_for_animation(data, config)?;
 
         let anim_info = inner
@@ -473,10 +483,13 @@ impl AnimationDecoder {
 
         #[cfg(feature = "zenav1-aom")]
         let aom_frames = if config.decode_backend == crate::DecodeBackend::Zenav1Aom {
-            Some(Self::decode_all_frames_aom(&inner, &info)?)
+            Some(Self::decode_all_frames_aom(&inner, &info, pulse, stop)?)
         } else {
+            let _ = (pulse, stop);
             None
         };
+        #[cfg(not(feature = "zenav1-aom"))]
+        let _ = (pulse, stop);
 
         Ok(Self {
             backend: AnimDecoderBackend::Buffered {
@@ -731,16 +744,18 @@ impl AnimationDecoder {
     fn decode_all_frames_aom(
         inner: &ManagedAvifDecoder,
         info: &DecodedAnimationInfo,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
     ) -> Result<Vec<Option<AomAnimFrame>>> {
         let config = crate::DecoderConfig {
             frame_size_limit: inner.frame_size_limit,
             alloc_pref: inner.alloc_pref,
             ..crate::DecoderConfig::default()
         };
-        let aom_config = crate::decode_av1::aom_config_from(&config);
         let mut color_stream = Vec::new();
         let mut alpha_stream: Option<Vec<u8>> = info.has_alpha.then(Vec::new);
         for i in 0..info.frame_count {
+            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
             let fr = inner
                 .parser
                 .frame(i)
@@ -750,8 +765,22 @@ impl AnimationDecoder {
                 append_normalized_obus(buf, ad)?;
             }
         }
-        let color = aom_decode::frame::decode_frames_with(&color_stream, &aom_config)
-            .map_err(crate::decode_av1::map_aom_error)?;
+        let stream_count = 1 + usize::from(alpha_stream.is_some());
+        let mut batch = super::frame_backend::AomBatchPulse::new(
+            pulse.map(|p| p.as_pulse()),
+            stream_count,
+            "stream",
+        );
+        let base_aom = crate::decode_av1::aom_config_from(&config).with_stop(&stop);
+        let color = batch.next_item(|p| {
+            let cfg = if let Some(p) = p {
+                base_aom.clone().with_pulse(p)
+            } else {
+                base_aom.clone()
+            };
+            aom_decode::frame::decode_frames_with(&color_stream, &cfg)
+                .map_err(crate::decode_av1::map_aom_error)
+        })?;
         if color.len() != info.frame_count {
             return Err(at!(Error::Unsupported(
                 "zenav1-aom decoded a different frame count than the container declares \
@@ -760,8 +789,15 @@ impl AnimationDecoder {
         }
         let alpha = match alpha_stream {
             Some(stream) => {
-                let a = aom_decode::frame::decode_frames_with(&stream, &aom_config)
-                    .map_err(crate::decode_av1::map_aom_error)?;
+                let a = batch.next_item(|p| {
+                    let cfg = if let Some(p) = p {
+                        base_aom.clone().with_pulse(p)
+                    } else {
+                        base_aom.clone()
+                    };
+                    aom_decode::frame::decode_frames_with(&stream, &cfg)
+                        .map_err(crate::decode_av1::map_aom_error)
+                })?;
                 if a.len() != info.frame_count {
                     return Err(at!(Error::Unsupported(
                         "zenav1-aom alpha track frame count does not match the container"
@@ -864,7 +900,7 @@ impl AnimationDecoder {
                             "AnimationDecoder frame path requires Rav1dSafe backend"
                         ))
                     })?
-                    .with_decoder_pulse(pulse, &enough::Unstoppable, |decoder| {
+                    .with_decoder_pulse(pulse, stop, |decoder| {
                         ManagedAvifDecoder::decode_anim_frame(
                             decoder,
                             &frame_ref.data,
@@ -952,7 +988,7 @@ impl AnimationDecoder {
                             color_obus,
                             *frame_size_limit,
                             *alloc_pref,
-                            pulse,
+                            pulse.map(|p| p.as_pulse()),
                             stop,
                         )
                         .map_err(|e| {
@@ -994,14 +1030,13 @@ impl AnimationDecoder {
                                 "AnimationDecoder frame path requires Rav1dSafe backend"
                             ))
                         })?;
-                        let p =
-                            rav1d.with_decoder_pulse(pulse, &enough::Unstoppable, |decoder| {
-                                ManagedAvifDecoder::decode_anim_frame(
-                                    decoder,
-                                    &frame.data,
-                                    "Failed to decode animation frame",
-                                )
-                            })?;
+                        let p = rav1d.with_decoder_pulse(pulse, stop, |decoder| {
+                            ManagedAvifDecoder::decode_anim_frame(
+                                decoder,
+                                &frame.data,
+                                "Failed to decode animation frame",
+                            )
+                        })?;
                         let a = match (&mut self.alpha_decoder, &frame.alpha_data) {
                             (Some(dec), Some(alpha_data)) => Some(DecodedAv1Frame::Rav1dSafe(
                                 ManagedAvifDecoder::decode_anim_frame(

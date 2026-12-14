@@ -591,11 +591,16 @@ impl ManagedAvifDecoder {
         let mut began = false;
         let mut expected_tile: Option<(u32, u32, PixelFormat)> = None;
 
-        let tile_pulse = if self.backend.is_single_frame() {
-            None
-        } else {
-            pulse
-        };
+        let is_single_frame = self.backend.is_single_frame();
+        let tile_count = grid_rows.saturating_mul(cols);
+        let mut tile_batch = super::frame_backend::AomBatchPulse::new(
+            is_single_frame
+                .then_some(pulse)
+                .flatten()
+                .map(|p| p.as_pulse()),
+            tile_count,
+            "tile",
+        );
         let res: Result<()> = (|| {
             for grid_row in 0..grid_rows {
                 stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -609,13 +614,25 @@ impl ManagedAvifDecoder {
                     .map_err(|e| e.map_error(Error::Parse))?;
                 let sel0 =
                     crate::layer_select::LayerSelection::from_parser_tile(&self.parser, tile0_idx)?;
-                let frame0 = self.backend.decode_frame_with_selection_pulse(
-                    &tile0_data,
-                    sel0,
-                    "Failed to decode grid tile",
-                    tile_pulse,
-                    stop,
-                )?;
+                let frame0 = if is_single_frame {
+                    tile_batch.next_item(|p| {
+                        self.backend.decode_frame_with_selection_borrowed_pulse(
+                            &tile0_data,
+                            sel0,
+                            "Failed to decode grid tile",
+                            p,
+                            stop,
+                        )
+                    })?
+                } else {
+                    self.backend.decode_frame_with_selection_pulse(
+                        &tile0_data,
+                        sel0,
+                        "Failed to decode grid tile",
+                        pulse,
+                        stop,
+                    )?
+                };
                 let (tw0, th0, tbd0, tmono0) = frame0.dims_depth_mono();
                 if tw0 == 0 || th0 == 0 {
                     return Err(at!(Error::Malformed("grid tile has zero dimensions")));
@@ -668,13 +685,25 @@ impl ManagedAvifDecoder {
                             &self.parser,
                             tile_idx,
                         )?;
-                        let frame = self.backend.decode_frame_with_selection_pulse(
-                            &tile_data,
-                            sel,
-                            "Failed to decode grid tile",
-                            tile_pulse,
-                            stop,
-                        )?;
+                        let frame = if is_single_frame {
+                            tile_batch.next_item(|p| {
+                                self.backend.decode_frame_with_selection_borrowed_pulse(
+                                    &tile_data,
+                                    sel,
+                                    "Failed to decode grid tile",
+                                    p,
+                                    stop,
+                                )
+                            })?
+                        } else {
+                            self.backend.decode_frame_with_selection_pulse(
+                                &tile_data,
+                                sel,
+                                "Failed to decode grid tile",
+                                pulse,
+                                stop,
+                            )?
+                        };
                         let (tw, th, tbd, tmono) = frame.dims_depth_mono();
                         check_tile_row_strip_budget(
                             self.max_memory_bytes,
@@ -741,13 +770,25 @@ impl ManagedAvifDecoder {
                         &self.parser,
                         tile_idx,
                     )?;
-                    let frame = self.backend.decode_frame_with_selection_pulse(
-                        &tile_data,
-                        sel,
-                        "Failed to decode grid tile",
-                        tile_pulse,
-                        stop,
-                    )?;
+                    let frame = if is_single_frame {
+                        tile_batch.next_item(|p| {
+                            self.backend.decode_frame_with_selection_borrowed_pulse(
+                                &tile_data,
+                                sel,
+                                "Failed to decode grid tile",
+                                p,
+                                stop,
+                            )
+                        })?
+                    } else {
+                        self.backend.decode_frame_with_selection_pulse(
+                            &tile_data,
+                            sel,
+                            "Failed to decode grid tile",
+                            pulse,
+                            stop,
+                        )?
+                    };
                     let (tw, th, tbd, tmono) = frame.dims_depth_mono();
                     check_tile_row_strip_budget(
                         self.max_memory_bytes,

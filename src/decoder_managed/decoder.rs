@@ -70,6 +70,9 @@ impl ManagedRav1d {
             invalidate.disarm();
             return out;
         }
+        // Unconditionally clear any prior pulse when this call passes `None`
+        // so a later frame never inherits a previous call's pulse.
+        self.decoder.set_pulse(None);
 
         crate::cancel::with_relayed_stop(stop, |token| {
             // rav1d may have advanced the stream when it panicked. Keep the
@@ -423,6 +426,41 @@ impl ManagedAvifDecoder {
                 .parser
                 .primary_data()
                 .map_err(|e| e.map_error(Error::Parse))?;
+            let alpha_data = self
+                .parser
+                .alpha_data()
+                .transpose()
+                .map_err(|e| e.map_error(Error::Parse))?;
+            if self.backend.is_single_frame() {
+                let count = 1 + usize::from(alpha_data.is_some());
+                let mut batch = super::frame_backend::AomBatchPulse::new(
+                    pulse.map(|p| p.as_pulse()),
+                    count,
+                    "item",
+                );
+                let primary_frame = batch.next_item(|p| {
+                    self.backend.decode_frame_with_selection_borrowed_pulse(
+                        &primary_data,
+                        sel,
+                        "Failed to decode primary frame",
+                        p,
+                        stop,
+                    )
+                })?;
+                stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                let alpha_frame = match alpha_data {
+                    Some(a_data) => Some(batch.next_item(|p| {
+                        self.backend.decode_frame_with_borrowed_pulse(
+                            &a_data,
+                            "Failed to decode alpha frame",
+                            p,
+                            stop,
+                        )
+                    })?),
+                    None => None,
+                };
+                return Ok((primary_frame, alpha_frame));
+            }
             let primary_frame = self.backend.decode_frame_with_selection_pulse(
                 &primary_data,
                 sel,
@@ -433,17 +471,11 @@ impl ManagedAvifDecoder {
 
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-            let alpha_pulse = if self.backend.is_single_frame() {
-                None
-            } else {
-                pulse
-            };
-            let alpha_frame = if let Some(alpha_result) = self.parser.alpha_data() {
-                let alpha_data = alpha_result.map_err(|e| e.map_error(Error::Parse))?;
+            let alpha_frame = if let Some(alpha_data) = alpha_data {
                 Some(self.backend.decode_frame_with_pulse(
                     &alpha_data,
                     "Failed to decode alpha frame",
-                    alpha_pulse,
+                    pulse,
                     stop,
                 )?)
             } else {
@@ -581,6 +613,16 @@ impl ManagedAvifDecoder {
             alloc_pref: self.alloc_pref,
         };
 
+        let is_single_frame = self.backend.is_single_frame();
+        let mut layer_batch = super::frame_backend::AomBatchPulse::new(
+            is_single_frame
+                .then_some(pulse)
+                .flatten()
+                .map(|p| p.as_pulse()),
+            layer_count,
+            "layer",
+        );
+
         for idx in 0..layer_count {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
             let layer = self
@@ -631,6 +673,7 @@ impl ManagedAvifDecoder {
                 canvas.byte_len(),
                 self.max_memory_bytes,
             )? {
+                layer_batch.skip_one();
                 continue;
             }
 
@@ -650,63 +693,113 @@ impl ManagedAvifDecoder {
                     self.max_memory_bytes,
                     canvas.byte_len(),
                 );
-                let item_pulse = if self.backend.is_single_frame() {
-                    None
+                let mut decode_tiles =
+                    |mut tile_batch: super::frame_backend::AomBatchPulse<'_>| -> Result<()> {
+                        for t in 0..tile_count {
+                            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                            let tile_data =
+                                layer.tile_data(t).map_err(|e| e.map_error(Error::Parse))?;
+                            let tile_sel =
+                                crate::layer_select::LayerSelection::from_parser_overlay_tile(
+                                    &layer, t,
+                                )?;
+                            let frame = if is_single_frame {
+                                tile_batch.next_item(|p| {
+                                    self.backend.decode_frame_with_selection_borrowed_pulse(
+                                        &tile_data,
+                                        tile_sel,
+                                        "Failed to decode overlay grid tile",
+                                        p,
+                                        stop,
+                                    )
+                                })?
+                            } else {
+                                self.backend.decode_frame_with_selection_pulse(
+                                    &tile_data,
+                                    tile_sel,
+                                    "Failed to decode overlay grid tile",
+                                    pulse,
+                                    stop,
+                                )?
+                            };
+                            let (tile_w, tile_h, tile_bd, _) = frame.dims_depth_mono();
+                            stitcher.precheck_decoded_tile(
+                                tile_w,
+                                tile_h,
+                                tile_bd,
+                                self.prefer_8bit,
+                            )?;
+                            let (tile_px, tile_info) = Av1FrameBackend::convert_to_image(
+                                frame,
+                                None,
+                                layer_props,
+                                FrameSupplements::default(),
+                                base_opts,
+                                stop,
+                            )?;
+                            stitcher.push_tile(tile_px, tile_info.chroma_sampling)?;
+                        }
+                        Ok(())
+                    };
+                if is_single_frame {
+                    layer_batch.next_sub_batch(tile_count, "tile", decode_tiles)?;
                 } else {
-                    pulse
-                };
-                for t in 0..tile_count {
-                    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-                    let tile_data = layer.tile_data(t).map_err(|e| e.map_error(Error::Parse))?;
-                    let tile_sel =
-                        crate::layer_select::LayerSelection::from_parser_overlay_tile(&layer, t)?;
-                    let frame = self.backend.decode_frame_with_selection_pulse(
-                        &tile_data,
-                        tile_sel,
-                        "Failed to decode overlay grid tile",
-                        item_pulse,
-                        stop,
-                    )?;
-                    let (tile_w, tile_h, tile_bd, _) = frame.dims_depth_mono();
-                    stitcher.precheck_decoded_tile(tile_w, tile_h, tile_bd, self.prefer_8bit)?;
-                    let (tile_px, tile_info) = Av1FrameBackend::convert_to_image(
-                        frame,
-                        None,
-                        layer_props,
-                        FrameSupplements::default(),
-                        base_opts,
-                        stop,
-                    )?;
-                    stitcher.push_tile(tile_px, tile_info.chroma_sampling)?;
+                    decode_tiles(super::frame_backend::AomBatchPulse::None)?;
                 }
                 stitcher.finish()?
             } else {
-                let item_pulse = if self.backend.is_single_frame() {
-                    None
-                } else {
-                    pulse
-                };
                 let sel = crate::layer_select::LayerSelection::from_parser_overlay_layer(&layer)?;
                 let data = layer
                     .primary_data()
                     .map_err(|e| e.map_error(Error::Parse))?;
-                let p_frame = self.backend.decode_frame_with_selection_pulse(
-                    &data,
-                    sel,
-                    "Failed to decode overlay layer",
-                    item_pulse,
-                    stop,
-                )?;
-                let a_frame = if let Some(a_res) = layer.alpha_data() {
-                    let a_data = a_res.map_err(|e| e.map_error(Error::Parse))?;
-                    Some(self.backend.decode_frame_with_pulse(
-                        &a_data,
-                        "Failed to decode overlay layer alpha",
-                        item_pulse,
-                        stop,
-                    )?)
+                let alpha_res = layer.alpha_data();
+                let item_count = 1 + usize::from(alpha_res.is_some());
+                let (p_frame, a_frame) = if is_single_frame {
+                    layer_batch.next_sub_batch(item_count, "item", |mut item_batch| {
+                        let p_frame = item_batch.next_item(|p| {
+                            self.backend.decode_frame_with_selection_borrowed_pulse(
+                                &data,
+                                sel,
+                                "Failed to decode overlay layer",
+                                p,
+                                stop,
+                            )
+                        })?;
+                        let a_frame = if let Some(a_res) = alpha_res {
+                            let a_data = a_res.map_err(|e| e.map_error(Error::Parse))?;
+                            Some(item_batch.next_item(|p| {
+                                self.backend.decode_frame_with_borrowed_pulse(
+                                    &a_data,
+                                    "Failed to decode overlay layer alpha",
+                                    p,
+                                    stop,
+                                )
+                            })?)
+                        } else {
+                            None
+                        };
+                        Ok((p_frame, a_frame))
+                    })?
                 } else {
-                    None
+                    let p_frame = self.backend.decode_frame_with_selection_pulse(
+                        &data,
+                        sel,
+                        "Failed to decode overlay layer",
+                        pulse,
+                        stop,
+                    )?;
+                    let a_frame = if let Some(a_res) = alpha_res {
+                        let a_data = a_res.map_err(|e| e.map_error(Error::Parse))?;
+                        Some(self.backend.decode_frame_with_pulse(
+                            &a_data,
+                            "Failed to decode overlay layer alpha",
+                            pulse,
+                            stop,
+                        )?)
+                    } else {
+                        None
+                    };
+                    (p_frame, a_frame)
                 };
                 let (p_w, p_h, p_bd, _) = p_frame.dims_depth_mono();
                 crate::overlay::check_iovl_decoded_frame_budget(

@@ -777,6 +777,8 @@ impl AvifEncoder {
         }
         self.controls.apply(
             &mut self.config,
+            pixels.width(),
+            pixels.height(),
             u64::from(pixels.width()) * u64::from(pixels.height()),
             desc.layout().order().has_alpha_slot(),
         )?;

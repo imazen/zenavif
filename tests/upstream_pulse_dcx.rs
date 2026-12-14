@@ -53,6 +53,10 @@ impl TrackingPulse {
         p
     }
 
+    fn cancel_now(&self) {
+        self.state.cancel_after_checks.store(0, Ordering::Relaxed);
+    }
+
     fn shared(&self) -> SharedPulse {
         SharedPulse::new(self.clone())
     }
@@ -605,4 +609,334 @@ fn media_sessions_propagate_pulse_for_rav1d_zenrav1e_and_svt() {
         }
     }
     assert!(dec_run_tracker.advances() > 0 || dec_run_tracker.set_total_calls() > 0);
+}
+
+#[cfg(all(feature = "media", feature = "media-encode"))]
+#[test]
+fn media_sessions_do_not_retain_per_call_pulse() {
+    use zenavif::media::{Av1EncodeSettings, Av1VideoDecoder, Av1VideoEncoder};
+    use zencodec::NoPulse;
+    use zencodec::plane::{PlanarLayout, PlaneBuf, PlaneFormat};
+    use zencodec::time::{TimeBase, Timestamp};
+    use zencodec_media::frame::{
+        ColorClaim, Frame, FrameGeometry, FrameInterpretation, FrameTiming, OwnedPlanes, PlaneRole,
+        Presentation,
+    };
+    use zencodec_media::session::{Receive, SendStatus, VideoDecoder, VideoEncoder};
+    use zenpixels::sample::{ChromaSiting, ChromaSubsampling, SampleEncoding};
+    use zenpixels::{Cicp, SampleType};
+
+    let tb = TimeBase::MILLIS;
+    let color = Cicp::new(1, 1, 1, false);
+    let s = Av1EncodeSettings::new(64, 64)
+        .with_bit_depth(8)
+        .with_subsampling(ChromaSubsampling::Yuv420)
+        .with_siting(ChromaSiting::Left)
+        .with_color(color)
+        .with_speed(8)
+        .with_quantizer(100)
+        .with_key_frame_interval(120)
+        .with_threads(1);
+    let enc = SampleEncoding::new(SampleType::U8, 8, 0).unwrap();
+    let fmt = |role: PlaneRole| {
+        let mut pf = PlaneFormat::new(role, enc.storage())
+            .try_with_packing(enc.to_bit_packing().unwrap())
+            .unwrap();
+        if matches!(role, PlaneRole::Cb | PlaneRole::Cr) {
+            pf = pf.with_chroma_subsampling(ChromaSubsampling::Yuv420);
+        }
+        pf
+    };
+    let layout = PlanarLayout::new(
+        &[fmt(PlaneRole::Y), fmt(PlaneRole::Cb), fmt(PlaneRole::Cr)],
+        ChromaSubsampling::Yuv420,
+        ChromaSiting::Left,
+    )
+    .unwrap();
+    let interp = FrameInterpretation::new(FrameGeometry::full(64, 64), layout.clone())
+        .with_color(ColorClaim::new(None, Some(color), None));
+    let make_frame = |pts: i64| {
+        let y: Vec<u8> = (0..64 * 64)
+            .map(|idx| (((idx * 7) + pts as usize * 13) & 0xff) as u8)
+            .collect();
+        let u = vec![128u8; 32 * 32];
+        let v = vec![128u8; 32 * 32];
+        let planes = vec![
+            PlaneBuf::from_samples(y, 64, 64, layout.planes()[0]).unwrap(),
+            PlaneBuf::from_samples(u, 32, 32, layout.planes()[1]).unwrap(),
+            PlaneBuf::from_samples(v, 32, 32, layout.planes()[2]).unwrap(),
+        ];
+        Frame::new(
+            Arc::new(OwnedPlanes::new(planes)),
+            Arc::new(interp.clone()),
+            FrameTiming::at(Timestamp::new(pts, tb)).with_duration_ticks(1),
+            Presentation::default(),
+        )
+    };
+
+    // Encoder: call 1 with pulse1, cancel pulse1 after return, call 2 with fresh pulse2.
+    let mut enc_session = Av1VideoEncoder::new(s, tb).unwrap();
+    let call1 = TrackingPulse::new();
+    assert_eq!(
+        enc_session.send(&make_frame(0), Some(&call1)).unwrap(),
+        SendStatus::Accepted
+    );
+    call1.cancel_now();
+
+    let call2 = TrackingPulse::new();
+    assert_eq!(
+        enc_session.send(&make_frame(1), Some(&call2)).unwrap(),
+        SendStatus::Accepted
+    );
+    enc_session.end_input(Some(&call2)).unwrap();
+    let mut packets = Vec::new();
+    loop {
+        match enc_session.receive(Some(&call2)).unwrap() {
+            Receive::Ready(p) => packets.push(p),
+            Receive::EndOfStream => break,
+            Receive::NeedInput => panic!("unexpected NeedInput after end_input"),
+            _ => {}
+        }
+    }
+    assert_eq!(packets.len(), 2);
+    assert!(call2.advances() > 0);
+
+    // Decoder: call 1 with dec_call1, cancel dec_call1 after return, then reset + call 2 with fresh dec_call2 (and None).
+    let mut dec_session = Av1VideoDecoder::new().unwrap();
+    let dec_call1 = TrackingPulse::new();
+    dec_session
+        .configure(enc_session.output_config().unwrap(), Some(&dec_call1))
+        .unwrap();
+    let mut pkt0 = packets[0].clone();
+    assert_eq!(
+        dec_session.send(&mut pkt0, Some(&dec_call1)).unwrap(),
+        SendStatus::Accepted
+    );
+    dec_call1.cancel_now();
+
+    let dec_call2 = TrackingPulse::new();
+    dec_session.reset(Some(&dec_call2)).unwrap();
+    for mut p in packets {
+        assert_eq!(
+            dec_session.send(&mut p, Some(&dec_call2)).unwrap(),
+            SendStatus::Accepted
+        );
+    }
+    dec_session.end_input(None).unwrap();
+    let mut decoded = 0usize;
+    loop {
+        match dec_session.receive(Some(&NoPulse)).unwrap() {
+            Receive::Ready(_) => decoded += 1,
+            Receive::EndOfStream => break,
+            Receive::NeedInput => panic!("unexpected NeedInput after end_input"),
+            _ => {}
+        }
+    }
+    assert_eq!(decoded, 2);
+    assert!(dec_call2.advances() > 0 || dec_call2.set_total_calls() > 0);
+}
+
+#[cfg(feature = "encode")]
+fn build_sync_animation_and_still_obu() -> (Vec<u8>, Vec<u8>) {
+    use zenavif::{Av1Backend, AvifCustomParams, AvifEncoderConfig, EncodeChromaSubsampling};
+    use zencodec::encode::{EncodeJob as _, EncodeParams, Encoder as _, EncoderConfig as _};
+    use zenpixels::{PixelView, formats};
+
+    let (w, h) = (64u32, 64u32);
+    let make_avif = |bias: usize| {
+        let rgb: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let x = (i as usize + bias) % w as usize;
+                [(x * 7) as u8, ((i as usize * 11) % 251) as u8, 120]
+            })
+            .collect();
+        let pixels = PixelView::from_bytes(&rgb, w, h, &formats::RGB8_SRGB).unwrap();
+        let cfg = EncodeParams::new()
+            .with_custom(
+                AvifCustomParams::new()
+                    .with_backend(Av1Backend::Zenravif)
+                    .with_chroma_subsampling(EncodeChromaSubsampling::Yuv420),
+            )
+            .apply(AvifEncoderConfig::new())
+            .unwrap()
+            .with_effort_u32(8);
+        cfg.job()
+            .encoder()
+            .unwrap()
+            .encode(pixels)
+            .unwrap()
+            .data()
+            .to_vec()
+    };
+    let avif0 = make_avif(0);
+    let avif1 = make_avif(17);
+    let p0 = zenavif_parse::AvifParser::from_bytes(&avif0).unwrap();
+    let p1 = zenavif_parse::AvifParser::from_bytes(&avif1).unwrap();
+    let obu0 = p0.primary_data().unwrap().into_owned();
+    let obu1 = p1.primary_data().unwrap().into_owned();
+    let box_av1c = zenavif_serialize::Av1CBox::default();
+
+    let mut anim = zenavif_serialize::animated::AnimatedImage::new();
+    anim.set_timescale(1000);
+    anim.set_color_config(box_av1c);
+    let frames = [
+        zenavif_serialize::animated::AnimFrame::new(&obu0, 100).with_sync(true),
+        zenavif_serialize::animated::AnimFrame::new(&obu1, 100).with_sync(true),
+    ];
+    let anim_bytes = anim.serialize(w, h, &frames, &obu0, None);
+
+    let mut grid = zenavif_serialize::grid::GridImage::new();
+    grid.set_color_config(zenavif_serialize::Av1CBox::default());
+    let tiles = [
+        obu0.as_slice(),
+        obu1.as_slice(),
+        obu0.as_slice(),
+        obu1.as_slice(),
+    ];
+    let grid_bytes = grid
+        .serialize(2, 2, w * 2, h * 2, w, h, &tiles, None)
+        .unwrap();
+    (anim_bytes, grid_bytes)
+}
+
+#[cfg(feature = "encode")]
+#[test]
+fn rav1d_animation_does_not_retain_per_call_pulse() {
+    use zencodec::decode::AnimationFrameDecoder as _;
+
+    let (anim_bytes, _) = build_sync_animation_and_still_obu();
+    let mut anim = AvifDecoderConfig::new()
+        .job()
+        .animation_frame_decoder(Cow::Borrowed(&anim_bytes), &[])
+        .unwrap();
+
+    let frame0_pulse = TrackingPulse::new();
+    assert!(
+        anim.render_next_frame(Some(&frame0_pulse))
+            .unwrap()
+            .is_some()
+    );
+    assert!(frame0_pulse.advances() > 0 || frame0_pulse.set_total_calls() > 0);
+    frame0_pulse.cancel_now();
+
+    assert!(
+        anim.render_next_frame(None).unwrap().is_some(),
+        "next frame with None must not poll stale previous frame pulse"
+    );
+    assert!(anim.render_next_frame(None).unwrap().is_none());
+}
+
+#[cfg(all(feature = "encode", feature = "zenav1-aom"))]
+#[test]
+fn aom_seekable_animation_honors_per_frame_stop_with_job_pulse() {
+    use std::io::Cursor;
+    use zenavif::{DecodeBackend, DecoderConfig};
+    use zencodec::decode::AnimationFrameDecoder as _;
+
+    let (anim_bytes, _) = build_sync_animation_and_still_obu();
+    let job_pulse = TrackingPulse::new();
+    let mut cfg = AvifDecoderConfig::new();
+    *cfg.inner_mut() = DecoderConfig::new().decode_backend(DecodeBackend::Zenav1Aom);
+    let mut anim = cfg
+        .job()
+        .with_pulse(job_pulse.shared())
+        .animation_frame_decoder_from_reader(Cursor::new(anim_bytes), &[])
+        .unwrap();
+
+    // Cancel after 2 outer checks so the independent per-frame stop cancels inside the AOM kernel.
+    let frame_stop = TrackingPulse::cancel_after_checks(2);
+    let err = anim
+        .render_next_frame(Some(&frame_stop))
+        .map(|_| ())
+        .expect_err("per-frame stop must cancel AOM seekable frame even with job pulse");
+    assert_eq!(
+        err.error_category(),
+        Some(ErrorCategory::Stopped(StopReason::Cancelled))
+    );
+}
+
+#[cfg(all(feature = "encode", feature = "zenav1-aom"))]
+#[test]
+fn aom_buffered_animation_and_grid_report_pulse_progress() {
+    use zenavif::{DecodeBackend, DecoderConfig};
+    use zencodec::decode::{DecodeRowSink, SinkError};
+    use zenpixels::{PixelBuf, PixelFormat, PixelViewMut};
+
+    struct NoopRowSink(Option<PixelBuf>);
+    impl DecodeRowSink for NoopRowSink {
+        fn begin(
+            &mut self,
+            width: u32,
+            height: u32,
+            descriptor: PixelFormat,
+        ) -> std::result::Result<(), SinkError> {
+            self.0 = Some(PixelBuf::new(width, height.min(64), descriptor).unwrap());
+            Ok(())
+        }
+        fn provide_next_buffer(
+            &mut self,
+            strip: zencodec::decode::RowStrip,
+            descriptor: &PixelFormat,
+        ) -> std::result::Result<PixelViewMut<'_>, SinkError> {
+            if self
+                .0
+                .as_ref()
+                .is_none_or(|b| b.width() != strip.width || b.height() < strip.height)
+            {
+                self.0 =
+                    Some(PixelBuf::new(strip.width, strip.height, descriptor.clone()).unwrap());
+            }
+            Ok(self.0.as_mut().unwrap().as_view_mut())
+        }
+        fn finish(&mut self) -> std::result::Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    let (anim_bytes, grid_bytes) = build_sync_animation_and_still_obu();
+    let mut cfg = AvifDecoderConfig::new();
+    *cfg.inner_mut() = DecoderConfig::new().decode_backend(DecodeBackend::Zenav1Aom);
+
+    // 1. Buffered AOM animation reports progress during construction.
+    let anim_tracker = TrackingPulse::new();
+    let _anim = cfg
+        .clone()
+        .job()
+        .with_pulse(anim_tracker.shared())
+        .animation_frame_decoder(Cow::Borrowed(&anim_bytes), &[])
+        .unwrap();
+    assert!(
+        anim_tracker.advances() > 0,
+        "AOM buffered animation must report progress during decode_all_frames_aom"
+    );
+
+    // 2. AOM grid full decode reports non-zero progress.
+    let grid_tracker = TrackingPulse::new();
+    let grid_out = cfg
+        .clone()
+        .job()
+        .with_pulse(grid_tracker.shared())
+        .decoder(Cow::Borrowed(&grid_bytes), &[])
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!((grid_out.width(), grid_out.height()), (128, 128));
+    assert!(
+        grid_tracker.advances() > 0,
+        "AOM grid decode must report non-zero progress"
+    );
+
+    // 3. AOM grid row sink (`decode_grid_to_sink_with_frame_info_pulse`) reports non-zero progress.
+    let sink_tracker = TrackingPulse::new();
+    let mut sink = NoopRowSink(None);
+    let info = cfg
+        .job()
+        .with_pulse(sink_tracker.shared())
+        .push_decoder(Cow::Borrowed(&grid_bytes), &mut sink, &[])
+        .unwrap();
+    assert_eq!((info.width, info.height), (128, 128));
+    assert!(
+        sink_tracker.advances() > 0,
+        "AOM grid sink decode must report non-zero progress"
+    );
 }

@@ -515,7 +515,7 @@ fn svt_exposes_fast_decode_tiers_and_collapses_aliased_speeds_and_lossless() {
         encode(
             &config,
             &fastest_pt.apply_to_params(&fastest_params),
-            pixels
+            pixels.clone()
         )
     );
     witness("svt-normal", &normal_bytes);
@@ -550,6 +550,87 @@ fn svt_exposes_fast_decode_tiers_and_collapses_aliased_speeds_and_lossless() {
             .unwrap()
     };
     assert!(by_speed(7).collapses_with(&by_speed(10)));
+
+    // Below 64px on either axis, SVT disables loop restoration already, so
+    // Fast collapses to Normal (same tier, fingerprint, and encoded bytes) while
+    // Fastest still disables CDEF.
+    let (mw, mh) = (32u32, 32u32);
+    let small_rgb: Vec<u8> = (0..mw * mh)
+        .flat_map(|i| [(i * 13) as u8, (i * 29) as u8, (i * 7) as u8])
+        .collect();
+    let small_image = ImageCharacteristics::new(mw, mh, PixelFormat::RGB8_SRGB);
+    let small_pixels = PixelView::from_bytes(&small_rgb, mw, mh, &formats::RGB8_SRGB).unwrap();
+    let small_normal_pt = config
+        .try_resolve_operating_point_with(&base, &small_image)
+        .unwrap();
+    let small_fast_params = base.clone().with_decode_complexity(DecodeComplexity::Fast);
+    let small_fast_pt = config
+        .try_resolve_operating_point_with(&small_fast_params, &small_image)
+        .unwrap();
+    let small_fastest_params = base
+        .clone()
+        .with_decode_complexity(DecodeComplexity::Fastest);
+    let small_fastest_pt = config
+        .try_resolve_operating_point_with(&small_fastest_params, &small_image)
+        .unwrap();
+    assert_eq!(
+        small_fast_pt.effective_decode_complexity(),
+        DecodeComplexity::Unconstrained
+    );
+    assert!(small_normal_pt.collapses_with(&small_fast_pt));
+    assert_eq!(
+        encode(
+            &config,
+            &small_normal_pt.apply_to_params(&base),
+            small_pixels.clone()
+        ),
+        encode(
+            &config,
+            &small_fast_pt.apply_to_params(&small_fast_params),
+            small_pixels
+        )
+    );
+    assert_eq!(
+        small_fastest_pt.effective_decode_complexity(),
+        DecodeComplexity::Fastest
+    );
+    assert!(!small_normal_pt.collapses_with(&small_fastest_pt));
+
+    // Fast still presets (>= M7) also disable loop restoration already, so
+    // Fast collapses to Normal while Fastest still disables CDEF.
+    let fast_preset = base_no_effort
+        .clone()
+        .with_effort(Effort::codec_specific(8));
+    let fast_preset_fast = fast_preset
+        .clone()
+        .with_decode_complexity(DecodeComplexity::Fast);
+    let fast_preset_fastest = fast_preset
+        .clone()
+        .with_decode_complexity(DecodeComplexity::Fastest);
+    let fp_norm_pt = resolve(&fast_preset);
+    let fp_fast_pt = resolve(&fast_preset_fast);
+    let fp_fastest_pt = resolve(&fast_preset_fastest);
+    assert_eq!(
+        fp_fast_pt.effective_decode_complexity(),
+        DecodeComplexity::Unconstrained
+    );
+    assert!(fp_norm_pt.collapses_with(&fp_fast_pt));
+    assert_eq!(
+        encode(
+            &config,
+            &fp_norm_pt.apply_to_params(&fast_preset),
+            pixels.clone()
+        ),
+        encode(
+            &config,
+            &fp_fast_pt.apply_to_params(&fast_preset_fast),
+            pixels
+        )
+    );
+    assert_eq!(
+        fp_fastest_pt.effective_decode_complexity(),
+        DecodeComplexity::Fastest
+    );
 }
 
 #[test]

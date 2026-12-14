@@ -575,6 +575,8 @@ impl AvifAnimationFrameEncoder {
             }
             self.controls.apply(
                 &mut self.config,
+                w,
+                h,
                 u64::from(w)
                     .saturating_mul(u64::from(h))
                     .saturating_mul(u64::from(self.frame_count)),

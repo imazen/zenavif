@@ -898,7 +898,14 @@ impl AvifDecodeJob {
         };
         drop(probe_dec);
 
-        let anim_dec = crate::AnimationDecoder::new(&data, &cfg)?;
+        let anim_dec = crate::AnimationDecoder::new_with_pulse(
+            &data,
+            &cfg,
+            self.pulse.as_ref(),
+            self.pulse
+                .as_ref()
+                .map_or(&enough::Unstoppable as &dyn enough::Stop, |p| p),
+        )?;
         let probe = crate::detect::probe(&data).ok();
         self.finish_animation_frame_decoder(anim_dec, native_info, crop, probe, &cfg, preferred)
     }

@@ -164,16 +164,22 @@ impl AvifAnimationFrameDecoder {
                 Ok(())
             }
         }
-        use zencodec::how_far::ProgressExt as _;
+        use enough::Stop as _;
+        use zencodec::how_far::{ProgressExt as _, Pulse as _, WithStop};
         let job = self.pulse.clone();
-        let frame_pulse_owned = if job.is_none() {
-            pulse
-                .filter(|p| p.live().is_some())
-                .and_then(|p| p.share().ok())
-        } else {
-            None
+        let frame_pulse_owned = pulse
+            .filter(|p| p.live().is_some() || (job.is_some() && p.may_stop()))
+            .and_then(|p| p.share().ok());
+        let combined_pulse = match (&job, &frame_pulse_owned) {
+            (Some(j), Some(fp)) if fp.may_stop() => {
+                WithStop::new(j.as_pulse(), fp.clone()).share().ok()
+            }
+            _ => None,
         };
-        let active_pulse = job.as_ref().or(frame_pulse_owned.as_ref());
+        let active_pulse = combined_pulse
+            .as_ref()
+            .or(job.as_ref())
+            .or(frame_pulse_owned.as_ref());
         let stops = Stops(job.as_ref(), pulse);
         let stop: &dyn enough::Stop = &stops;
         self.current_frame = None;
@@ -198,10 +204,24 @@ impl AvifAnimationFrameDecoder {
                         .saturating_mul(u64::from(count)),
                 )
                 .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
-            let frame = self
-                .anim_decoder
-                .next_frame_with_pulse(active_pulse, stop)
-                .at()?;
+            let frame = {
+                struct ClearFramePulse<'a>(&'a mut crate::AnimationDecoder, bool);
+                impl Drop for ClearFramePulse<'_> {
+                    fn drop(&mut self) {
+                        if self.1 {
+                            self.0.clear_pulse();
+                        }
+                    }
+                }
+                let clear_guard = ClearFramePulse(
+                    &mut self.anim_decoder,
+                    job.is_none() || combined_pulse.is_some(),
+                );
+                clear_guard
+                    .0
+                    .next_frame_with_pulse(active_pulse, stop)
+                    .at()?
+            };
             let Some(frame) = frame else {
                 return Err(at!(Error::InvalidState(
                     "animation ended before its declared frame count".into()

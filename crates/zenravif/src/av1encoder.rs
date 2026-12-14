@@ -3416,25 +3416,60 @@ fn encode_to_av1<P: zenrav1e::Pixel>(
         .map_err(|e| at!(Error::from(e)))?;
 
     // Wire per-superblock cooperative cancellation and progress via zenrav1e's
-    // stop feature. Prefer a live pulse (`Context::set_pulse`); fall back to
-    // `Context::set_stop` when only a stop token or CancellationToken exists.
+    // stop feature. Preserve all active caller controls (`stop_token`,
+    // `cancel_token`, and `deadline`) alongside `pulse` so adding `with_pulse`
+    // never drops token/timeout cancellation inside the encode kernel.
     #[cfg(feature = "stop")]
     {
+        struct ExtraStop {
+            stop_token: Option<almost_enough::StopToken>,
+            cancel_token: Option<CancellationToken>,
+            deadline: Option<std::time::Instant>,
+        }
+        impl almost_enough::Stop for ExtraStop {
+            fn check(&self) -> core::result::Result<(), almost_enough::StopReason> {
+                if let Some(ref s) = self.stop_token {
+                    s.check()?;
+                }
+                if self.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    return Err(almost_enough::StopReason::Cancelled);
+                }
+                if self
+                    .deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    return Err(almost_enough::StopReason::TimedOut);
+                }
+                Ok(())
+            }
+            fn may_stop(&self) -> bool {
+                self.stop_token
+                    .as_ref()
+                    .is_some_and(almost_enough::Stop::may_stop)
+                    || self.cancel_token.is_some()
+                    || self.deadline.is_some()
+            }
+        }
+        let extra = ExtraStop {
+            stop_token: p
+                .stop_token
+                .as_ref()
+                .filter(|s| almost_enough::Stop::may_stop(*s))
+                .cloned(),
+            cancel_token: cancel_token.cloned(),
+            deadline,
+        };
         if let Some(ref pulse) = p.pulse {
-            if let Some(ref stop) = p.stop_token
-                && almost_enough::Stop::may_stop(stop)
-            {
+            if almost_enough::Stop::may_stop(&extra) {
                 let combined =
-                    how_far::Pulse::share(&how_far::WithStop::new(pulse.as_pulse(), stop.clone()))
+                    how_far::Pulse::share(&how_far::WithStop::new(pulse.as_pulse(), extra))
                         .unwrap_or_else(|_| pulse.clone());
                 ctx.set_pulse(combined);
             } else {
                 ctx.set_pulse(pulse.clone());
             }
-        } else if let Some(ref stop) = p.stop_token {
-            ctx.set_stop(std::sync::Arc::new(stop.clone()));
-        } else if let Some(token) = cancel_token {
-            ctx.set_stop(std::sync::Arc::new(token.clone()));
+        } else if almost_enough::Stop::may_stop(&extra) {
+            ctx.set_stop(std::sync::Arc::new(extra));
         }
     }
 
@@ -3616,5 +3651,98 @@ mod animation_coding_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "stop"))]
+mod pulse_cancel_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Clone)]
+    struct TriggerTokenOnAdvance {
+        advances: Arc<AtomicU64>,
+        token: CancellationToken,
+    }
+
+    impl almost_enough::Stop for TriggerTokenOnAdvance {
+        fn check(&self) -> core::result::Result<(), almost_enough::StopReason> {
+            Ok(())
+        }
+    }
+
+    impl how_far::Report for TriggerTokenOnAdvance {
+        fn advance(&self, completed: u64) {
+            if self.advances.fetch_add(completed, Ordering::Relaxed) + completed >= 1 {
+                self.token.cancel();
+            }
+        }
+    }
+
+    impl how_far::ChildPulse for TriggerTokenOnAdvance {
+        fn finish(
+            self: Box<Self>,
+            _outcome: how_far::Outcome,
+        ) -> core::result::Result<(), how_far::PlanError> {
+            Ok(())
+        }
+    }
+
+    impl how_far::Pulse for TriggerTokenOnAdvance {
+        fn split(
+            &self,
+            _execution: how_far::Execution,
+            parts: &[how_far::PhaseSpec<'_>],
+        ) -> core::result::Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+            how_far::PhaseSpec::validate_split(parts)?;
+            Ok(parts
+                .iter()
+                .map(|_| how_far::Child::new(self.clone()))
+                .collect())
+        }
+
+        fn set_total(
+            &self,
+            _total: how_far::Total,
+        ) -> core::result::Result<(), how_far::PlanError> {
+            Ok(())
+        }
+
+        fn share(&self) -> core::result::Result<how_far::SharedPulse, how_far::PlanError> {
+            Ok(how_far::SharedPulse::new(self.clone()))
+        }
+    }
+
+    #[test]
+    fn with_pulse_preserves_cancellation_token_inside_still_encode() {
+        let token = CancellationToken::new();
+        let advances = Arc::new(AtomicU64::new(0));
+        let pulse = how_far::SharedPulse::new(TriggerTokenOnAdvance {
+            advances: Arc::clone(&advances),
+            token: token.clone(),
+        });
+        let (w, h) = (128, 128);
+        let pixels: Vec<RGB8> = (0..w * h)
+            .map(|i| RGB8::new((i * 13) as u8, (i * 29) as u8, (i * 7) as u8))
+            .collect();
+        let err = match Encoder::new()
+            .with_speed(6)
+            .with_num_threads(Some(1))
+            .with_pulse(pulse)
+            .with_cancellation_token(token)
+            .encode_rgb(Img::new(&pixels, w, h))
+        {
+            Ok(_) => panic!("expected encode_rgb to cancel mid-encode"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err.error(), Error::Cancelled),
+            "expected Cancelled when CancellationToken triggers mid-encode alongside with_pulse, got {err:?}"
+        );
+        assert!(
+            advances.load(Ordering::Relaxed) >= 1,
+            "expected CancellationToken to fire inside still-encode superblock loop"
+        );
     }
 }
