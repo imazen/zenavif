@@ -234,6 +234,10 @@ pub struct Av1VideoDecoder {
     /// Set after any native `rav1d` submission or receive failure (including
     /// cancellation) until `reset()` restores clean decoder state.
     needs_reset: bool,
+    /// Set once a native `rav1d` call runs with cancellation enabled, because a
+    /// frame worker can retain a cancellation latch across subsequent uncancelled calls
+    /// until `reset()` runs.
+    may_have_native_cancel_latch: bool,
     next_ordinal: u64,
     info: Option<VideoStreamInfo>,
 }
@@ -262,8 +266,7 @@ impl Stop for ReasonRecordingStop {
         match self.0.check() {
             Ok(()) => Ok(()),
             Err(reason) => {
-                self.1
-                    .store(crate::cancel::encode_stop_reason(reason), Ordering::Release);
+                crate::cancel::record_first_stop_reason(&self.1, reason);
                 Err(reason)
             }
         }
@@ -282,8 +285,7 @@ impl Stop for RecordingPulse {
         match self.0.check() {
             Ok(()) => Ok(()),
             Err(reason) => {
-                self.1
-                    .store(crate::cancel::encode_stop_reason(reason), Ordering::Release);
+                crate::cancel::record_first_stop_reason(&self.1, reason);
                 Err(reason)
             }
         }
@@ -398,6 +400,7 @@ impl Av1VideoDecoder {
             ended: false,
             told_end: false,
             needs_reset: false,
+            may_have_native_cancel_latch: false,
             next_ordinal: 0,
             info: None,
         })
@@ -823,7 +826,11 @@ impl VideoDecoder for Av1VideoDecoder {
                 p.check()?;
             }
             this.check_owned_cancel()?;
-            let may_cancel = pulse.is_some_and(|p| p.may_stop()) || this.control_may_stop();
+            let current_may_cancel = pulse.is_some_and(|p| p.may_stop()) || this.control_may_stop();
+            let may_cancel = current_may_cancel || this.may_have_native_cancel_latch;
+            if current_may_cancel {
+                this.may_have_native_cancel_latch = true;
+            }
             let saved_packet = may_cancel.then(|| packet.clone());
             let saved_prefix = may_cancel.then(|| this.prefix.clone());
             let payload = packet
@@ -886,6 +893,9 @@ impl VideoDecoder for Av1VideoDecoder {
                 return Err(SessionError::Protocol(ProtocolViolation::NotConfigured));
             }
             this.require_reset_clean()?;
+            if pulse.is_some_and(|p| p.may_stop()) || this.control_may_stop() {
+                this.may_have_native_cancel_latch = true;
+            }
             loop {
                 this.tell_end_if_ready(pulse)?;
                 let result = this.dec.receive();
@@ -921,6 +931,9 @@ impl VideoDecoder for Av1VideoDecoder {
     fn end_input(&mut self, pulse: Option<&dyn zencodec::Pulse>) -> Res<()> {
         self.with_call_pulse(pulse, |this| {
             this.require_reset_clean()?;
+            if pulse.is_some_and(|p| p.may_stop()) || this.control_may_stop() {
+                this.may_have_native_cancel_latch = true;
+            }
             this.ended = true;
             this.tell_end_if_ready(pulse)
         })
@@ -933,6 +946,7 @@ impl VideoDecoder for Av1VideoDecoder {
         self.check_owned_cancel()?;
         self.dec.reset();
         self.needs_reset = false;
+        self.may_have_native_cancel_latch = false;
         self.call_cancel_reason.store(0, Ordering::Release);
         if let Some(sc) = &self.session_control {
             sc.clear_last_stop_reason();

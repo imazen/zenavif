@@ -96,6 +96,24 @@ pub(crate) fn decode_stop_reason(code: u8) -> Option<enough::StopReason> {
     }
 }
 
+pub(crate) fn record_first_stop_reason(
+    slot: &std::sync::atomic::AtomicU8,
+    reason: enough::StopReason,
+) {
+    let _ = slot.compare_exchange(
+        0,
+        encode_stop_reason(reason),
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    );
+}
+
+struct CallSlot {
+    active: std::sync::atomic::AtomicBool,
+    epoch: u64,
+    stop: std::sync::Arc<dyn enough::Stop>,
+}
+
 /// Persistent wrapper keeping one stable [`zencodec::SharedPulse`] identity
 /// across repeated backend calls so decoders/encoders (`rav1d-safe`,
 /// `zenrav1e`) retain cumulative progress totals while still enforcing an
@@ -111,7 +129,7 @@ struct SessionControlInner {
     owned_pulse: Option<zencodec::SharedPulse>,
     owned_stop: Option<std::sync::Arc<dyn enough::Stop>>,
     call_epoch: std::sync::atomic::AtomicU64,
-    call_stop: std::sync::Mutex<Option<(u64, std::sync::Arc<dyn enough::Stop>)>>,
+    call_stop: std::sync::Mutex<Option<std::sync::Arc<CallSlot>>>,
     last_stop_reason: std::sync::atomic::AtomicU8,
 }
 
@@ -138,36 +156,43 @@ fn check_session_stops(inner: &SessionControlInner) -> Result<(), enough::StopRe
     if let Some(ref p) = inner.owned_pulse
         && let Err(reason) = p.check()
     {
-        inner
-            .last_stop_reason
-            .store(encode_stop_reason(reason), Ordering::Release);
+        record_first_stop_reason(&inner.last_stop_reason, reason);
         return Err(reason);
     }
     if let Some(ref s) = inner.owned_stop
         && let Err(reason) = s.check()
     {
-        inner
-            .last_stop_reason
-            .store(encode_stop_reason(reason), Ordering::Release);
+        record_first_stop_reason(&inner.last_stop_reason, reason);
         return Err(reason);
     }
-    let guard = inner
-        .call_stop
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((epoch, ref s)) = *guard
-        && inner.call_epoch.load(Ordering::Acquire) == epoch
-        && let Err(reason) = s.check()
+    let slot = {
+        let guard = inner
+            .call_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(std::sync::Arc::clone)
+    };
+    if let Some(slot) = slot
+        && slot.active.load(Ordering::Acquire)
+        && inner.call_epoch.load(Ordering::Acquire) == slot.epoch
+        && let Err(reason) = slot.stop.check()
+        && slot.active.load(Ordering::Acquire)
+        && inner.call_epoch.load(Ordering::Acquire) == slot.epoch
     {
-        inner
-            .last_stop_reason
-            .store(encode_stop_reason(reason), Ordering::Release);
+        record_first_stop_reason(&inner.last_stop_reason, reason);
         return Err(reason);
     }
     Ok(())
 }
 
 fn may_session_stop(inner: &SessionControlInner) -> bool {
+    let slot = {
+        let guard = inner
+            .call_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().map(std::sync::Arc::clone)
+    };
     inner
         .owned_pulse
         .as_ref()
@@ -176,12 +201,9 @@ fn may_session_stop(inner: &SessionControlInner) -> bool {
             .owned_stop
             .as_ref()
             .is_some_and(enough::Stop::may_stop)
-        || inner
-            .call_stop
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|(_, s)| s.may_stop())
+        || slot.is_some_and(|s| {
+            s.active.load(std::sync::atomic::Ordering::Acquire) && s.stop.may_stop()
+        })
 }
 
 fn split_with_session_control<'a>(
@@ -402,32 +424,42 @@ impl SessionControl {
     ) -> T {
         use std::sync::atomic::Ordering;
 
-        struct Clear<'a>(&'a SessionControlInner);
+        struct Clear<'a> {
+            inner: &'a SessionControlInner,
+            slot: std::sync::Arc<CallSlot>,
+        }
         impl Drop for Clear<'_> {
             fn drop(&mut self) {
-                let mut slot = self
-                    .0
+                self.slot.active.store(false, Ordering::Release);
+                self.inner.call_epoch.fetch_add(1, Ordering::AcqRel);
+                *self
+                    .inner
                     .call_stop
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                self.0.call_epoch.fetch_add(1, Ordering::AcqRel);
-                *slot = None;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             }
         }
-        if let Some(s) = stop {
-            let mut slot = self
-                .inner
-                .call_stop
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(stop) = stop {
             let epoch = self
                 .inner
                 .call_epoch
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
-            *slot = Some((epoch, s));
-            drop(slot);
-            let _clear = Clear(&self.inner);
+            let slot = std::sync::Arc::new(CallSlot {
+                active: std::sync::atomic::AtomicBool::new(true),
+                epoch,
+                stop,
+            });
+            *self
+                .inner
+                .call_stop
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(std::sync::Arc::clone(&slot));
+            let _clear = Clear {
+                inner: &self.inner,
+                slot,
+            };
             f()
         } else {
             f()
@@ -501,12 +533,16 @@ mod stops_tests {
         );
 
         // Call 1 ended and call1_flag is later cancelled; even if a worker held
-        // a cloned snapshot `(epoch, s)` across the guard drop boundary, calling
-        // `s` after the epoch changed must not trip the next call.
-        let (stale_epoch, stale_stop) = stale_snapshot.expect("captured snapshot during call 1");
+        // a cloned snapshot `Arc<CallSlot>` across the guard drop boundary, calling
+        // after drop must not trip the next call.
+        let stale_slot = stale_snapshot.expect("captured snapshot during call 1");
         call1_flag.store(true, Ordering::Release);
-        assert!(stale_stop.check().is_err());
-        assert_ne!(sc.inner.call_epoch.load(Ordering::Acquire), stale_epoch);
+        assert!(!stale_slot.active.load(Ordering::Acquire));
+        assert!(stale_slot.stop.check().is_err());
+        assert_ne!(
+            sc.inner.call_epoch.load(Ordering::Acquire),
+            stale_slot.epoch
+        );
 
         // Starting call 2 with an uncancelled stop keeps the persistent pulse OK.
         let call2_flag = Arc::new(AtomicBool::new(false));
@@ -515,28 +551,29 @@ mod stops_tests {
             || {
                 assert!(sc.shared().check().is_ok());
                 // Simulate the suspended call-1 check checking the epoch guard.
-                assert_ne!(sc.inner.call_epoch.load(Ordering::Acquire), stale_epoch);
+                assert_ne!(
+                    sc.inner.call_epoch.load(Ordering::Acquire),
+                    stale_slot.epoch
+                );
             },
         );
     }
 
     #[test]
-    fn session_control_lock_prevents_stale_call_stop_race_on_drop() {
+    fn session_control_check_outside_mutex_does_not_deadlock_on_caller_lock() {
         use enough::Stop as _;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        struct BarrierStop {
+        struct CallerLockStop {
             entered: Arc<std::sync::Barrier>,
-            proceed: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+            caller_lock: Arc<std::sync::Mutex<()>>,
             cancelled: Arc<AtomicBool>,
         }
-        impl enough::Stop for BarrierStop {
+        impl enough::Stop for CallerLockStop {
             fn check(&self) -> Result<(), enough::StopReason> {
                 self.entered.wait();
-                let (lock, cv) = &*self.proceed;
-                let guard = lock.lock().unwrap();
-                drop(cv.wait_while(guard, |go| !*go).unwrap());
+                let _guard = self.caller_lock.lock().unwrap();
                 if self.cancelled.load(Ordering::Acquire) {
                     Err(enough::StopReason::Cancelled)
                 } else {
@@ -547,44 +584,57 @@ mod stops_tests {
 
         let sc = super::SessionControl::new(
             None,
-            Some(Arc::new(BarrierStop {
-                entered: Arc::new(std::sync::Barrier::new(1)),
-                proceed: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
-                cancelled: Arc::new(AtomicBool::new(false)),
-            }) as Arc<dyn enough::Stop>),
+            Some(Arc::new(enough::Unstoppable) as Arc<dyn enough::Stop>),
         )
-        .unwrap();
+        .unwrap_or_else(|| {
+            super::SessionControl::new(
+                Some(zencodec::SharedPulse::new(
+                    zencodec::how_far::StopOnly::new(almost_enough::StopToken::new(
+                        almost_enough::StopSource::new(),
+                    )),
+                )),
+                None,
+            )
+            .unwrap()
+        });
 
         let entered = Arc::new(std::sync::Barrier::new(2));
-        let proceed = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let caller_lock = Arc::new(std::sync::Mutex::new(()));
         let cancelled = Arc::new(AtomicBool::new(true));
-        let call1_stop: Arc<dyn enough::Stop> = Arc::new(BarrierStop {
+        let call1_stop: Arc<dyn enough::Stop> = Arc::new(CallerLockStop {
             entered: Arc::clone(&entered),
-            proceed: Arc::clone(&proceed),
+            caller_lock: Arc::clone(&caller_lock),
             cancelled: Arc::clone(&cancelled),
         });
 
         let sc_worker = sc.clone();
         std::thread::scope(|scope| {
+            let caller_guard = caller_lock.lock().unwrap();
             let worker_handle = sc.with_call_stop(Some(call1_stop), || {
                 let h = scope.spawn(move || sc_worker.shared().check());
-                // Wait until worker is inside `call1_stop.check()` holding `call_stop` lock.
+                // Worker is now inside `call1_stop.check()` attempting to lock `caller_lock`.
+                // `with_call_stop` returns and runs `Clear::drop` while `caller_guard` is STILL held:
+                // this would deadlock if `check_session_stops` held `call_stop` across `Stop::check()`.
                 entered.wait();
-                // Allow worker's check to finish, while we exit `with_call_stop` and enter
-                // `Clear::drop`, which must block on `call_stop` lock until worker completes.
-                {
-                    let (lock, cv) = &*proceed;
-                    *lock.lock().unwrap() = true;
-                    cv.notify_all();
-                }
                 h
             });
-            // After `Clear::drop` returns, worker's `check()` already finished under call 1,
-            // and call 2 has no residual call_stop lock contention or stale stop.
-            assert!(worker_handle.join().unwrap().is_err());
-            let _ = sc.take_last_stop_reason();
-            assert!(sc.shared().check().is_ok());
+            // `Clear::drop` completed while `caller_guard` remained held.
+            drop(caller_guard);
+            // Worker observed `slot.active == false` after `Clear::drop` and ignored stale cancel.
+            assert!(worker_handle.join().unwrap().is_ok());
+            assert_eq!(sc.take_last_stop_reason(), None);
         });
+    }
+
+    #[test]
+    fn session_control_preserves_first_stop_reason_when_multiple_workers_cancel() {
+        let slot = std::sync::atomic::AtomicU8::new(0);
+        super::record_first_stop_reason(&slot, enough::StopReason::TimedOut);
+        super::record_first_stop_reason(&slot, enough::StopReason::Cancelled);
+        assert_eq!(
+            super::decode_stop_reason(slot.load(std::sync::atomic::Ordering::Acquire)),
+            Some(enough::StopReason::TimedOut)
+        );
     }
 }
 
