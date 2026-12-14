@@ -1789,11 +1789,29 @@ pub(crate) fn extract_meta_items_with_bounds(
                 }
             }
         }
-        let av1_config = overlay_layers.iter().find_map(|l| {
-            l.av1_config
-                .clone()
-                .or_else(|| l.first_tile_av1_config.clone())
-        });
+        let mut av1_config: Option<AV1Config> = None;
+        for layer in overlay_layers.iter() {
+            let Some(cfg) = layer
+                .av1_config
+                .as_ref()
+                .or(layer.first_tile_av1_config.as_ref())
+            else {
+                continue;
+            };
+            match &mut av1_config {
+                None => av1_config = Some(cfg.clone()),
+                Some(acc) => {
+                    acc.bit_depth = acc.bit_depth.max(cfg.bit_depth);
+                    if acc.monochrome && !cfg.monochrome {
+                        acc.monochrome = false;
+                        acc.profile = cfg.profile;
+                        acc.chroma_subsampling_x = cfg.chroma_subsampling_x;
+                        acc.chroma_subsampling_y = cfg.chroma_subsampling_y;
+                        acc.chroma_sample_position = cfg.chroma_sample_position;
+                    }
+                }
+            }
+        }
         let ResolvedChainTransforms {
             clean_aperture,
             rotation,

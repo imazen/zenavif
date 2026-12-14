@@ -6511,3 +6511,241 @@ fn neutral_16bit_iovl_with_gray8_rgb8_fallback_succeeds_at_8bpp_seekable_and_cor
     assert_eq!(ctrl_budget.reserved_bytes(), 0);
     assert_eq!(ctrl_budget.reserved_objects(), 0);
 }
+
+#[test]
+fn mixed_bitdepth_iovl_8bit_then_10bit_preserves_16bit_in_coro() {
+    // `iovl` with 8-bit layer 0 + 10-bit layer 1: probe inspects only layer 0 (8-bit),
+    // while compositing promotes the canvas to 16-bit (`RGB16`). With no format preference (`&[]`),
+    // both `seekable` and `incremental` coroutine paths MUST preserve 16-bit precision (`RGB16`)
+    // instead of converting back to `RGB8`.
+    let mono8 = std::fs::read("tests/vectors/zenavif/mono_gradient_8b_full.avif").unwrap();
+    let p8 = AvifParser::from_bytes(&mono8).unwrap();
+    let tile8 = p8.primary_data().unwrap().into_owned();
+    let av1c8 = p8.av1_config().cloned().unwrap();
+    let ispe8 = p8.spatial_extents().unwrap();
+
+    let mono10 = std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").unwrap();
+    let p10 = AvifParser::from_bytes(&mono10).unwrap();
+    let tile10 = p10.primary_data().unwrap().into_owned();
+    let av1c10 = p10.av1_config().cloned().unwrap();
+    let ispe10 = p10.spatial_extents().unwrap();
+
+    let (w0, h0) = (ispe8.width, ispe8.height);
+    let (w1, h1) = (ispe10.width, ispe10.height);
+    let (w, h) = (w0.max(w1) * 2, h0.max(h1));
+    let iovl_desc = iovl_descriptor(0, [0, 0, 0, u16::MAX], w, h, &[(0, 0), (w0 as i32, 0)]);
+    let combined_mdat = [tile8.as_slice(), tile10.as_slice()].concat();
+
+    let avif_mixed = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &iovl_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(w, h),                // 1
+                    prop_ispe(w0, h0),              // 2
+                    prop_av1c(&av1c8),              // 3
+                    prop_ispe(w1, h1),              // 4
+                    prop_av1c(&av1c10),             // 5
+                    prop_colr_nclx(1, 13, 6, true), // 6
+                ],
+                &[
+                    (1, &[(1, false), (3, false), (6, false)]),
+                    (2, &[(2, false), (3, true), (6, false)]),
+                    (3, &[(4, false), (5, true), (6, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2, 3])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, iovl_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile8.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off + tile8.len() as u64, tile10.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"iovl"),
+                    infe_v2(2, b"av01"),
+                    infe_v2(3, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &combined_mdat,
+    );
+
+    let mut shim_seek = ReadAtShim(SpyReadAt::new(avif_mixed.clone()));
+    let mut sink_seek = CollectSink::new();
+    let seek_info = AvifDecoderConfig::new()
+        .job()
+        .push_decoder_from_source(&mut shim_seek, &mut sink_seek, &[])
+        .expect("seekable mixed 8b+10b iovl must decode");
+    assert_eq!(
+        seek_info.native_format.layout(),
+        PixelFormat::RGB16_SRGB.layout()
+    );
+
+    let mut inc = AvifDecoderConfig::new()
+        .job()
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut src_inc = SpyReadAt::new(avif_mixed.clone());
+    let mut sink_inc = CollectSink::new();
+    drive_from_read_at(
+        &mut *inc,
+        &mut src_inc,
+        &mut sink_inc,
+        None,
+        DriveOptions::default(),
+    )
+    .expect("incremental mixed 8b+10b iovl must decode");
+    assert_eq!(
+        sink_inc.pixel_format().unwrap().layout(),
+        PixelFormat::RGB16_SRGB.layout(),
+        "incremental coroutine path must preserve 16-bit precision for 8b+10b iovl"
+    );
+    assert_eq!(sink_inc.bytes(), sink_seek.bytes());
+
+    // Controlled decode also sees `RGB16` from composite overlay metadata and preserves
+    // 16-bit precision end-to-end without truncation.
+    let ctrl_budget = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl = AvifDecoderConfig::new()
+        .job()
+        .dyn_controlled_decoder(&[], ctrl_budget.clone())
+        .unwrap();
+    let mut pdec = PolicyDecoder::new(ctrl, PolicySet::new());
+    let mut src_ctrl = SliceReadAt::new(&avif_mixed);
+    let mut sink_ctrl = CollectSink::new();
+    drive_from_read_at(
+        &mut pdec,
+        &mut src_ctrl,
+        &mut sink_ctrl,
+        None,
+        DriveOptions::default(),
+    )
+    .expect("controlled mixed 8b+10b iovl must decode");
+    assert_eq!(
+        sink_ctrl.pixel_format().unwrap().layout(),
+        PixelFormat::RGB16_SRGB.layout(),
+        "controlled coroutine path must preserve 16-bit precision for 8b+10b iovl"
+    );
+    assert_eq!(sink_ctrl.bytes(), sink_seek.bytes());
+    drop(pdec);
+    assert_eq!(ctrl_budget.reserved_bytes(), 0);
+    assert_eq!(ctrl_budget.reserved_objects(), 0);
+}
+
+#[test]
+fn non_neutral_16bit_iovl_with_gray8_only_succeeds_when_native_fits() {
+    // 256x128 10-bit `iovl` (monochrome metadata from `mono_gradient_10b_full.avif` 96x64 layer,
+    // non-neutral colored `canvas_fill = [MAX, 0, 0, MAX]`).
+    // Compositing peak = canvas (6 * px) + layer (1.125 * px) = 7.125 * px < 8 * px.
+    // Requested as `[GRAY8]` ONLY: non-neutral `RGB16` retains native `RGB16` (`6 * px`), so
+    // `7.5 * px` fits native retention without failing preflight on the unverified `8 * px` Gray path.
+    let mono10 = std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").unwrap();
+    let p = AvifParser::from_bytes(&mono10).unwrap();
+    let tile_bytes = p.primary_data().unwrap().into_owned();
+    let av1c = p.av1_config().cloned().unwrap();
+    let ispe = p.spatial_extents().unwrap();
+    let (lw, lh) = (ispe.width, ispe.height);
+    let (w, h) = (256u32, 128u32);
+    let px = u64::from(w) * u64::from(h);
+    let iovl_desc = iovl_descriptor(0, [u16::MAX, 0, 0, u16::MAX], w, h, &[(0, 0)]);
+    let avif = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &iovl_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(w, h),                // 1
+                    prop_ispe(lw, lh),              // 2
+                    prop_av1c(&av1c),               // 3 (monochrome: true)
+                    prop_colr_nclx(1, 13, 6, true), // 4
+                ],
+                &[
+                    (1, &[(1, false), (3, false), (4, false)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, iovl_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[infe_v2(1, b"iovl"), infe_v2(2, b"av01")]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_bytes,
+    );
+
+    let pref = [PixelFormat::GRAY8_SRGB];
+    let limit = px * 7 + px / 2; // 7.5 B/px (< 8 B/px Gray collapse peak!)
+
+    let mut shim_seek = ReadAtShim(SpyReadAt::new(avif.clone()));
+    let mut sink_seek = CollectSink::new();
+    let seek_info = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(limit))
+        .push_decoder_from_source(&mut shim_seek, &mut sink_seek, &pref)
+        .expect(
+            "seekable non-neutral RGB16 overlay + [Gray8] must fit native retention below 8 B/px",
+        );
+    assert_eq!(
+        seek_info.native_format.layout(),
+        PixelFormat::RGB16_SRGB.layout()
+    );
+
+    let mut inc = AvifDecoderConfig::new()
+        .job()
+        .with_limits(zencodec::ResourceLimits::default().with_max_memory(limit))
+        .dyn_incremental_decoder(&pref)
+        .unwrap();
+    let mut src_inc = SpyReadAt::new(avif);
+    let mut sink_inc = CollectSink::new();
+    drive_from_read_at(
+        &mut *inc,
+        &mut src_inc,
+        &mut sink_inc,
+        None,
+        DriveOptions::default(),
+    )
+    .expect(
+        "incremental non-neutral RGB16 overlay + [Gray8] must fit native retention below 8 B/px",
+    );
+    assert_eq!(
+        sink_inc.pixel_format().unwrap().layout(),
+        PixelFormat::RGB16_SRGB.layout()
+    );
+    assert_eq!(sink_inc.bytes(), sink_seek.bytes());
+}

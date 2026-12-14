@@ -2403,24 +2403,63 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
     }
 
     fn read_track_sidecar_item(&mut self, item: &ItemExtents) -> Result<std::vec::Vec<u8>> {
+        let total_len = usize::try_from(self.total_len).unwrap_or(usize::MAX);
+        let mut total_bytes: u64 = 0;
+        for ext in item.extents.iter() {
+            let chunk_len = match ext {
+                ResolvedExtent::Idat(r) => {
+                    AvifParser::resolve_idat_extent_slice(
+                        self.animation_data.sidecars.idat.as_deref(),
+                        r,
+                    )?
+                    .len() as u64
+                }
+                ResolvedExtent::File(r) => {
+                    let (start, end) =
+                        AvifParser::extent_byte_range_with(total_len, &self.mdat_bounds, r)?;
+                    end.saturating_sub(start) as u64
+                }
+            };
+            total_bytes = total_bytes
+                .checked_add(chunk_len)
+                .ok_or_else(|| at!(Error::InvalidData("animation sidecar size overflow")))?;
+        }
+        if let Some(cap) = self.peak_memory_limit
+            && total_bytes > cap
+        {
+            return Err(at!(Error::ResourceLimitExceeded(
+                "animation sidecar exceeds peak_memory_limit",
+            )));
+        }
+        let total_size = usize::try_from(total_bytes).map_err(|_| at!(Error::OutOfMemory))?;
         let mut out = std::vec::Vec::new();
+        out.try_reserve_exact(total_size)
+            .map_err(|_| at!(Error::OutOfMemory))?;
+
         for ext in item.extents.iter() {
             match ext {
                 ResolvedExtent::Idat(r) => {
-                    let slice =
-                        AvifParser::resolve_idat_extent_slice(self.animation_data.sidecars.idat.as_deref(), r)?;
+                    let slice = AvifParser::resolve_idat_extent_slice(
+                        self.animation_data.sidecars.idat.as_deref(),
+                        r,
+                    )?;
                     out.extend_from_slice(slice);
                 }
                 ResolvedExtent::File(r) => {
-                    let (start, end) = AvifParser::extent_byte_range_with(
-                        usize::try_from(self.total_len).unwrap_or(usize::MAX),
-                        &self.mdat_bounds,
-                        r,
-                    )?;
-                    let len = end.saturating_sub(start) as u64;
-                    let chunk =
-                        read_box_payload_seekable(&mut self.reader, start as u64, len, self.peak_memory_limit)?;
-                    out.extend_from_slice(&chunk);
+                    let (start, end) =
+                        AvifParser::extent_byte_range_with(total_len, &self.mdat_bounds, r)?;
+                    let len = end.saturating_sub(start);
+                    let prev = out.len();
+                    let new_len = prev
+                        .checked_add(len)
+                        .ok_or_else(|| at!(Error::OutOfMemory))?;
+                    out.resize(new_len, 0);
+                    self.reader
+                        .seek(SeekFrom::Start(start as u64))
+                        .map_err(|e| at!(Error::from(e)))?;
+                    self.reader
+                        .read_exact(&mut out[prev..new_len])
+                        .map_err(|e| at!(Error::from(e)))?;
                 }
             }
         }
@@ -2430,7 +2469,17 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
     /// Read color-track EXIF (with 4-byte AVIF prefix stripped), if present.
     pub fn animation_exif(&mut self) -> Option<Result<std::vec::Vec<u8>>> {
         let cloned = self.animation_data.sidecars.exif.as_ref()?.clone();
+        let limit = self.peak_memory_limit;
         Some(self.read_track_sidecar_item(&cloned).and_then(|raw| {
+            let start = AvifParser::exif_payload_start(&raw)?;
+            let stripped_len = raw.len().saturating_sub(start);
+            if let Some(cap) = limit
+                && (raw.len() as u64).saturating_add(stripped_len as u64) > cap
+            {
+                return Err(at!(Error::ResourceLimitExceeded(
+                    "animation EXIF strip exceeds peak_memory_limit",
+                )));
+            }
             match AvifParser::strip_exif(Cow::Owned(raw))? {
                 Cow::Owned(v) => Ok(v),
                 Cow::Borrowed(s) => Ok(s.to_vec()),
@@ -3369,13 +3418,20 @@ impl<'data> AvifParser<'data> {
         self.exif_item.as_ref().map(|item| Self::strip_exif(self.resolve_item(item)?))
     }
 
-    fn strip_exif(raw: Cow<'_, [u8]>) -> Result<Cow<'_, [u8]>> {
-        let prefix = raw.get(..4).ok_or_else(|| at!(Error::InvalidData("EXIF item too short")))?;
+    fn exif_payload_start(raw: &[u8]) -> Result<usize> {
+        let prefix = raw
+            .get(..4)
+            .ok_or_else(|| at!(Error::InvalidData("EXIF item too short")))?;
         let offset = usize::try_from(u32::from_be_bytes(prefix.try_into().unwrap()))
             .map_err(|e| at!(Error::from(e)))?;
-        let start = 4usize.checked_add(offset)
+        4usize
+            .checked_add(offset)
             .filter(|&n| n < raw.len())
-            .ok_or_else(|| at!(Error::InvalidData("EXIF offset exceeds item size")))?;
+            .ok_or_else(|| at!(Error::InvalidData("EXIF offset exceeds item size")))
+    }
+
+    fn strip_exif(raw: Cow<'_, [u8]>) -> Result<Cow<'_, [u8]>> {
+        let start = Self::exif_payload_start(&raw)?;
         match raw {
             Cow::Borrowed(slice) => Ok(Cow::Borrowed(&slice[start..])),
             Cow::Owned(data) => {
@@ -5283,28 +5339,44 @@ fn extract_animation_frames(
     tracker: &mut ResourceTracker<'_>,
 ) -> Result<TryVec<AnimationFrame>> {
     ensure_mdats_sorted(mdats);
+    let sample_count = sample_table.sample_sizes.len();
+    let frame_count_u32 = u32::try_from(sample_count)
+        .map_err(|_| at!(Error::ResourceLimitExceeded("animation frame count limit exceeded")))?;
+    tracker.validate_animation_frames(frame_count_u32)?;
     let mut frames = TryVec::new();
 
-    // Calculate frame durations from time-to-sample
-    let mut frame_durations = TryVec::new();
-    for entry in &sample_table.time_to_sample {
-        for _ in 0..entry.sample_count {
-            let duration_ms = if media_timescale > 0 {
-                ((entry.sample_delta as u64) * 1000) / (media_timescale as u64)
-            } else {
-                0
-            };
-            frame_durations.push(u32::try_from(duration_ms).unwrap_or(u32::MAX)).map_err(|e| at!(Error::from(e)))?;
-        }
-    }
+    // Advance lazily through `stts` runs per sample without materializing
+    // `entry.sample_count` durations into a side vector.
+    let mut stts_iter = sample_table.time_to_sample.iter();
+    let mut stts_remaining = 0u32;
+    let mut stts_delta = 0u32;
 
     // Extract each frame using precomputed sample offsets
-    for i in 0..sample_table.sample_sizes.len() {
+    for i in 0..sample_count {
         let sample_offset = *sample_table.sample_offsets.get(i)
             .ok_or_else(|| at!(Error::InvalidData("sample offset index out of bounds")))?;
         let sample_size = sample_table.sample_sizes.get(i)
             .ok_or_else(|| at!(Error::InvalidData("sample size index out of bounds")))?;
-        let duration_ms = frame_durations.get(i).copied().unwrap_or(0);
+        while stts_remaining == 0 {
+            if let Some(entry) = stts_iter.next() {
+                stts_remaining = entry.sample_count;
+                stts_delta = entry.sample_delta;
+            } else {
+                stts_delta = 0;
+                break;
+            }
+        }
+        let duration_ms = if stts_remaining > 0 {
+            stts_remaining -= 1;
+            if media_timescale > 0 {
+                let raw_ms = ((stts_delta as u64) * 1000) / (media_timescale as u64);
+                u32::try_from(raw_ms).unwrap_or(u32::MAX)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
 
         let mut frame_data = TryVec::new();
         let mut found = false;
@@ -5887,15 +5959,17 @@ mod sidecar_extent_tests {
             xmp_ext
                 .push(meta_graph::ResolvedExtent::File(ExtentRange::WithLength(280..320)))
                 .unwrap();
-            let mut sidecars = TrackSidecars::default();
-            sidecars.exif = Some(ItemExtents {
-                extents: exif_ext.as_slice().into(),
-                ..ItemExtents::default()
-            });
-            sidecars.xmp = Some(ItemExtents {
-                extents: xmp_ext.as_slice().into(),
-                ..ItemExtents::default()
-            });
+            let sidecars = TrackSidecars {
+                exif: Some(ItemExtents {
+                    extents: exif_ext.as_slice().into(),
+                    ..ItemExtents::default()
+                }),
+                xmp: Some(ItemExtents {
+                    extents: xmp_ext.as_slice().into(),
+                    ..ItemExtents::default()
+                }),
+                ..TrackSidecars::default()
+            };
 
             let anim = ParsedAnimationData {
                 color_timescale: 1000,
@@ -5939,6 +6013,118 @@ mod sidecar_extent_tests {
             .into_owned();
         assert_eq!(stripped_owned.len(), 12);
         assert_eq!(stripped_owned.capacity(), 12);
+    }
+
+    #[cfg(feature = "eager")]
+    #[allow(deprecated)]
+    #[test]
+    fn eager_oversized_stts_run_does_not_bypass_limits_or_oom() {
+        let mut mdat_data = TryVec::new();
+        mdat_data.extend_from_slice(&[0x5Au8; 64]).unwrap();
+        let mut mdats = TryVec::new();
+        mdats.push(MediaDataBox { offset: 100, data: mdat_data }).unwrap();
+        let mut sample_sizes = TryVec::new();
+        let mut sample_offsets = TryVec::new();
+        for _ in 0..4 {
+            sample_sizes.push(64).unwrap();
+            sample_offsets.push(100).unwrap();
+        }
+        let mut stts = TryVec::new();
+        stts.push(TimeToSampleEntry { sample_count: 0, sample_delta: 999 }).unwrap();
+        stts.push(TimeToSampleEntry { sample_count: u32::MAX, sample_delta: 33 }).unwrap();
+        let sample_table = SampleTable {
+            time_to_sample: stts,
+            sample_sizes: SampleSizes::Variable(sample_sizes),
+            sample_offsets,
+            sync_samples: None,
+        };
+
+        // `max_animation_frames(2)` must reject in O(1) without expanding u32::MAX entries.
+        let cfg_frames = DecodeConfig::unlimited().with_max_animation_frames(2);
+        let mut tracker_frames = ResourceTracker::new(&cfg_frames);
+        let err_frames = extract_animation_frames(&sample_table, 1000, &mut mdats, &mut tracker_frames)
+            .expect_err("oversized stts run must not bypass max_animation_frames");
+        assert!(matches!(err_frames.error(), Error::ResourceLimitExceeded(_)));
+
+        // Tight `peak_memory_limit` also rejects immediately in O(1) without expanding stts.
+        let cfg_mem = DecodeConfig::unlimited().with_peak_memory_limit(199);
+        let mut tracker_mem = ResourceTracker::new(&cfg_mem);
+        tracker_mem.reserve(64).unwrap();
+        let err_mem = extract_animation_frames(&sample_table, 1000, &mut mdats, &mut tracker_mem)
+            .expect_err("oversized stts run must enforce peak_memory_limit");
+        assert!(matches!(err_mem.error(), Error::ResourceLimitExceeded(_)));
+
+        // Sufficient budget extracts all 4 frames with `duration_ms == 33` in O(1) extra memory.
+        let cfg_ok = DecodeConfig::unlimited().with_peak_memory_limit(64 + 4 * 64);
+        let mut tracker_ok = ResourceTracker::new(&cfg_ok);
+        tracker_ok.reserve(64).unwrap();
+        let frames = extract_animation_frames(&sample_table, 1000, &mut mdats, &mut tracker_ok).unwrap();
+        assert_eq!(frames.len(), 4);
+        assert!(frames.iter().all(|f| f.duration_ms == 33 && f.data.len() == 64));
+    }
+
+    #[test]
+    fn seekable_animation_exif_enforces_combined_live_limit() {
+        let orig = include_bytes!("../tests/colors-animated-8bpc.avif").to_vec();
+        let parsed = AvifParser::from_bytes(&orig).unwrap();
+        let mdat_off = parsed.mdat_bounds[0].offset;
+        let mdat_len = parsed.mdat_bounds[0].length;
+        assert!(mdat_len >= 200, "test fixture mdat too small: {mdat_len}");
+
+        // Overwrite the first 200 bytes inside the existing `mdat` payload with a 2-extent
+        // AVIF EXIF payload: 120-byte extent (4-byte offset=100 + 116 padding bytes)
+        // followed by 80-byte extent (TIFF bytes), total `raw_len = 200`, `stripped_len = 96`,
+        // combined live peak = `296` (each extent alone <= 120 B!).
+        let mut buf = orig;
+        let off = mdat_off as usize;
+        buf[off..off + 4].copy_from_slice(&100u32.to_be_bytes());
+        buf[off + 4..off + 104].fill(0x11);
+        buf[off + 104..off + 200].fill(0x5A);
+
+        let mut exif_ext = TryVec::new();
+        exif_ext
+            .push(meta_graph::ResolvedExtent::File(ExtentRange::WithLength(
+                mdat_off..mdat_off + 120,
+            )))
+            .unwrap();
+        exif_ext
+            .push(meta_graph::ResolvedExtent::File(ExtentRange::WithLength(
+                mdat_off + 120..mdat_off + 200,
+            )))
+            .unwrap();
+        let exif_item = ItemExtents {
+            extents: exif_ext.as_slice().into(),
+            ..ItemExtents::default()
+        };
+
+        let unlimited = DecodeConfig::unlimited();
+        // 199 B rejects combined 2-extent assembly (even though individual chunks are 120 B & 80 B).
+        let mut s_assemble =
+            SeekableAnimationParser::new(std::io::Cursor::new(buf.as_slice()), &unlimited, &Unstoppable)
+                .unwrap();
+        s_assemble.peak_memory_limit = Some(199);
+        s_assemble.animation_data.sidecars.exif = Some(exif_item.clone());
+        let err_assemble = s_assemble.animation_exif().unwrap().unwrap_err();
+        assert!(matches!(err_assemble.error(), Error::ResourceLimitExceeded(_)));
+
+        // 295 B fits `raw` (200 B), but MUST reject before `strip_exif` allocates `stripped` (96 B).
+        let mut s_strip =
+            SeekableAnimationParser::new(std::io::Cursor::new(buf.as_slice()), &unlimited, &Unstoppable)
+                .unwrap();
+        s_strip.peak_memory_limit = Some(295);
+        s_strip.animation_data.sidecars.exif = Some(exif_item.clone());
+        let err_strip = s_strip.animation_exif().unwrap().unwrap_err();
+        assert!(matches!(err_strip.error(), Error::ResourceLimitExceeded(_)));
+
+        // 296 B fits `raw + stripped` cleanly and returns exact stripped TIFF payload.
+        let mut s_ok =
+            SeekableAnimationParser::new(std::io::Cursor::new(buf.as_slice()), &unlimited, &Unstoppable)
+                .unwrap();
+        s_ok.peak_memory_limit = Some(296);
+        s_ok.animation_data.sidecars.exif = Some(exif_item);
+        let tiff = s_ok.animation_exif().unwrap().unwrap();
+        assert_eq!(tiff.len(), 96);
+        assert!(tiff.iter().all(|&b| b == 0x5A));
     }
 
     #[test]

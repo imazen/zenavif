@@ -2187,16 +2187,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             finalized.reconstructed_cll,
             finalized.reconstructed_gm,
         );
-        let (final_buf, out_fmt) = if final_buf.format() != &adopted_format
-            && let Some(converted) =
-                super::negotiate::try_reduce(&final_buf, adopted_format.clone())
-        {
-            let fmt = converted.format().clone();
-            (converted, fmt)
-        } else {
-            let fmt = final_buf.format().clone();
-            (final_buf, fmt)
-        };
+        let out_fmt = final_buf.format().clone();
         let (w, h) = (final_buf.width(), final_buf.height());
         if S::CONTROLLED {
             if out_fmt != adopted_format || w != plan.output_width || h != plan.output_height {

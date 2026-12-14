@@ -558,42 +558,52 @@ pub(crate) fn check_iovl_finalize_budget(
         .saturating_mul(u64::from(post_h))
         .saturating_mul(canvas_bpp);
 
-    let (convert_peak, out_bpp) = if reconstruct_hdr {
-        let hdr_bytes = u64::from(post_w)
-            .saturating_mul(u64::from(post_h))
-            .saturating_mul(16);
-        (post_bytes.saturating_add(hdr_bytes), 16)
-    } else {
-        let is_neutral = match verified_pixels {
-            Some(px) => (mono_source && px.format().layout() == zenpixels::SampleLayout::RGB16)
-                .then(|| crate::codec::negotiate::can_collapse_neutral_rgb(px)),
-            // Pre-composite before layers exist: use optimistic 8 B/px so verified-neutral
-            // overlays pass preflight; post-composite checks actual pixels and rejects at 9 B/px
-            // if non-neutral.
-            None => (mono_source && canvas_fmt.layout() == zenpixels::SampleLayout::RGB16)
-                .then_some(true),
-        };
-        crate::codec::negotiate::negotiate_peak_bytes_with_neutral(
-            canvas_fmt,
-            post_w,
-            post_h,
-            preferred,
-            mono_source,
-            is_neutral,
-        )
-    };
-    let out_bytes = u64::from(post_w)
-        .saturating_mul(u64::from(post_h))
-        .saturating_mul(out_bpp);
-
-    let orient_peak =
-        if bake_outer_orient && !avif_to_orientation(outer_rot, outer_mir).is_identity() {
-            out_bytes.saturating_mul(2)
+    let peak_for_neutral = |is_neutral: Option<bool>| -> u64 {
+        let (convert_peak, out_bpp) = if reconstruct_hdr {
+            let hdr_bytes = u64::from(post_w)
+                .saturating_mul(u64::from(post_h))
+                .saturating_mul(16);
+            (post_bytes.saturating_add(hdr_bytes), 16)
         } else {
-            out_bytes
+            crate::codec::negotiate::negotiate_peak_bytes_with_neutral(
+                canvas_fmt,
+                post_w,
+                post_h,
+                preferred,
+                mono_source,
+                is_neutral,
+            )
         };
+        let out_bytes = u64::from(post_w)
+            .saturating_mul(u64::from(post_h))
+            .saturating_mul(out_bpp);
+        let orient_peak =
+            if bake_outer_orient && !avif_to_orientation(outer_rot, outer_mir).is_identity() {
+                out_bytes.saturating_mul(2)
+            } else {
+                out_bytes
+            };
+        convert_peak.max(orient_peak)
+    };
 
-    check_iovl_memory_budget(max_memory_bytes, convert_peak.max(orient_peak))
+    let finalize_peak = if !reconstruct_hdr
+        && verified_pixels.is_none()
+        && mono_source
+        && canvas_fmt.layout() == zenpixels::SampleLayout::RGB16
+    {
+        // Pre-composite before layers exist: `can_collapse_neutral_rgb` has not run yet.
+        // Admit if EITHER neutral collapse (`Some(true)`) OR non-neutral fallback/native
+        // retention (`Some(false)`) fits `max_memory_bytes`; post-composite checks actual pixels.
+        peak_for_neutral(Some(true)).min(peak_for_neutral(Some(false)))
+    } else {
+        let is_neutral = verified_pixels.and_then(|px| {
+            (mono_source && px.format().layout() == zenpixels::SampleLayout::RGB16)
+                .then(|| crate::codec::negotiate::can_collapse_neutral_rgb(px))
+        });
+        peak_for_neutral(is_neutral)
+    };
+
+    check_iovl_memory_budget(max_memory_bytes, finalize_peak)
 }
 
 fn compute_canvas_format(

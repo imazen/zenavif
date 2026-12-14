@@ -988,6 +988,7 @@ pub(super) fn build_decode_plan(
     let native_gray = mono_source
         && reconstruct_headroom.is_none()
         && !meta.is_grid()
+        && !meta.is_overlay()
         && icc_allows_native_gray(native_info)
         && wants_gray_output(preferred);
 
@@ -1058,7 +1059,15 @@ pub(super) fn build_decode_plan(
     } else {
         let is_whole_image_non_overlay =
             !meta.is_overlay() && (will_bake || !meta.pre_transforms().is_empty());
-        let target = if is_whole_image_non_overlay && !native_gray && mono_source {
+        let overlay_neutral_candidate = meta.is_overlay()
+            && meta.overlay_config().is_some_and(|ovl| {
+                ovl.canvas_fill_value[0] == ovl.canvas_fill_value[1]
+                    && ovl.canvas_fill_value[1] == ovl.canvas_fill_value[2]
+            });
+        let target = if (is_whole_image_non_overlay || overlay_neutral_candidate)
+            && !native_gray
+            && mono_source
+        {
             super::negotiate::negotiate_whole_image_descriptor(
                 &native_strip_format,
                 &source_color,

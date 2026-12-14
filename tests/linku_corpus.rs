@@ -29,22 +29,26 @@ struct StrictClapExpectation {
     filename: &'static str,
     expected_unsupported_msg: &'static str,
     expected_dims: (u32, u32),
+    uncropped_sibling: &'static str,
 }
 
 /// Files with invalid MIAF fractional clean-aperture origin (`543/2 = 271.5`,
 /// plus odd 4:2:0 offset `39`), which `libavif`'s strict `avifdec` also rejects.
 /// Permissive fallback (`apply_clean_aperture(false)`) recovers the stored frames
-/// at `722x1024` and `1024x722` (matching `avifdec --no-strict --info`).
+/// at `722x1024` and `1024x722` (matching `avifdec --no-strict --info`) and must
+/// match the uncropped sibling vector pixel-for-pixel.
 const EXPECTED_STRICT_CLAP_REJECTIONS: &[StrictClapExpectation] = &[
     StrictClapExpectation {
         filename: "kimono.crop.avif",
         expected_unsupported_msg: "fractional clean aperture origin requires resampling",
         expected_dims: (722, 1024),
+        uncropped_sibling: "kimono.avif",
     },
     StrictClapExpectation {
         filename: "kimono.mirror-vertical.rotate270.crop.avif",
         expected_unsupported_msg: "fractional clean aperture origin requires resampling",
         expected_dims: (1024, 722),
+        uncropped_sibling: "kimono.mirror-vertical.rotate270.avif",
     },
 ];
 
@@ -84,8 +88,32 @@ enum StrictClapOutcome {
     Panic(String),
 }
 
+fn pixels_equal_exact(a: &PixelBuf, b: &PixelBuf) -> std::result::Result<(), String> {
+    if a.format() != b.format() || a.width() != b.width() || a.height() != b.height() {
+        return Err(format!(
+            "format/size mismatch: {:?} {}x{} vs {:?} {}x{}",
+            a.format(),
+            a.width(),
+            a.height(),
+            b.format(),
+            b.width(),
+            b.height()
+        ));
+    }
+    let row_bytes = a.width() as usize * a.format().layout().bytes_per_pixel();
+    let va = a.as_view();
+    let vb = b.as_view();
+    for y in 0..a.height() {
+        if va.row(y)[..row_bytes] != vb.row(y)[..row_bytes] {
+            return Err(format!("pixel mismatch on row {y}"));
+        }
+    }
+    Ok(())
+}
+
 fn decode_expected_strict_clap_file(
     data: &[u8],
+    path: &Path,
     config: &DecoderConfig,
     exp: &StrictClapExpectation,
 ) -> StrictClapOutcome {
@@ -120,7 +148,7 @@ fn decode_expected_strict_clap_file(
     }
 
     let permissive_cfg = config.clone().apply_clean_aperture(false);
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let image = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         decode_with(data, &permissive_cfg, &Unstoppable)
     })) {
         Ok(Ok(image)) => {
@@ -136,11 +164,38 @@ fn decode_expected_strict_clap_file(
                     "apply_clean_aperture(false) decoded constant/blank pixels".to_string(),
                 );
             }
-            StrictClapOutcome::Decoded(image)
+            image
         }
-        Ok(Err(e)) => StrictClapOutcome::Error(format!("apply_clean_aperture(false): {e}")),
-        Err(panic_info) => StrictClapOutcome::Panic(panic_payload_to_string(&*panic_info)),
+        Ok(Err(e)) => return StrictClapOutcome::Error(format!("apply_clean_aperture(false): {e}")),
+        Err(panic_info) => return StrictClapOutcome::Panic(panic_payload_to_string(&*panic_info)),
+    };
+
+    let sibling_path = path.with_file_name(exp.uncropped_sibling);
+    let sibling_data = match fs::read(&sibling_path) {
+        Ok(d) => d,
+        Err(e) => {
+            return StrictClapOutcome::Error(format!(
+                "read uncropped sibling {}: {e}",
+                sibling_path.display()
+            ));
+        }
+    };
+    let sibling_img = match decode_with(&sibling_data, &strict_cfg, &Unstoppable) {
+        Ok(img) => img,
+        Err(e) => {
+            return StrictClapOutcome::Error(format!(
+                "decode uncropped sibling {}: {e}",
+                exp.uncropped_sibling
+            ));
+        }
+    };
+    if let Err(reason) = pixels_equal_exact(&image, &sibling_img) {
+        return StrictClapOutcome::Error(format!(
+            "mismatch vs uncropped sibling {}: {reason}",
+            exp.uncropped_sibling
+        ));
     }
+    StrictClapOutcome::Decoded(image)
 }
 
 fn linku_vectors_dir() -> PathBuf {
@@ -496,7 +551,7 @@ fn linku_decode_all() {
         };
 
         if let Some(exp) = find_strict_clap_expectation(&name) {
-            match decode_expected_strict_clap_file(&data, &config, exp) {
+            match decode_expected_strict_clap_file(&data, path, &config, exp) {
                 StrictClapOutcome::Decoded(image) => {
                     let desc = image.format();
                     eprintln!(
@@ -636,9 +691,11 @@ fn linku_pixel_parity() {
             }
         };
 
+        let mut matched_strict_exp = None;
         let result: std::result::Result<std::result::Result<PixelBuf, String>, String> =
             if let Some(exp) = find_strict_clap_expectation(&name) {
-                match decode_expected_strict_clap_file(&data, &config, exp) {
+                matched_strict_exp = Some(exp);
+                match decode_expected_strict_clap_file(&data, path, &config, exp) {
                     StrictClapOutcome::Decoded(image) => {
                         expected_strict_rejections += 1;
                         Ok(Ok(image))
@@ -656,6 +713,23 @@ fn linku_pixel_parity() {
                     Err(panic_info) => Err(panic_payload_to_string(&*panic_info)),
                 }
             };
+
+        let ref_path = if let Some(exp) = matched_strict_exp {
+            let sib_stem = Path::new(exp.uncropped_sibling)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy();
+            let sib_ref = ref_dir.join(format!("{sib_stem}.png"));
+            assert!(
+                sib_ref.exists(),
+                "missing sibling reference PNG for {}: {}",
+                exp.filename,
+                sib_ref.display()
+            );
+            sib_ref
+        } else {
+            ref_path
+        };
 
         match result {
             Ok(Ok(image)) => {

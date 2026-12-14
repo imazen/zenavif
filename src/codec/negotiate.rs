@@ -147,7 +147,7 @@ pub(super) fn reduction_is_offered(native: &PixelFormat, pref: &PixelFormat) -> 
 /// `RowConverter::new(..).expect("RowConverter: no conversion path")` unwound
 /// the caller's thread. The descriptor that selects the arm is read out of the
 /// decoded file, so the panic was reachable from untrusted input.
-pub(super) fn try_reduce(pixels: &PixelBuf, target: PixelFormat) -> Option<PixelBuf> {
+fn try_reduce(pixels: &PixelBuf, target: PixelFormat) -> Option<PixelBuf> {
     // Adding opaque alpha is a storage operation even for an unknown ICC.
     if pixels.format().layout() == zenpixels::SampleLayout::RGB8
         && target.layout() == zenpixels::SampleLayout::RGBA8
