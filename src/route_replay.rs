@@ -35,6 +35,8 @@ stored_config! {
     svt_route_enhancements: svtav1::avif::ZenEnhancements => "svt_enhancements",
     #[cfg(feature = "zenav1-svt")]
     svt_film_grain: SvtFilmGrainConfig => "svt_grain",
+    #[cfg(feature = "zenav1-svt")]
+    svt_fast_decode: svtav1::avif::FastDecode => "svt_fast_decode",
     quality: f32,
     speed: u8,
     #[cfg(feature = "zenav1-aom-encode")]
@@ -56,6 +58,7 @@ stored_config! {
     transfer_characteristics: Option<u8>,
     matrix_coefficients: Option<u8>,
     pixel_range: Option<EncodePixelRange>,
+    square_pixels: bool,
     gain_map: Option<GainMapConfig>,
     gain_map_alt_colr: Option<(u8, u8, u8, bool)>,
     gain_map_alt_icc: Option<std::vec::Vec<u8>>,
@@ -354,6 +357,32 @@ mod svt_enhancements {
     }
 }
 #[cfg(feature = "zenav1-svt")]
+mod svt_fast_decode {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        value: &svtav1::avif::FastDecode,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let code = match value {
+            svtav1::avif::FastDecode::Normal => 0u8,
+            svtav1::avif::FastDecode::Fast => 1,
+            svtav1::avif::FastDecode::Fastest => 2,
+            _ => return Err(serde::ser::Error::custom("unsupported SVT fast_decode")),
+        };
+        code.serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<svtav1::avif::FastDecode, D::Error> {
+        match u8::deserialize(d)? {
+            0 => Ok(svtav1::avif::FastDecode::Normal),
+            1 => Ok(svtav1::avif::FastDecode::Fast),
+            2 => Ok(svtav1::avif::FastDecode::Fastest),
+            _ => Err(serde::de::Error::custom("unknown SVT fast_decode")),
+        }
+    }
+}
+#[cfg(feature = "zenav1-svt")]
 mod svt_preset {
     use super::*;
     pub fn serialize<S: serde::Serializer>(
@@ -475,19 +504,12 @@ mod svt_grain {
         value: &SvtFilmGrainConfig,
         s: S,
     ) -> Result<S::Ok, S::Error> {
-        let SvtFilmGrainConfig {
-            denoise_strength,
-            denoise_apply,
-            adaptive,
-            table,
-            ignore_ref,
-        } = value.clone();
         Grain {
-            denoise_strength,
-            denoise_apply,
-            adaptive,
-            table: table.map(Into::into),
-            ignore_ref,
+            denoise_strength: value.strength(),
+            denoise_apply: value.denoise_apply(),
+            adaptive: value.adaptive(),
+            table: value.table().cloned().map(Into::into),
+            ignore_ref: value.ignore_ref(),
         }
         .serialize(s)
     }
@@ -501,14 +523,18 @@ mod svt_grain {
             table,
             ignore_ref,
         } = Grain::deserialize(d)?;
-        let config = SvtFilmGrainConfig {
-            denoise_strength,
-            denoise_apply,
-            adaptive,
-            table: table.map(Into::into),
-            ignore_ref,
-        };
-        config.validate().map_err(serde::de::Error::custom)?;
+        let mut config = SvtFilmGrainConfig::new()
+            .with_strength(denoise_strength)
+            .with_denoise_apply(denoise_apply)
+            .with_adaptive(adaptive)
+            .with_ignore_ref(ignore_ref);
+        if let Some(table) = table {
+            config = config.with_table(table.into());
+        }
+        svtav1::avif::AvifEncoder::new()
+            .with_film_grain(config.clone())
+            .validate_configuration()
+            .map_err(serde::de::Error::custom)?;
         Ok(config)
     }
 }

@@ -10,7 +10,9 @@ use zencodec::{CodecError, ImageFormat, ResourceLimits};
 use zenpixels::PixelFormat;
 
 use super::encode_job::AvifEncodeJob;
-use super::operating_point::{EncodeControls, decode_options, effort_options, effort_speed};
+use super::operating_point::{
+    EncodeControls, apply_effort_to, decode_options, effort_options, effort_speed,
+};
 use zencodec::encode::{
     DecodeComplexity, DecodeComplexityError, DecodeComplexityOption, Effort, EffortError,
     EffortSupport, EncodeParams, EncodeParamsError, OperatingPoint,
@@ -545,10 +547,8 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
 
     fn supported_decode_complexities(&self) -> std::borrow::Cow<'static, [DecodeComplexityOption]> {
         let mut config = self.inner.clone();
-        if let Some(effort) = self.controls.effort
-            && let Ok(speed) = effort_speed(&config, effort, None)
-        {
-            config.speed = speed;
+        if let Some(effort) = self.controls.effort {
+            let _ = apply_effort_to(&mut config, effort, None);
         }
         decode_options(
             &config,

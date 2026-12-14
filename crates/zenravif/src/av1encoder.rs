@@ -253,6 +253,11 @@ pub struct Encoder<'exif_slice> {
     /// per-superblock cancellation via `Context::set_stop()`.
     #[cfg(feature = "stop")]
     stop_token: Option<almost_enough::StopToken>,
+    /// Optional cooperative cancellation and progress pulse.
+    /// When the `stop` feature is enabled, this is forwarded to zenrav1e's
+    /// per-superblock cancellation and progress tracking via `Context::set_pulse()`.
+    #[cfg(feature = "stop")]
+    pulse: Option<how_far::SharedPulse>,
     /// Borrowed per-operation cancellation, checked at animation row/packet boundaries.
     #[cfg(feature = "stop")]
     animation_stop: Option<AnimationStopRef<'exif_slice>>,
@@ -366,6 +371,8 @@ impl<'exif_slice> Default for Encoder<'exif_slice> {
             cancellation_token: None,
             #[cfg(feature = "stop")]
             stop_token: None,
+            #[cfg(feature = "stop")]
+            pulse: None,
             #[cfg(feature = "stop")]
             animation_stop: None,
             timeout: None,
@@ -766,6 +773,8 @@ impl<'exif_slice> Encoder<'exif_slice> {
             #[cfg(feature = "stop")]
             stop_token: self.stop_token.clone(),
             #[cfg(feature = "stop")]
+            pulse: self.pulse.clone(),
+            #[cfg(feature = "stop")]
             call_stop: self.animation_stop.map(|stop| stop.0),
             marker: core::marker::PhantomData,
         }
@@ -800,6 +809,20 @@ impl<'exif_slice> Encoder<'exif_slice> {
     #[must_use]
     pub fn with_stop(mut self, stop: almost_enough::StopToken) -> Self {
         self.stop_token = Some(stop);
+        self
+    }
+
+    /// Set a cooperative cancellation and progress pulse for per-superblock
+    /// tracking and cancellation.
+    ///
+    /// When the `stop` feature is enabled, this pulse is forwarded to
+    /// zenrav1e's `Context::set_pulse()`, reporting superblock and
+    /// frame-packaging progress alongside cooperative cancellation.
+    #[cfg(feature = "stop")]
+    #[inline(always)]
+    #[must_use]
+    pub fn with_pulse(mut self, pulse: how_far::SharedPulse) -> Self {
+        self.pulse = Some(pulse);
         self
     }
 
@@ -1681,6 +1704,8 @@ impl Encoder<'_> {
                 max_pixels: self.max_pixels,
                 #[cfg(feature = "stop")]
                 stop_token: self.stop_token.clone(),
+                #[cfg(feature = "stop")]
+                pulse: self.pulse.clone(),
             },
             cancel_token,
             deadline,
@@ -2020,6 +2045,8 @@ impl Encoder<'_> {
                     max_pixels: self.max_pixels,
                     #[cfg(feature = "stop")]
                     stop_token: self.stop_token.clone(),
+                    #[cfg(feature = "stop")]
+                    pulse: self.pulse.clone(),
                 },
                 cancel_token,
                 deadline,
@@ -2088,7 +2115,24 @@ impl Encoder<'_> {
                         frame_hints_sb_q_scale: None,
                         max_pixels: self.max_pixels,
                         #[cfg(feature = "stop")]
-                        stop_token: self.stop_token.clone(),
+                        stop_token: match (&self.stop_token, &self.pulse) {
+                            (Some(stop), Some(pulse)) if almost_enough::Stop::may_stop(stop) => {
+                                Some(almost_enough::StopToken::new(almost_enough::OrStop::new(
+                                    stop.clone(),
+                                    pulse.clone(),
+                                )))
+                            }
+                            (Some(stop), _) => Some(stop.clone()),
+                            (None, Some(pulse)) => {
+                                Some(almost_enough::StopToken::new(pulse.clone()))
+                            }
+                            (None, None) => None,
+                        },
+                        // Progress is tracked on the color encode; alpha only
+                        // inherits cancellation so parallel tracks cannot race
+                        // on `set_total`.
+                        #[cfg(feature = "stop")]
+                        pulse: None,
                     },
                     cancel_token_alpha,
                     deadline,
@@ -2954,6 +2998,8 @@ struct Av1EncodeConfig {
     pub max_pixels: u64,
     #[cfg(feature = "stop")]
     pub stop_token: Option<almost_enough::StopToken>,
+    #[cfg(feature = "stop")]
+    pub pulse: Option<how_far::SharedPulse>,
 }
 
 fn rav1e_config(p: &Av1EncodeConfig) -> Config {
@@ -3369,15 +3415,63 @@ fn encode_to_av1<P: zenrav1e::Pixel>(
         .new_context()
         .map_err(|e| at!(Error::from(e)))?;
 
-    // Wire per-superblock cooperative cancellation via zenrav1e's stop feature.
-    // This enables cancellation DURING encoding, not just between packets.
-    // Prefer the direct stop token; fall back to wrapping CancellationToken.
+    // Wire per-superblock cooperative cancellation and progress via zenrav1e's
+    // stop feature. Preserve all active caller controls (`stop_token`,
+    // `cancel_token`, and `deadline`) alongside `pulse` so adding `with_pulse`
+    // never drops token/timeout cancellation inside the encode kernel.
     #[cfg(feature = "stop")]
     {
-        if let Some(ref stop) = p.stop_token {
-            ctx.set_stop(std::sync::Arc::new(stop.clone()));
-        } else if let Some(token) = cancel_token {
-            ctx.set_stop(std::sync::Arc::new(token.clone()));
+        struct ExtraStop {
+            stop_token: Option<almost_enough::StopToken>,
+            cancel_token: Option<CancellationToken>,
+            deadline: Option<std::time::Instant>,
+        }
+        impl almost_enough::Stop for ExtraStop {
+            fn check(&self) -> core::result::Result<(), almost_enough::StopReason> {
+                if let Some(ref s) = self.stop_token {
+                    s.check()?;
+                }
+                if self.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    return Err(almost_enough::StopReason::Cancelled);
+                }
+                if self
+                    .deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    return Err(almost_enough::StopReason::TimedOut);
+                }
+                Ok(())
+            }
+            fn may_stop(&self) -> bool {
+                self.stop_token
+                    .as_ref()
+                    .is_some_and(almost_enough::Stop::may_stop)
+                    || self.cancel_token.is_some()
+                    || self.deadline.is_some()
+            }
+        }
+        let extra = ExtraStop {
+            stop_token: p
+                .stop_token
+                .as_ref()
+                .filter(|s| almost_enough::Stop::may_stop(*s))
+                .cloned(),
+            cancel_token: cancel_token.cloned(),
+            deadline,
+        };
+        if let Some(ref pulse) = p.pulse {
+            if almost_enough::Stop::may_stop(&extra) {
+                // Wrap `pulse` (`&SharedPulse`, which is itself infallibly
+                // shareable) rather than `pulse.as_pulse()`, so custom inner
+                // `Pulse` impls returning `NotShareable` never drop `extra`.
+                let combined = how_far::Pulse::share(&how_far::WithStop::new(pulse, extra))
+                    .unwrap_or_else(|_| pulse.clone());
+                ctx.set_pulse(combined);
+            } else {
+                ctx.set_pulse(pulse.clone());
+            }
+        } else if almost_enough::Stop::may_stop(&extra) {
+            ctx.set_stop(std::sync::Arc::new(extra));
         }
     }
 
@@ -3558,6 +3652,109 @@ mod animation_coding_tests {
                     }
                 );
             }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "stop"))]
+mod pulse_cancel_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Clone)]
+    struct TriggerTokenOnAdvance {
+        advances: Arc<AtomicU64>,
+        token: CancellationToken,
+        allow_share: bool,
+    }
+
+    impl almost_enough::Stop for TriggerTokenOnAdvance {
+        fn check(&self) -> core::result::Result<(), almost_enough::StopReason> {
+            Ok(())
+        }
+    }
+
+    impl how_far::Report for TriggerTokenOnAdvance {
+        fn advance(&self, completed: u64) {
+            if self.advances.fetch_add(completed, Ordering::Relaxed) + completed >= 1 {
+                self.token.cancel();
+            }
+        }
+    }
+
+    impl how_far::ChildPulse for TriggerTokenOnAdvance {
+        fn finish(
+            self: Box<Self>,
+            _outcome: how_far::Outcome,
+        ) -> core::result::Result<(), how_far::PlanError> {
+            Ok(())
+        }
+    }
+
+    impl how_far::Pulse for TriggerTokenOnAdvance {
+        fn split(
+            &self,
+            _execution: how_far::Execution,
+            parts: &[how_far::PhaseSpec<'_>],
+        ) -> core::result::Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+            how_far::PhaseSpec::validate_split(parts)?;
+            Ok(parts
+                .iter()
+                .map(|_| how_far::Child::new(self.clone()))
+                .collect())
+        }
+
+        fn set_total(
+            &self,
+            _total: how_far::Total,
+        ) -> core::result::Result<(), how_far::PlanError> {
+            Ok(())
+        }
+
+        fn share(&self) -> core::result::Result<how_far::SharedPulse, how_far::PlanError> {
+            if self.allow_share {
+                Ok(how_far::SharedPulse::new(self.clone()))
+            } else {
+                Err(how_far::PlanError::NotShareable)
+            }
+        }
+    }
+
+    #[test]
+    fn with_pulse_preserves_cancellation_token_inside_still_encode() {
+        for allow_share in [true, false] {
+            let token = CancellationToken::new();
+            let advances = Arc::new(AtomicU64::new(0));
+            let pulse = how_far::SharedPulse::new(TriggerTokenOnAdvance {
+                advances: Arc::clone(&advances),
+                token: token.clone(),
+                allow_share,
+            });
+            let (w, h) = (128, 128);
+            let pixels: Vec<RGB8> = (0..w * h)
+                .map(|i| RGB8::new((i * 13) as u8, (i * 29) as u8, (i * 7) as u8))
+                .collect();
+            let err = match Encoder::new()
+                .with_speed(6)
+                .with_num_threads(Some(1))
+                .with_pulse(pulse)
+                .with_cancellation_token(token)
+                .encode_rgb(Img::new(&pixels, w, h))
+            {
+                Ok(_) => {
+                    panic!("expected encode_rgb to cancel mid-encode (allow_share={allow_share})")
+                }
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err.error(), Error::Cancelled),
+                "expected Cancelled when CancellationToken triggers mid-encode alongside with_pulse (allow_share={allow_share}), got {err:?}"
+            );
+            assert!(
+                advances.load(Ordering::Relaxed) >= 1,
+                "expected CancellationToken to fire inside still-encode superblock loop (allow_share={allow_share})"
+            );
         }
     }
 }

@@ -199,7 +199,8 @@ impl AvifDecoder<'_> {
             decoder.set_native_gray(true);
         }
 
-        let (pixels, native_info) = decoder.decode_full(stop)?;
+        let (pixels, native_info) =
+            decoder.decode_full_with_pulse(self.pulse.as_ref(), &enough::Unstoppable)?;
 
         // Set transfer function and primaries from CICP on the pixel descriptor.
         let pixels = set_cicp_on_pixels(pixels, &native_info);

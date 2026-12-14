@@ -230,6 +230,12 @@ impl Av1FrameBackend {
         }
     }
 
+    pub(crate) fn clear_pulse(&mut self) {
+        if let Some(rav1d) = self.rav1d_mut() {
+            rav1d.clear_pulse();
+        }
+    }
+
     pub(crate) fn rav1d_mut(&mut self) -> Option<&mut ManagedRav1d> {
         match self {
             Self::Rav1dSafe { rav1d, .. } => Some(rav1d),
@@ -240,16 +246,35 @@ impl Av1FrameBackend {
 
     /// Decode a single AV1 still-image payload using this backend with default
     /// operating-point and layer selection.
+    #[allow(dead_code)]
     pub(crate) fn decode_frame(
         &mut self,
         data: &[u8],
         context: &'static str,
         stop: &(impl Stop + ?Sized),
     ) -> Result<DecodedAv1Frame> {
-        self.decode_frame_with_selection(data, LayerSelection::default(), context, stop)
+        self.decode_frame_with_selection_pulse(data, LayerSelection::default(), context, None, stop)
+    }
+
+    /// Decode a single AV1 still-image payload with optional `Pulse` progress/cancellation.
+    pub(crate) fn decode_frame_with_pulse(
+        &mut self,
+        data: &[u8],
+        context: &'static str,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
+        self.decode_frame_with_selection_pulse(
+            data,
+            LayerSelection::default(),
+            context,
+            pulse,
+            stop,
+        )
     }
 
     /// Decode a single AV1 item payload honoring `a1op`/`lsel`/`a1lx` selection.
+    #[allow(dead_code)]
     pub(crate) fn decode_frame_with_selection(
         &mut self,
         data: &[u8],
@@ -257,10 +282,75 @@ impl Av1FrameBackend {
         context: &'static str,
         stop: &(impl Stop + ?Sized),
     ) -> Result<DecodedAv1Frame> {
+        self.decode_frame_with_selection_pulse(data, sel, context, None, stop)
+    }
+
+    /// Decode a single AV1 item payload honoring `a1op`/`lsel`/`a1lx` selection
+    /// and optional `Pulse` progress/cancellation.
+    pub(crate) fn decode_frame_with_selection_pulse(
+        &mut self,
+        data: &[u8],
+        sel: LayerSelection,
+        context: &'static str,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
+        self.decode_frame_with_selection_pulse_arg(
+            data,
+            sel,
+            context,
+            pulse.map(PulseArg::Shared),
+            stop,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn decode_frame_with_selection_borrowed_pulse(
+        &mut self,
+        data: &[u8],
+        sel: LayerSelection,
+        context: &'static str,
+        pulse: Option<&dyn zencodec::Pulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
+        self.decode_frame_with_selection_pulse_arg(
+            data,
+            sel,
+            context,
+            pulse.map(PulseArg::Borrowed),
+            stop,
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn decode_frame_with_borrowed_pulse(
+        &mut self,
+        data: &[u8],
+        context: &'static str,
+        pulse: Option<&dyn zencodec::Pulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
+        self.decode_frame_with_selection_borrowed_pulse(
+            data,
+            LayerSelection::default(),
+            context,
+            pulse,
+            stop,
+        )
+    }
+
+    fn decode_frame_with_selection_pulse_arg(
+        &mut self,
+        data: &[u8],
+        sel: LayerSelection,
+        context: &'static str,
+        pulse: Option<PulseArg<'_>>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
         self.check_selection_supported(sel)?;
         if !self.is_single_frame() && sel.is_default() {
-            return self.decode_resolved_frame(data, sel, &[], context, stop);
+            return self.decode_resolved_frame_with_pulse_arg(data, sel, &[], context, pulse, stop);
         }
         let (alloc_pref, max_memory_bytes) = self.alloc_pref_and_budget();
         let resolved = sel
@@ -277,22 +367,57 @@ impl Av1FrameBackend {
                     at!(Error::ResourceLimit(err.to_string()))
                 }
             })?;
-        self.decode_resolved_frame(
+        self.decode_resolved_frame_with_pulse_arg(
             resolved.bytes.as_slice(),
             sel,
             resolved.visible_spatial_ids.as_slice(),
             context,
+            pulse,
             stop,
         )
     }
 
     /// Decode an already-resolved (and optionally pruned) AV1 bitstream.
+    #[allow(dead_code)]
     pub(crate) fn decode_resolved_frame(
         &mut self,
         data: &[u8],
         sel: LayerSelection,
         visible_spatial_ids: &[u8],
         context: &'static str,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
+        self.decode_resolved_frame_with_pulse(data, sel, visible_spatial_ids, context, None, stop)
+    }
+
+    /// Decode an already-resolved (and optionally pruned) AV1 bitstream with
+    /// optional `Pulse` progress/cancellation.
+    pub(crate) fn decode_resolved_frame_with_pulse(
+        &mut self,
+        data: &[u8],
+        sel: LayerSelection,
+        visible_spatial_ids: &[u8],
+        context: &'static str,
+        pulse: Option<&zencodec::SharedPulse>,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
+        self.decode_resolved_frame_with_pulse_arg(
+            data,
+            sel,
+            visible_spatial_ids,
+            context,
+            pulse.map(PulseArg::Shared),
+            stop,
+        )
+    }
+
+    fn decode_resolved_frame_with_pulse_arg(
+        &mut self,
+        data: &[u8],
+        sel: LayerSelection,
+        visible_spatial_ids: &[u8],
+        context: &'static str,
+        pulse: Option<PulseArg<'_>>,
         stop: &(impl Stop + ?Sized),
     ) -> Result<DecodedAv1Frame> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -305,9 +430,18 @@ impl Av1FrameBackend {
                 frame_size_limit,
                 ..
             } => {
+                let owned_shared;
+                let shared_pulse = match pulse {
+                    Some(PulseArg::Shared(s)) => Some(s),
+                    Some(PulseArg::Borrowed(b)) => {
+                        owned_shared = b.share().ok();
+                        owned_shared.as_ref()
+                    }
+                    None => None,
+                };
                 if sel.is_default() {
                     return rav1d
-                        .decode_frame(data, context, stop)
+                        .decode_frame_with_pulse(data, context, shared_pulse, stop)
                         .map(DecodedAv1Frame::Rav1dSafe);
                 }
                 let mut settings = Settings::default();
@@ -322,14 +456,18 @@ impl Av1FrameBackend {
                         .at()
                 })?;
                 let mut temp = ManagedRav1d::new(decoder);
-                temp.decode_layered_frame(
+                let out = temp.decode_layered_frame_with_pulse(
                     data,
                     sel.target_layer,
                     visible_spatial_ids,
                     context,
+                    shared_pulse,
                     stop,
-                )
-                .map(DecodedAv1Frame::Rav1dSafe)
+                );
+                if shared_pulse.is_some() {
+                    temp.clear_pulse();
+                }
+                out.map(DecodedAv1Frame::Rav1dSafe)
             }
             #[cfg(feature = "zenav1-aom")]
             Self::Zenav1Aom {
@@ -338,8 +476,14 @@ impl Av1FrameBackend {
                 ..
             } => {
                 validate_single_frame_visible_layers(sel, visible_spatial_ids)?;
-                super::aom::decode_item_aom(data, *frame_size_limit, *alloc_pref, stop)
-                    .map(DecodedAv1Frame::Zenav1Aom)
+                super::aom::decode_item_aom_with_pulse(
+                    data,
+                    *frame_size_limit,
+                    *alloc_pref,
+                    pulse.map(PulseArg::as_pulse),
+                    stop,
+                )
+                .map(DecodedAv1Frame::Zenav1Aom)
             }
         }
     }
@@ -404,6 +548,145 @@ impl Av1FrameBackend {
                 let (pixels, info) = Self::convert_to_image(p, a, props, sup, opts, stop)?;
                 Ok((StripConverter::new_from_pixels(pixels), info))
             }
+        }
+    }
+}
+
+impl Drop for Av1FrameBackend {
+    fn drop(&mut self) {
+        self.clear_pulse();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PulseArg<'a> {
+    Shared(&'a zencodec::SharedPulse),
+    Borrowed(&'a dyn zencodec::Pulse),
+}
+
+impl<'a> PulseArg<'a> {
+    #[cfg_attr(not(feature = "zenav1-aom"), allow(dead_code))]
+    fn as_pulse(self) -> &'a dyn zencodec::Pulse {
+        match self {
+            Self::Shared(s) => s.as_pulse(),
+            Self::Borrowed(b) => b,
+        }
+    }
+}
+
+/// Coordinates progress reporting across multiple sequential single-frame AOM
+/// decodes (grid tiles, overlay layers, still+alpha, or buffered animation
+/// streams) without overwriting the parent pulse's total across items.
+#[cfg_attr(not(feature = "zenav1-aom"), allow(dead_code))]
+pub(super) enum AomBatchPulse<'a> {
+    Single(&'a dyn zencodec::Pulse),
+    Children(std::collections::VecDeque<zencodec::how_far::Child<'a>>),
+    Fallback(&'a dyn zencodec::Pulse),
+    None,
+}
+
+#[cfg_attr(not(feature = "zenav1-aom"), allow(dead_code))]
+fn aom_batch_outcome<R>(res: &Result<R>) -> zencodec::how_far::Outcome {
+    match res {
+        Ok(_) => zencodec::how_far::Outcome::Succeeded,
+        Err(e) if matches!(e.error(), Error::Cancelled(_)) => zencodec::how_far::Outcome::Cancelled,
+        Err(_) => zencodec::how_far::Outcome::Failed,
+    }
+}
+
+#[cfg_attr(not(feature = "zenav1-aom"), allow(dead_code))]
+impl<'a> AomBatchPulse<'a> {
+    pub(super) fn new(
+        pulse: Option<&'a dyn zencodec::Pulse>,
+        count: usize,
+        name: &'static str,
+    ) -> Self {
+        let Some(p) = pulse else {
+            return Self::None;
+        };
+        if count <= 1 {
+            return Self::Single(p);
+        }
+        let specs =
+            vec![
+                zencodec::how_far::PhaseSpec::new(name, 1, zencodec::how_far::Total::Unknown,);
+                count
+            ];
+        match p.split(zencodec::how_far::Execution::Sequence, &specs) {
+            Ok(children) => Self::Children(children.into()),
+            Err(_) => Self::Fallback(p),
+        }
+    }
+
+    pub(super) fn next_item<R>(
+        &mut self,
+        f: impl FnOnce(Option<&dyn zencodec::Pulse>) -> Result<R>,
+    ) -> Result<R> {
+        use zencodec::how_far::Report as _;
+        match self {
+            Self::Single(p) => f(Some(*p)),
+            Self::Children(q) => {
+                let child = q.pop_front();
+                let res = f(child.as_ref().map(|c| c as &dyn zencodec::Pulse));
+                if let Some(c) = child {
+                    let _ = c.finish(aom_batch_outcome(&res));
+                }
+                res
+            }
+            Self::Fallback(p) => {
+                let res = f(None);
+                if res.is_ok() {
+                    p.advance(1);
+                }
+                res
+            }
+            Self::None => f(None),
+        }
+    }
+
+    pub(super) fn skip_one(&mut self) {
+        use zencodec::how_far::{Outcome, Report as _};
+        match self {
+            Self::Children(q) => {
+                if let Some(c) = q.pop_front() {
+                    let _ = c.finish(Outcome::Succeeded);
+                }
+            }
+            Self::Fallback(p) => p.advance(1),
+            Self::Single(_) | Self::None => {}
+        }
+    }
+
+    pub(super) fn next_sub_batch<R>(
+        &mut self,
+        count: usize,
+        name: &'static str,
+        f: impl FnOnce(AomBatchPulse<'_>) -> Result<R>,
+    ) -> Result<R> {
+        use zencodec::how_far::Report as _;
+        match self {
+            Self::Single(p) => f(AomBatchPulse::new(Some(*p), count, name)),
+            Self::Children(q) => {
+                let child = q.pop_front();
+                let sub = AomBatchPulse::new(
+                    child.as_ref().map(|c| c as &dyn zencodec::Pulse),
+                    count,
+                    name,
+                );
+                let res = f(sub);
+                if let Some(c) = child {
+                    let _ = c.finish(aom_batch_outcome(&res));
+                }
+                res
+            }
+            Self::Fallback(p) => {
+                let res = f(AomBatchPulse::Fallback(*p));
+                if res.is_ok() && count == 0 {
+                    p.advance(1);
+                }
+                res
+            }
+            Self::None => f(AomBatchPulse::None),
         }
     }
 }

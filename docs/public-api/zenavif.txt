@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif.txt 365 lines (supported surface) | zenavif.features.txt 803 added (features: aom-backend,auto-tune,avx512,encode,encode-asm,encode-imazen,encode-mono,encode-svt-rs,encode-threading,inventory,media,media-encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,unsafe-asm,zenav1-aom,zenav1-aom-decode,zenav1-aom-encode,zenav1-svt) | zenavif.internal.txt 368 lines (238 hidden + 332 excluded-feature)
+# files: zenavif.txt 366 lines (supported surface) | zenavif.features.txt 805 added (features: aom-backend,auto-tune,avx512,encode,encode-asm,encode-imazen,encode-mono,encode-svt-rs,encode-threading,inventory,media,media-encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,unsafe-asm,zenav1-aom,zenav1-aom-decode,zenav1-aom-encode,zenav1-svt) | zenavif.internal.txt 368 lines (238 hidden + 332 excluded-feature)
 
 ## summary
 #
@@ -18,7 +18,7 @@
 #   struct fields                             111
 #   enum variants                              54
 #   re-exports                                 15
-#   trait roster entries (type × trait)       109
+#   trait roster entries (type × trait)       110
 #   auto-trait-complete types                  24
 #   auto-trait exceptions                       8
 #
@@ -355,8 +355,9 @@ pub fn decode_av1_obu_yuv_with(&[u8], DecodeBackend, &DecoderConfig, &impl enoug
 pub fn decode_with(&[u8], &DecoderConfig, &impl enough::Stop + ?core::marker::Sized) -> Result<zenpixels::pixel::buf::PixelBuf>
 pub type Result<T, E> = core::result::Result<T, E>
 
-## trait impls (31 types)
+## trait impls (32 types)
 
+AnimationDecoder: Drop
 AvifAnimationFrameDecoder: zencodec::traits::decoder::AnimationFrameDecoder
 AvifDecodeJob: zencodec::traits::decoding::DecodeJob<'a>
 AvifDecoderConfig: Clone, Debug, Default, zencodec::traits::decoding::DecoderConfig

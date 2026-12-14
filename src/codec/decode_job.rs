@@ -620,7 +620,8 @@ impl AvifDecodeJob {
                     &cfg,
                 )?;
             }
-            let (pixels, native_info) = decoder.decode_full(&pulse)?;
+            let (pixels, native_info) =
+                decoder.decode_full_with_pulse(Some(&pulse), &enough::Unstoppable)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
             let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
@@ -689,7 +690,8 @@ impl AvifDecodeJob {
             || decoder.is_overlay()
             || !decoder.pre_transforms().is_empty()
         {
-            let (pixels, native_info) = decoder.decode_full(&pulse)?;
+            let (pixels, native_info) =
+                decoder.decode_full_with_pulse(Some(&pulse), &enough::Unstoppable)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
             let mono_source = native_info.monochrome && !native_info.has_alpha;
@@ -829,7 +831,8 @@ impl AvifDecodeJob {
         // Use the frame-era info the converter returns (not the probe-era
         // one): the buffered path attaches its context from decode_full's
         // info, and strips must describe pixels identically.
-        let (converter, frame_native) = decoder.decode_to_strip_converter(&pulse)?;
+        let (converter, frame_native) =
+            decoder.decode_to_strip_converter_with_pulse(Some(&pulse), &enough::Unstoppable)?;
         // Already carries the container's CICP: `decode_to_strip_converter`
         // stamps the descriptor it mints (zenavif#37). Re-deriving it here
         // from probe-era info would be wrong — the comment below on
@@ -897,7 +900,14 @@ impl AvifDecodeJob {
         };
         drop(probe_dec);
 
-        let anim_dec = crate::AnimationDecoder::new(&data, &cfg)?;
+        let anim_dec = crate::AnimationDecoder::new_with_pulse(
+            &data,
+            &cfg,
+            self.pulse.as_ref(),
+            self.pulse
+                .as_ref()
+                .map_or(&enough::Unstoppable as &dyn enough::Stop, |p| p),
+        )?;
         let probe = crate::detect::probe(&data).ok();
         self.finish_animation_frame_decoder(anim_dec, native_info, crop, probe, &cfg, preferred)
     }
@@ -973,7 +983,8 @@ impl AvifDecodeJob {
         Ok(AvifAnimationFrameDecoder {
             anim_decoder: anim_dec,
             frames_decoded: 0,
-            pulse: self.pulse,
+            job_control: crate::cancel::SessionControl::new(self.pulse, None),
+            job_session_view: None,
             failed: false,
             start_frame_index: self.start_frame_index,
             info: Arc::new(base_info),
@@ -996,10 +1007,6 @@ impl AvifDecodeJob {
     ) -> Result<zencodec::decode::OutputInfo, At<Error>> {
         self.check_input_size(&data)?;
         let cfg = self.effective_config();
-        let stop: &dyn Stop = match &self.pulse {
-            Some(p) => p,
-            None => &enough::Unstoppable,
-        };
         let mut decoder = crate::ManagedAvifDecoder::new(&data, &cfg)?;
         let probe_info = decoder.probe_info()?;
         let reconstructing = matches!(
@@ -1058,8 +1065,9 @@ impl AvifDecodeJob {
             pending: None,
             budget_err: None,
         };
-        let res = decoder.decode_to_sink_with_frame_info(
-            stop,
+        let res = decoder.decode_to_sink_with_frame_info_pulse(
+            self.pulse.as_ref(),
+            &enough::Unstoppable,
             &mut recorder,
             |rec, info, direct_grid_sink, retained_raster_bytes| {
                 rec.source_color = native_source_color(info);

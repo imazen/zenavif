@@ -346,6 +346,21 @@ fn hash_svt(h: &mut Fnv, config: &EncoderConfig) {
         h.bytes_opt(Some(b"svt-film-grain-v1"));
         hash_svt_grain(h, &config.svt_film_grain);
     }
+    if !config.lossless {
+        match config.svt_fast_decode {
+            svtav1::avif::FastDecode::Normal => {}
+            svtav1::avif::FastDecode::Fast => {
+                h.bytes_opt(Some(b"svt-fast-decode-fast-v1"));
+            }
+            svtav1::avif::FastDecode::Fastest => {
+                h.bytes_opt(Some(b"svt-fast-decode-fastest-v1"));
+            }
+            other => {
+                h.bytes_opt(Some(b"svt-fast-decode-other-v1"));
+                h.u8(other.level());
+            }
+        }
+    }
     h.u8(qp);
     h.u8(alpha_qp);
     // Hash what the encoder runs: the selected reference's defaults with the

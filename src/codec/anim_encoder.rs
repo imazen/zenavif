@@ -575,6 +575,8 @@ impl AvifAnimationFrameEncoder {
             }
             self.controls.apply(
                 &mut self.config,
+                w,
+                h,
                 u64::from(w)
                     .saturating_mul(u64::from(h))
                     .saturating_mul(u64::from(self.frame_count)),
@@ -617,12 +619,13 @@ impl AvifAnimationFrameEncoder {
                         _ => unreachable!(),
                     })
                     .collect();
-                let result = crate::encoder::encode_animation_rgb8_timed_with_stop(
+                let result = crate::encoder::encode_animation_rgb8_timed_with_pulse(
                     &anim_frames,
                     self.timescale,
                     &self.config,
                     stop_token.clone(),
                     stop,
+                    self.pulse.as_ref(),
                 )?;
                 result.avif_file
             }
@@ -641,12 +644,13 @@ impl AvifAnimationFrameEncoder {
                         _ => unreachable!(),
                     })
                     .collect();
-                let result = crate::encoder::encode_animation_rgba8_timed_with_stop(
+                let result = crate::encoder::encode_animation_rgba8_timed_with_pulse(
                     &anim_frames,
                     self.timescale,
                     &self.config,
                     stop_token.clone(),
                     stop,
+                    self.pulse.as_ref(),
                 )?;
                 result.avif_file
             }
@@ -665,12 +669,13 @@ impl AvifAnimationFrameEncoder {
                         _ => unreachable!(),
                     })
                     .collect();
-                let result = crate::encoder::encode_animation_rgb16_timed_with_stop(
+                let result = crate::encoder::encode_animation_rgb16_timed_with_pulse(
                     &anim_frames,
                     self.timescale,
                     &self.config,
                     stop_token.clone(),
                     stop,
+                    self.pulse.as_ref(),
                 )?;
                 result.avif_file
             }
@@ -689,12 +694,13 @@ impl AvifAnimationFrameEncoder {
                         _ => unreachable!(),
                     })
                     .collect();
-                let result = crate::encoder::encode_animation_rgba16_timed_with_stop(
+                let result = crate::encoder::encode_animation_rgba16_timed_with_pulse(
                     &anim_frames,
                     self.timescale,
                     &self.config,
                     stop_token.clone(),
                     stop,
+                    self.pulse.as_ref(),
                 )?;
                 result.avif_file
             }

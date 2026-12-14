@@ -427,53 +427,385 @@ fn aom_restoration_stops_collapse_at_fast_presets() {
 
 #[cfg(feature = "zenav1-svt")]
 #[test]
-fn svt_collapses_aliased_speeds_and_explicitly_refuses_filter_controls() {
+fn svt_exposes_fast_decode_tiers_and_collapses_aliased_speeds_and_lossless() {
     use zenavif::Av1Backend;
+    use zencodec::encode::Fidelity;
+
+    // SVT disables loop restoration on frames with width or height < 64
+    // (small_frame_disables_restoration), so exercise a 128x96 input where
+    // Normal / Fast / Fastest produce distinct in-loop filter bitstreams.
+    let (sw, sh) = (128u32, 96u32);
+    let svt_rgb: Vec<u8> = (0..sw * sh)
+        .flat_map(|i| {
+            let (x, y) = (i % sw, i / sw);
+            [(x * 13 + y) as u8, (y * 11 + x) as u8, (i * 7) as u8]
+        })
+        .collect();
     let config = config();
-    let image = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
-    let base = EncodeParams::new().with_custom(
+    let image = ImageCharacteristics::new(sw, sh, PixelFormat::RGB8_SRGB);
+    let pixels = PixelView::from_bytes(&svt_rgb, sw, sh, &formats::RGB8_SRGB).unwrap();
+    let base_no_effort = EncodeParams::new().with_custom(
         AvifCustomParams::new()
             .with_backend(Av1Backend::Zenav1Svt)
             .with_chroma_subsampling(EncodeChromaSubsampling::Yuv420),
     );
+    let base = base_no_effort
+        .clone()
+        .with_effort(Effort::codec_specific(5));
     let current = base.apply(config.clone()).unwrap();
     assert_eq!(current.supported_efforts().steps().len(), 7);
     assert_eq!(current.supported_efforts().native_range(), Some([9, 0]));
-    assert_eq!(current.supported_decode_complexities().len(), 1);
+    assert_eq!(current.supported_decode_complexities().len(), 3);
     assert!(
         current
+            .clone()
             .try_with_decode_complexity(DecodeComplexity::Fast)
-            .is_err()
+            .is_ok()
     );
-    let request = base
+    assert!(
+        current
+            .try_with_decode_complexity(DecodeComplexity::Fastest)
+            .is_ok()
+    );
+
+    let resolve = |params| {
+        config
+            .try_resolve_operating_point_with(params, &image)
+            .unwrap()
+    };
+    let fast_params = base.clone().with_decode_complexity(DecodeComplexity::Fast);
+    let fastest_params = base
         .clone()
         .with_decode_complexity(DecodeComplexity::Fastest);
-    let snap = request.with_conflict_policy(ConflictPolicy::SnapToSupported);
-    let point = config
-        .try_resolve_operating_point_with(&snap, &image)
-        .unwrap();
+    let normal_pt = resolve(&base);
+    let fast_pt = resolve(&fast_params);
+    let fastest_pt = resolve(&fastest_params);
     assert_eq!(
-        point.effective_decode_complexity(),
+        normal_pt.effective_decode_complexity(),
         DecodeComplexity::Unconstrained
     );
-    assert!(matches!(
-        point.adjustments(),
-        [ResolutionAdjustment::Snapped {
-            axis: ResolutionAxis::DecodeComplexity,
-            ..
-        }]
-    ));
+    assert_eq!(
+        fast_pt.effective_decode_complexity(),
+        DecodeComplexity::Fast
+    );
+    assert_eq!(
+        fastest_pt.effective_decode_complexity(),
+        DecodeComplexity::Fastest
+    );
+    assert!(!normal_pt.collapses_with(&fast_pt));
+    assert!(!fast_pt.collapses_with(&fastest_pt));
+    assert!(!normal_pt.collapses_with(&fastest_pt));
+
+    let normal_bytes = encode(&config, &base, pixels.clone());
+    let fast_bytes = encode(&config, &fast_params, pixels.clone());
+    let fastest_bytes = encode(&config, &fastest_params, pixels.clone());
+    assert_ne!(normal_bytes, fast_bytes);
+    assert_ne!(fast_bytes, fastest_bytes);
+    assert_ne!(normal_bytes, fastest_bytes);
+    assert_eq!(
+        fast_bytes,
+        encode(
+            &config,
+            &fast_pt.apply_to_params(&fast_params),
+            pixels.clone()
+        )
+    );
+    assert_eq!(
+        fastest_bytes,
+        encode(
+            &config,
+            &fastest_pt.apply_to_params(&fastest_params),
+            pixels.clone()
+        )
+    );
+    witness("svt-normal", &normal_bytes);
+    witness("svt-fast", &fast_bytes);
+    witness("svt-fastest", &fastest_bytes);
+
+    let lossless_base = EncodeParams::new().with_custom(
+        AvifCustomParams::new()
+            .with_backend(Av1Backend::Zenav1Svt)
+            .with_color_model(zenavif::EncodeColorModel::Rgb)
+            .with_chroma_subsampling(EncodeChromaSubsampling::Yuv444),
+    );
+    let lossless_normal = lossless_base.clone().with_fidelity(Fidelity::Lossless);
+    let lossless_fastest = lossless_normal
+        .clone()
+        .with_decode_complexity(DecodeComplexity::Fastest);
+    let normal_ll_pt = resolve(&lossless_normal);
+    let fastest_ll_pt = resolve(&lossless_fastest);
+    assert_eq!(
+        fastest_ll_pt.effective_decode_complexity(),
+        DecodeComplexity::Unconstrained
+    );
+    assert!(normal_ll_pt.collapses_with(&fastest_ll_pt));
     let by_speed = |speed| {
-        let custom = base
+        let custom = base_no_effort
             .custom_as::<AvifCustomParams>()
             .unwrap()
             .clone()
             .with_speed(speed);
         config
-            .try_resolve_operating_point_with(&base.clone().with_custom(custom), &image)
+            .try_resolve_operating_point_with(&base_no_effort.clone().with_custom(custom), &image)
             .unwrap()
     };
     assert!(by_speed(7).collapses_with(&by_speed(10)));
+
+    // Below 64px on either axis, SVT disables loop restoration already, so
+    // Fast collapses to Normal (same tier, fingerprint, and encoded bytes) while
+    // Fastest still disables CDEF.
+    let (mw, mh) = (32u32, 32u32);
+    let small_rgb: Vec<u8> = (0..mw * mh)
+        .flat_map(|i| [(i * 13) as u8, (i * 29) as u8, (i * 7) as u8])
+        .collect();
+    let small_image = ImageCharacteristics::new(mw, mh, PixelFormat::RGB8_SRGB);
+    let small_pixels = PixelView::from_bytes(&small_rgb, mw, mh, &formats::RGB8_SRGB).unwrap();
+    let small_normal_pt = config
+        .try_resolve_operating_point_with(&base, &small_image)
+        .unwrap();
+    let small_fast_params = base.clone().with_decode_complexity(DecodeComplexity::Fast);
+    let small_fast_pt = config
+        .try_resolve_operating_point_with(&small_fast_params, &small_image)
+        .unwrap();
+    let small_fastest_params = base
+        .clone()
+        .with_decode_complexity(DecodeComplexity::Fastest);
+    let small_fastest_pt = config
+        .try_resolve_operating_point_with(&small_fastest_params, &small_image)
+        .unwrap();
+    assert_eq!(
+        small_fast_pt.effective_decode_complexity(),
+        DecodeComplexity::Unconstrained
+    );
+    assert!(small_normal_pt.collapses_with(&small_fast_pt));
+    assert_eq!(
+        encode(
+            &config,
+            &small_normal_pt.apply_to_params(&base),
+            small_pixels.clone()
+        ),
+        encode(
+            &config,
+            &small_fast_pt.apply_to_params(&small_fast_params),
+            small_pixels
+        )
+    );
+    assert_eq!(
+        small_fastest_pt.effective_decode_complexity(),
+        DecodeComplexity::Fastest
+    );
+    assert!(!small_normal_pt.collapses_with(&small_fastest_pt));
+
+    // Fast still presets (>= M7) also disable loop restoration already, so
+    // Fast collapses to Normal while Fastest still disables CDEF.
+    let fast_preset = base_no_effort
+        .clone()
+        .with_effort(Effort::codec_specific(8));
+    let fast_preset_fast = fast_preset
+        .clone()
+        .with_decode_complexity(DecodeComplexity::Fast);
+    let fast_preset_fastest = fast_preset
+        .clone()
+        .with_decode_complexity(DecodeComplexity::Fastest);
+    let fp_norm_pt = resolve(&fast_preset);
+    let fp_fast_pt = resolve(&fast_preset_fast);
+    let fp_fastest_pt = resolve(&fast_preset_fastest);
+    assert_eq!(
+        fp_fast_pt.effective_decode_complexity(),
+        DecodeComplexity::Unconstrained
+    );
+    assert!(fp_norm_pt.collapses_with(&fp_fast_pt));
+    assert_eq!(
+        encode(
+            &config,
+            &fp_norm_pt.apply_to_params(&fast_preset),
+            pixels.clone()
+        ),
+        encode(
+            &config,
+            &fp_fast_pt.apply_to_params(&fast_preset_fast),
+            pixels.clone(),
+        )
+    );
+    assert_eq!(
+        fp_fastest_pt.effective_decode_complexity(),
+        DecodeComplexity::Fastest
+    );
+
+    // Above 360p (1280x720) at native preset 9, upstream Fast changes the
+    // all-intra CDEF level from 10 to 0 while Fastest disables CDEF and
+    // deblocking — so all three tiers stay distinct and produce distinct bytes.
+    let (hd_w, hd_h) = (1280u32, 720u32);
+    let hd_rgb: Vec<u8> = (0..hd_w * hd_h)
+        .flat_map(|i| {
+            let (x, y) = (i % hd_w, i / hd_w);
+            [
+                (x * 7 + y * 3) as u8,
+                (y * 11 + x * 5) as u8,
+                (i * 13) as u8,
+            ]
+        })
+        .collect();
+    let hd_image = ImageCharacteristics::new(hd_w, hd_h, PixelFormat::RGB8_SRGB);
+    let hd_pixels = PixelView::from_bytes(&hd_rgb, hd_w, hd_h, &formats::RGB8_SRGB).unwrap();
+    let p9 = base_no_effort
+        .clone()
+        .with_effort(Effort::codec_specific(9));
+    let p9_fast = p9.clone().with_decode_complexity(DecodeComplexity::Fast);
+    let p9_fastest = p9.clone().with_decode_complexity(DecodeComplexity::Fastest);
+    let p9_norm_pt = config
+        .try_resolve_operating_point_with(&p9, &hd_image)
+        .unwrap();
+    let p9_fast_pt = config
+        .try_resolve_operating_point_with(&p9_fast, &hd_image)
+        .unwrap();
+    let p9_fastest_pt = config
+        .try_resolve_operating_point_with(&p9_fastest, &hd_image)
+        .unwrap();
+    assert_eq!(
+        p9_fast_pt.effective_decode_complexity(),
+        DecodeComplexity::Fast
+    );
+    assert_eq!(
+        p9_fastest_pt.effective_decode_complexity(),
+        DecodeComplexity::Fastest
+    );
+    assert!(!p9_norm_pt.collapses_with(&p9_fast_pt));
+    assert!(!p9_fast_pt.collapses_with(&p9_fastest_pt));
+    let p9_norm_bytes = encode(&config, &p9, hd_pixels.clone());
+    let p9_fast_bytes = encode(&config, &p9_fast, hd_pixels.clone());
+    let p9_fastest_bytes = encode(&config, &p9_fastest, hd_pixels.clone());
+    assert_ne!(p9_norm_bytes, p9_fast_bytes);
+    assert_ne!(p9_fast_bytes, p9_fastest_bytes);
+    assert_eq!(
+        p9_fast_bytes,
+        encode(&config, &p9_fast_pt.apply_to_params(&p9_fast), hd_pixels)
+    );
+
+    #[cfg(feature = "__expert")]
+    {
+        // SvtParams::tune = 5 (VMAF) keeps normal CDEF/restoration active, while
+        // tune = 6 (FilmGrain) clears CDEF and restoration (collapsing Fast to
+        // Normal) while keeping deblocking active until Fastest.
+        let with_tune = |tune: u8| {
+            let mut cfg = AvifEncoderConfig::new();
+            let mut svt = cfg.inner().svt_params().clone();
+            svt.tune = tune;
+            *cfg.inner_mut() = cfg
+                .inner()
+                .clone()
+                .backend(Av1Backend::Zenav1Svt)
+                .chroma_subsampling(EncodeChromaSubsampling::Yuv420)
+                .with_svt_params(svt);
+            cfg
+        };
+        let vmaf_cfg = with_tune(5);
+        // Native preset 6 keeps restoration active (so VMAF Fast differs from
+        // Normal) and uses by-Q deblocking (so FilmGrain Normal differs from
+        // Fastest cleanly regardless of pixel content).
+        let p6 = EncodeParams::new()
+            .with_effort(Effort::codec_specific(6))
+            .with_fidelity(Fidelity::codec_quality(40.0));
+        let vmaf_fast_pt = vmaf_cfg
+            .try_resolve_operating_point_with(
+                &p6.clone().with_decode_complexity(DecodeComplexity::Fast),
+                &image,
+            )
+            .unwrap();
+        assert_eq!(
+            vmaf_fast_pt.effective_decode_complexity(),
+            DecodeComplexity::Fast
+        );
+        assert_ne!(
+            encode(&vmaf_cfg, &p6, pixels.clone()),
+            encode(
+                &vmaf_cfg,
+                &p6.clone().with_decode_complexity(DecodeComplexity::Fast),
+                pixels.clone(),
+            )
+        );
+
+        let grain_cfg = with_tune(6);
+        let grain_norm_pt = grain_cfg
+            .try_resolve_operating_point_with(&p6, &image)
+            .unwrap();
+        let grain_fast_pt = grain_cfg
+            .try_resolve_operating_point_with(
+                &p6.clone().with_decode_complexity(DecodeComplexity::Fast),
+                &image,
+            )
+            .unwrap();
+        let grain_fastest_pt = grain_cfg
+            .try_resolve_operating_point_with(
+                &p6.clone().with_decode_complexity(DecodeComplexity::Fastest),
+                &image,
+            )
+            .unwrap();
+        assert_eq!(
+            grain_fast_pt.effective_decode_complexity(),
+            DecodeComplexity::Unconstrained
+        );
+        assert!(grain_norm_pt.collapses_with(&grain_fast_pt));
+        assert_eq!(
+            grain_fastest_pt.effective_decode_complexity(),
+            DecodeComplexity::Fastest
+        );
+        assert_eq!(
+            encode(&grain_cfg, &p6, pixels.clone()),
+            encode(
+                &grain_cfg,
+                &p6.clone().with_decode_complexity(DecodeComplexity::Fast),
+                pixels.clone(),
+            )
+        );
+        assert_ne!(
+            encode(&grain_cfg, &p6, pixels.clone()),
+            encode(
+                &grain_cfg,
+                &p6.clone().with_decode_complexity(DecodeComplexity::Fastest),
+                pixels.clone(),
+            )
+        );
+
+        // Separate alpha stays on SVT's Mainline defaults (loop restoration enabled at
+        // preset <= 6, >= 64x64), so FilmGrain + Fast must remain distinct on RGBA.
+        let rgba_samples: Vec<u8> = (0..sw * sh)
+            .flat_map(|i| {
+                let (x, y) = (i % sw, i / sw);
+                [
+                    (x * 7 + y * 3) as u8,
+                    (y * 11 + x * 5) as u8,
+                    (i * 13) as u8,
+                    ((x * 17 + y * 9) & 0xff) as u8,
+                ]
+            })
+            .collect();
+        let rgba_image = ImageCharacteristics::new(sw, sh, PixelFormat::RGBA8_SRGB);
+        let rgba_pixels =
+            PixelView::from_bytes(&rgba_samples, sw, sh, &formats::RGBA8_SRGB).unwrap();
+        let grain_rgba_norm_pt = grain_cfg
+            .try_resolve_operating_point_with(&p6, &rgba_image)
+            .unwrap();
+        let grain_rgba_fast_pt = grain_cfg
+            .try_resolve_operating_point_with(
+                &p6.clone().with_decode_complexity(DecodeComplexity::Fast),
+                &rgba_image,
+            )
+            .unwrap();
+        assert_eq!(
+            grain_rgba_fast_pt.effective_decode_complexity(),
+            DecodeComplexity::Fast
+        );
+        assert!(!grain_rgba_norm_pt.collapses_with(&grain_rgba_fast_pt));
+        assert_ne!(
+            encode(&grain_cfg, &p6, rgba_pixels.clone()),
+            encode(
+                &grain_cfg,
+                &p6.with_decode_complexity(DecodeComplexity::Fast),
+                rgba_pixels,
+            )
+        );
+    }
 }
 
 #[test]
@@ -540,7 +872,7 @@ fn measured_costs_apply_to_the_calibrated_photo_shape() {
 fn sweep_and_operating_points_agree_over_resolved_settings() {
     use zenavif::{EncodePixelRange, expert::InternalParams, sweep::fingerprint};
 
-    let config = config();
+    let config = zenravif_config();
     let image = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
     for effort in [
         Effort::fixed(0.0),
@@ -631,7 +963,7 @@ fn expert_speed_overrides_are_distinct_from_the_shared_base_digest() {
     use zenavif::{expert::InternalParams, sweep::fingerprint};
 
     let image = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
-    let mut config = config();
+    let mut config = zenravif_config();
     *config.inner_mut() = config.inner().clone().bit_depth(EncodeBitDepth::Eight);
     let base = config.try_resolve_operating_point(&image).unwrap();
     assert_eq!(

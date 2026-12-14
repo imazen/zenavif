@@ -68,8 +68,10 @@ pub struct AvifAnimationFrameDecoder {
     pub(super) bake_to: zencodec::Orientation,
     pub(super) crop: Option<super::animation_spatial::AnimationCrop>,
     pub(super) alloc_pref: crate::alloc_util::AllocPref,
-    /// The job's control, polled for cancellation with each call's pulse.
-    pub(super) pulse: Option<zencodec::SharedPulse>,
+    /// The job's persistent control, minting per-session / per-frame `SharedPulse`
+    /// views while keeping a monotonic cumulative total across frames.
+    pub(super) job_control: Option<crate::cancel::SessionControl>,
+    pub(super) job_session_view: Option<zencodec::SharedPulse>,
     pub(super) failed: bool,
 }
 
@@ -149,29 +151,21 @@ impl AvifAnimationFrameDecoder {
         &mut self,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<Option<AnimationFrame<'_>>, At<Error>> {
-        struct Stops<'a>(
-            Option<&'a zencodec::SharedPulse>,
-            Option<&'a dyn zencodec::Pulse>,
-        );
-        impl enough::Stop for Stops<'_> {
-            fn check(&self) -> Result<(), enough::StopReason> {
-                if let Some(stop) = self.0 {
-                    stop.check()?;
-                }
-                if let Some(stop) = self.1 {
-                    stop.check()?;
-                }
-                Ok(())
-            }
-        }
-        let job = self.pulse.clone();
-        let stops = Stops(job.as_ref(), pulse);
-        let stop: &dyn enough::Stop = &stops;
+        use enough::Stop as _;
+        use zencodec::how_far::ProgressExt as _;
+
         self.current_frame = None;
         loop {
-            stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            if let Some(ref jc) = self.job_control {
+                jc.check_session_stops()
+                    .map_err(|e| at!(Error::Cancelled(e)))?;
+            }
+            if let Some(p) = pulse {
+                p.check().map_err(|e| at!(Error::Cancelled(e)))?;
+            }
             if self.frames_decoded == self.total_frames {
                 self.failed = false;
+                self.anim_decoder.clear_pulse();
                 return Ok(None);
             }
             let count = self
@@ -188,7 +182,66 @@ impl AvifAnimationFrameDecoder {
                         .saturating_mul(u64::from(count)),
                 )
                 .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
-            let frame = self.anim_decoder.next_frame(stop).at()?;
+            let frame = if let Some(ref jc) = self.job_control {
+                let anim_dec = &mut self.anim_decoder;
+                let job_session_view = &mut self.job_session_view;
+                jc.with_call_view(pulse, |view| {
+                    if let Some((call_view, _)) = view {
+                        *job_session_view = None;
+                        struct ClearView<'a>(&'a mut crate::AnimationDecoder);
+                        impl Drop for ClearView<'_> {
+                            fn drop(&mut self) {
+                                self.0.clear_pulse();
+                            }
+                        }
+                        let guard = ClearView(anim_dec);
+                        guard
+                            .0
+                            .next_frame_with_pulse(Some(&call_view), &enough::Unstoppable)
+                            .at()
+                    } else {
+                        let session_view =
+                            job_session_view.get_or_insert_with(|| jc.mint_session_view().0);
+                        anim_dec
+                            .next_frame_with_pulse(Some(session_view), &enough::Unstoppable)
+                            .at()
+                    }
+                })?
+            } else {
+                struct ClearFramePulse<'a>(&'a mut crate::AnimationDecoder, bool);
+                impl Drop for ClearFramePulse<'_> {
+                    fn drop(&mut self) {
+                        if self.1 {
+                            self.0.clear_pulse();
+                        }
+                    }
+                }
+                let frame_pulse_owned = pulse
+                    .filter(|p| p.live().is_some() || p.may_stop())
+                    .and_then(|p| {
+                        p.share().ok().map(|sp| {
+                            if p.live().is_none() {
+                                zencodec::SharedPulse::new(zencodec::how_far::StopOnly::new(sp))
+                            } else {
+                                sp
+                            }
+                        })
+                    });
+                let stops = crate::cancel::Stops::<enough::Unstoppable, dyn zencodec::Pulse>(
+                    None,
+                    if frame_pulse_owned.is_none() {
+                        pulse
+                    } else {
+                        None
+                    },
+                );
+                let clear_guard =
+                    ClearFramePulse(&mut self.anim_decoder, frame_pulse_owned.is_some());
+                clear_guard
+                    .0
+                    .next_frame_with_pulse(frame_pulse_owned.as_ref(), &stops)
+                    .at()?
+            };
             let Some(frame) = frame else {
                 return Err(at!(Error::InvalidState(
                     "animation ended before its declared frame count".into()
@@ -225,8 +278,12 @@ impl AvifAnimationFrameDecoder {
 
             // Animation frames stay on the RGB path (native-gray opt-in is
             // still-image only); no gray claims here.
+            let crop_stop = crate::cancel::Stops(
+                self.job_control.as_ref().map(|jc| jc as &dyn enough::Stop),
+                pulse,
+            );
             let pixels = match self.crop {
-                Some(crop) => crop.apply(frame.pixels, self.alloc_pref, stop)?,
+                Some(crop) => crop.apply(frame.pixels, self.alloc_pref, &crop_stop)?,
                 None => frame.pixels,
             };
             let pixels = attach_color_context_class_gated(pixels, &self.info.source_color);
@@ -236,6 +293,7 @@ impl AvifAnimationFrameDecoder {
             let pixels = if self.bake_to.is_identity() {
                 pixels
             } else {
+                crop_stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                 crate::pixel::orient(&pixels, self.bake_to)?
             };
             let idx = frame_index;
@@ -344,6 +402,166 @@ mod tests {
         assert_eq!(
             frames_decoded, total,
             "should decode exactly {total} frames, got {frames_decoded}"
+        );
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn rav1d_animation_relays_non_shareable_frame_pulse_deterministically() {
+        use super::{Arc, AvifDecoderConfig};
+        use enough::Stop as _;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        use zencodec::CodecErrorExt as _;
+        use zencodec::decode::{AnimationFrameDecoder as _, DecodeJob as _, DecoderConfig as _};
+        use zencodec::encode::{AnimationFrameEncoder as _, EncodeJob as _, EncoderConfig as _};
+        use zencodec::how_far::{
+            Child, ChildPulse, Execution, Outcome, PhaseSpec, PlanError, Pulse, Report,
+            SharedPulse, Total,
+        };
+
+        // Build a minimal 2-frame animation deterministically without needing external files.
+        let rgb: Vec<u8> = (0..64 * 64)
+            .flat_map(|i| [(i % 251) as u8, ((i * 3) % 251) as u8, 40])
+            .collect();
+        let pv =
+            zenpixels::PixelView::from_bytes(&rgb, 64, 64, &zenpixels::formats::RGB8_SRGB).unwrap();
+        let mut anim_enc = crate::AvifEncoderConfig::new()
+            .with_effort_u32(10)
+            .job()
+            .animation_frame_encoder()
+            .unwrap();
+        anim_enc
+            .push_frame(
+                pv.clone(),
+                zencodec::animation::FrameDuration::from_millis(40),
+                None,
+            )
+            .unwrap();
+        anim_enc
+            .push_frame(
+                pv.clone(),
+                zencodec::animation::FrameDuration::from_millis(40),
+                None,
+            )
+            .unwrap();
+        let anim_bytes = anim_enc.finish(None).unwrap().into_vec();
+
+        struct NonShareableFramePulse {
+            arm: Arc<AtomicBool>,
+        }
+        impl enough::Stop for NonShareableFramePulse {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if self.arm.load(Ordering::Acquire) {
+                    Err(enough::StopReason::Cancelled)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl Report for NonShareableFramePulse {
+            fn advance(&self, _: u64) {}
+        }
+        impl Pulse for NonShareableFramePulse {
+            fn split(
+                &self,
+                _: Execution,
+                _: &[PhaseSpec<'_>],
+            ) -> Result<Vec<Child<'_>>, PlanError> {
+                Err(PlanError::NotShareable)
+            }
+            fn set_total(&self, _: Total) -> Result<(), PlanError> {
+                Ok(())
+            }
+            fn share(&self) -> Result<SharedPulse, PlanError> {
+                Err(PlanError::NotShareable)
+            }
+        }
+
+        #[derive(Clone)]
+        struct RelayObservingJobPulse {
+            arm: Arc<AtomicBool>,
+            observed_control: Arc<Mutex<Option<crate::cancel::SessionControl>>>,
+        }
+        impl enough::Stop for RelayObservingJobPulse {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                Ok(())
+            }
+        }
+        impl Report for RelayObservingJobPulse {
+            fn advance(&self, _: u64) {}
+        }
+        impl ChildPulse for RelayObservingJobPulse {
+            fn finish(self: Box<Self>, _: Outcome) -> Result<(), PlanError> {
+                Ok(())
+            }
+        }
+        impl Pulse for RelayObservingJobPulse {
+            fn split(
+                &self,
+                _: Execution,
+                parts: &[PhaseSpec<'_>],
+            ) -> Result<Vec<Child<'_>>, PlanError> {
+                PhaseSpec::validate_split(parts)?;
+                Ok(parts.iter().map(|_| Child::new(self.clone())).collect())
+            }
+            fn set_total(&self, _: Total) -> Result<(), PlanError> {
+                // Arm non-shareable frame stop inside rav1d kernel, then spin on the
+                // installed call view's SharedPulse until watcher_relay.signal has
+                // published Err(Cancelled) into RelayStop (0% timing race).
+                self.arm.store(true, Ordering::Release);
+                let call_view = self
+                    .observed_control
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("job_control installed")
+                    .last_call_view()
+                    .expect("call view installed");
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while call_view.check().is_ok() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "with_relayed_stop watcher did not publish cancellation to RelayStop within 2s"
+                    );
+                    std::thread::yield_now();
+                }
+                Ok(())
+            }
+            fn share(&self) -> Result<SharedPulse, PlanError> {
+                Ok(SharedPulse::new(self.clone()))
+            }
+        }
+
+        let arm = Arc::new(AtomicBool::new(false));
+        let observed_control = Arc::new(Mutex::new(None));
+        let job_pulse = SharedPulse::new(RelayObservingJobPulse {
+            arm: Arc::clone(&arm),
+            observed_control: Arc::clone(&observed_control),
+        });
+        let mut anim = AvifDecoderConfig::new()
+            .job()
+            .with_pulse(job_pulse)
+            .animation_frame_decoder(std::borrow::Cow::Borrowed(&anim_bytes), &[])
+            .unwrap();
+        *observed_control.lock().unwrap() = Some(
+            anim.job_control
+                .as_ref()
+                .expect("job_control present")
+                .clone(),
+        );
+
+        let frame_pulse = NonShareableFramePulse { arm };
+        let err = anim
+            .render_next_frame(Some(&frame_pulse))
+            .map(|_| ())
+            .expect_err("relayed non-shareable frame stop must cancel inside rav1d kernel");
+        assert_eq!(
+            err.error_category(),
+            Some(zencodec::ErrorCategory::Stopped(
+                enough::StopReason::Cancelled
+            ))
         );
     }
 }

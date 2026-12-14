@@ -130,23 +130,21 @@ impl From<StopReason> for Error {
 /// `rav1d_safe::Error::OutOfMemory` routes to zenavif's own
 /// dedicated [`Error::OutOfMemory`] variant rather than staying
 /// `Decode`-shaped, since `Resource` is a better fit than "the decoder
-/// itself failed". `Cancelled` (rav1d-safe's own cooperative in-flight
-/// cancellation, #412 — present in the pinned rev, not yet in a crates.io
-/// release) routes to [`Error::Cancelled`]; the enum variant carries no
-/// reason, and `Cancelled` is the accurate `StopReason` at this boundary
-/// (same mapping the encode path uses for `ravif::Error::Cancelled`).
+/// itself failed". `Cancelled(reason)` (rav1d-safe's own cooperative
+/// in-flight cancellation, carrying the triggered [`StopReason`]) routes
+/// directly to [`Error::Cancelled`].
 pub(crate) fn error_from_rav1d(e: rav1d_safe::Error, context: &'static str) -> Error {
     use rav1d_safe::Error as R;
     match e {
         R::InvalidData => Error::Malformed(context),
         R::NeedMoreData => Error::UnexpectedEof(context),
         R::OutOfMemory => Error::OutOfMemory,
-        R::Cancelled => Error::Cancelled(StopReason::Cancelled),
-        // `InvalidSettings`/`InitFailed`/`Other` are opaque rav1d-safe setup
-        // faults (the settings here are zenavif's own, not caller-facing) —
-        // not attributable to the input bitstream, so they stay the
-        // "decoder itself failed" `Decode` bucket.
-        R::InvalidSettings(_) | R::InitFailed | R::Other(_) => Error::Decode {
+        R::Cancelled(reason) => Error::Cancelled(reason),
+        // `InvalidSettings`/`InitFailed`/`Other`/future variants are opaque
+        // rav1d-safe setup faults (the settings here are zenavif's own, not
+        // caller-facing) — not attributable to the input bitstream, so they
+        // stay the "decoder itself failed" `Decode` bucket.
+        R::InvalidSettings(_) | R::InitFailed | R::Other(_) | _ => Error::Decode {
             code: -1,
             msg: context,
         },
@@ -416,6 +414,16 @@ mod error_category_tests {
         assert_eq!(
             error_from_rav1d(R::OutOfMemory, "decode failed").category(),
             C::Resource(Res::OutOfMemory)
+        );
+        assert_eq!(
+            error_from_rav1d(R::Cancelled(enough::StopReason::TimedOut), "decode failed")
+                .category(),
+            C::Stopped(enough::StopReason::TimedOut)
+        );
+        assert_eq!(
+            error_from_rav1d(R::Cancelled(enough::StopReason::Cancelled), "decode failed")
+                .category(),
+            C::Stopped(enough::StopReason::Cancelled)
         );
         assert_eq!(
             error_from_rav1d(R::InitFailed, "decode failed").category(),

@@ -191,6 +191,8 @@ impl EncodeControls {
     pub(super) fn apply(
         self,
         config: &mut EncoderConfig,
+        width: u32,
+        height: u32,
         pixels: u64,
         has_alpha: bool,
     ) -> crate::Result<()> {
@@ -207,7 +209,8 @@ impl EncodeControls {
                 UnsupportedOperation::DecodeComplexity
             ))
         };
-        if !decode_options(config, false)
+        let dims = Some((width, height));
+        if !decode_options_for_dims(config, false, dims, has_alpha)
             .iter()
             .any(|o| o.matches(tier))
         {
@@ -221,25 +224,39 @@ impl EncodeControls {
         {
             return Err(decode_error());
         }
-        let (cdef, restoration) = filter_defaults(config);
+        let filters = backend_filters(config, dims, has_alpha);
         match config.backend {
             #[cfg(feature = "encode-imazen")]
             Av1Backend::Zenravif => {
-                if restoration {
+                if filters.restoration {
                     config.override_lrf = Some(false);
                 }
-                if cdef && tier == DecodeComplexity::Fastest {
+                if filters.cdef && tier == DecodeComplexity::Fastest {
                     config.override_cdef = Some(false);
                 }
             }
             #[cfg(feature = "zenav1-aom-encode")]
             Av1Backend::Zenav1Aom => {
-                if restoration {
+                if filters.restoration {
                     config.aom_disable_restoration = Some(true);
                 }
             }
+            #[cfg(feature = "zenav1-svt")]
+            Av1Backend::Zenav1Svt => {
+                if !config.lossless_effective() {
+                    config.svt_fast_decode = match tier {
+                        DecodeComplexity::Fast if filters.fast_differs => {
+                            svtav1::avif::FastDecode::Fast
+                        }
+                        DecodeComplexity::Fastest if filters.fastest_differs => {
+                            svtav1::avif::FastDecode::Fastest
+                        }
+                        _ => config.svt_fast_decode,
+                    };
+                }
+            }
             _ => {
-                let _ = (cdef, restoration);
+                let _ = filters;
             }
         }
         Ok(())
@@ -440,31 +457,127 @@ fn restricted(tier: DecodeComplexity) -> bool {
     matches!(tier, DecodeComplexity::Fastest | DecodeComplexity::Fast)
 }
 
-fn filter_defaults(config: &EncoderConfig) -> (bool, bool) {
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+struct BackendFilters {
+    fast_differs: bool,
+    fastest_differs: bool,
+    cdef: bool,
+    restoration: bool,
+}
+
+fn backend_filters(
+    config: &EncoderConfig,
+    dims: Option<(u32, u32)>,
+    has_alpha: bool,
+) -> BackendFilters {
+    let _ = (dims, has_alpha);
     match config.backend {
         #[cfg(feature = "encode-imazen")]
         Av1Backend::Zenravif => {
-            let (cdef, lrf) = crate::encode_plan::zenravif_filter_defaults(
+            if config.lossless_effective() {
+                return BackendFilters {
+                    fast_differs: false,
+                    fastest_differs: false,
+                    cdef: false,
+                    restoration: false,
+                };
+            }
+            let (cdef_d, lrf_d) = crate::encode_plan::zenravif_filter_defaults(
                 config.speed_effective(),
                 crate::encode_plan::quality_to_quantizer(config.quality),
             );
-            (
-                config.override_cdef.unwrap_or(cdef),
-                config.override_lrf.unwrap_or(lrf),
-            )
+            let cdef = config.override_cdef.unwrap_or(cdef_d);
+            let restoration = config.override_lrf.unwrap_or(lrf_d);
+            BackendFilters {
+                fast_differs: restoration,
+                fastest_differs: cdef || restoration,
+                cdef,
+                restoration,
+            }
         }
         #[cfg(feature = "zenav1-aom-encode")]
-        Av1Backend::Zenav1Aom => (
-            false,
-            config.speed <= 5 && !config.aom_disable_restoration.unwrap_or(false),
-        ),
-        _ => (false, false),
+        Av1Backend::Zenav1Aom => {
+            let restoration = config.speed <= 5 && !config.aom_disable_restoration.unwrap_or(false);
+            BackendFilters {
+                fast_differs: restoration,
+                fastest_differs: restoration,
+                cdef: false,
+                restoration,
+            }
+        }
+        #[cfg(feature = "zenav1-svt")]
+        Av1Backend::Zenav1Svt => {
+            if config.lossless_effective() {
+                return BackendFilters {
+                    fast_differs: false,
+                    fastest_differs: false,
+                    cdef: false,
+                    restoration: false,
+                };
+            }
+            let alpha_preset =
+                crate::encoder_svt_rs::speed_to_svt_preset(config.speed_effective()) as i8;
+            let preset = config
+                .svt_route_preset
+                .map(svtav1::avif::NativePreset::value)
+                .unwrap_or(alpha_preset);
+            // Upstream Ratchet clears both CDEF and loop restoration for FilmGrain (tune 6)
+            // on the color plane, but the separate monochrome alpha plane stays at Mainline
+            // defaults and keeps CDEF/restoration whenever `has_alpha` is true.
+            let film_grain_clears_cdef_and_lr = config.svt.tune
+                == svtav1::avif::SvtTune::FilmGrain.to_raw()
+                && crate::encoder_svt_rs::effective_svt_reference(config, 8)
+                    == svtav1::avif::SvtReference::Ratchet;
+            let small_dims = dims.is_some_and(|(w, h)| w < 64 || h < 64);
+            // Aligned luma area >= 0x4CE00 exceeds ResolutionRange::R360p, where
+            // FastDecode::Fast changes CDEF search/recon controls in all-intra mode.
+            // Align in u64 first so u32::MAX dimensions never overflow.
+            let above_360p = dims.is_none_or(|(w, h)| {
+                u64::from(w)
+                    .next_multiple_of(8)
+                    .saturating_mul(u64::from(h).next_multiple_of(8))
+                    >= 0x4CE00
+            });
+            let color_active = !film_grain_clears_cdef_and_lr;
+            let cdef = (color_active || has_alpha)
+                && config.svt_fast_decode != svtav1::avif::FastDecode::Fastest;
+            let restoration = ((color_active && preset <= 6) || (has_alpha && alpha_preset <= 6))
+                && !small_dims
+                && config.svt_fast_decode == svtav1::avif::FastDecode::Normal;
+            let cdef_changes_at_fast = cdef && above_360p;
+            BackendFilters {
+                fast_differs: restoration || cdef_changes_at_fast,
+                // Lossy SVT always runs deblocking under Normal/Fast and disables it at Fastest.
+                fastest_differs: true,
+                cdef,
+                restoration,
+            }
+        }
+        _ => {
+            let _ = dims;
+            BackendFilters {
+                fast_differs: false,
+                fastest_differs: false,
+                cdef: false,
+                restoration: false,
+            }
+        }
     }
 }
 
 pub(super) fn decode_options(
     config: &EncoderConfig,
     adaptive: bool,
+) -> Cow<'static, [DecodeComplexityOption]> {
+    decode_options_for_dims(config, adaptive, None, true)
+}
+
+fn decode_options_for_dims(
+    config: &EncoderConfig,
+    adaptive: bool,
+    dims: Option<(u32, u32)>,
+    has_alpha: bool,
 ) -> Cow<'static, [DecodeComplexityOption]> {
     use DecodeComplexity::{Fast, Fastest};
     const DEFAULT: DecodeComplexityOption =
@@ -488,7 +601,14 @@ pub(super) fn decode_options(
             .with_alias(Fast)
             .with_decode_cost(3.5);
     const SVT_DEFAULT: DecodeComplexityOption = DEFAULT.with_decode_cost(3.4);
-    let (cdef, restoration) = filter_defaults(config);
+    #[cfg(feature = "zenav1-svt")]
+    const SVT_FAST: DecodeComplexityOption =
+        DecodeComplexityOption::new(Fast, "AV1 without loop restoration").with_native_level(1);
+    #[cfg(feature = "zenav1-svt")]
+    const SVT_FASTEST: DecodeComplexityOption =
+        DecodeComplexityOption::new(Fastest, "AV1 without CDEF, loop restoration, or deblocking")
+            .with_native_level(2);
+    let filters = backend_filters(config, dims, has_alpha);
     if !backend_enabled(config.backend) {
         return Cow::Borrowed(&[]);
     }
@@ -500,16 +620,16 @@ pub(super) fn decode_options(
         Av1Backend::Zenravif => {
             if config.lossless_effective() {
                 Cow::Owned(vec![DEFAULT.with_alias(Fast).with_alias(Fastest)])
-            } else if !(adaptive || cdef || restoration) {
+            } else if !(adaptive || filters.cdef || filters.restoration) {
                 Cow::Owned(vec![
                     DEFAULT
                         .with_decode_cost(2.7)
                         .with_alias(Fast)
                         .with_alias(Fastest),
                 ])
-            } else if !adaptive && !cdef {
+            } else if !adaptive && !filters.cdef {
                 Cow::Owned(vec![RAVIF_FASTEST.with_alias(Fast), RAVIF_DEFAULT])
-            } else if !adaptive && !restoration {
+            } else if !adaptive && !filters.restoration {
                 Cow::Owned(vec![
                     RAVIF_FASTEST,
                     RAVIF_DEFAULT.with_decode_cost(3.3).with_alias(Fast),
@@ -520,7 +640,7 @@ pub(super) fn decode_options(
         }
         #[cfg(feature = "zenav1-aom-encode")]
         Av1Backend::Zenav1Aom => {
-            if adaptive || restoration {
+            if adaptive || filters.restoration {
                 Cow::Borrowed(&[AOM_FAST, AOM_DEFAULT])
             } else {
                 Cow::Owned(vec![
@@ -531,17 +651,28 @@ pub(super) fn decode_options(
                 ])
             }
         }
+        #[cfg(feature = "zenav1-svt")]
+        Av1Backend::Zenav1Svt => {
+            if config.lossless_effective() {
+                Cow::Owned(vec![DEFAULT.with_alias(Fast).with_alias(Fastest)])
+            } else if !adaptive && !filters.fast_differs {
+                Cow::Owned(vec![SVT_FASTEST, SVT_DEFAULT.with_alias(Fast)])
+            } else {
+                Cow::Borrowed(&[SVT_FASTEST, SVT_FAST, SVT_DEFAULT])
+            }
+        }
+        #[cfg(not(feature = "zenav1-svt"))]
         Av1Backend::Zenav1Svt => Cow::Borrowed(&[SVT_DEFAULT]),
         _ => {
             let _ = (
                 adaptive,
-                cdef,
-                restoration,
+                filters,
                 RAVIF_DEFAULT,
                 RAVIF_FAST,
                 RAVIF_FASTEST,
                 AOM_DEFAULT,
                 AOM_FAST,
+                SVT_DEFAULT,
             );
             Cow::Borrowed(&[RAVIF_DEFAULT])
         }
@@ -910,12 +1041,10 @@ impl AvifEncoderConfig {
     ) -> Result<(), EncodeParamsError> {
         let policy = params.conflict_policy();
         if let Some(request) = params.decode_complexity().or(self.controls.decode) {
-            let resolved = self
-                .controls
-                .effort
-                .and_then(|effort| effort_speed(&self.inner, effort, None).ok());
             let mut decode_config = self.inner.clone();
-            decode_config.speed = resolved.unwrap_or(decode_config.speed);
+            if let Some(effort) = self.controls.effort {
+                let _ = apply_effort_to(&mut decode_config, effort, None);
+            }
             let options = decode_options(
                 &decode_config,
                 matches!(self.controls.effort, Some(Effort::Adaptive(_))),
@@ -1077,7 +1206,12 @@ impl AvifEncoderConfig {
         if let Some(effort) = self.controls.effort {
             apply_effort_to(&mut config, effort, Some(pixels))?;
         }
-        let options = decode_options(&config, false);
+        let options = decode_options_for_dims(
+            &config,
+            false,
+            Some((image.width(), image.height())),
+            has_alpha,
+        );
         let option = options
             .iter()
             .find(|o| o.matches(tier))
@@ -1129,7 +1263,13 @@ impl AvifEncoderConfig {
             });
         }
         self.controls
-            .apply(&mut config, pixels, has_alpha)
+            .apply(
+                &mut config,
+                image.width(),
+                image.height(),
+                pixels,
+                has_alpha,
+            )
             .map_err(|error| {
                 if restricted(tier) {
                     EncodeParamsError::DecodeComplexity(DecodeComplexityError::Unsupported)
@@ -1244,5 +1384,231 @@ impl AvifEncoderConfig {
             point = point.with_relative_file_size(size);
         }
         Ok(point)
+    }
+}
+
+#[cfg(all(test, feature = "zenav1-svt"))]
+mod tests {
+    use super::*;
+    use zencodec::encode::EncodeParams;
+    use zencodec::estimate::ImageCharacteristics;
+    use zenpixels::PixelFormat;
+
+    #[test]
+    fn svt_decode_complexity_applies_and_collapses_lossless() {
+        let base_params = EncodeParams::new().with_custom(
+            AvifCustomParams::new()
+                .with_backend(Av1Backend::Zenav1Svt)
+                .with_chroma_subsampling(EncodeChromaSubsampling::Yuv420),
+        );
+        let base = base_params.apply(AvifEncoderConfig::new()).unwrap();
+        let image = ImageCharacteristics::new(64, 64, PixelFormat::RGB8_SRGB);
+
+        let resolve_fast_decode =
+            |params: EncodeParams, w: u32, h: u32| -> svtav1::avif::FastDecode {
+                let cfg = params.apply(base.clone()).unwrap();
+                let mut native = cfg.inner().clone();
+                cfg.controls
+                    .apply(&mut native, w, h, u64::from(w) * u64::from(h), false)
+                    .unwrap();
+                native.svt_fast_decode
+            };
+
+        let lossy = EncodeParams::new().with_effort(Effort::codec_specific(5));
+        assert_eq!(
+            resolve_fast_decode(lossy.clone(), 64, 64),
+            svtav1::avif::FastDecode::Normal
+        );
+        assert_eq!(
+            resolve_fast_decode(
+                lossy.clone().with_decode_complexity(DecodeComplexity::Fast),
+                64,
+                64,
+            ),
+            svtav1::avif::FastDecode::Fast
+        );
+        assert_eq!(
+            resolve_fast_decode(
+                lossy
+                    .clone()
+                    .with_decode_complexity(DecodeComplexity::Fastest),
+                64,
+                64,
+            ),
+            svtav1::avif::FastDecode::Fastest
+        );
+
+        // Below 64px on either axis, SVT disables loop restoration already,
+        // so Fast collapses to Normal while Fastest still disables CDEF.
+        assert_eq!(
+            resolve_fast_decode(
+                lossy.clone().with_decode_complexity(DecodeComplexity::Fast),
+                32,
+                32,
+            ),
+            svtav1::avif::FastDecode::Normal
+        );
+        assert_eq!(
+            resolve_fast_decode(
+                lossy
+                    .clone()
+                    .with_decode_complexity(DecodeComplexity::Fastest),
+                32,
+                32,
+            ),
+            svtav1::avif::FastDecode::Fastest
+        );
+        let small = ImageCharacteristics::new(32, 32, PixelFormat::RGB8_SRGB);
+        let small_normal = base
+            .try_resolve_operating_point_with(
+                &EncodeParams::new().with_effort(Effort::codec_specific(5)),
+                &small,
+            )
+            .unwrap();
+        let small_fast = base
+            .try_resolve_operating_point_with(
+                &EncodeParams::new()
+                    .with_effort(Effort::codec_specific(5))
+                    .with_decode_complexity(DecodeComplexity::Fast),
+                &small,
+            )
+            .unwrap();
+        assert_eq!(
+            small_fast.effective_decode_complexity(),
+            DecodeComplexity::Unconstrained
+        );
+        assert_eq!(
+            small_fast.resolved_fingerprint(),
+            small_normal.resolved_fingerprint()
+        );
+
+        // Fast still presets (>= M7) below R360p already disable loop restoration
+        // without changing CDEF, so Fast collapses to Normal on 64x64.
+        let fast_preset = EncodeParams::new()
+            .with_effort(Effort::codec_specific(8))
+            .with_decode_complexity(DecodeComplexity::Fast);
+        let fast_preset_pt = base
+            .try_resolve_operating_point_with(&fast_preset, &image)
+            .unwrap();
+        assert_eq!(
+            fast_preset_pt.effective_decode_complexity(),
+            DecodeComplexity::Unconstrained
+        );
+        assert_eq!(
+            resolve_fast_decode(fast_preset.clone(), 64, 64),
+            svtav1::avif::FastDecode::Normal
+        );
+
+        // Above R360p (e.g. 1280x720) at native preset 9, Fast changes the
+        // all-intra CDEF level from 10 to 0, so it remains distinct from Normal.
+        let hd = ImageCharacteristics::new(1280, 720, PixelFormat::RGB8_SRGB);
+        let hd_preset9_fast = EncodeParams::new()
+            .with_effort(Effort::codec_specific(9))
+            .with_decode_complexity(DecodeComplexity::Fast);
+        let hd_preset9_pt = base
+            .try_resolve_operating_point_with(&hd_preset9_fast, &hd)
+            .unwrap();
+        assert_eq!(
+            hd_preset9_pt.effective_decode_complexity(),
+            DecodeComplexity::Fast
+        );
+        assert_eq!(
+            resolve_fast_decode(hd_preset9_fast, 1280, 720),
+            svtav1::avif::FastDecode::Fast
+        );
+
+        // VMAF (tune 5) preserves normal CDEF/restoration/deblocking, so Fast and
+        // Fastest stay distinct; FilmGrain (tune 6) already disables CDEF/LR so Fast
+        // collapses to Normal while Fastest still disables deblocking.
+        let mut vmaf_base = base.clone();
+        vmaf_base.inner_mut().svt.tune = 5;
+        let vmaf_fast = vmaf_base
+            .try_resolve_operating_point_with(
+                &lossy.clone().with_decode_complexity(DecodeComplexity::Fast),
+                &image,
+            )
+            .unwrap();
+        assert_eq!(
+            vmaf_fast.effective_decode_complexity(),
+            DecodeComplexity::Fast
+        );
+
+        let mut grain_base = base;
+        grain_base.inner_mut().svt.tune = 6;
+        let grain_fast = grain_base
+            .try_resolve_operating_point_with(
+                &lossy.clone().with_decode_complexity(DecodeComplexity::Fast),
+                &hd,
+            )
+            .unwrap();
+        assert_eq!(
+            grain_fast.effective_decode_complexity(),
+            DecodeComplexity::Unconstrained
+        );
+        let grain_fastest = grain_base
+            .try_resolve_operating_point_with(
+                &lossy.with_decode_complexity(DecodeComplexity::Fastest),
+                &hd,
+            )
+            .unwrap();
+        assert_eq!(
+            grain_fastest.effective_decode_complexity(),
+            DecodeComplexity::Fastest
+        );
+
+        // RGBA still encodes alpha with Mainline defaults (loop restoration enabled at
+        // preset <= 6, >= 64x64), so FilmGrain + Fast must remain distinct on RGBA.
+        let rgba_64 = ImageCharacteristics::new(64, 64, PixelFormat::RGBA8_SRGB);
+        let grain_rgba_fast = grain_base
+            .try_resolve_operating_point_with(
+                &EncodeParams::new()
+                    .with_effort(Effort::codec_specific(6))
+                    .with_decode_complexity(DecodeComplexity::Fast),
+                &rgba_64,
+            )
+            .unwrap();
+        assert_eq!(
+            grain_rgba_fast.effective_decode_complexity(),
+            DecodeComplexity::Fast
+        );
+
+        // Extreme dimensions must align in u64 without overflowing u32::MAX.
+        for huge in [
+            ImageCharacteristics::new(u32::MAX, u32::MAX, PixelFormat::RGB8_SRGB),
+            ImageCharacteristics::new(u32::MAX, 64, PixelFormat::RGB8_SRGB),
+        ] {
+            let _ = grain_base.try_resolve_operating_point_with(
+                &EncodeParams::new()
+                    .with_effort(Effort::codec_specific(9))
+                    .with_decode_complexity(DecodeComplexity::Fast),
+                &huge,
+            );
+        }
+
+        let lossless_base = EncodeParams::new()
+            .with_custom(
+                AvifCustomParams::new()
+                    .with_backend(Av1Backend::Zenav1Svt)
+                    .with_color_model(crate::EncodeColorModel::Rgb)
+                    .with_chroma_subsampling(EncodeChromaSubsampling::Yuv444),
+            )
+            .apply(AvifEncoderConfig::new())
+            .unwrap();
+        let lossless = EncodeParams::new()
+            .with_fidelity(zencodec::encode::Fidelity::Lossless)
+            .with_decode_complexity(DecodeComplexity::Fastest);
+        let point = lossless_base
+            .try_resolve_operating_point_with(&lossless, &image)
+            .unwrap();
+        assert_eq!(
+            point.effective_decode_complexity(),
+            DecodeComplexity::Unconstrained
+        );
+        let cfg = lossless.apply(lossless_base).unwrap();
+        let mut native = cfg.inner().clone();
+        cfg.controls
+            .apply(&mut native, 64, 64, 64 * 64, false)
+            .unwrap();
+        assert_eq!(native.svt_fast_decode, svtav1::avif::FastDecode::Normal);
     }
 }

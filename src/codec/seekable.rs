@@ -2094,6 +2094,7 @@ fn push_decoder_from_source_inner(
                 super::orientation::will_auto_orient(job.orientation),
                 plan.reconstruct_headroom.is_some(),
                 preferred,
+                job.pulse.as_ref(),
                 stop,
             )?
         } else if meta.is_grid() {
@@ -2162,6 +2163,11 @@ fn push_decoder_from_source_inner(
                 Some(sub) => (sub.row_start..sub.row_end, sub.col_start..sub.col_end),
                 None => (0..rows, 0..cols),
             };
+            let tile_pulse = if av1.is_single_frame() {
+                None
+            } else {
+                job.pulse.as_ref()
+            };
             for row in row_range {
                 for col in col_range.clone() {
                     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -2182,10 +2188,11 @@ fn push_decoder_from_source_inner(
                         cfg.alloc_pref,
                         &sel,
                     )?;
-                    let frame = av1.decode_frame_with_selection(
+                    let frame = av1.decode_frame_with_selection_pulse(
                         &bytes,
                         sel,
                         "Failed to decode grid tile",
+                        tile_pulse,
                         stop,
                     )?;
                     let (tw, th, tbd, tmono) = frame.dims_depth_mono();
@@ -2258,12 +2265,18 @@ fn push_decoder_from_source_inner(
                 cfg.alloc_pref,
                 &sel,
             )?;
-            let primary_frame = av1.decode_frame_with_selection(
+            let primary_frame = av1.decode_frame_with_selection_pulse(
                 &primary_bytes,
                 sel,
                 "Failed to decode primary frame",
+                job.pulse.as_ref(),
                 stop,
             )?;
+            let alpha_pulse = if av1.is_single_frame() {
+                None
+            } else {
+                job.pulse.as_ref()
+            };
             let alpha_frame = if let Some(alpha_loc) = meta.alpha_extents().cloned() {
                 let alpha_bytes = read_item_from_source(
                     source,
@@ -2274,7 +2287,12 @@ fn push_decoder_from_source_inner(
                     &job.limits,
                     cfg.alloc_pref,
                 )?;
-                Some(av1.decode_frame(&alpha_bytes, "Failed to decode alpha frame", stop)?)
+                Some(av1.decode_frame_with_pulse(
+                    &alpha_bytes,
+                    "Failed to decode alpha frame",
+                    alpha_pulse,
+                    stop,
+                )?)
             } else {
                 None
             };
@@ -2446,6 +2464,11 @@ fn push_decoder_from_source_inner(
                 if let Some(sub) = subset {
                     row_stitcher = row_stitcher.with_required_tile_dims(sub.tile_w, sub.tile_h);
                 }
+                let tile_pulse = if av1.is_single_frame() {
+                    None
+                } else {
+                    job.pulse.as_ref()
+                };
                 for col in col_range {
                     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                     let tile_idx = row * cols + col;
@@ -2465,10 +2488,11 @@ fn push_decoder_from_source_inner(
                         cfg.alloc_pref,
                         &sel,
                     )?;
-                    let frame = av1.decode_frame_with_selection(
+                    let frame = av1.decode_frame_with_selection_pulse(
                         &tile_bytes,
                         sel,
                         "Failed to decode grid tile",
+                        tile_pulse,
                         stop,
                     )?;
                     let (tw, th, tbd, tmono) = frame.dims_depth_mono();
@@ -2532,12 +2556,18 @@ fn push_decoder_from_source_inner(
         cfg.alloc_pref,
         &sel,
     )?;
-    let primary_frame = av1.decode_frame_with_selection(
+    let primary_frame = av1.decode_frame_with_selection_pulse(
         &primary_bytes,
         sel,
         "Failed to decode primary frame",
+        job.pulse.as_ref(),
         stop,
     )?;
+    let alpha_pulse = if av1.is_single_frame() {
+        None
+    } else {
+        job.pulse.as_ref()
+    };
     let alpha_frame = if let Some(alpha_loc) = meta.alpha_extents().cloned() {
         let alpha_bytes = read_item_from_source(
             source,
@@ -2548,7 +2578,12 @@ fn push_decoder_from_source_inner(
             &job.limits,
             cfg.alloc_pref,
         )?;
-        Some(av1.decode_frame(&alpha_bytes, "Failed to decode alpha frame", stop)?)
+        Some(av1.decode_frame_with_pulse(
+            &alpha_bytes,
+            "Failed to decode alpha frame",
+            alpha_pulse,
+            stop,
+        )?)
     } else {
         None
     };
@@ -2608,6 +2643,7 @@ fn decode_overlay_from_source(
     bake_outer_orient: bool,
     reconstruct_hdr: bool,
     preferred: &[PixelFormat],
+    job_pulse: Option<&zencodec::SharedPulse>,
     stop: &(impl Stop + ?Sized),
 ) -> Result<(PixelBuf, NativeImageInfo)> {
     use crate::pixel::PixelBufExt as _;
@@ -2751,6 +2787,11 @@ fn decode_overlay_from_source(
                 limits.max_memory_bytes,
                 canvas.byte_len(),
             );
+            let item_pulse = if av1.is_single_frame() {
+                None
+            } else {
+                job_pulse
+            };
             for t in 0..tile_count {
                 stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                 let tile_sel =
@@ -2768,10 +2809,11 @@ fn decode_overlay_from_source(
                     cfg.alloc_pref,
                     &tile_sel,
                 )?;
-                let frame = av1.decode_frame_with_selection(
+                let frame = av1.decode_frame_with_selection_pulse(
                     &bytes,
                     tile_sel,
                     "Failed to decode overlay grid tile",
+                    item_pulse,
                     stop,
                 )?;
                 let (tile_w, tile_h, tile_bd, _) = frame.dims_depth_mono();
@@ -2799,10 +2841,16 @@ fn decode_overlay_from_source(
                 cfg.alloc_pref,
                 &sel,
             )?;
-            let p_frame = av1.decode_frame_with_selection(
+            let item_pulse = if av1.is_single_frame() {
+                None
+            } else {
+                job_pulse
+            };
+            let p_frame = av1.decode_frame_with_selection_pulse(
                 &primary_bytes,
                 sel,
                 "Failed to decode overlay layer",
+                item_pulse,
                 stop,
             )?;
             let a_frame = if let Some(a_loc) = layer.alpha_extents() {
@@ -2815,7 +2863,12 @@ fn decode_overlay_from_source(
                     limits,
                     cfg.alloc_pref,
                 )?;
-                Some(av1.decode_frame(&a_bytes, "Failed to decode overlay layer alpha", stop)?)
+                Some(av1.decode_frame_with_pulse(
+                    &a_bytes,
+                    "Failed to decode overlay layer alpha",
+                    item_pulse,
+                    stop,
+                )?)
             } else {
                 None
             };

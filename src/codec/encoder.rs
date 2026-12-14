@@ -342,7 +342,8 @@ impl AvifEncoder {
             })
             .collect();
         let img = imgref::ImgVec::new(rgb, w, h);
-        let result = crate::encode_rgb16(img.as_ref(), &cfg, stop)?;
+        let result =
+            crate::encoder::encode_rgb16_with_pulse(img.as_ref(), &cfg, stop, self.pulse.as_ref())?;
         self.make_output(result.avif_file)
     }
 
@@ -374,7 +375,12 @@ impl AvifEncoder {
             })
             .collect();
         let img = imgref::ImgVec::new(rgba, w, h);
-        let result = crate::encode_rgba16(img.as_ref(), &cfg, stop)?;
+        let result = crate::encoder::encode_rgba16_with_pulse(
+            img.as_ref(),
+            &cfg,
+            stop,
+            self.pulse.as_ref(),
+        )?;
         self.make_output(result.avif_file)
     }
 
@@ -390,7 +396,7 @@ impl AvifEncoder {
             .map_err(|_| at!(Error::OutOfMemory))?;
         let rgb: &[Rgb<u8>] = bytemuck::cast_slice(&raw);
         let img = imgref::Img::new(rgb, w, h);
-        let result = crate::encode_rgb8(img, &cfg, stop)?;
+        let result = crate::encoder::encode_rgb8_with_pulse(img, &cfg, stop, self.pulse.as_ref())?;
         self.make_output(result.avif_file)
     }
 
@@ -404,7 +410,7 @@ impl AvifEncoder {
             .map_err(|_| at!(Error::OutOfMemory))?;
         let rgba: &[Rgba<u8>] = bytemuck::cast_slice(&raw);
         let img = imgref::Img::new(rgba, w, h);
-        let result = crate::encode_rgba8(img, &cfg, stop)?;
+        let result = crate::encoder::encode_rgba8_with_pulse(img, &cfg, stop, self.pulse.as_ref())?;
         self.make_output(result.avif_file)
     }
 
@@ -422,7 +428,8 @@ impl AvifEncoder {
             // RDO — measured 2-3x faster at output-byte parity vs the RGB
             // expansion (imazen/zenavif#6).
             let img = imgref::ImgRef::new(&raw, w, h);
-            let result = crate::encode_gray8(img, &cfg, stop)?;
+            let result =
+                crate::encoder::encode_gray8_with_pulse(img, &cfg, stop, self.pulse.as_ref())?;
             self.make_output(result.avif_file)
         }
         #[cfg(not(feature = "encode-mono"))]
@@ -433,7 +440,12 @@ impl AvifEncoder {
             // zenravif's Cs400 path instead.
             let rgb: Vec<Rgb<u8>> = raw.iter().map(|&g| Rgb { r: g, g, b: g }).collect();
             let img = imgref::ImgVec::new(rgb, w, h);
-            let result = crate::encode_rgb8(img.as_ref(), &cfg, stop)?;
+            let result = crate::encoder::encode_rgb8_with_pulse(
+                img.as_ref(),
+                &cfg,
+                stop,
+                self.pulse.as_ref(),
+            )?;
             self.make_output(result.avif_file)
         }
     }
@@ -463,7 +475,8 @@ impl AvifEncoder {
             })
             .collect();
         let img = imgref::ImgVec::new(rgb, w, h);
-        let result = crate::encode_rgb8(img.as_ref(), &cfg, stop)?;
+        let result =
+            crate::encoder::encode_rgb8_with_pulse(img.as_ref(), &cfg, stop, self.pulse.as_ref())?;
         self.make_output(result.avif_file)
     }
 
@@ -494,7 +507,8 @@ impl AvifEncoder {
             })
             .collect();
         let img = imgref::ImgVec::new(rgba, w, h);
-        let result = crate::encode_rgba8(img.as_ref(), &cfg, stop)?;
+        let result =
+            crate::encoder::encode_rgba8_with_pulse(img.as_ref(), &cfg, stop, self.pulse.as_ref())?;
         self.make_output(result.avif_file)
     }
 
@@ -518,7 +532,8 @@ impl AvifEncoder {
             })
             .collect();
         let img = imgref::ImgVec::new(rgb, w, h);
-        let result = crate::encode_rgb8(img.as_ref(), &cfg, stop)?;
+        let result =
+            crate::encoder::encode_rgb8_with_pulse(img.as_ref(), &cfg, stop, self.pulse.as_ref())?;
         self.make_output(result.avif_file)
     }
 
@@ -532,7 +547,7 @@ impl AvifEncoder {
             .map_err(|_| at!(Error::OutOfMemory))?;
         let rgb: &[Rgb<u16>] = bytemuck::cast_slice(&raw);
         let img = imgref::Img::new(rgb, w, h);
-        let result = crate::encode_rgb16(img, &cfg, stop)?;
+        let result = crate::encoder::encode_rgb16_with_pulse(img, &cfg, stop, self.pulse.as_ref())?;
         self.make_output(result.avif_file)
     }
 
@@ -546,7 +561,8 @@ impl AvifEncoder {
             .map_err(|_| at!(Error::OutOfMemory))?;
         let rgba: &[Rgba<u16>] = bytemuck::cast_slice(&raw);
         let img = imgref::Img::new(rgba, w, h);
-        let result = crate::encode_rgba16(img, &cfg, stop)?;
+        let result =
+            crate::encoder::encode_rgba16_with_pulse(img, &cfg, stop, self.pulse.as_ref())?;
         self.make_output(result.avif_file)
     }
 }
@@ -761,6 +777,8 @@ impl AvifEncoder {
         }
         self.controls.apply(
             &mut self.config,
+            pixels.width(),
+            pixels.height(),
             u64::from(pixels.width()) * u64::from(pixels.height()),
             desc.layout().order().has_alpha_slot(),
         )?;
@@ -813,7 +831,12 @@ impl AvifEncoder {
                     })
                     .collect();
                 let img = imgref::ImgVec::new(rgba, w, h);
-                let result = crate::encode_rgba8(img.as_ref(), &cfg, stop)?;
+                let result = crate::encoder::encode_rgba8_with_pulse(
+                    img.as_ref(),
+                    &cfg,
+                    stop,
+                    self.pulse.as_ref(),
+                )?;
                 self.make_output(result.avif_file)
             }
             SampleLayout::RGBX8 => {
@@ -836,7 +859,12 @@ impl AvifEncoder {
                     })
                     .collect();
                 let img = imgref::ImgVec::new(rgb, w, h);
-                let result = crate::encode_rgb8(img.as_ref(), &cfg, stop)?;
+                let result = crate::encoder::encode_rgb8_with_pulse(
+                    img.as_ref(),
+                    &cfg,
+                    stop,
+                    self.pulse.as_ref(),
+                )?;
                 self.make_output(result.avif_file)
             }
             SampleLayout::BGRX8 => {
@@ -859,7 +887,12 @@ impl AvifEncoder {
                     })
                     .collect();
                 let img = imgref::ImgVec::new(rgb, w, h);
-                let result = crate::encode_rgb8(img.as_ref(), &cfg, stop)?;
+                let result = crate::encoder::encode_rgb8_with_pulse(
+                    img.as_ref(),
+                    &cfg,
+                    stop,
+                    self.pulse.as_ref(),
+                )?;
                 self.make_output(result.avif_file)
             }
             _ => Err(at!(Error::UnsupportedOperation(

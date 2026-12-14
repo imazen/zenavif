@@ -393,12 +393,13 @@ fn decode_item_with_selection<S: DecodeBufStrategy>(
     buf: S::Bytes,
     sel: crate::layer_select::LayerSelection,
     context: &'static str,
+    pulse: Option<&zencodec::SharedPulse>,
     stop: &(impl Stop + ?Sized),
 ) -> Result<DecodedAv1Frame, S::Error> {
     av1.check_selection_supported(sel)?;
     if !av1.is_single_frame() && sel.is_default() {
         return av1
-            .decode_resolved_frame(S::as_slice(&buf), sel, &[], context, stop)
+            .decode_resolved_frame_with_pulse(S::as_slice(&buf), sel, &[], context, pulse, stop)
             .map_err(Into::into);
     }
     let (alloc_pref, max_memory_bytes) = av1.alloc_pref_and_budget();
@@ -417,17 +418,31 @@ fn decode_item_with_selection<S: DecodeBufStrategy>(
     let visible = resolved.visible_spatial_ids;
     match resolved.bytes {
         crate::layer_select::LayerBytes::Borrowed(slice) => av1
-            .decode_resolved_frame(slice, sel, visible.as_slice(), context, stop)
+            .decode_resolved_frame_with_pulse(slice, sel, visible.as_slice(), context, pulse, stop)
             .map_err(Into::into),
         crate::layer_select::LayerBytes::Owned(vec) => {
             drop(buf);
-            av1.decode_resolved_frame(&vec, sel, visible.as_slice(), context, stop)
-                .map_err(Into::into)
+            av1.decode_resolved_frame_with_pulse(
+                &vec,
+                sel,
+                visible.as_slice(),
+                context,
+                pulse,
+                stop,
+            )
+            .map_err(Into::into)
         }
         crate::layer_select::LayerBytes::Admitted(admitted) => {
             drop(buf);
-            av1.decode_resolved_frame(admitted.as_slice(), sel, visible.as_slice(), context, stop)
-                .map_err(Into::into)
+            av1.decode_resolved_frame_with_pulse(
+                admitted.as_slice(),
+                sel,
+                visible.as_slice(),
+                context,
+                pulse,
+                stop,
+            )
+            .map_err(Into::into)
         }
     }
 }
@@ -1002,6 +1017,11 @@ async fn decode_grid_tile_row_into_strip_stitcher<S: DecodeBufStrategy>(
             peek_cache,
         )
         .await?;
+        let tile_pulse = if av1.is_single_frame() {
+            None
+        } else {
+            job_pulse
+        };
         for (col_off, tile_buf) in tile_buffers.into_iter().enumerate() {
             check_job_pulse(job_pulse)?;
             let col = col_range.start + col_off;
@@ -1013,6 +1033,7 @@ async fn decode_grid_tile_row_into_strip_stitcher<S: DecodeBufStrategy>(
                 tile_buf,
                 tile_sel,
                 "Failed to decode grid tile",
+                tile_pulse,
                 stop,
             )?;
             let (tw, th, tbd, tmono) = frame.dims_depth_mono();
@@ -1023,6 +1044,11 @@ async fn decode_grid_tile_row_into_strip_stitcher<S: DecodeBufStrategy>(
             })?;
         }
     } else {
+        let tile_pulse = if av1.is_single_frame() {
+            None
+        } else {
+            job_pulse
+        };
         for col in col_range {
             check_job_pulse(job_pulse)?;
             let tile_idx = row * cols + col;
@@ -1055,6 +1081,7 @@ async fn decode_grid_tile_row_into_strip_stitcher<S: DecodeBufStrategy>(
                 tile_buf,
                 tile_sel,
                 "Failed to decode grid tile",
+                tile_pulse,
                 stop,
             )?;
             let (tw, th, tbd, tmono) = frame.dims_depth_mono();
@@ -1105,6 +1132,11 @@ async fn decode_grid_tile_row_into_stitcher<S: DecodeBufStrategy>(
             peek_cache,
         )
         .await?;
+        let tile_pulse = if av1.is_single_frame() {
+            None
+        } else {
+            job_pulse
+        };
         for (col_off, tile_buf) in tile_buffers.into_iter().enumerate() {
             check_job_pulse(job_pulse)?;
             let col = col_range.start + col_off;
@@ -1116,6 +1148,7 @@ async fn decode_grid_tile_row_into_stitcher<S: DecodeBufStrategy>(
                 tile_buf,
                 tile_sel,
                 "Failed to decode grid tile",
+                tile_pulse,
                 stop,
             )?;
             let (tw, th, tbd, tmono) = frame.dims_depth_mono();
@@ -1125,6 +1158,11 @@ async fn decode_grid_tile_row_into_stitcher<S: DecodeBufStrategy>(
             stitcher.push_tile_at(row, col, tile_px, tile_info.chroma_sampling)?;
         }
     } else {
+        let tile_pulse = if av1.is_single_frame() {
+            None
+        } else {
+            job_pulse
+        };
         for col in col_range {
             check_job_pulse(job_pulse)?;
             let tile_idx = row * cols + col;
@@ -1157,6 +1195,7 @@ async fn decode_grid_tile_row_into_stitcher<S: DecodeBufStrategy>(
                 tile_buf,
                 tile_sel,
                 "Failed to decode grid tile",
+                tile_pulse,
                 stop,
             )?;
             let (tw, th, tbd, tmono) = frame.dims_depth_mono();
@@ -2118,8 +2157,14 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 primary_buf,
                 sel,
                 "Failed to decode primary frame",
+                job_pulse.as_ref(),
                 stop,
             )?;
+            let alpha_pulse = if av1.is_single_frame() {
+                None
+            } else {
+                job_pulse.as_ref()
+            };
             let alpha_frame = if let Some(alpha_loc) = meta.alpha_extents().cloned() {
                 let alpha_buf = read_item_coro(
                     &mut ctx,
@@ -2134,9 +2179,10 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                     None,
                 )
                 .await?;
-                let frame = av1.decode_frame(
+                let frame = av1.decode_frame_with_pulse(
                     S::as_slice(&alpha_buf),
                     "Failed to decode alpha frame",
+                    alpha_pulse,
                     stop,
                 )?;
                 drop(alpha_buf);
@@ -2484,9 +2530,15 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         primary_buf,
         sel,
         "Failed to decode primary frame",
+        job_pulse.as_ref(),
         stop,
     )?;
 
+    let alpha_pulse = if av1.is_single_frame() {
+        None
+    } else {
+        job_pulse.as_ref()
+    };
     let alpha_frame = if let Some(alpha_loc) = meta.alpha_extents().cloned() {
         let alpha_buf = read_item_coro(
             &mut ctx,
@@ -2501,9 +2553,10 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             None,
         )
         .await?;
-        let frame = av1.decode_frame(
+        let frame = av1.decode_frame_with_pulse(
             S::as_slice(&alpha_buf),
             "Failed to decode alpha frame",
+            alpha_pulse,
             stop,
         )?;
         drop(alpha_buf);
@@ -2764,12 +2817,18 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
                     &tile_sel,
                 )
                 .await?;
+                let item_pulse = if av1.is_single_frame() {
+                    None
+                } else {
+                    job_pulse
+                };
                 let frame = decode_item_with_selection(
                     av1,
                     strategy,
                     tile_buf,
                     tile_sel,
                     "Failed to decode overlay grid tile",
+                    item_pulse,
                     stop,
                 )?;
                 let (tile_w, tile_h, tile_bd, _) = frame.dims_depth_mono();
@@ -2801,12 +2860,18 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
                 &sel,
             )
             .await?;
+            let item_pulse = if av1.is_single_frame() {
+                None
+            } else {
+                job_pulse
+            };
             let p_frame = decode_item_with_selection(
                 av1,
                 strategy,
                 primary_buf,
                 sel,
                 "Failed to decode overlay layer",
+                item_pulse,
                 stop,
             )?;
             let a_frame = if let Some(a_loc) = layer.alpha_extents().cloned() {
@@ -2823,9 +2888,10 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
                     None,
                 )
                 .await?;
-                let frame = av1.decode_frame(
+                let frame = av1.decode_frame_with_pulse(
                     S::as_slice(&a_buf),
                     "Failed to decode overlay layer alpha",
+                    item_pulse,
                     stop,
                 )?;
                 drop(a_buf);

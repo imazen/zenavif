@@ -196,8 +196,10 @@ let _ = Encoder::new()
   `Auto` keeps animation defaults U8→8 and U16→10. Explicit 10/12-bit output
   requires U16 input with every color and alpha code within the selected depth.
   With the `stop` feature, `with_animation_stop_ref` adds a borrowed call token
-  polled during row preparation and packet processing; the owned `with_stop`
-  token also reaches AV1 superblocks.
+  polled during row preparation and packet processing, and `with_pulse` installs
+  a [`how-far`](https://crates.io/crates/how-far) `SharedPulse` for cooperative
+  progress reporting and cancellation alongside `with_stop` / `with_timeout` /
+  `with_cancellation_token`.
 
 ## License
 
