@@ -14,14 +14,42 @@ if [ "${1:-}" = "--verify-only" ]; then
     shift
 fi
 
-VECTORS_DIR="${1:-tests/vectors/link-u}"
-while [ "$VECTORS_DIR" != "/" ] && [ "${VECTORS_DIR%/}" != "$VECTORS_DIR" ]; do
-    VECTORS_DIR="${VECTORS_DIR%/}"
-done
-if [ -L "$VECTORS_DIR" ]; then
-    echo "ERROR: refusing symlink destination $VECTORS_DIR" >&2
-    exit 1
-fi
+normalize_dir_path() {
+    local p="$1"
+    while :; do
+        case "$p" in
+            /) break ;;
+            */) p="${p%/}" ;;
+            */.) p="${p%/.}" ;;
+            .) break ;;
+            *) break ;;
+        esac
+        [ -n "$p" ] || { p="/"; break; }
+    done
+    printf '%s\n' "$p"
+}
+
+reject_symlink_path() {
+    local cur
+    cur=$(normalize_dir_path "$1")
+    while [ -n "$cur" ] && [ "$cur" != "." ] && [ "$cur" != "/" ]; do
+        # Allow standard macOS/Unix top-level symlinks (/var -> /private/var, /tmp -> /private/tmp, /etc -> /private/etc)
+        case "$cur" in
+            /var|/tmp|/etc) break ;;
+        esac
+        if [ -L "$cur" ]; then
+            echo "ERROR: refusing symlink destination component $cur" >&2
+            exit 1
+        fi
+        case "$cur" in
+            */*) cur=$(normalize_dir_path "${cur%/*}") ;;
+            *) break ;;
+        esac
+    done
+}
+
+VECTORS_DIR=$(normalize_dir_path "${1:-tests/vectors/link-u}")
+reject_symlink_path "$VECTORS_DIR"
 LINKU_REPO="${LINKU_REPO:-https://github.com/link-u/avif-sample-images.git}"
 
 sha256_cmd() {
