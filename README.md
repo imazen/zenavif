@@ -347,7 +347,7 @@ let image = decode_with(&avif_data, &config, &Unstoppable).unwrap();
 | `zenav1-aom` | EXPERIMENTAL second AV1 KEY-frame **decode** backend via zenav1-aom (`DecodeBackend::Zenav1Aom`; git-rev pinned). `zenav1-aom-decode` is an additive synonym. |
 | `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`; git-rev pinned). KEY-frame / still scope only: RGB/RGBA → 4:2:0 or 4:4:4 at 8, 10 or 12 bits, GBR identity at 4:4:4, alpha, and grayscale → monochrome. Animation and 4:2:2 are refused by name. |
 | `media` | `zencodec-media` `Av1VideoDecoder` session over `rav1d-safe` |
-| `media-encode` | Implies `media` and `encode`; adds `Av1VideoEncoder` over `zenrav1e` and `zenav1-svt` |
+| `media-encode` | Implies `media`; adds `Av1VideoEncoder` over `zenrav1e` and `zenav1-svt` (enable `encode` too for still-image encoding) |
 | `unsafe-asm` | Decoding with hand-written assembly via C FFI (fastest, uses unsafe) |
 
 ## Building

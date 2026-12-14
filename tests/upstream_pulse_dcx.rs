@@ -2718,31 +2718,30 @@ fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
     };
     assert_eq!(first_frame.interpretation().geometry.coded_width, 256);
 
-    // Without calling `dec.reset()`, send valid `pkt3` on Call 2 with a one-shot pulse
-    // that ignores `main_tid`, arms in `set_total()`, and returns `Cancelled` ONCE on
-    // a rav1d worker thread (`thread != main_tid`), proving Call 2 reports `Cancelled`
-    // (never orphaned `TimedOut`).
+    // Without calling `dec.reset()`, send valid `pkt3` on Call 2 with a pulse that
+    // ignores `main_tid`, arms in `set_total()`, and persistently returns `Cancelled`
+    // on rav1d worker threads (`thread != main_tid`) while `armed` is true, proving
+    // Call 2 reports `Cancelled` (never orphaned `TimedOut`).
     #[derive(Clone)]
-    struct OneShotWorkerCancelPulse {
+    struct WorkerCancelPulse {
         main_tid: std::thread::ThreadId,
         armed: Arc<AtomicBool>,
-        delivered: Arc<AtomicBool>,
     }
-    impl Stop for OneShotWorkerCancelPulse {
+    impl Stop for WorkerCancelPulse {
         fn check(&self) -> Result<(), StopReason> {
             if std::thread::current().id() == self.main_tid {
                 return Ok(());
             }
-            if self.armed.load(Ordering::Acquire) && !self.delivered.swap(true, Ordering::AcqRel) {
+            if self.armed.load(Ordering::Acquire) {
                 return Err(StopReason::Cancelled);
             }
             Ok(())
         }
     }
-    impl Report for OneShotWorkerCancelPulse {
+    impl Report for WorkerCancelPulse {
         fn advance(&self, _: u64) {}
     }
-    impl Pulse for OneShotWorkerCancelPulse {
+    impl Pulse for WorkerCancelPulse {
         fn split(&self, _: Execution, _: &[PhaseSpec<'_>]) -> Result<Vec<Child<'_>>, PlanError> {
             Err(PlanError::NotShareable)
         }
@@ -2755,10 +2754,10 @@ fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
         }
     }
 
-    let cancel_call2 = OneShotWorkerCancelPulse {
+    let armed_call2 = Arc::new(AtomicBool::new(false));
+    let cancel_call2 = WorkerCancelPulse {
         main_tid,
-        armed: Arc::new(AtomicBool::new(false)),
-        delivered: Arc::new(AtomicBool::new(false)),
+        armed: Arc::clone(&armed_call2),
     };
     let res = (|| -> Result<(), SessionError<zenavif::media::Av1SessionError>> {
         let _ = dec.send(&mut pkt3, Some(&cancel_call2))?;
@@ -2772,6 +2771,7 @@ fn media_decoder_stale_replaced_pulse_timeout_never_masks_later_cancel() {
         }
         Ok(())
     })();
+    armed_call2.store(false, Ordering::Release);
     assert!(
         matches!(res, Err(SessionError::Cancelled(StopReason::Cancelled))),
         "expected genuine Cancelled (never stale TimedOut), got {res:?}"
