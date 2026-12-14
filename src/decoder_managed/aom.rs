@@ -39,29 +39,19 @@ pub(crate) fn decode_item_aom(
         .map_err(crate::decode_av1::map_aom_error)
 }
 
-/// Mirror of `convert_rav1d_to_image` over an aom `FrameDecode`: identical CICP
-/// precedence (container colr > AV1 bitstream > AVIF defaults; MC + range
-/// always from the bitstream), identical `ImageInfo` shape, and the same
-/// in-house kernels — driven through the depth-generic u16 entries
-/// (`FrameDecode` planes are u16 at every depth; the canonical recipe is
-/// depth-parameterized, so d=8 through the u16 kernels is byte-identical
-/// to the u8 kernels the rav1d path runs).
-pub(crate) fn convert_aom_to_image(
-    fd: aom_decode::frame::FrameDecode,
-    fd_alpha: Option<aom_decode::frame::FrameDecode>,
+/// Build [`ImageInfo`] from a decoded `zenav1-aom` frame plus container properties.
+pub(crate) fn build_aom_frame_info(
+    fd: &aom_decode::frame::FrameDecode,
+    has_alpha: bool,
     props: ContainerProps<'_>,
     sup: FrameSupplements,
-    opts: FrameConvertOpts,
-    stop: &(impl Stop + ?Sized),
-) -> Result<(PixelBuf, ImageInfo)> {
-    let (width, height) = (fd.width, fd.height);
+) -> Result<ImageInfo> {
     let bit_depth = fd.bit_depth as u8;
     if !matches!(bit_depth, 8 | 10 | 12) {
         return Err(at!(Error::Unsupported(
             "unsupported bit depth (AV1 spec only defines 8/10/12)"
         )));
     }
-    let has_alpha = fd_alpha.is_some();
     let chroma_sampling = if fd.monochrome {
         ChromaSampling::Monochrome
     } else {
@@ -84,9 +74,9 @@ pub(crate) fn convert_aom_to_image(
         TransferCharacteristics(fd.transfer_characteristics as u8),
     );
 
-    let info = ImageInfo {
-        width: width as u32,
-        height: height as u32,
+    Ok(ImageInfo {
+        width: fd.width as u32,
+        height: fd.height as u32,
         bit_depth,
         has_alpha,
         premultiplied_alpha: props.premultiplied_alpha,
@@ -107,7 +97,37 @@ pub(crate) fn convert_aom_to_image(
         xmp: sup.xmp,
         gain_map: sup.gain_map,
         depth_map: sup.depth_map,
-    };
+    })
+}
+
+/// Mirror of `convert_rav1d_to_image` over an aom `FrameDecode`: identical CICP
+/// precedence (container colr > AV1 bitstream > AVIF defaults; MC + range
+/// always from the bitstream), identical `ImageInfo` shape, and the same
+/// in-house kernels — driven through the depth-generic u16 entries
+/// (`FrameDecode` planes are u16 at every depth; the canonical recipe is
+/// depth-parameterized, so d=8 through the u16 kernels is byte-identical
+/// to the u8 kernels the rav1d path runs).
+pub(crate) fn convert_aom_to_image(
+    fd: aom_decode::frame::FrameDecode,
+    fd_alpha: Option<aom_decode::frame::FrameDecode>,
+    props: ContainerProps<'_>,
+    sup: FrameSupplements,
+    opts: FrameConvertOpts,
+    stop: &(impl Stop + ?Sized),
+) -> Result<(PixelBuf, ImageInfo)> {
+    let mut info = build_aom_frame_info(&fd, fd_alpha.is_some(), props, sup)?;
+    let (width, height) = (fd.width, fd.height);
+    let bit_depth = info.bit_depth;
+    let has_alpha = info.has_alpha;
+    let chroma_sampling = info.chroma_sampling;
+    let color_range = info.color_range;
+    let (cropped_w, cropped_h, clap_crop) = crate::clap::CleanApertureCrop::resolve_dims(
+        info.width,
+        info.height,
+        info.clean_aperture,
+        info.chroma_sampling,
+        opts.apply_clean_aperture,
+    )?;
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
     let our_range = match color_range {
@@ -207,6 +227,12 @@ pub(crate) fn convert_aom_to_image(
                 premul,
             )?;
         }
+    }
+
+    if let Some(crop) = clap_crop {
+        image = crop.apply(image, opts.alloc_pref, stop)?;
+        info.width = cropped_w;
+        info.height = cropped_h;
     }
 
     if opts.prefer_8bit && bit_depth > 8 {

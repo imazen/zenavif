@@ -23,8 +23,29 @@ use rav1d_safe::Frame;
 use whereat::at;
 use zenpixels::{PixelBuf, PixelFormat};
 
-/// Build a [`StripConverter`](crate::strip_convert::StripConverter) from decoded
-/// rav1d primary (+ optional alpha) frames.
+use crate::strip_convert::{StripConfig, StripConverter, StripFrameSource};
+
+fn build_strip_descriptor(
+    bit_depth: u8,
+    chroma_sampling: ChromaSampling,
+    has_alpha: bool,
+    opts: FrameConvertOpts,
+    info: &ImageInfo,
+) -> PixelFormat {
+    let effective_16 = bit_depth > 8 && !opts.prefer_8bit;
+    let mono_gray = chroma_sampling == ChromaSampling::Monochrome && opts.native_gray && !has_alpha;
+    let base = match (effective_16, mono_gray, has_alpha) {
+        (false, true, _) => PixelFormat::GRAY8_SRGB,
+        (true, true, _) => PixelFormat::GRAY16_SRGB,
+        (false, false, false) => PixelFormat::RGB8_SRGB,
+        (false, false, true) => PixelFormat::RGBA8_SRGB,
+        (true, false, false) => PixelFormat::RGB16_SRGB,
+        (true, false, true) => PixelFormat::RGBA16_SRGB,
+    };
+    crate::convert::descriptor_with_cicp(&base, info)
+}
+
+/// Build a [`StripConverter`] from decoded rav1d primary (+ optional alpha) frames.
 pub(crate) fn rav1d_frame_to_strip_converter(
     primary_frame: Frame,
     alpha_frame: Option<Frame>,
@@ -32,93 +53,104 @@ pub(crate) fn rav1d_frame_to_strip_converter(
     sup: FrameSupplements,
     opts: FrameConvertOpts,
     stop: &(impl Stop + ?Sized),
-) -> Result<(crate::strip_convert::StripConverter, ImageInfo)> {
-    let info = build_rav1d_frame_info(&primary_frame, alpha_frame.is_some(), props, sup);
+) -> Result<(StripConverter, ImageInfo)> {
+    let mut info = build_rav1d_frame_info(&primary_frame, alpha_frame.is_some(), props, sup);
     let bit_depth = primary_frame.bit_depth();
     let chroma_sampling = info.chroma_sampling;
     let buffer_width = primary_frame.width() as usize;
     let buffer_height = primary_frame.height() as usize;
-    let display_width = info.width as usize;
-    let display_height = info.height as usize;
+    let pre_clap_width = info.width as usize;
+    let pre_clap_height = info.height as usize;
 
     if let Some(ref af) = alpha_frame {
-        check_rav1d_alpha_dims(af, display_width, display_height)?;
+        check_rav1d_alpha_dims(af, pre_clap_width, pre_clap_height)?;
     }
+
+    let (cropped_w, cropped_h, clap_crop) = crate::clap::CleanApertureCrop::resolve_dims(
+        info.width,
+        info.height,
+        info.clean_aperture,
+        chroma_sampling,
+        opts.apply_clean_aperture,
+    )?;
 
     let resolved =
         resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
-    let can_strip = bit_depth == 8
-        && !matches!(chroma_sampling, ChromaSampling::Monochrome)
-        && buffer_width == display_width
-        && buffer_height == display_height
-        // Identity (GBR reorder, no matrix) and SMPTE-240M (no
-        // in-house table) take the full-conversion path below.
-        && resolved.to_our().is_some();
+    let can_strip = matches!(bit_depth, 8 | 10 | 12)
+        && (chroma_sampling == ChromaSampling::Monochrome || resolved.to_our().is_some());
 
     let mut strip = None;
     let mut fallback_frames = Some((primary_frame, alpha_frame));
     if can_strip {
         let (primary_frame, alpha_frame) = fallback_frames
             .take()
-            .expect("frames present before try_new");
+            .expect("frames present before try_new_from_source");
         let alpha_range = alpha_frame
             .as_ref()
             .map(|f| convert_color_range(f.color_info().color_range))
             .unwrap_or(ColorRange::Full);
+        let alpha_bit_depth = alpha_frame
+            .as_ref()
+            .map(|f| f.bit_depth())
+            .unwrap_or(bit_depth);
 
-        // Describe the strips with the container's CICP. These two
-        // constants are the *only* place a strip descriptor is minted for
-        // the 8-bit path, so stamping here is what makes the streaming and
-        // row-sink outputs colour-describe their pixels the same way the
-        // buffered decode does (zenavif#37) — the adapter above is too
-        // late, it only sees whatever this announced.
-        let descriptor = crate::convert::descriptor_with_cicp(
-            &if alpha_frame.is_some() {
-                PixelFormat::RGBA8_SRGB
-            } else {
-                PixelFormat::RGB8_SRGB
-            },
+        info.width = cropped_w;
+        info.height = cropped_h;
+        let descriptor = build_strip_descriptor(
+            bit_depth,
+            chroma_sampling,
+            alpha_frame.is_some(),
+            opts,
             &info,
         );
-
-        match crate::strip_convert::StripConverter::try_new(
-            primary_frame,
-            alpha_frame,
+        let strip_cfg = StripConfig {
             chroma_sampling,
-            to_our_yuv_range(info.color_range),
-            resolved
+            bit_depth,
+            yuv_range: to_our_yuv_range(info.color_range),
+            yuv_matrix: resolved
                 .to_our()
-                .expect("can_strip guarantees an in-house matrix"),
+                .unwrap_or(crate::yuv_convert::YuvMatrix::Bt709),
             alpha_range,
-            props.premultiplied_alpha,
-            display_width,
-            display_height,
+            alpha_bit_depth,
+            premultiplied: props.premultiplied_alpha,
+            native_gray: opts.native_gray,
+            prefer_8bit: opts.prefer_8bit,
             buffer_width,
             buffer_height,
-            descriptor,
-        ) {
+            pre_clap_width,
+            pre_clap_height,
+            crop_x: clap_crop.map_or(0, |c| c.x as usize),
+            crop_y: clap_crop.map_or(0, |c| c.y as usize),
+            display_width: cropped_w as usize,
+            display_height: cropped_h as usize,
+            alloc_pref: opts.alloc_pref,
+        };
+        let source = StripFrameSource::Rav1d {
+            primary: primary_frame,
+            alpha: alpha_frame,
+        };
+        match StripConverter::try_new_from_source(source, strip_cfg, descriptor) {
             Ok(converter) => strip = Some(converter),
-            // `can_strip` and `try_new` disagreed on strip support
-            // (defense in depth, zenavif#18): take the full-conversion
-            // fallback instead of aborting.
-            Err(frames) => fallback_frames = Some(frames),
+            Err(StripFrameSource::Rav1d { primary, alpha }) => {
+                fallback_frames = Some((primary, alpha));
+            }
+            #[allow(unreachable_patterns)]
+            Err(_) => unreachable!("Rav1d variant handed back"),
         }
     }
-    let converter = match (strip, fallback_frames) {
-        (Some(converter), _) => converter,
+    let (converter, info) = match (strip, fallback_frames) {
+        (Some(converter), _) => (converter, info),
         (None, Some((primary_frame, alpha_frame))) => {
-            // Fallback: full conversion for 16-bit, monochrome, or
-            // cropped images. This arm mints its descriptor separately
-            // from the 8-bit one above, so it needs the same CICP stamp —
-            // it is the arm every 10/12-bit HDR file takes, i.e. exactly
-            // the one zenavif#37 was reported against.
+            // Revert pre-clap dims before full-image fallback which resolves clap itself.
+            info.width = pre_clap_width as u32;
+            info.height = pre_clap_height as u32;
             let sup_fallback = FrameSupplements {
                 exif: info.exif.clone(),
                 xmp: info.xmp.clone(),
                 gain_map: info.gain_map.clone(),
                 depth_map: info.depth_map.clone(),
             };
-            let (pixels, _) = convert_rav1d_to_image(
+            let (pixels, converted_info) = convert_rav1d_to_image(
                 primary_frame,
                 alpha_frame,
                 props,
@@ -126,13 +158,156 @@ pub(crate) fn rav1d_frame_to_strip_converter(
                 opts,
                 stop,
             )?;
-            let desc = crate::convert::descriptor_with_cicp(pixels.format(), &info);
-            crate::strip_convert::StripConverter::new_from_pixels(pixels.retag(desc))
+            let desc = crate::convert::descriptor_with_cicp(pixels.format(), &converted_info);
+            (
+                StripConverter::new_from_pixels(pixels.retag(desc)),
+                converted_info,
+            )
         }
         (None, None) => unreachable!("frames either converted or handed back"),
     };
 
     Ok((converter, info))
+}
+
+/// Build a [`StripConverter`] from decoded `zenav1-aom` primary (+ optional alpha) frames.
+#[cfg(feature = "zenav1-aom")]
+pub(crate) fn aom_frame_to_strip_converter(
+    primary_frame: aom_decode::frame::FrameDecode,
+    alpha_frame: Option<aom_decode::frame::FrameDecode>,
+    props: ContainerProps<'_>,
+    sup: FrameSupplements,
+    opts: FrameConvertOpts,
+    stop: &(impl Stop + ?Sized),
+) -> Result<(StripConverter, ImageInfo)> {
+    let mut info =
+        super::aom::build_aom_frame_info(&primary_frame, alpha_frame.is_some(), props, sup)?;
+    let bit_depth = info.bit_depth;
+    let chroma_sampling = info.chroma_sampling;
+    let pre_clap_width = primary_frame.width;
+    let pre_clap_height = primary_frame.height;
+
+    if let Some(ref af) = alpha_frame
+        && (af.width != pre_clap_width || af.height != pre_clap_height)
+    {
+        return Err(at!(Error::Unsupported(
+            "alpha item dimensions do not match the primary item"
+        )));
+    }
+
+    let (cropped_w, cropped_h, clap_crop) = crate::clap::CleanApertureCrop::resolve_dims(
+        info.width,
+        info.height,
+        info.clean_aperture,
+        chroma_sampling,
+        opts.apply_clean_aperture,
+    )?;
+
+    let resolved =
+        resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
+    let can_strip = matches!(bit_depth, 8 | 10 | 12)
+        && (chroma_sampling == ChromaSampling::Monochrome || resolved.to_our().is_some());
+
+    if can_strip {
+        let alpha_range = alpha_frame
+            .as_ref()
+            .map(|f| {
+                if f.full_range {
+                    ColorRange::Full
+                } else {
+                    ColorRange::Limited
+                }
+            })
+            .unwrap_or(ColorRange::Full);
+        let alpha_bit_depth = alpha_frame
+            .as_ref()
+            .map(|f| f.bit_depth as u8)
+            .unwrap_or(bit_depth);
+
+        info.width = cropped_w;
+        info.height = cropped_h;
+        let descriptor = build_strip_descriptor(
+            bit_depth,
+            chroma_sampling,
+            alpha_frame.is_some(),
+            opts,
+            &info,
+        );
+        let strip_cfg = StripConfig {
+            chroma_sampling,
+            bit_depth,
+            yuv_range: to_our_yuv_range(info.color_range),
+            yuv_matrix: resolved
+                .to_our()
+                .unwrap_or(crate::yuv_convert::YuvMatrix::Bt709),
+            alpha_range,
+            alpha_bit_depth,
+            premultiplied: props.premultiplied_alpha,
+            native_gray: opts.native_gray,
+            prefer_8bit: opts.prefer_8bit,
+            buffer_width: pre_clap_width,
+            buffer_height: pre_clap_height,
+            pre_clap_width,
+            pre_clap_height,
+            crop_x: clap_crop.map_or(0, |c| c.x as usize),
+            crop_y: clap_crop.map_or(0, |c| c.y as usize),
+            display_width: cropped_w as usize,
+            display_height: cropped_h as usize,
+            alloc_pref: opts.alloc_pref,
+        };
+        let source = StripFrameSource::Aom {
+            primary: Box::new(primary_frame),
+            alpha: alpha_frame.map(Box::new),
+        };
+        match StripConverter::try_new_from_source(source, strip_cfg, descriptor) {
+            Ok(converter) => return Ok((converter, info)),
+            Err(StripFrameSource::Aom { primary, alpha }) => {
+                let sup_fallback = FrameSupplements {
+                    exif: info.exif.clone(),
+                    xmp: info.xmp.clone(),
+                    gain_map: info.gain_map.clone(),
+                    depth_map: info.depth_map.clone(),
+                };
+                info.width = pre_clap_width as u32;
+                info.height = pre_clap_height as u32;
+                let (pixels, converted_info) = super::aom::convert_aom_to_image(
+                    *primary,
+                    alpha.map(|a| *a),
+                    props,
+                    sup_fallback,
+                    opts,
+                    stop,
+                )?;
+                let desc = crate::convert::descriptor_with_cicp(pixels.format(), &converted_info);
+                return Ok((
+                    StripConverter::new_from_pixels(pixels.retag(desc)),
+                    converted_info,
+                ));
+            }
+            #[allow(unreachable_patterns)]
+            Err(_) => unreachable!("Aom variant handed back"),
+        }
+    }
+
+    let sup_fallback = FrameSupplements {
+        exif: info.exif.clone(),
+        xmp: info.xmp.clone(),
+        gain_map: info.gain_map.clone(),
+        depth_map: info.depth_map.clone(),
+    };
+    let (pixels, converted_info) = super::aom::convert_aom_to_image(
+        primary_frame,
+        alpha_frame,
+        props,
+        sup_fallback,
+        opts,
+        stop,
+    )?;
+    let desc = crate::convert::descriptor_with_cicp(pixels.format(), &converted_info);
+    Ok((
+        StripConverter::new_from_pixels(pixels.retag(desc)),
+        converted_info,
+    ))
 }
 
 impl ManagedAvifDecoder {
@@ -151,13 +326,25 @@ impl ManagedAvifDecoder {
     ) -> Result<(crate::strip_convert::StripConverter, ImageInfo)> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
+        if self.parser.is_overlay() || !self.parser.pre_transforms().is_empty() {
+            let (pixels, info) = self.decode_full(stop)?;
+            return Ok((
+                crate::strip_convert::StripConverter::new_from_pixels(pixels),
+                info,
+            ));
+        }
+
+        let sel = crate::layer_select::LayerSelection::from_parser_primary(&self.parser)?;
         let primary_data = self
             .parser
             .primary_data()
             .map_err(|e| e.map_error(Error::Parse))?;
-        let primary_frame =
-            self.backend
-                .decode_frame(&primary_data, "Failed to decode primary frame", stop)?;
+        let primary_frame = self.backend.decode_frame_with_selection(
+            &primary_data,
+            sel,
+            "Failed to decode primary frame",
+            stop,
+        )?;
 
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
@@ -215,14 +402,11 @@ impl ManagedAvifDecoder {
         S: zencodec::decode::DecodeRowSink + ?Sized,
     {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-        if self.backend.is_zenav1_aom() {
-            return Err(at!(Error::Unsupported(
-                "DecodeBackend::Zenav1Aom does not stream to a row sink yet; use \
-                 Rav1dSafe or the whole-image decode entry points"
-            )));
-        }
 
-        if self.parser.grid_config().is_some() {
+        if !self.parser.is_overlay()
+            && self.parser.pre_transforms().is_empty()
+            && self.parser.grid_config().is_some()
+        {
             return self.decode_grid_to_sink_with_frame_info(stop, sink, on_info);
         }
 
@@ -311,8 +495,20 @@ impl ManagedAvifDecoder {
         on_info(sink, &grid_info);
         let output_width = grid_config.output_width as usize;
         let output_height = grid_config.output_height as usize;
+        let (_, _, clap_crop) = crate::clap::CleanApertureCrop::resolve_dims(
+            grid_config.output_width,
+            grid_config.output_height,
+            self.parser.clean_aperture().copied(),
+            grid_info.chroma_sampling,
+            self.apply_clean_aperture,
+        )?;
+        let crop_x = clap_crop.map_or(0, |c| c.x as usize);
+        let crop_y = clap_crop.map_or(0, |c| c.y as usize);
+        let crop_w = clap_crop.map_or(output_width, |c| c.width as usize);
+        let crop_h = clap_crop.map_or(output_height, |c| c.height as usize);
 
-        let mut y_offset = 0u32;
+        let mut y_offset = 0usize;
+        let mut emitted_y = 0u32;
         let mut began = false;
         let mut expected_tile: Option<(u32, u32, PixelFormat)> = None;
 
@@ -329,9 +525,14 @@ impl ManagedAvifDecoder {
                     .parser
                     .tile_data(tile_idx)
                     .map_err(|e| e.map_error(Error::Parse))?;
-                let frame =
-                    self.backend
-                        .decode_frame(&tile_data, "Failed to decode grid tile", stop)?;
+                let sel =
+                    crate::layer_select::LayerSelection::from_parser_tile(&self.parser, tile_idx)?;
+                let frame = self.backend.decode_frame_with_selection(
+                    &tile_data,
+                    sel,
+                    "Failed to decode grid tile",
+                    stop,
+                )?;
                 let pixels = self.convert_tile_frame(frame, stop)?;
                 row_tiles.push(pixels);
             }
@@ -350,31 +551,58 @@ impl ManagedAvifDecoder {
             // does the same to its stitched strips.
             let desc = crate::convert::descriptor_with_cicp(row_tiles[0].format(), &grid_info);
             let bpp = desc.layout().bytes_per_pixel();
+            let tile_w = row_tiles[0].width() as usize;
             let tile_h = row_tiles[0].height() as usize;
 
             // Last tile-row may be clipped to output dimensions
-            let strip_h = tile_h.min(output_height.saturating_sub(y_offset as usize));
-            if strip_h == 0 {
+            let row_h = tile_h.min(output_height.saturating_sub(y_offset));
+            if row_h == 0 {
                 break;
             }
+            let row_y0 = y_offset;
+            let row_y1 = y_offset + row_h;
+            y_offset += row_h;
 
-            // Signal begin on the first strip
+            let ov_y0 = row_y0.max(crop_y);
+            let ov_y1 = row_y1.min(crop_y + crop_h);
+            if ov_y0 >= ov_y1 {
+                continue;
+            }
+            let local_y0 = ov_y0 - row_y0;
+            let strip_h = ov_y1 - ov_y0;
+
+            // Signal begin on the first overlapping strip
             if !began {
-                sink.begin(output_width as u32, output_height as u32, desc.clone())
+                sink.begin(crop_w as u32, crop_h as u32, desc.clone())
                     .map_err(|e| at!(Error::Io(e.to_string())))?;
                 began = true;
             }
 
-            // Provide buffer from sink and stitch tiles into it
+            // Provide buffer from sink and stitch cropped window directly into it
             let mut sink_buf = sink
                 .provide_next_buffer(
-                    zencodec::decode::RowStrip::new(y_offset, output_width as u32, strip_h as u32),
+                    zencodec::decode::RowStrip::new(emitted_y, crop_w as u32, strip_h as u32),
                     &desc,
                 )
                 .map_err(|e| at!(Error::Io(e.to_string())))?;
-            stitch_tile_row_into_view(&row_tiles, &mut sink_buf, output_width, strip_h, bpp);
+            if crop_x == 0 && crop_w == output_width && local_y0 == 0 {
+                stitch_tile_row_into_view(&row_tiles, &mut sink_buf, output_width, strip_h, bpp);
+            } else {
+                let opt_tiles: Vec<Option<PixelBuf>> = row_tiles.into_iter().map(Some).collect();
+                super::grid::stitch_tile_row_window_into_view(
+                    &opt_tiles,
+                    0,
+                    tile_w,
+                    &mut sink_buf,
+                    crop_x,
+                    crop_w,
+                    local_y0,
+                    strip_h,
+                    bpp,
+                );
+            }
 
-            y_offset += strip_h as u32;
+            emitted_y += strip_h as u32;
         }
 
         if began {
@@ -538,5 +766,172 @@ mod tests {
             streamed_rows += batch.height();
         }
         assert_eq!(streamed_rows, sink_info.height);
+    }
+
+    fn assert_strip_matches_full(
+        data: &[u8],
+        backend: crate::DecodeBackend,
+        prefer_8bit: bool,
+        native_gray: bool,
+        apply_clap: bool,
+    ) {
+        let cfg = crate::DecoderConfig::new()
+            .threads(1)
+            .decode_backend(backend)
+            .prefer_8bit(prefer_8bit)
+            .apply_clean_aperture(apply_clap);
+        let mut full_dec = ManagedAvifDecoder::new(data, &cfg).unwrap();
+        full_dec.set_native_gray(native_gray);
+        let (full_px, full_info) = full_dec.decode_full(&enough::Unstoppable).unwrap();
+
+        let mut strip_dec = ManagedAvifDecoder::new(data, &cfg).unwrap();
+        strip_dec.set_native_gray(native_gray);
+        let (mut conv, strip_info) = strip_dec
+            .decode_to_strip_converter(&enough::Unstoppable)
+            .unwrap();
+        assert!(
+            conv.is_true_streaming(),
+            "expected true streaming StripConverter for backend={backend:?} prefer_8bit={prefer_8bit} native_gray={native_gray}"
+        );
+        assert_eq!(
+            (strip_info.width, strip_info.height),
+            (full_info.width, full_info.height)
+        );
+        assert_eq!(conv.display_width() as u32, full_px.width());
+        assert_eq!(conv.display_height() as u32, full_px.height());
+        assert_eq!(conv.descriptor(), *full_px.format());
+
+        let w = conv.display_width();
+        let h = conv.display_height();
+        let bpp = conv.descriptor().layout().bytes_per_pixel();
+        let strip_h = conv.optimal_strip_height().min(h.max(1));
+        let mut y = 0usize;
+        let full_view = full_px.as_view();
+        while y < h {
+            let cur_h = strip_h.min(h - y);
+            let mut strip = PixelBuf::new(w as u32, cur_h as u32, conv.descriptor()).unwrap();
+            conv.convert_strip(y, cur_h, &mut strip).unwrap();
+            let s_view = strip.as_view();
+            for row in 0..cur_h {
+                assert_eq!(
+                    &s_view.row(row as u32)[..w * bpp],
+                    &full_view.row((y + row) as u32)[..w * bpp],
+                    "strip pixel mismatch at y={} backend={backend:?}",
+                    y + row
+                );
+            }
+            y += cur_h;
+        }
+    }
+
+    #[test]
+    fn strip_converter_true_streaming_and_parity_mono_and_10bit_clap() {
+        let fixtures = [
+            "tests/vectors/zenavif/mono_5x3_8b_full.avif",
+            "tests/vectors/zenavif/mono_gradient_10b_full.avif",
+            "tests/vectors/libavif/kodim03_yuv420_8bpc.avif",
+            "tests/vectors/libavif/clap_irot_imir_non_essential.avif",
+        ];
+        let backends = [
+            crate::DecodeBackend::Rav1dSafe,
+            #[cfg(feature = "zenav1-aom")]
+            crate::DecodeBackend::Zenav1Aom,
+        ];
+        for path in fixtures {
+            let data = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+            for &backend in &backends {
+                for prefer_8bit in [false, true] {
+                    for native_gray in [false, true] {
+                        for apply_clap in [true, false] {
+                            assert_strip_matches_full(
+                                &data,
+                                backend,
+                                prefer_8bit,
+                                native_gray,
+                                apply_clap,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn strip_converter_true_streaming_and_parity_10_and_12bit_color_and_alpha() {
+        use rgb::{Rgb, Rgba};
+        let stop = almost_enough::StopToken::new(enough::Unstoppable);
+        let pixels: Vec<Rgba<u16>> = (0..24 * 16)
+            .map(|i| {
+                let x = (i % 24) as u16;
+                let y = (i / 24) as u16;
+                Rgba {
+                    r: x * 2700,
+                    g: y * 4000,
+                    b: (x ^ y) * 2000,
+                    a: if (x + y).is_multiple_of(5) {
+                        32768
+                    } else {
+                        65535
+                    },
+                }
+            })
+            .collect();
+        let img = imgref::Img::new(pixels.as_slice(), 24, 16);
+        let cfg_10 = crate::EncoderConfig::new()
+            .quality(85.0)
+            .speed(10)
+            .bit_depth(crate::EncodeBitDepth::Ten);
+        let enc10 = crate::encode_rgba16(img, &cfg_10, stop.clone())
+            .unwrap()
+            .avif_file;
+        for prefer_8bit in [false, true] {
+            assert_strip_matches_full(
+                &enc10,
+                crate::DecodeBackend::Rav1dSafe,
+                prefer_8bit,
+                false,
+                true,
+            );
+            #[cfg(feature = "zenav1-aom")]
+            assert_strip_matches_full(
+                &enc10,
+                crate::DecodeBackend::Zenav1Aom,
+                prefer_8bit,
+                false,
+                true,
+            );
+        }
+
+        // Also test 12-bit color in-memory when zenav1-aom-encode is enabled
+        #[cfg(feature = "zenav1-aom-encode")]
+        {
+            let rgb12: Vec<Rgb<u16>> = pixels.iter().map(|p| p.rgb()).collect();
+            let img12 = imgref::Img::new(rgb12.as_slice(), 24, 16);
+            let cfg_12 = crate::EncoderConfig::new()
+                .quality(85.0)
+                .speed(8)
+                .backend(crate::Av1Backend::Zenav1Aom)
+                .bit_depth(crate::EncodeBitDepth::Twelve);
+            let enc12 = crate::encode_rgb16(img12, &cfg_12, stop).unwrap().avif_file;
+            for prefer_8bit in [false, true] {
+                assert_strip_matches_full(
+                    &enc12,
+                    crate::DecodeBackend::Rav1dSafe,
+                    prefer_8bit,
+                    false,
+                    true,
+                );
+                #[cfg(feature = "zenav1-aom")]
+                assert_strip_matches_full(
+                    &enc12,
+                    crate::DecodeBackend::Zenav1Aom,
+                    prefer_8bit,
+                    false,
+                    true,
+                );
+            }
+        }
     }
 }

@@ -2269,72 +2269,438 @@ fn idat_inline_items_admitted_through_storage_budget() {
     }
 }
 
+fn build_synthetic_colr_grid_with_transforms(
+    rows: u8,
+    cols: u8,
+    out_w: u16,
+    out_h: u16,
+    irot_quarter: Option<u8>,
+    imir_axis: Option<u8>,
+    clap: Option<(u32, u32, i32, i32)>,
+) -> Vec<u8> {
+    let base = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
+    let sparse = parse_sparse_bytes(&base);
+    let tile_payload = match sparse.primary_extents().extents()[0] {
+        ExtentSource::FileRange { offset, len } => {
+            base[offset as usize..(offset + len) as usize].to_vec()
+        }
+        _ => panic!("expected FileRange primary"),
+    };
+    let tile_ispe = sparse.spatial_extents().unwrap();
+    let dimg_tile_count = usize::from(rows) * usize::from(cols);
+
+    fn mk_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn mk_full(fourcc: &[u8; 4], v: u8, f: [u8; 3], payload: &[u8]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(4 + payload.len());
+        p.push(v);
+        p.extend_from_slice(&f);
+        p.extend_from_slice(payload);
+        mk_box(fourcc, &p)
+    }
+
+    let ftyp = mk_box(b"ftyp", b"avif\0\0\0\0avifmif1");
+    let hdlr = mk_full(
+        b"hdlr",
+        0,
+        [0; 3],
+        &[
+            0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    );
+    let pitm = mk_full(b"pitm", 0, [0; 3], &1u16.to_be_bytes());
+
+    let mut iinf_p = Vec::new();
+    iinf_p.extend_from_slice(&((1 + dimg_tile_count) as u16).to_be_bytes());
+    iinf_p.extend_from_slice(&mk_full(
+        b"infe",
+        2,
+        [0; 3],
+        &[0, 1, 0, 0, b'g', b'r', b'i', b'd', 0],
+    ));
+    for idx in 0..dimg_tile_count {
+        let id = (2 + idx) as u16;
+        let mut p = Vec::new();
+        p.extend_from_slice(&id.to_be_bytes());
+        p.extend_from_slice(&[0, 0, b'a', b'v', b'0', b'1', 0]);
+        iinf_p.extend_from_slice(&mk_full(b"infe", 2, [0; 3], &p));
+    }
+    let iinf = mk_full(b"iinf", 0, [0; 3], &iinf_p);
+
+    let mut dimg_p = Vec::new();
+    dimg_p.extend_from_slice(&1u16.to_be_bytes());
+    dimg_p.extend_from_slice(&(dimg_tile_count as u16).to_be_bytes());
+    for idx in 0..dimg_tile_count {
+        dimg_p.extend_from_slice(&((2 + idx) as u16).to_be_bytes());
+    }
+    let iref = mk_full(b"iref", 0, [0; 3], &mk_box(b"dimg", &dimg_p));
+
+    let ispe_grid = mk_full(
+        b"ispe",
+        0,
+        [0; 3],
+        &[
+            u32::from(out_w).to_be_bytes(),
+            u32::from(out_h).to_be_bytes(),
+        ]
+        .concat(),
+    );
+    let ispe_tile = mk_full(
+        b"ispe",
+        0,
+        [0; 3],
+        &[
+            tile_ispe.width.to_be_bytes(),
+            tile_ispe.height.to_be_bytes(),
+        ]
+        .concat(),
+    );
+    let av1c = mk_box(b"av1C", &[0x81, 0x00, 0x0c, 0x00]);
+    let colr = mk_box(b"colr", &[b'n', b'c', b'l', b'x', 0, 1, 0, 13, 0, 1, 0]);
+
+    let mut props = vec![ispe_grid, ispe_tile, av1c, colr];
+    let mut item1_assocs: Vec<u8> = vec![0x81, 0x04];
+    if let Some((cw, ch, xoff, yoff)) = clap {
+        let mut clap_p = Vec::with_capacity(32);
+        for v in [cw, 1, ch, 1] {
+            clap_p.extend_from_slice(&v.to_be_bytes());
+        }
+        clap_p.extend_from_slice(&xoff.to_be_bytes());
+        clap_p.extend_from_slice(&1u32.to_be_bytes());
+        clap_p.extend_from_slice(&yoff.to_be_bytes());
+        clap_p.extend_from_slice(&1u32.to_be_bytes());
+        props.push(mk_box(b"clap", &clap_p));
+        item1_assocs.push(0x80 | (props.len() as u8));
+    }
+    if let Some(q) = irot_quarter {
+        props.push(mk_box(b"irot", &[q & 3]));
+        item1_assocs.push(0x80 | (props.len() as u8));
+    }
+    if let Some(ax) = imir_axis {
+        props.push(mk_box(b"imir", &[ax & 1]));
+        item1_assocs.push(0x80 | (props.len() as u8));
+    }
+
+    let ipco = mk_box(b"ipco", &props.concat());
+
+    let mut ipma_p = Vec::new();
+    ipma_p.extend_from_slice(&((1 + dimg_tile_count) as u32).to_be_bytes());
+    ipma_p.extend_from_slice(&1u16.to_be_bytes());
+    ipma_p.push(item1_assocs.len() as u8);
+    ipma_p.extend_from_slice(&item1_assocs);
+    for idx in 0..dimg_tile_count {
+        let id = (2 + idx) as u16;
+        ipma_p.extend_from_slice(&id.to_be_bytes());
+        ipma_p.extend_from_slice(&[3, 0x82, 0x83, 0x04]);
+    }
+    let ipma = mk_full(b"ipma", 0, [0; 3], &ipma_p);
+    let iprp = mk_box(b"iprp", &[ipco, ipma].concat());
+
+    let mut idat_p = vec![0, 0, rows - 1, cols - 1];
+    idat_p.extend_from_slice(&out_w.to_be_bytes());
+    idat_p.extend_from_slice(&out_h.to_be_bytes());
+    let idat = mk_box(b"idat", &idat_p);
+
+    let build_meta = |mdat_off: u32| -> Vec<u8> {
+        let mut iloc_p = Vec::new();
+        iloc_p.extend_from_slice(&[0x44, 0x00]);
+        iloc_p.extend_from_slice(&((1 + dimg_tile_count) as u16).to_be_bytes());
+        iloc_p.extend_from_slice(&1u16.to_be_bytes());
+        iloc_p.extend_from_slice(&1u16.to_be_bytes());
+        iloc_p.extend_from_slice(&0u16.to_be_bytes());
+        iloc_p.extend_from_slice(&1u16.to_be_bytes());
+        iloc_p.extend_from_slice(&0u32.to_be_bytes());
+        iloc_p.extend_from_slice(&8u32.to_be_bytes());
+        for idx in 0..dimg_tile_count {
+            let id = (2 + idx) as u16;
+            iloc_p.extend_from_slice(&id.to_be_bytes());
+            iloc_p.extend_from_slice(&0u16.to_be_bytes());
+            iloc_p.extend_from_slice(&0u16.to_be_bytes());
+            iloc_p.extend_from_slice(&1u16.to_be_bytes());
+            // Give each tile a slightly distinct payload slice if possible, or same tile at distinct offsets
+            iloc_p.extend_from_slice(
+                &((mdat_off as usize + idx * tile_payload.len()) as u32).to_be_bytes(),
+            );
+            iloc_p.extend_from_slice(&(tile_payload.len() as u32).to_be_bytes());
+        }
+        let iloc = mk_full(b"iloc", 1, [0; 3], &iloc_p);
+        let meta_body = [
+            hdlr.clone(),
+            pitm.clone(),
+            iloc,
+            iinf.clone(),
+            iref.clone(),
+            iprp.clone(),
+            idat.clone(),
+        ]
+        .concat();
+        mk_full(b"meta", 0, [0; 3], &meta_body)
+    };
+    let meta0 = build_meta(0);
+    let mdat_payload_off = (ftyp.len() + meta0.len() + 8) as u32;
+    let meta = build_meta(mdat_payload_off);
+    let mdat_body = tile_payload.repeat(dimg_tile_count);
+    let mdat = mk_box(b"mdat", &mdat_body);
+    [ftyp, meta, mdat].concat()
+}
+
+#[cfg(feature = "zenav1-aom")]
+fn build_synthetic_colr_grid_avif(rows: u8, cols: u8, out_w: u16, out_h: u16) -> Vec<u8> {
+    build_synthetic_colr_grid_with_transforms(rows, cols, out_w, out_h, None, None, None)
+}
+
+#[test]
+fn crop_hint_grid_culls_tiles_and_preserves_canvas_parity() {
+    // 3x3 grid of kodim03 tiles (each 768x512 -> 2304x1536 coded canvas).
+    // Include clap + irot=1 (90 CCW) + imir=1 so inverse orientation + clap offset are exercised!
+    let data = build_synthetic_colr_grid_with_transforms(
+        3,
+        3,
+        2304,
+        1536,
+        Some(1),
+        Some(1),
+        // clap: crop 2000x1200 shifted by (+52, +68) -> x = (2304-2000)/2 + 52 = 204, y = (1536-1200)/2 + 68 = 236
+        Some((2000, 1200, 52, 68)),
+    );
+    // Test both OrientationHint::Preserve (2000x1200) and Correct (transverse/transpose -> 1200x2000)
+    for (orientation, rect) in [
+        (
+            OrientationHint::Preserve,
+            zenpixels::PixelRect::new(100, 100, 200, 150),
+        ),
+        (
+            OrientationHint::Correct,
+            zenpixels::PixelRect::new(800, 1500, 200, 250),
+        ),
+    ] {
+        // Full reference decode (no crop_hint)
+        let full = AvifDecoderConfig::new()
+            .job()
+            .with_orientation(orientation)
+            .decoder(Cow::Borrowed(&data), &[])
+            .unwrap()
+            .decode()
+            .unwrap()
+            .into_buffer();
+        let (full_w, full_h) = (full.width(), full.height());
+
+        // 1. Seekable full (unculled) vs culled (with_crop_hint) read byte count
+        let (spy_full, log_full) = SpyReadAt::new(data.clone());
+        let mut shim_full = ReadAtShim(spy_full);
+        let mut sink_full = CollectSink::new();
+        AvifDecoderConfig::new()
+            .job()
+            .with_orientation(orientation)
+            .push_decoder_from_source(&mut shim_full, &mut sink_full, &[])
+            .unwrap();
+
+        let (spy_culled, log_culled) = SpyReadAt::new(data.clone());
+        let mut shim_culled = ReadAtShim(spy_culled);
+        let mut sink_culled = CollectSink::new();
+        let culled_info = AvifDecoderConfig::new()
+            .job()
+            .with_orientation(orientation)
+            .with_crop_hint(rect)
+            .push_decoder_from_source(&mut shim_culled, &mut sink_culled, &[])
+            .unwrap();
+
+        assert_eq!(
+            (culled_info.width, culled_info.height),
+            (full_w, full_h),
+            "{orientation:?}: seekable crop_hint must preserve exact full canvas"
+        );
+        assert!(
+            log_culled.total_bytes() * 2 < log_full.total_bytes(),
+            "{orientation:?}: expected culled seekable read ({}) << full read ({})",
+            log_culled.total_bytes(),
+            log_full.total_bytes()
+        );
+
+        let bpp = full.format().layout().bytes_per_pixel();
+        let culled_bytes = sink_culled.bytes();
+        let full_view = full.as_view();
+        for y in rect.y..rect.y + rect.height {
+            let full_row = full_view.row(y);
+            let off = y as usize * full_w as usize * bpp;
+            let row_slice = &culled_bytes[off..off + full_w as usize * bpp];
+            let x0 = rect.x as usize * bpp;
+            let x1 = (rect.x + rect.width) as usize * bpp;
+            assert_eq!(
+                &row_slice[x0..x1],
+                &full_row[x0..x1],
+                "{orientation:?}: 0-bit pixel parity mismatch inside crop_hint at y={y}"
+            );
+        }
+
+        // 2. Coroutine IncrementalDecode with crop_hint
+        let mut inc_dec = AvifDecoderConfig::new()
+            .job()
+            .with_orientation(orientation)
+            .with_crop_hint(rect)
+            .dyn_incremental_decoder(&[])
+            .unwrap();
+        let (spy_inc, log_inc) = SpyReadAt::new(data.clone());
+        let mut src_inc = spy_inc;
+        let mut sink_inc = CollectSink::new();
+        let (inc_info, _) = drive_from_read_at(
+            &mut *inc_dec,
+            &mut src_inc,
+            &mut sink_inc,
+            None,
+            DriveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!((inc_info.width, inc_info.height), (full_w, full_h));
+        assert!(
+            log_inc.total_bytes() * 2 < log_full.total_bytes(),
+            "{orientation:?}: expected culled incremental read ({}) << full ({})",
+            log_inc.total_bytes(),
+            log_full.total_bytes()
+        );
+        assert_eq!(
+            sink_inc.bytes(),
+            culled_bytes,
+            "{orientation:?}: incremental crop_hint output matches seekable"
+        );
+
+        // 3. ControlledIncrementalDecode with crop_hint
+        let budget = StorageBudget::new(64 * 1024 * 1024, 256);
+        let ctrl_dec = AvifDecoderConfig::new()
+            .job()
+            .with_orientation(orientation)
+            .with_crop_hint(rect)
+            .dyn_controlled_decoder(&[], budget.clone())
+            .unwrap();
+        let mut policy_dec = PolicyDecoder::new(ctrl_dec, PolicySet::new());
+        let (spy_ctrl, log_ctrl) = SpyReadAt::new(data.clone());
+        let mut src_ctrl = spy_ctrl;
+        let mut sink_ctrl = CollectSink::new();
+        let (ctrl_info, _) = drive_from_read_at(
+            &mut policy_dec,
+            &mut src_ctrl,
+            &mut sink_ctrl,
+            None,
+            DriveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!((ctrl_info.width, ctrl_info.height), (full_w, full_h));
+        assert!(
+            log_ctrl.total_bytes() * 2 < log_full.total_bytes(),
+            "{orientation:?}: expected culled controlled read ({}) << full ({})",
+            log_ctrl.total_bytes(),
+            log_full.total_bytes()
+        );
+        assert_eq!(
+            sink_ctrl.bytes(),
+            culled_bytes,
+            "{orientation:?}: controlled crop_hint output matches seekable"
+        );
+        drop(policy_dec);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.reserved_objects(), 0);
+    }
+}
 #[cfg(feature = "zenav1-aom")]
 #[test]
-fn unsupported_zenav1_aom_backend_refused_before_io_and_sink() {
-    let kodim = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
-    let make_cfg = || {
-        let mut cfg = AvifDecoderConfig::new();
-        *cfg.inner_mut() = cfg
+fn zenav1_aom_backend_six_path_parity_matches_rav1d_safe() {
+    let synthetic_grid = build_synthetic_colr_grid_avif(2, 2, 700, 600);
+    let gray16_pref = [PixelFormat::GRAY16_SRGB];
+    let mut owned_cases: Vec<(&str, Vec<u8>, &[PixelFormat], OrientationHint)> = vec![
+        (
+            "aom_kodim03_preserve",
+            std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap(),
+            &[],
+            OrientationHint::Preserve,
+        ),
+        (
+            "aom_clap_irot_imir_preserve",
+            std::fs::read("tests/vectors/libavif/clap_irot_imir_non_essential.avif").unwrap(),
+            &[],
+            OrientationHint::Preserve,
+        ),
+        (
+            "aom_clap_irot_imir_correct",
+            std::fs::read("tests/vectors/libavif/clap_irot_imir_non_essential.avif").unwrap(),
+            &[],
+            OrientationHint::Correct,
+        ),
+        (
+            "aom_mono_10b_gray",
+            std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").unwrap(),
+            &gray16_pref,
+            OrientationHint::Preserve,
+        ),
+        (
+            "aom_alpha_exif_xmp",
+            std::fs::read("zenavif-parse/tests/colors-animated-8bpc-alpha-exif-xmp.avif").unwrap(),
+            &[],
+            OrientationHint::Preserve,
+        ),
+        (
+            "aom_synthetic_grid_preserve",
+            synthetic_grid.clone(),
+            &[],
+            OrientationHint::Preserve,
+        ),
+        (
+            "aom_synthetic_grid_correct",
+            synthetic_grid,
+            &[],
+            OrientationHint::Correct,
+        ),
+    ];
+
+    for (label, data, preferred, orientation) in owned_cases.drain(..) {
+        // 1. All 6 paths on Zenav1Aom match each other byte-for-byte.
+        assert_six_path_parity(label, &data, preferred, || {
+            let mut cfg = AvifDecoderConfig::new();
+            *cfg.inner_mut() = cfg
+                .inner()
+                .clone()
+                .decode_backend(zenavif::DecodeBackend::Zenav1Aom);
+            cfg.job().with_orientation(orientation)
+        });
+
+        // 2. Zenav1Aom buffered decode matches Rav1dSafe buffered decode 0-bit identically.
+        let rav = AvifDecoderConfig::new()
+            .job()
+            .with_orientation(orientation)
+            .decoder(Cow::Borrowed(&data), preferred)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .into_buffer();
+        let mut aom_cfg = AvifDecoderConfig::new();
+        *aom_cfg.inner_mut() = aom_cfg
             .inner()
             .clone()
             .decode_backend(zenavif::DecodeBackend::Zenav1Aom);
-        cfg
-    };
-
-    // Incremental refuses upfront.
-    let err_inc = match make_cfg().job().dyn_incremental_decoder(&[]) {
-        Ok(_) => panic!("Zenav1Aom must be refused by incremental decoder"),
-        Err(e) => e,
-    };
-    assert!(
-        err_inc
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("unsupported")
-            || err_inc.to_string().contains("DecodeBackend"),
-        "unexpected incremental error: {err_inc}"
-    );
-
-    // Controlled refuses upfront with 0/0 budget.
-    let budget = StorageBudget::new(1024 * 1024, 64);
-    let err_ctrl = match make_cfg().job().dyn_controlled_decoder(&[], budget.clone()) {
-        Ok(_) => panic!("Zenav1Aom must be refused by controlled decoder"),
-        Err(e) => e,
-    };
-    assert!(
-        err_ctrl
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("unsupported")
-            || err_ctrl.to_string().contains("DecodeBackend"),
-        "unexpected controlled error: {err_ctrl}"
-    );
-    assert_eq!(budget.reserved_bytes(), 0);
-    assert_eq!(budget.reserved_objects(), 0);
-
-    // Seekable refuses before any I/O or sink calls.
-    let (spy, log) = SpyReadAt::new(kodim);
-    let mut shim = ReadAtShim(spy);
-    let mut sink = CountingSink::new();
-    let err_seek = make_cfg()
-        .job()
-        .push_decoder_from_source(&mut shim, &mut sink, &[])
-        .unwrap_err();
-    assert!(
-        err_seek
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("unsupported")
-            || err_seek.to_string().contains("DecodeBackend"),
-        "unexpected seekable error: {err_seek}"
-    );
-    assert_eq!(
-        log.total_bytes(),
-        0,
-        "must perform zero I/O before refusing backend"
-    );
-    assert_eq!(sink.total_calls(), 0, "must perform zero sink calls");
+        let aom = aom_cfg
+            .job()
+            .with_orientation(orientation)
+            .decoder(Cow::Borrowed(&data), preferred)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .into_buffer();
+        assert_eq!(rav.format(), aom.format(), "{label}: backend fmt parity");
+        assert_eq!(
+            (rav.width(), rav.height()),
+            (aom.width(), aom.height()),
+            "{label}: backend dims parity"
+        );
+        assert_eq!(
+            rav.as_view().to_contiguous_bytes().unwrap(),
+            aom.as_view().to_contiguous_bytes().unwrap(),
+            "{label}: 0-bit pixel parity Rav1dSafe vs Zenav1Aom"
+        );
+    }
 }
 
 #[cfg(feature = "unsafe-asm")]

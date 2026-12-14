@@ -19,6 +19,7 @@ use crate::DecodeBackend;
 use crate::config::DecoderConfig;
 use crate::error::{Error, Result, error_from_rav1d};
 use crate::image::ImageInfo;
+use crate::layer_select::LayerSelection;
 use crate::strip_convert::StripConverter;
 use enough::Stop;
 use rav1d_safe::{Decoder as Rav1dDecoder, Frame, Settings};
@@ -37,7 +38,12 @@ pub(crate) enum DecodedAv1Frame {
 
 /// Internal AV1 still-item frame decoder backend.
 pub(crate) enum Av1FrameBackend {
-    Rav1dSafe(ManagedRav1d),
+    Rav1dSafe {
+        rav1d: ManagedRav1d,
+        threads: u32,
+        apply_grain: bool,
+        frame_size_limit: u32,
+    },
     #[cfg(feature = "zenav1-aom")]
     Zenav1Aom {
         frame_size_limit: u32,
@@ -48,7 +54,7 @@ pub(crate) enum Av1FrameBackend {
 }
 
 impl Av1FrameBackend {
-    /// Construct a `Rav1dSafe` backend unconditionally (used by sparse / sans-I/O paths).
+    /// Construct a `Rav1dSafe` backend unconditionally.
     pub(crate) fn new_rav1d_only(config: &DecoderConfig) -> Result<Self> {
         let mut settings = Settings::default();
         settings.threads = config.threads;
@@ -59,7 +65,12 @@ impl Av1FrameBackend {
             e.map_error(|re| error_from_rav1d(re, "Failed to create decoder"))
                 .at()
         })?;
-        Ok(Self::Rav1dSafe(ManagedRav1d::new(decoder)))
+        Ok(Self::Rav1dSafe {
+            rav1d: ManagedRav1d::new(decoder),
+            threads: config.threads,
+            apply_grain: config.apply_grain,
+            frame_size_limit: config.frame_size_limit,
+        })
     }
 
     /// Construct the managed container decoder's backend (`Zenav1Aom` if
@@ -85,56 +96,88 @@ impl Av1FrameBackend {
 
     pub(crate) fn rav1d_mut(&mut self) -> Option<&mut ManagedRav1d> {
         match self {
-            Self::Rav1dSafe(m) => Some(m),
+            Self::Rav1dSafe { rav1d, .. } => Some(rav1d),
             #[allow(unreachable_patterns)]
             _ => None,
         }
     }
 
-    pub(crate) fn is_zenav1_aom(&self) -> bool {
-        #[cfg(feature = "zenav1-aom")]
-        if matches!(self, Self::Zenav1Aom { .. }) {
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn decode_rav1d_frame(
-        &mut self,
-        data: &[u8],
-        context: &'static str,
-        stop: &(impl Stop + ?Sized),
-    ) -> Result<Frame> {
-        stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-        match self {
-            Self::Rav1dSafe(rav1d) => rav1d.decode_frame(data, context, stop),
-            #[allow(unreachable_patterns)]
-            _ => Err(at!(Error::Unsupported(
-                "sparse decoder requires Rav1dSafe backend"
-            ))),
-        }
-    }
-
-    /// Decode a single AV1 still-image payload using this backend.
+    /// Decode a single AV1 still-image payload using this backend with default
+    /// operating-point and layer selection.
     pub(crate) fn decode_frame(
         &mut self,
         data: &[u8],
         context: &'static str,
         stop: &(impl Stop + ?Sized),
     ) -> Result<DecodedAv1Frame> {
+        self.decode_frame_with_selection(data, LayerSelection::default(), context, stop)
+    }
+
+    /// Decode a single AV1 item payload honoring `a1op`/`lsel`/`a1lx` selection.
+    pub(crate) fn decode_frame_with_selection(
+        &mut self,
+        data: &[u8],
+        sel: LayerSelection,
+        context: &'static str,
+        stop: &(impl Stop + ?Sized),
+    ) -> Result<DecodedAv1Frame> {
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        let data = sel.slice_for_layer(data)?;
         match self {
-            Self::Rav1dSafe(rav1d) => rav1d
-                .decode_frame(data, context, stop)
-                .map(DecodedAv1Frame::Rav1dSafe),
+            Self::Rav1dSafe {
+                rav1d,
+                threads,
+                apply_grain,
+                frame_size_limit,
+            } => {
+                if sel.is_default() {
+                    rav1d
+                        .decode_frame(data, context, stop)
+                        .map(DecodedAv1Frame::Rav1dSafe)
+                } else {
+                    let mut settings = Settings::default();
+                    settings.threads = *threads;
+                    settings.apply_grain = *apply_grain;
+                    settings.frame_size_limit = *frame_size_limit;
+                    settings.operating_point = sel.op_index;
+                    settings.all_layers = sel.target_layer.is_some();
+
+                    let decoder = Rav1dDecoder::with_settings(settings).map_err(|e| {
+                        e.map_error(|re| error_from_rav1d(re, "Failed to create layered decoder"))
+                            .at()
+                    })?;
+                    let mut temp = ManagedRav1d::new(decoder);
+                    temp.decode_layered_frame(data, sel.target_layer, context, stop)
+                        .map(DecodedAv1Frame::Rav1dSafe)
+                }
+            }
             #[cfg(feature = "zenav1-aom")]
             Self::Zenav1Aom {
                 frame_size_limit,
                 alloc_pref,
-            } => super::aom::decode_item_aom(data, *frame_size_limit, *alloc_pref, stop)
-                .map(DecodedAv1Frame::Zenav1Aom),
+            } => {
+                if sel.op_index > 0 {
+                    return Err(at!(Error::Unsupported(
+                        "a1op operating point > 0 is not supported on Zenav1Aom backend"
+                    )));
+                }
+                if sel.target_layer.is_some() && sel.prefix_byte_limit.is_none() {
+                    return Err(at!(Error::Unsupported(
+                        "lsel layer selection without a1lx indexing requires Rav1dSafe backend"
+                    )));
+                }
+                super::aom::decode_item_aom(data, *frame_size_limit, *alloc_pref, stop)
+                    .map(DecodedAv1Frame::Zenav1Aom)
+            }
             #[cfg(feature = "unsafe-asm")]
             Self::Rav1dFfi(ffi) => {
+                if sel.op_index > 0
+                    || (sel.target_layer.is_some() && sel.prefix_byte_limit.is_none())
+                {
+                    return Err(at!(Error::Unsupported(
+                        "a1op/lsel layered selection without a1lx requires safe Rav1dSafe backend"
+                    )));
+                }
                 stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                 ffi.decode_frame(data).map(DecodedAv1Frame::Rav1dFfi)
             }
@@ -196,6 +239,14 @@ impl Av1FrameBackend {
             (DecodedAv1Frame::Rav1dSafe(p), Some(DecodedAv1Frame::Rav1dSafe(a))) => {
                 rav1d_frame_to_strip_converter(p, Some(a), props, sup, opts, stop)
             }
+            #[cfg(feature = "zenav1-aom")]
+            (DecodedAv1Frame::Zenav1Aom(p), None) => {
+                super::sink::aom_frame_to_strip_converter(p, None, props, sup, opts, stop)
+            }
+            #[cfg(feature = "zenav1-aom")]
+            (DecodedAv1Frame::Zenav1Aom(p), Some(DecodedAv1Frame::Zenav1Aom(a))) => {
+                super::sink::aom_frame_to_strip_converter(p, Some(a), props, sup, opts, stop)
+            }
             #[allow(unreachable_patterns)]
             (p, a) => {
                 let (pixels, info) = Self::convert_to_image(p, a, props, sup, opts, stop)?;
@@ -226,6 +277,7 @@ mod ffi_backend_tests {
         let opts = FrameConvertOpts {
             prefer_8bit: false,
             native_gray: false,
+            apply_clean_aperture: true,
             alloc_pref: crate::alloc_util::AllocPref::CodecDefault,
         };
         let (buf, info) = Av1FrameBackend::convert_to_image(

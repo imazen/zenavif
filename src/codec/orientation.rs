@@ -10,7 +10,7 @@ use zenpixels::PixelBuf;
 /// AVIF uses separate `irot` (rotation) and `imir` (mirror) boxes.
 /// The display pipeline applies counter-clockwise rotation, then mirroring.
 /// HEIF axis 0 exchanges top/bottom; axis 1 exchanges left/right.
-pub(super) fn avif_to_orientation(
+pub(crate) fn avif_to_orientation(
     rotation: Option<&zenavif_parse::ImageRotation>,
     mirror: Option<&zenavif_parse::ImageMirror>,
 ) -> zencodec::Orientation {

@@ -94,6 +94,44 @@ impl<'a> ContainerProps<'a> {
             mastering_display: meta.mastering_display().copied(),
         }
     }
+
+    pub(crate) fn from_overlay_layer(
+        layer: &'a zenavif_parse::OverlayLayerRef<'_, '_>,
+        fallback: Self,
+    ) -> Self {
+        Self {
+            nclx: layer.nclx_color_info().or(fallback.nclx),
+            color: layer.color_info().or(fallback.color),
+            premultiplied_alpha: layer.premultiplied_alpha(),
+            spatial: crate::AnimationSpatialMetadata {
+                rotation: layer.rotation().copied(),
+                mirror: layer.mirror().copied(),
+                clean_aperture: layer.clean_aperture().copied(),
+                pixel_aspect_ratio: fallback.spatial.pixel_aspect_ratio,
+            },
+            content_light_level: fallback.content_light_level,
+            mastering_display: fallback.mastering_display,
+        }
+    }
+
+    pub(crate) fn from_sparse_overlay_layer(
+        layer: &'a zenavif_parse::SparseOverlayLayer,
+        fallback: Self,
+    ) -> Self {
+        Self {
+            nclx: layer.nclx_color_info().or(fallback.nclx),
+            color: layer.color_info().or(fallback.color),
+            premultiplied_alpha: layer.premultiplied_alpha(),
+            spatial: crate::AnimationSpatialMetadata {
+                rotation: layer.rotation().copied(),
+                mirror: layer.mirror().copied(),
+                clean_aperture: layer.clean_aperture().copied(),
+                pixel_aspect_ratio: fallback.spatial.pixel_aspect_ratio,
+            },
+            content_light_level: fallback.content_light_level,
+            mastering_display: fallback.mastering_display,
+        }
+    }
 }
 
 /// Optional auxiliary payloads attached onto [`ImageInfo`].
@@ -110,6 +148,7 @@ pub(crate) struct FrameSupplements {
 pub(crate) struct FrameConvertOpts {
     pub(crate) prefer_8bit: bool,
     pub(crate) native_gray: bool,
+    pub(crate) apply_clean_aperture: bool,
     pub(crate) alloc_pref: crate::alloc_util::AllocPref,
 }
 
@@ -128,11 +167,10 @@ impl ManagedAvifDecoder {
             gain_map: self.extract_gain_map(),
             depth_map: self.extract_depth_map(),
         };
-        let opts = FrameConvertOpts {
-            prefer_8bit: self.prefer_8bit,
-            native_gray: self.native_gray,
-            alloc_pref: self.alloc_pref,
-        };
+        let mut opts = self.convert_opts();
+        if matches!(source, MetadataSource::Animation) {
+            opts.apply_clean_aperture = false;
+        }
         convert_rav1d_to_image(primary, alpha, props, sup, opts, stop)
     }
 }
@@ -243,8 +281,15 @@ pub(crate) fn convert_rav1d_to_image(
     opts: FrameConvertOpts,
     stop: &(impl Stop + ?Sized),
 ) -> Result<(PixelBuf, ImageInfo)> {
-    let info = build_rav1d_frame_info(&primary, alpha.is_some(), props, sup);
+    let mut info = build_rav1d_frame_info(&primary, alpha.is_some(), props, sup);
     let bit_depth = info.bit_depth;
+    let (cropped_w, cropped_h, clap_crop) = crate::clap::CleanApertureCrop::resolve_dims(
+        info.width,
+        info.height,
+        info.clean_aperture,
+        info.chroma_sampling,
+        opts.apply_clean_aperture,
+    )?;
 
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
@@ -257,6 +302,12 @@ pub(crate) fn convert_rav1d_to_image(
             "unsupported bit depth (AV1 spec only defines 8/10/12)"
         ))),
     }?;
+
+    if let Some(crop) = clap_crop {
+        pixels = crop.apply(pixels, opts.alloc_pref, stop)?;
+        info.width = cropped_w;
+        info.height = cropped_h;
+    }
 
     if opts.prefer_8bit && bit_depth > 8 {
         pixels = downscale_to_8bit(pixels);

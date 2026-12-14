@@ -87,6 +87,15 @@ impl AvifDecoderConfig {
         self
     }
 
+    /// Enable or disable applying the container's `clap` (clean aperture) crop.
+    ///
+    /// Default: `true`.
+    #[must_use]
+    pub fn with_apply_clean_aperture(mut self, apply: bool) -> Self {
+        self.inner = self.inner.apply_clean_aperture(apply);
+        self
+    }
+
     /// Enable extraction of gain map and depth map data into `DecodeOutput`
     /// extras.
     ///

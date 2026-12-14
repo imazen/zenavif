@@ -40,11 +40,18 @@ pub(crate) struct HandlerBox {
     pub(crate) handler_type: FourCC,
 }
 
-/// Where an item's data lives: construction method + extent ranges.
-#[derive(Debug)]
+/// Resolved extent storage location (after flattening `iloc` construction
+/// method `2` item references).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedExtent {
+    File(ExtentRange),
+    Idat(ExtentRange),
+}
+
+/// Where an item's data lives: flattened list of `File` / `Idat` extent ranges.
+#[derive(Debug, Default)]
 pub(crate) struct ItemExtents {
-    pub(crate) construction_method: ConstructionMethod,
-    pub(crate) extents: TryVec<ExtentRange>,
+    pub(crate) extents: TryVec<ResolvedExtent>,
 }
 
 /// Parsed `meta` box contents prior to item-graph extraction.
@@ -143,16 +150,16 @@ pub(crate) struct ItemLocationBoxItem {
 pub(crate) enum ConstructionMethod {
     File,
     Idat,
-    #[allow(dead_code)] // Reserved for Wave 3B iloc construction_method == 2 (`item_offset`)
     Item,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ItemLocationBoxExtent {
+    pub(crate) extent_index: Option<u64>,
     pub(crate) extent_range: ExtentRange,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExtentRange {
     WithLength(Range<u64>),
     ToEnd(RangeFrom<u64>),
@@ -274,18 +281,47 @@ struct IndexedProperty {
 // Extracted item-graph output (consumed by AvifParser, SparseAvifMeta, read_avif)
 // ============================================================================
 
-/// Crate-internal extracted `meta` structure shared between [`AvifParser::build`],
-/// [`SparseAvifMeta::parse`], and the eager reader so container metadata logic
-/// is never duplicated.
-pub(crate) struct ExtractedMeta {
+/// Spatial transform step attached to an item (`clap -> irot -> imir`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct InternalItemTransform {
+    pub(crate) clean_aperture: Option<CleanAperture>,
+    pub(crate) rotation: Option<ImageRotation>,
+    pub(crate) mirror: Option<ImageMirror>,
+}
+
+impl InternalItemTransform {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.clean_aperture.is_none() && self.rotation.is_none() && self.mirror.is_none()
+    }
+}
+
+/// Per-item AV1 layered / operating-point selection properties (`a1op`, `lsel`, `a1lx`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct ItemLayering {
+    pub(crate) operating_point: Option<OperatingPointSelector>,
+    pub(crate) layer_selector: Option<LayerSelector>,
+    pub(crate) layered_image_indexing: Option<AV1LayeredImageIndexing>,
+}
+
+/// Parsed `ImageOverlay` (`iovl`) derived-item descriptor payload (ISO 23008-12 § 6.6.2.4).
+#[derive(Debug)]
+pub(crate) struct InternalImageOverlay {
+    pub(crate) canvas_fill_value: [u16; 4],
+    pub(crate) output_width: u32,
+    pub(crate) output_height: u32,
+    pub(crate) layer_offsets: TryVec<(i32, i32)>,
+}
+
+/// One composited input layer of an `iovl` derived item.
+pub(crate) struct ExtractedOverlayLayer {
     pub(crate) primary: ItemExtents,
     pub(crate) alpha: Option<ItemExtents>,
-    pub(crate) alpha_aux_present: bool,
     pub(crate) premultiplied_alpha: bool,
     pub(crate) is_grid: bool,
-    pub(crate) tile_ids: TryVec<u32>,
     pub(crate) tiles: TryVec<ItemExtents>,
     pub(crate) alpha_tiles: TryVec<ItemExtents>,
+    pub(crate) tile_layerings: TryVec<ItemLayering>,
     pub(crate) explicit_grid_prop: Option<GridConfig>,
     pub(crate) first_tile_spatial_extents: Option<ImageSpatialExtents>,
     pub(crate) first_tile_av1_config: Option<AV1Config>,
@@ -296,6 +332,35 @@ pub(crate) struct ExtractedMeta {
     pub(crate) rotation: Option<ImageRotation>,
     pub(crate) mirror: Option<ImageMirror>,
     pub(crate) clean_aperture: Option<CleanAperture>,
+    pub(crate) pre_transforms: TryVec<InternalItemTransform>,
+    pub(crate) layering: ItemLayering,
+}
+
+/// Crate-internal extracted `meta` structure shared between [`AvifParser::build`],
+/// [`SparseAvifMeta::parse`], and the eager reader so container metadata logic
+/// is never duplicated.
+pub(crate) struct ExtractedMeta {
+    pub(crate) primary: ItemExtents,
+    pub(crate) alpha: Option<ItemExtents>,
+    pub(crate) alpha_aux_present: bool,
+    pub(crate) premultiplied_alpha: bool,
+    pub(crate) is_grid: bool,
+    pub(crate) is_overlay: bool,
+    pub(crate) tiles: TryVec<ItemExtents>,
+    pub(crate) alpha_tiles: TryVec<ItemExtents>,
+    pub(crate) tile_layerings: TryVec<ItemLayering>,
+    pub(crate) overlay_layers: TryVec<ExtractedOverlayLayer>,
+    pub(crate) explicit_grid_prop: Option<GridConfig>,
+    pub(crate) first_tile_spatial_extents: Option<ImageSpatialExtents>,
+    pub(crate) first_tile_av1_config: Option<AV1Config>,
+    pub(crate) spatial_extents: Option<ImageSpatialExtents>,
+    pub(crate) av1_config: Option<AV1Config>,
+    pub(crate) color_info: Option<ColorInformation>,
+    pub(crate) nclx_color_info: Option<ColorInformation>,
+    pub(crate) rotation: Option<ImageRotation>,
+    pub(crate) mirror: Option<ImageMirror>,
+    pub(crate) clean_aperture: Option<CleanAperture>,
+    pub(crate) pre_transforms: TryVec<InternalItemTransform>,
     pub(crate) pixel_aspect_ratio: Option<PixelAspectRatio>,
     pub(crate) content_light_level: Option<ContentLightLevel>,
     pub(crate) mastering_display: Option<MasteringDisplayColourVolume>,
@@ -320,29 +385,211 @@ pub(crate) struct ExtractedMeta {
 // Shared meta-box and item-graph helpers
 // ============================================================================
 
-/// Try to get item extents (construction method + ranges) from parsed `iloc` items.
+const MAX_ILOC_DEPTH: usize = 16;
+const MAX_RESOLVED_EXTENTS: usize = 4096;
+const MAX_ITEM_GRAPH_DEPTH: usize = 16;
+const MAX_ITEM_GRAPH_NODES: usize = 4096;
+
+fn slice_resolved_extents(
+    source: &[ResolvedExtent],
+    slice: &ExtentRange,
+    out: &mut TryVec<ResolvedExtent>,
+) -> Result<()> {
+    let req_start = slice.start();
+    let req_len = match slice {
+        ExtentRange::WithLength(r) => Some(
+            r.end
+                .checked_sub(r.start)
+                .ok_or_else(|| at!(Error::InvalidData("iloc extent range start > end")))?,
+        ),
+        ExtentRange::ToEnd(_) => None,
+    };
+
+    let mut skip = req_start;
+    let mut remaining = req_len;
+
+    for src_ext in source {
+        let (is_idat, range) = match src_ext {
+            ResolvedExtent::File(r) => (false, r),
+            ResolvedExtent::Idat(r) => (true, r),
+        };
+        let push_ext = |ext: ExtentRange, out: &mut TryVec<ResolvedExtent>| -> Result<()> {
+            if out.len() >= MAX_RESOLVED_EXTENTS {
+                return Err(at!(Error::InvalidData(
+                    "iloc item_offset resolved extent count exceeds limit",
+                )));
+            }
+            let wrapped = if is_idat {
+                ResolvedExtent::Idat(ext)
+            } else {
+                ResolvedExtent::File(ext)
+            };
+            out.push(wrapped).map_err(|e| at!(Error::from(e)))
+        };
+
+        match range {
+            ExtentRange::WithLength(r) => {
+                let seg_len = r
+                    .end
+                    .checked_sub(r.start)
+                    .ok_or_else(|| at!(Error::InvalidData("iloc extent range start > end")))?;
+                if skip >= seg_len {
+                    skip -= seg_len;
+                    continue;
+                }
+                let avail = seg_len - skip;
+                let take_start = r
+                    .start
+                    .checked_add(skip)
+                    .ok_or_else(|| at!(Error::InvalidData("iloc offset overflow")))?;
+                skip = 0;
+
+                match remaining {
+                    Some(rem) => {
+                        let take = rem.min(avail);
+                        if take > 0 {
+                            let take_end = take_start
+                                .checked_add(take)
+                                .ok_or_else(|| at!(Error::InvalidData("iloc end overflow")))?;
+                            push_ext(ExtentRange::WithLength(take_start..take_end), out)?;
+                        }
+                        remaining = Some(rem - take);
+                        if remaining == Some(0) {
+                            break;
+                        }
+                    }
+                    None => {
+                        if avail > 0 {
+                            push_ext(ExtentRange::WithLength(take_start..r.end), out)?;
+                        }
+                    }
+                }
+            }
+            ExtentRange::ToEnd(rf) => {
+                let take_start = rf
+                    .start
+                    .checked_add(skip)
+                    .ok_or_else(|| at!(Error::InvalidData("iloc offset overflow")))?;
+                skip = 0;
+                match remaining {
+                    Some(rem) => {
+                        if rem > 0 {
+                            let take_end = take_start
+                                .checked_add(rem)
+                                .ok_or_else(|| at!(Error::InvalidData("iloc end overflow")))?;
+                            push_ext(ExtentRange::WithLength(take_start..take_end), out)?;
+                        }
+                        remaining = Some(0);
+                        break;
+                    }
+                    None => {
+                        push_ext(ExtentRange::ToEnd(take_start..), out)?;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if skip > 0 || matches!(remaining, Some(rem) if rem > 0) {
+        return Err(at!(Error::InvalidData(
+            "iloc item_offset extent exceeds referenced item bounds",
+        )));
+    }
+    Ok(())
+}
+
+fn try_get_item_extents_depth(
+    meta: &AvifInternalMeta,
+    item_id: u32,
+    visiting: &mut ArrayVec<u32, MAX_ILOC_DEPTH>,
+) -> Result<Option<ItemExtents>> {
+    if visiting.contains(&item_id) {
+        return Err(at!(Error::InvalidData(
+            "iloc construction_method=2 reference cycle",
+        )));
+    }
+    let Some(item) = meta.iloc_items.iter().find(|item| item.item_id == item_id) else {
+        return Ok(None);
+    };
+    visiting
+        .try_push(item_id)
+        .map_err(|_| at!(Error::InvalidData("iloc construction_method=2 depth exceeds limit")))?;
+
+    let result = (|| -> Result<ItemExtents> {
+        let mut extents = TryVec::new();
+        match item.construction_method {
+            ConstructionMethod::File => {
+                for ext in &item.extents {
+                    extents
+                        .push(ResolvedExtent::File(ext.extent_range.clone()))
+                        .map_err(|e| at!(Error::from(e)))?;
+                }
+            }
+            ConstructionMethod::Idat => {
+                for ext in &item.extents {
+                    extents
+                        .push(ResolvedExtent::Idat(ext.extent_range.clone()))
+                        .map_err(|e| at!(Error::from(e)))?;
+                }
+            }
+            ConstructionMethod::Item => {
+                let mut iloc_refs: TryVec<(u32, u16)> = TryVec::new();
+                for iref in meta.item_references.iter() {
+                    if iref.from_item_id == item_id && iref.item_type == b"iloc" {
+                        iloc_refs
+                            .push((iref.to_item_id, iref.reference_index))
+                            .map_err(|e| at!(Error::from(e)))?;
+                    }
+                }
+                iloc_refs.sort_by_key(|&(_, idx)| idx);
+
+                for ext in &item.extents {
+                    let one_based = ext.extent_index.unwrap_or(1);
+                    if one_based == 0 {
+                        return Err(at!(Error::InvalidData(
+                            "iloc extent_index must be 1-based",
+                        )));
+                    }
+                    let ref_pos = usize::try_from(one_based - 1).map_err(|_| {
+                        at!(Error::InvalidData("iloc extent_index out of range"))
+                    })?;
+                    let &(target_id, _) = iloc_refs.get(ref_pos).ok_or_else(|| {
+                        at!(Error::InvalidData(
+                            "iloc extent_index references missing iref 'iloc' target",
+                        ))
+                    })?;
+                    let target =
+                        try_get_item_extents_depth(meta, target_id, visiting)?.ok_or_else(
+                            || {
+                                at!(Error::InvalidData(
+                                    "iloc construction_method=2 target item not found in iloc",
+                                ))
+                            },
+                        )?;
+                    slice_resolved_extents(&target.extents, &ext.extent_range, &mut extents)?;
+                }
+            }
+        }
+        Ok(ItemExtents { extents })
+    })();
+
+    let _ = visiting.pop();
+    result.map(Some)
+}
+
+/// Try to get flattened item extents (`File` / `Idat`) from parsed `iloc` items,
+/// recursively resolving `construction_method == 2` (`item_offset`).
 /// Returns `Ok(None)` when `item_id` has no `iloc` entry.
 pub(crate) fn try_get_item_extents(
     meta: &AvifInternalMeta,
     item_id: u32,
 ) -> Result<Option<ItemExtents>> {
-    let Some(item) = meta.iloc_items.iter().find(|item| item.item_id == item_id) else {
-        return Ok(None);
-    };
-
-    let mut extents = TryVec::new();
-    for extent in &item.extents {
-        extents
-            .push(extent.extent_range.clone())
-            .map_err(|e| at!(Error::from(e)))?;
-    }
-    Ok(Some(ItemExtents {
-        construction_method: item.construction_method,
-        extents,
-    }))
+    let mut visiting = ArrayVec::new();
+    try_get_item_extents_depth(meta, item_id, &mut visiting)
 }
 
-/// Get item extents (construction method + ranges) from parsed `iloc` items.
+/// Get flattened item extents from parsed `iloc` items.
 pub(crate) fn get_item_extents(meta: &AvifInternalMeta, item_id: u32) -> Result<ItemExtents> {
     try_get_item_extents(meta, item_id)?
         .ok_or_else(|| at!(Error::InvalidData("item not found in iloc")))
@@ -380,20 +627,6 @@ pub(crate) fn retain_color_property(
             }
         }
     }
-}
-
-pub(crate) fn item_color_properties(
-    meta: &AvifInternalMeta,
-    item_id: u32,
-) -> (Option<ColorInformation>, Option<ColorInformation>) {
-    let mut preferred = None;
-    let mut nclx = None;
-    for property in meta.properties.iter().filter(|p| p.item_id == item_id) {
-        if let ItemProperty::ColorInformation(color) = &property.property {
-            retain_color_property(&mut preferred, &mut nclx, color.clone());
-        }
-    }
-    (preferred, nclx)
 }
 
 /// Resolve a `grid` item's layout with the canonical precedence:
@@ -434,148 +667,266 @@ pub(crate) fn resolve_grid_layout(
     )))
 }
 
-/// Extract all item extents and properties from an already-parsed `meta` box
-/// without touching any `mdat` bytes.
-pub(crate) fn extract_meta_items(
+fn find_item_type(meta: &AvifInternalMeta, item_id: u32) -> Option<FourCC> {
+    meta.item_infos
+        .iter()
+        .find(|i| i.item_id == item_id)
+        .map(|i| i.item_type)
+}
+
+fn unwrap_iden_chain(
     meta: &AvifInternalMeta,
-    tracker: &ResourceTracker<'_>,
-) -> Result<ExtractedMeta> {
-    let primary = get_item_extents(meta, meta.primary_item_id)?;
-
-    // Alpha item linked to primary via `auxl`.
-    let alpha_item_id = meta
-        .item_references
-        .iter()
-        .filter(|iref| {
-            iref.to_item_id == meta.primary_item_id
-                && iref.from_item_id != meta.primary_item_id
-                && iref.item_type == b"auxl"
-        })
-        .map(|iref| iref.from_item_id)
-        .find(|&item_id| {
-            meta.properties.iter().any(|prop| {
-                prop.item_id == item_id
-                    && match &prop.property {
-                        ItemProperty::AuxiliaryType(urn) => {
-                            urn.type_subtype().0 == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
-                        }
-                        _ => false,
-                    }
-            })
-        });
-
-    let alpha = alpha_item_id
-        .map(|id| get_item_extents(meta, id))
-        .transpose()?;
-
-    let premultiplied_alpha = alpha_item_id.is_some_and(|alpha_id| {
-        meta.item_references.iter().any(|iref| {
-            iref.from_item_id == meta.primary_item_id
-                && iref.to_item_id == alpha_id
-                && iref.item_type == b"prem"
-        })
-    });
-
-    // Depth auxiliary item linked to primary via `auxl`.
-    let depth_item_id = meta
-        .item_references
-        .iter()
-        .filter(|iref| {
-            iref.to_item_id == meta.primary_item_id
-                && iref.from_item_id != meta.primary_item_id
-                && iref.item_type == b"auxl"
-        })
-        .map(|iref| iref.from_item_id)
-        .find(|&item_id| {
-            if alpha_item_id == Some(item_id) {
-                return false;
+    start_id: u32,
+) -> Result<ArrayVec<u32, MAX_ITEM_GRAPH_DEPTH>> {
+    let mut chain = ArrayVec::new();
+    let mut cur = start_id;
+    loop {
+        chain
+            .try_push(cur)
+            .map_err(|_| at!(Error::InvalidData("iden reference depth exceeds limit")))?;
+        let item_type = find_item_type(meta, cur)
+            .ok_or_else(|| at!(Error::InvalidData("derived item target missing from iinf")))?;
+        if item_type != b"iden" {
+            break;
+        }
+        let mut next: Option<u32> = None;
+        for iref in meta.item_references.iter() {
+            if iref.from_item_id == cur && iref.item_type == b"dimg" {
+                if next.is_some() {
+                    return Err(at!(Error::InvalidData(
+                        "iden item must have exactly one dimg reference",
+                    )));
+                }
+                next = Some(iref.to_item_id);
             }
-            meta.properties.iter().any(|prop| {
-                prop.item_id == item_id
-                    && match &prop.property {
-                        ItemProperty::AuxiliaryType(urn) => {
-                            is_depth_auxiliary_urn(urn.type_subtype().0)
-                        }
-                        _ => false,
-                    }
-            })
-        });
+        }
+        let next_id = next.ok_or_else(|| {
+            at!(Error::InvalidData(
+                "iden item must have a dimg reference to its source item",
+            ))
+        })?;
+        if chain.contains(&next_id) {
+            return Err(at!(Error::InvalidData("iden reference cycle")));
+        }
+        cur = next_id;
+    }
+    Ok(chain)
+}
 
-    let (depth_item, depth_width, depth_height, depth_av1_config, depth_color_info) =
-        if let Some(depth_id) = depth_item_id {
-            let extents = get_item_extents(meta, depth_id)?;
-            let dims = meta.properties.iter().find_map(|p| {
-                if p.item_id == depth_id {
-                    match &p.property {
-                        ItemProperty::ImageSpatialExtents(e) => Some((e.width, e.height)),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            });
-            let (w, h) = dims.unwrap_or((0, 0));
-            let av1c = meta.properties.iter().find_map(|p| {
-                if p.item_id == depth_id {
-                    match &p.property {
-                        ItemProperty::AV1Config(c) => Some(c.clone()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            });
-            let colr = meta.properties.iter().find_map(|p| {
-                if p.item_id == depth_id {
-                    match &p.property {
-                        ItemProperty::ColorInformation(c) => Some(c.clone()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            });
-            (Some(extents), w, h, av1c, colr)
-        } else {
-            (None, 0, 0, None, None)
-        };
-
-    // EXIF / XMP items linked via `cdsc` to primary.
-    let mut exif_item = None;
-    let mut xmp_item = None;
-    for iref in meta.item_references.iter() {
-        if iref.to_item_id != meta.primary_item_id || iref.item_type != b"cdsc" {
+fn find_item_layering(meta: &AvifInternalMeta, item_id: u32) -> ItemLayering {
+    let mut layering = ItemLayering::default();
+    for p in meta.properties.iter() {
+        if p.item_id != item_id {
             continue;
         }
-        let desc_item_id = iref.from_item_id;
-        let Some(info) = meta.item_infos.iter().find(|i| i.item_id == desc_item_id) else {
-            continue;
-        };
-        if info.item_type == b"Exif" && exif_item.is_none() {
-            exif_item = try_get_item_extents(meta, desc_item_id)?;
-        } else if info.is_xmp && xmp_item.is_none() {
-            xmp_item = try_get_item_extents(meta, desc_item_id)?;
+        match &p.property {
+            ItemProperty::OperatingPointSelector(v) if layering.operating_point.is_none() => {
+                layering.operating_point = Some(*v);
+            }
+            ItemProperty::LayerSelector(v) if layering.layer_selector.is_none() => {
+                layering.layer_selector = Some(*v);
+            }
+            ItemProperty::AV1LayeredImageIndexing(v)
+                if layering.layered_image_indexing.is_none() =>
+            {
+                layering.layered_image_indexing = Some(*v);
+            }
+            _ => {}
         }
     }
+    layering
+}
 
-    // Grid item discovery.
-    let is_grid = meta
-        .item_infos
-        .iter()
-        .find(|x| x.item_id == meta.primary_item_id)
-        .is_some_and(|info| info.item_type == b"grid");
+fn item_spatial_transform(meta: &AvifInternalMeta, item_id: u32) -> InternalItemTransform {
+    let mut tx = InternalItemTransform::default();
+    for p in meta.properties.iter() {
+        if p.item_id != item_id {
+            continue;
+        }
+        match &p.property {
+            ItemProperty::CleanAperture(v) if tx.clean_aperture.is_none() => {
+                tx.clean_aperture = Some(*v);
+            }
+            ItemProperty::Rotation(v) if tx.rotation.is_none() => {
+                tx.rotation = Some(*v);
+            }
+            ItemProperty::Mirror(v) if tx.mirror.is_none() => {
+                tx.mirror = Some(*v);
+            }
+            _ => {}
+        }
+    }
+    tx
+}
+
+struct ResolvedChainTransforms {
+    clean_aperture: Option<CleanAperture>,
+    rotation: Option<ImageRotation>,
+    mirror: Option<ImageMirror>,
+    pre_transforms: TryVec<InternalItemTransform>,
+}
+
+fn collect_chain_transforms(
+    meta: &AvifInternalMeta,
+    chain_outer_to_inner: &[u32],
+) -> Result<ResolvedChainTransforms> {
+    let mut steps = TryVec::new();
+    for &id in chain_outer_to_inner.iter().rev() {
+        let tx = item_spatial_transform(meta, id);
+        if !tx.is_empty() {
+            steps.push(tx).map_err(|e| at!(Error::from(e)))?;
+        }
+    }
+    if let Some(outer) = steps.pop() {
+        Ok(ResolvedChainTransforms {
+            clean_aperture: outer.clean_aperture,
+            rotation: outer.rotation,
+            mirror: outer.mirror,
+            pre_transforms: steps,
+        })
+    } else {
+        Ok(ResolvedChainTransforms {
+            clean_aperture: None,
+            rotation: None,
+            mirror: None,
+            pre_transforms: steps,
+        })
+    }
+}
+
+fn chain_color_properties(
+    meta: &AvifInternalMeta,
+    chain_outer_to_inner: &[u32],
+) -> (Option<ColorInformation>, Option<ColorInformation>) {
+    let mut preferred = None;
+    let mut nclx = None;
+    for &id in chain_outer_to_inner {
+        for property in meta.properties.iter().filter(|p| p.item_id == id) {
+            if let ItemProperty::ColorInformation(color) = &property.property {
+                retain_color_property(&mut preferred, &mut nclx, color.clone());
+            }
+        }
+    }
+    (preferred, nclx)
+}
+
+fn find_chain_auxl<F: Fn(&[u8]) -> bool>(
+    meta: &AvifInternalMeta,
+    chain_outer_to_inner: &[u32],
+    pred: F,
+) -> Option<u32> {
+    for &target_id in chain_outer_to_inner {
+        let found = meta
+            .item_references
+            .iter()
+            .filter(|iref| {
+                iref.to_item_id == target_id
+                    && iref.from_item_id != target_id
+                    && iref.item_type == b"auxl"
+            })
+            .map(|iref| iref.from_item_id)
+            .find(|&item_id| {
+                meta.properties.iter().any(|prop| {
+                    prop.item_id == item_id
+                        && matches!(&prop.property, ItemProperty::AuxiliaryType(urn) if pred(urn.type_subtype().0))
+                })
+            });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+struct ExtractedSourceUnit {
+    primary: ItemExtents,
+    alpha: Option<ItemExtents>,
+    alpha_item_id: Option<u32>,
+    premultiplied_alpha: bool,
+    is_grid: bool,
+    tiles: TryVec<ItemExtents>,
+    alpha_tiles: TryVec<ItemExtents>,
+    tile_layerings: TryVec<ItemLayering>,
+    explicit_grid_prop: Option<GridConfig>,
+    first_tile_spatial_extents: Option<ImageSpatialExtents>,
+    first_tile_av1_config: Option<AV1Config>,
+    spatial_extents: Option<ImageSpatialExtents>,
+    av1_config: Option<AV1Config>,
+    color_info: Option<ColorInformation>,
+    nclx_color_info: Option<ColorInformation>,
+    rotation: Option<ImageRotation>,
+    mirror: Option<ImageMirror>,
+    clean_aperture: Option<CleanAperture>,
+    pre_transforms: TryVec<InternalItemTransform>,
+    layering: ItemLayering,
+}
+
+fn extract_source_unit(
+    meta: &AvifInternalMeta,
+    chain_outer_to_inner: &[u32],
+    tracker: &ResourceTracker<'_>,
+) -> Result<ExtractedSourceUnit> {
+    let target_id = *chain_outer_to_inner
+        .last()
+        .ok_or_else(|| at!(Error::InvalidData("empty item chain")))?;
+    let target_type = find_item_type(meta, target_id)
+        .ok_or_else(|| at!(Error::InvalidData("item not found in iinf box")))?;
+    let is_grid = target_type == b"grid";
+
+    let explicit_grid_prop = if is_grid {
+        chain_outer_to_inner.iter().find_map(|&id| {
+            meta.properties.iter().find_map(|prop| {
+                if prop.item_id == id
+                    && let ItemProperty::ImageGrid(grid) = &prop.property
+                {
+                    Some(grid.clone())
+                } else {
+                    None
+                }
+            })
+        })
+    } else {
+        None
+    };
+
+    let primary = if is_grid && explicit_grid_prop.is_some() {
+        try_get_item_extents(meta, target_id)?.unwrap_or_default()
+    } else {
+        get_item_extents(meta, target_id)?
+    };
+
+    let alpha_item_id = find_chain_auxl(meta, chain_outer_to_inner, |urn| {
+        urn == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+    });
+    let (alpha, alpha_target_id) = if let Some(aid) = alpha_item_id {
+        let a_chain = unwrap_iden_chain(meta, aid)?;
+        let a_target = *a_chain.last().unwrap_or(&aid);
+        (Some(get_item_extents(meta, a_target)?), Some(a_target))
+    } else {
+        (None, None)
+    };
+
+    let premultiplied_alpha = alpha_item_id.is_some_and(|alpha_id| {
+        chain_outer_to_inner.iter().any(|&src_id| {
+            meta.item_references.iter().any(|iref| {
+                iref.from_item_id == src_id
+                    && iref.to_item_id == alpha_id
+                    && iref.item_type == b"prem"
+            })
+        })
+    });
 
     let mut tile_ids = TryVec::new();
     let mut tiles = TryVec::new();
     let mut alpha_tiles = TryVec::new();
-    let mut explicit_grid_prop = None;
+    let mut tile_layerings = TryVec::new();
     let mut first_tile_spatial_extents = None;
     let mut first_tile_av1_config = None;
 
     if is_grid {
         let mut tiles_with_index: TryVec<(u32, u16)> = TryVec::new();
         for iref in meta.item_references.iter() {
-            if iref.from_item_id == meta.primary_item_id && iref.item_type == b"dimg" {
+            if iref.from_item_id == target_id && iref.item_type == b"dimg" {
                 tiles_with_index
                     .push((iref.to_item_id, iref.reference_index))
                     .map_err(|e| at!(Error::from(e)))?;
@@ -589,20 +940,17 @@ pub(crate) fn extract_meta_items(
                 .push(get_item_extents(meta, *tile_id)?)
                 .map_err(|e| at!(Error::from(e)))?;
             tile_ids.push(*tile_id).map_err(|e| at!(Error::from(e)))?;
+            tile_layerings
+                .push(find_item_layering(meta, *tile_id))
+                .map_err(|e| at!(Error::from(e)))?;
         }
 
-        // Discover alpha tile extents (either alpha grid item's `dimg` children,
-        // or per-tile `auxl` alpha items).
-        if let Some(alpha_id) = alpha_item_id
-            && meta
-                .item_infos
-                .iter()
-                .find(|i| i.item_id == alpha_id)
-                .is_some_and(|i| i.item_type == b"grid")
+        if let Some(a_target) = alpha_target_id
+            && find_item_type(meta, a_target).is_some_and(|t| t == b"grid")
         {
             let mut alpha_with_idx: TryVec<(u32, u16)> = TryVec::new();
             for iref in meta.item_references.iter() {
-                if iref.from_item_id == alpha_id && iref.item_type == b"dimg" {
+                if iref.from_item_id == a_target && iref.item_type == b"dimg" {
                     alpha_with_idx
                         .push((iref.to_item_id, iref.reference_index))
                         .map_err(|e| at!(Error::from(e)))?;
@@ -616,30 +964,12 @@ pub(crate) fn extract_meta_items(
                     .map_err(|e| at!(Error::from(e)))?;
             }
         } else if !tile_ids.is_empty() {
-            // Check per-tile `auxl` alpha items; record if every tile has one.
             let mut per_tile: TryVec<ItemExtents> = TryVec::new();
             let mut all_present = true;
             for &tile_id in tile_ids.iter() {
-                let tile_alpha_id = meta
-                    .item_references
-                    .iter()
-                    .filter(|iref| {
-                        iref.to_item_id == tile_id
-                            && iref.from_item_id != tile_id
-                            && iref.item_type == b"auxl"
-                    })
-                    .map(|iref| iref.from_item_id)
-                    .find(|&item_id| {
-                        meta.properties.iter().any(|prop| {
-                            prop.item_id == item_id
-                                && matches!(
-                                    &prop.property,
-                                    ItemProperty::AuxiliaryType(urn)
-                                        if urn.type_subtype().0
-                                            == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
-                                )
-                        })
-                    });
+                let tile_alpha_id = find_chain_auxl(meta, &[tile_id], |urn| {
+                    urn == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+                });
                 if let Some(aid) = tile_alpha_id {
                     per_tile
                         .push(get_item_extents(meta, aid)?)
@@ -651,15 +981,6 @@ pub(crate) fn extract_meta_items(
             }
             if all_present && !per_tile.is_empty() {
                 alpha_tiles = per_tile;
-            }
-        }
-
-        for prop in &meta.properties {
-            if prop.item_id == meta.primary_item_id
-                && let ItemProperty::ImageGrid(grid) = &prop.property
-            {
-                explicit_grid_prop = Some(grid.clone());
-                break;
             }
         }
 
@@ -681,7 +1002,6 @@ pub(crate) fn extract_meta_items(
             }
         }
 
-        // AVIF 1.2: transformative properties SHALL NOT be on grid tile items.
         for &tile_id in tile_ids.iter() {
             for prop in meta.properties.iter() {
                 if prop.item_id == tile_id {
@@ -699,20 +1019,346 @@ pub(crate) fn extract_meta_items(
                 }
             }
         }
-    } else {
-        // Non-grid primary: enforce total_megapixels_limit on primary ispe.
-        let primary_dims = meta.properties.iter().find_map(|p| {
-            if p.item_id == meta.primary_item_id {
-                match &p.property {
-                    ItemProperty::ImageSpatialExtents(e) => Some((e.width, e.height)),
-                    _ => None,
-                }
+    }
+
+    let find_target_then_chain = |pred: &dyn Fn(&ItemProperty) -> bool| -> Option<&ItemProperty> {
+        chain_outer_to_inner.iter().rev().find_map(|&id| {
+            meta.properties
+                .iter()
+                .find(|p| p.item_id == id && pred(&p.property))
+                .map(|p| &p.property)
+        })
+    };
+
+    let spatial_extents = find_target_then_chain(&|p| matches!(p, ItemProperty::ImageSpatialExtents(_)))
+        .and_then(|p| match p {
+            ItemProperty::ImageSpatialExtents(e) => Some(*e),
+            _ => None,
+        });
+    if !is_grid && let Some(e) = spatial_extents {
+        tracker.validate_total_megapixels(e.width, e.height)?;
+    }
+
+    let av1_config = chain_outer_to_inner.iter().find_map(|&id| {
+        meta.properties.iter().find_map(|p| {
+            if p.item_id == id
+                && let ItemProperty::AV1Config(c) = &p.property
+            {
+                Some(c.clone())
             } else {
                 None
             }
+        })
+    });
+    let (color_info, nclx_color_info) = chain_color_properties(meta, chain_outer_to_inner);
+    let ResolvedChainTransforms {
+        clean_aperture,
+        rotation,
+        mirror,
+        pre_transforms,
+    } = collect_chain_transforms(meta, chain_outer_to_inner)?;
+
+    let mut layering = ItemLayering::default();
+    for &id in chain_outer_to_inner {
+        let l = find_item_layering(meta, id);
+        if layering.operating_point.is_none() {
+            layering.operating_point = l.operating_point;
+        }
+        if layering.layer_selector.is_none() {
+            layering.layer_selector = l.layer_selector;
+        }
+        if layering.layered_image_indexing.is_none() {
+            layering.layered_image_indexing = l.layered_image_indexing;
+        }
+    }
+
+    Ok(ExtractedSourceUnit {
+        primary,
+        alpha,
+        alpha_item_id,
+        premultiplied_alpha,
+        is_grid,
+        tiles,
+        alpha_tiles,
+        tile_layerings,
+        explicit_grid_prop,
+        first_tile_spatial_extents,
+        first_tile_av1_config,
+        spatial_extents,
+        av1_config,
+        color_info,
+        nclx_color_info,
+        rotation,
+        mirror,
+        clean_aperture,
+        pre_transforms,
+        layering,
+    })
+}
+
+/// Extract all item extents and properties from an already-parsed `meta` box
+/// without touching any `mdat` bytes.
+pub(crate) fn extract_meta_items(
+    meta: &AvifInternalMeta,
+    tracker: &ResourceTracker<'_>,
+) -> Result<ExtractedMeta> {
+    let primary_chain = unwrap_iden_chain(meta, meta.primary_item_id)?;
+    let target_id = *primary_chain
+        .last()
+        .ok_or_else(|| at!(Error::InvalidData("empty primary chain")))?;
+    let target_type = find_item_type(meta, target_id)
+        .ok_or_else(|| at!(Error::InvalidData("primary_item_id not present in iinf box")))?;
+
+    let is_overlay = target_type == b"iovl";
+
+    let (
+        primary,
+        alpha,
+        alpha_item_id,
+        premultiplied_alpha,
+        is_grid,
+        tiles,
+        alpha_tiles,
+        tile_layerings,
+        overlay_layers,
+        explicit_grid_prop,
+        first_tile_spatial_extents,
+        first_tile_av1_config,
+        spatial_extents,
+        av1_config,
+        color_info,
+        nclx_color_info,
+        rotation,
+        mirror,
+        clean_aperture,
+        pre_transforms,
+        layering,
+    ) = if is_overlay {
+        let primary = get_item_extents(meta, target_id)?;
+        let alpha_item_id = find_chain_auxl(meta, &primary_chain, |urn| {
+            urn == b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
         });
-        if let Some((w, h)) = primary_dims {
-            tracker.validate_total_megapixels(w, h)?;
+        let alpha = if let Some(aid) = alpha_item_id {
+            let a_chain = unwrap_iden_chain(meta, aid)?;
+            Some(get_item_extents(meta, *a_chain.last().unwrap_or(&aid))?)
+        } else {
+            None
+        };
+        let premultiplied_alpha = alpha_item_id.is_some_and(|alpha_id| {
+            primary_chain.iter().any(|&src_id| {
+                meta.item_references.iter().any(|iref| {
+                    iref.from_item_id == src_id
+                        && iref.to_item_id == alpha_id
+                        && iref.item_type == b"prem"
+                })
+            })
+        });
+
+        let mut layers_with_index: TryVec<(u32, u16)> = TryVec::new();
+        for iref in meta.item_references.iter() {
+            if iref.from_item_id == target_id && iref.item_type == b"dimg" {
+                layers_with_index
+                    .push((iref.to_item_id, iref.reference_index))
+                    .map_err(|e| at!(Error::from(e)))?;
+            }
+        }
+        if layers_with_index.is_empty() {
+            return Err(at!(Error::InvalidData(
+                "iovl item must have at least one dimg layer reference",
+            )));
+        }
+        tracker.validate_grid_tiles(layers_with_index.len() as u32)?;
+        layers_with_index.sort_by_key(|&(_, idx)| idx);
+
+        let mut overlay_layers = TryVec::new();
+        for &(layer_id, _) in layers_with_index.iter() {
+            let layer_chain = unwrap_iden_chain(meta, layer_id)?;
+            let layer_target = *layer_chain.last().unwrap_or(&layer_id);
+            let layer_type = find_item_type(meta, layer_target).ok_or_else(|| {
+                at!(Error::InvalidData("iovl layer item not found in iinf"))
+            })?;
+            if layer_type != b"av01" && layer_type != b"grid" {
+                return Err(at!(Error::Unsupported(
+                    "iovl layer must be an av01, grid, or iden item",
+                )));
+            }
+            let unit = extract_source_unit(meta, &layer_chain, tracker)?;
+            overlay_layers
+                .push(ExtractedOverlayLayer {
+                    primary: unit.primary,
+                    alpha: unit.alpha,
+                    premultiplied_alpha: unit.premultiplied_alpha,
+                    is_grid: unit.is_grid,
+                    tiles: unit.tiles,
+                    alpha_tiles: unit.alpha_tiles,
+                    tile_layerings: unit.tile_layerings,
+                    explicit_grid_prop: unit.explicit_grid_prop,
+                    first_tile_spatial_extents: unit.first_tile_spatial_extents,
+                    first_tile_av1_config: unit.first_tile_av1_config,
+                    spatial_extents: unit.spatial_extents,
+                    av1_config: unit.av1_config,
+                    color_info: unit.color_info,
+                    nclx_color_info: unit.nclx_color_info,
+                    rotation: unit.rotation,
+                    mirror: unit.mirror,
+                    clean_aperture: unit.clean_aperture,
+                    pre_transforms: unit.pre_transforms,
+                    layering: unit.layering,
+                })
+                .map_err(|e| at!(Error::from(e)))?;
+        }
+
+        let spatial_extents = primary_chain.iter().rev().find_map(|&id| {
+            meta.properties.iter().find_map(|p| {
+                if p.item_id == id
+                    && let ItemProperty::ImageSpatialExtents(e) = &p.property
+                {
+                    Some(*e)
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(e) = spatial_extents {
+            tracker.validate_total_megapixels(e.width, e.height)?;
+        }
+        let (mut color_info, mut nclx_color_info) = chain_color_properties(meta, &primary_chain);
+        if color_info.is_none() || nclx_color_info.is_none() {
+            for layer in overlay_layers.iter() {
+                if let Some(ref c) = layer.color_info {
+                    retain_color_property(&mut color_info, &mut nclx_color_info, c.clone());
+                }
+                if let Some(ref c) = layer.nclx_color_info {
+                    retain_color_property(&mut color_info, &mut nclx_color_info, c.clone());
+                }
+                if color_info.is_some() && nclx_color_info.is_some() {
+                    break;
+                }
+            }
+        }
+        let av1_config = overlay_layers.iter().find_map(|l| {
+            l.av1_config
+                .clone()
+                .or_else(|| l.first_tile_av1_config.clone())
+        });
+        let ResolvedChainTransforms {
+            clean_aperture,
+            rotation,
+            mirror,
+            pre_transforms,
+        } = collect_chain_transforms(meta, &primary_chain)?;
+
+        (
+            primary,
+            alpha,
+            alpha_item_id,
+            premultiplied_alpha,
+            false,
+            TryVec::new(),
+            TryVec::new(),
+            TryVec::new(),
+            overlay_layers,
+            None,
+            None,
+            None,
+            spatial_extents,
+            av1_config,
+            color_info,
+            nclx_color_info,
+            rotation,
+            mirror,
+            clean_aperture,
+            pre_transforms,
+            find_item_layering(meta, meta.primary_item_id),
+        )
+    } else if target_type == b"av01" || target_type == b"grid" {
+        let unit = extract_source_unit(meta, &primary_chain, tracker)?;
+        (
+            unit.primary,
+            unit.alpha,
+            unit.alpha_item_id,
+            unit.premultiplied_alpha,
+            unit.is_grid,
+            unit.tiles,
+            unit.alpha_tiles,
+            unit.tile_layerings,
+            TryVec::new(),
+            unit.explicit_grid_prop,
+            unit.first_tile_spatial_extents,
+            unit.first_tile_av1_config,
+            unit.spatial_extents,
+            unit.av1_config,
+            unit.color_info,
+            unit.nclx_color_info,
+            unit.rotation,
+            unit.mirror,
+            unit.clean_aperture,
+            unit.pre_transforms,
+            unit.layering,
+        )
+    } else {
+        return Err(at!(Error::Unsupported(
+            "primary item type is not av01, grid, iden, or iovl",
+        )));
+    };
+
+    // Depth auxiliary item linked to primary (or unwrapped source) via `auxl`.
+    let depth_item_id = find_chain_auxl(meta, &primary_chain, is_depth_auxiliary_urn);
+    let (depth_item, depth_width, depth_height, depth_av1_config, depth_color_info) =
+        if let Some(depth_id) = depth_item_id {
+            if alpha_item_id == Some(depth_id) {
+                (None, 0, 0, None, None)
+            } else {
+                let extents = get_item_extents(meta, depth_id)?;
+                let dims = meta.properties.iter().find_map(|p| {
+                    if p.item_id == depth_id
+                        && let ItemProperty::ImageSpatialExtents(e) = &p.property
+                    {
+                        Some((e.width, e.height))
+                    } else {
+                        None
+                    }
+                });
+                let (w, h) = dims.unwrap_or((0, 0));
+                let av1c = meta.properties.iter().find_map(|p| {
+                    if p.item_id == depth_id
+                        && let ItemProperty::AV1Config(c) = &p.property
+                    {
+                        Some(c.clone())
+                    } else {
+                        None
+                    }
+                });
+                let colr = meta.properties.iter().find_map(|p| {
+                    if p.item_id == depth_id
+                        && let ItemProperty::ColorInformation(c) = &p.property
+                    {
+                        Some(c.clone())
+                    } else {
+                        None
+                    }
+                });
+                (Some(extents), w, h, av1c, colr)
+            }
+        } else {
+            (None, 0, 0, None, None)
+        };
+
+    // EXIF / XMP items linked via `cdsc` to primary or any item in primary chain.
+    let mut exif_item = None;
+    let mut xmp_item = None;
+    for iref in meta.item_references.iter() {
+        if iref.item_type != b"cdsc" || !primary_chain.contains(&iref.to_item_id) {
+            continue;
+        }
+        let desc_item_id = iref.from_item_id;
+        let Some(info) = meta.item_infos.iter().find(|i| i.item_id == desc_item_id) else {
+            continue;
+        };
+        if info.item_type == b"Exif" && exif_item.is_none() {
+            exif_item = try_get_item_extents(meta, desc_item_id)?;
+        } else if info.is_xmp && xmp_item.is_none() {
+            xmp_item = try_get_item_extents(meta, desc_item_id)?;
         }
     }
 
@@ -735,16 +1381,15 @@ pub(crate) fn extract_meta_items(
             }
             inputs.sort_by_key(|&(_, idx)| idx);
 
-            if inputs.len() >= 2 && inputs[0].0 == meta.primary_item_id {
+            if inputs.len() >= 2 && primary_chain.contains(&inputs[0].0) {
                 let gmap_item_id = inputs[1].0;
                 let tmap_extents = get_item_extents(meta, tmap_id)?;
                 let gmap_extents = get_item_extents(meta, gmap_item_id)?;
                 let alt_color = meta.properties.iter().find_map(|p| {
-                    if p.item_id == tmap_id {
-                        match &p.property {
-                            ItemProperty::ColorInformation(c) => Some(c.clone()),
-                            _ => None,
-                        }
+                    if p.item_id == tmap_id
+                        && let ItemProperty::ColorInformation(c) = &p.property
+                    {
+                        Some(c.clone())
                     } else {
                         None
                     }
@@ -758,35 +1403,44 @@ pub(crate) fn extract_meta_items(
         }
     };
 
-    macro_rules! find_prop {
-        ($variant:ident) => {
-            meta.properties.iter().find_map(|p| {
-                if p.item_id == meta.primary_item_id {
-                    match &p.property {
-                        ItemProperty::$variant(c) => Some(c.clone()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            })
-        };
-    }
+    let chain_prop = |pred: &dyn Fn(&ItemProperty) -> bool| -> Option<&ItemProperty> {
+        primary_chain.iter().find_map(|&id| {
+            meta.properties
+                .iter()
+                .find(|p| p.item_id == id && pred(&p.property))
+                .map(|p| &p.property)
+        })
+    };
 
-    let spatial_extents = find_prop!(ImageSpatialExtents);
-    let av1_config = find_prop!(AV1Config);
-    let (color_info, nclx_color_info) = item_color_properties(meta, meta.primary_item_id);
-    let rotation = find_prop!(Rotation);
-    let mirror = find_prop!(Mirror);
-    let clean_aperture = find_prop!(CleanAperture);
-    let pixel_aspect_ratio = find_prop!(PixelAspectRatio);
-    let content_light_level = find_prop!(ContentLightLevel);
-    let mastering_display = find_prop!(MasteringDisplayColourVolume);
-    let content_colour_volume = find_prop!(ContentColourVolume);
-    let ambient_viewing = find_prop!(AmbientViewingEnvironment);
-    let operating_point = find_prop!(OperatingPointSelector);
-    let layer_selector = find_prop!(LayerSelector);
-    let layered_image_indexing = find_prop!(AV1LayeredImageIndexing);
+    let pixel_aspect_ratio = chain_prop(&|p| matches!(p, ItemProperty::PixelAspectRatio(_)))
+        .and_then(|p| match p {
+            ItemProperty::PixelAspectRatio(v) => Some(*v),
+            _ => None,
+        });
+    let content_light_level = chain_prop(&|p| matches!(p, ItemProperty::ContentLightLevel(_)))
+        .and_then(|p| match p {
+            ItemProperty::ContentLightLevel(v) => Some(*v),
+            _ => None,
+        });
+    let mastering_display =
+        chain_prop(&|p| matches!(p, ItemProperty::MasteringDisplayColourVolume(_))).and_then(|p| {
+            match p {
+                ItemProperty::MasteringDisplayColourVolume(v) => Some(*v),
+                _ => None,
+            }
+        });
+    let content_colour_volume =
+        chain_prop(&|p| matches!(p, ItemProperty::ContentColourVolume(_))).and_then(|p| match p {
+            ItemProperty::ContentColourVolume(v) => Some(*v),
+            _ => None,
+        });
+    let ambient_viewing =
+        chain_prop(&|p| matches!(p, ItemProperty::AmbientViewingEnvironment(_))).and_then(|p| {
+            match p {
+                ItemProperty::AmbientViewingEnvironment(v) => Some(*v),
+                _ => None,
+            }
+        });
 
     let alpha_aux_present = meta.properties.iter().any(|prop| {
         matches!(
@@ -802,9 +1456,11 @@ pub(crate) fn extract_meta_items(
         alpha_aux_present,
         premultiplied_alpha,
         is_grid,
-        tile_ids,
+        is_overlay,
         tiles,
         alpha_tiles,
+        tile_layerings,
+        overlay_layers,
         explicit_grid_prop,
         first_tile_spatial_extents,
         first_tile_av1_config,
@@ -815,14 +1471,15 @@ pub(crate) fn extract_meta_items(
         rotation,
         mirror,
         clean_aperture,
+        pre_transforms,
         pixel_aspect_ratio,
         content_light_level,
         mastering_display,
         content_colour_volume,
         ambient_viewing,
-        operating_point,
-        layer_selector,
-        layered_image_indexing,
+        operating_point: layering.operating_point,
+        layer_selector: layering.layer_selector,
+        layered_image_indexing: layering.layered_image_indexing,
         exif_item,
         xmp_item,
         tmap_item,
@@ -972,11 +1629,16 @@ fn read_avif_meta_scoped_inner(
             .iter()
             .find(|x| x.item_id == primary_item_id)
             .ok_or_else(|| at!(Error::InvalidData("primary_item_id not present in iinf box")))?;
-        // A top-level primary item must be a coded image or a grid.
-        if item_info.item_type != b"av01" && item_info.item_type != b"grid" {
+        // A top-level primary item must be a coded image (`av01`) or supported
+        // derived item (`grid`, `iden`, `iovl`).
+        if item_info.item_type != b"av01"
+            && item_info.item_type != b"grid"
+            && item_info.item_type != b"iden"
+            && item_info.item_type != b"iovl"
+        {
             warn!("primary_item_id type: {}", item_info.item_type);
             return Err(at!(Error::InvalidData(
-                "primary_item_id type is not av01 or grid"
+                "primary_item_id type is not av01, grid, iden, or iovl"
             )));
         }
 
@@ -995,9 +1657,9 @@ fn read_avif_meta_scoped_inner(
 }
 
 /// Reject when an *unsupported essential* property hangs off an item the
-/// decode actually consumes (imazen/zenavif#56): the primary item, its
-/// `dimg` inputs (grid tiles; a second level covers derived items like a
-/// `tmap`'s gain-map input), and `auxl` items linked to it (alpha, depth).
+/// decode actually consumes (imazen/zenavif#56): the primary item and any
+/// reachable `dimg` / `iloc` / `auxl` dependencies (covers `iden`, `iovl`,
+/// `grid` tiles, and auxiliary alpha/depth items).
 fn check_essential_property_scope(
     primary_item_id: u32,
     properties: &[AssociatedProperty],
@@ -1009,26 +1671,46 @@ fn check_essential_property_scope(
     {
         return Ok(());
     }
-    let is_used = |id: u32| {
-        id == primary_item_id
-            || item_references.iter().any(|iref| {
-                (iref.item_type == b"dimg" && iref.from_item_id == primary_item_id
-                    || iref.item_type == b"auxl" && iref.to_item_id == primary_item_id)
-                    && (iref.from_item_id == id || iref.to_item_id == id)
-            })
-            || item_references.iter().any(|iref| {
-                iref.item_type == b"dimg"
-                    && iref.to_item_id == id
-                    && iref.from_item_id != primary_item_id
-                    && item_references.iter().any(|parent| {
-                        parent.item_type == b"dimg"
-                            && parent.from_item_id == primary_item_id
-                            && parent.to_item_id == iref.from_item_id
-                    })
-            })
-    };
+    let mut visited = TryVec::new();
+    let mut queue = TryVec::new();
+    visited
+        .push(primary_item_id)
+        .map_err(|e| at!(Error::from(e)))?;
+    queue
+        .push(primary_item_id)
+        .map_err(|e| at!(Error::from(e)))?;
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let cur = queue[head];
+        head += 1;
+        for iref in item_references {
+            let next = if (iref.item_type == b"dimg" || iref.item_type == b"iloc")
+                && iref.from_item_id == cur
+            {
+                Some(iref.to_item_id)
+            } else if iref.item_type == b"auxl" && iref.to_item_id == cur {
+                Some(iref.from_item_id)
+            } else {
+                None
+            };
+            if let Some(next_id) = next
+                && !visited.contains(&next_id)
+            {
+                if visited.len() >= MAX_ITEM_GRAPH_NODES {
+                    return Err(at!(Error::InvalidData(
+                        "item reference graph exceeds node limit",
+                    )));
+                }
+                visited.push(next_id).map_err(|e| at!(Error::from(e)))?;
+                queue.push(next_id).map_err(|e| at!(Error::from(e)))?;
+            }
+        }
+    }
+
     for p in properties {
-        if p.essential && p.property == ItemProperty::Unsupported && is_used(p.item_id) {
+        if p.essential && p.property == ItemProperty::Unsupported && visited.contains(&p.item_id)
+        {
             return Err(at!(Error::Unsupported(
                 "unsupported property marked as essential",
             )));
@@ -1258,11 +1940,7 @@ fn read_iloc(
                 match iloc.read_u16(4).map_err(|e| at!(Error::from(e)))? {
                     0 => ConstructionMethod::File,
                     1 => ConstructionMethod::Idat,
-                    2 => {
-                        return Err(at!(Error::Unsupported(
-                            "construction_method 'item_offset' is not supported"
-                        )));
-                    }
+                    2 => ConstructionMethod::Item,
                     _ => {
                         return Err(at!(Error::InvalidData(
                             "construction_method is taken from the set 0, 1 or 2 per ISO 14496-12:2015 § 8.11.3.3"
@@ -1304,7 +1982,7 @@ fn read_iloc(
             .map_err(|e| at!(Error::from(e)))?;
 
         for _ in 0..extent_count {
-            let _extent_index = match &index_size {
+            let extent_index = match &index_size {
                 None | Some(IlocFieldSize::Zero) => None,
                 Some(index_size) => Some(
                     iloc.read_u64(index_size.to_bits())
@@ -1332,7 +2010,10 @@ fn read_iloc(
             };
 
             extents
-                .push(ItemLocationBoxExtent { extent_range })
+                .push(ItemLocationBoxExtent {
+                    extent_index,
+                    extent_range,
+                })
                 .map_err(|e| at!(Error::from(e)))?;
         }
 
@@ -1975,6 +2656,84 @@ pub(crate) fn parse_grid_descriptor(data: &[u8]) -> Result<GridConfig> {
         columns: columns as u8,
         output_width,
         output_height,
+    })
+}
+
+/// Parse the `ImageOverlay` (`iovl`) derived-item descriptor payload
+/// (ISO/IEC 23008-12 § 6.6.2.4).
+pub(crate) fn parse_iovl_descriptor(
+    data: &[u8],
+    expected_layers: usize,
+) -> Result<InternalImageOverlay> {
+    if data.len() < 10 {
+        return Err(at!(Error::InvalidData("iovl descriptor too short")));
+    }
+    let version = data[0];
+    if version != 0 {
+        return Err(at!(Error::Unsupported("iovl version > 0")));
+    }
+    let flags = data[1];
+    let canvas_fill_value = [
+        u16::from_be_bytes([data[2], data[3]]),
+        u16::from_be_bytes([data[4], data[5]]),
+        u16::from_be_bytes([data[6], data[7]]),
+        u16::from_be_bytes([data[8], data[9]]),
+    ];
+    let field_len = if flags & 1 == 0 { 2usize } else { 4usize };
+    let pairs = expected_layers
+        .checked_add(1)
+        .ok_or_else(|| at!(Error::InvalidData("iovl layer count overflow")))?;
+    let need = 10usize
+        .checked_add(
+            pairs
+                .checked_mul(field_len * 2)
+                .ok_or_else(|| at!(Error::InvalidData("iovl descriptor size overflow")))?,
+        )
+        .ok_or_else(|| at!(Error::InvalidData("iovl descriptor size overflow")))?;
+    if data.len() < need {
+        return Err(at!(Error::InvalidData("iovl descriptor truncated")));
+    }
+
+    let read_u = |pos: usize| -> u32 {
+        if field_len == 2 {
+            u32::from(u16::from_be_bytes([data[pos], data[pos + 1]]))
+        } else {
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+        }
+    };
+    let read_i = |pos: usize| -> i32 {
+        if field_len == 2 {
+            i32::from(i16::from_be_bytes([data[pos], data[pos + 1]]))
+        } else {
+            i32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+        }
+    };
+
+    let output_width = read_u(10);
+    let output_height = read_u(10 + field_len);
+    if output_width == 0 || output_height == 0 {
+        return Err(at!(Error::InvalidData(
+            "iovl output dimensions must be non-zero",
+        )));
+    }
+
+    let mut pos = 10 + field_len * 2;
+    let mut layer_offsets = TryVec::with_capacity(expected_layers.min(4096))
+        .map_err(|e| at!(Error::from(e)))?;
+    for _ in 0..expected_layers {
+        let h_off = read_i(pos);
+        let v_off = read_i(pos + field_len);
+        layer_offsets
+            .push((h_off, v_off))
+            .map_err(|e| at!(Error::from(e)))?;
+        pos += field_len * 2;
+    }
+
+    Ok(InternalImageOverlay {
+        canvas_fill_value,
+        output_width,
+        output_height,
+        layer_offsets,
     })
 }
 

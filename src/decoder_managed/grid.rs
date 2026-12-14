@@ -41,9 +41,13 @@ impl ManagedAvifDecoder {
                 .parser
                 .tile_data(i)
                 .map_err(|e| e.map_error(Error::Parse))?;
-            let frame =
-                self.backend
-                    .decode_frame(&tile_data, "Failed to decode grid tile", stop)?;
+            let sel = crate::layer_select::LayerSelection::from_parser_tile(&self.parser, i)?;
+            let frame = self.backend.decode_frame_with_selection(
+                &tile_data,
+                sel,
+                "Failed to decode grid tile",
+                stop,
+            )?;
             let img = self.convert_tile_frame(frame, stop)?;
             tile_images.push(img);
         }
@@ -117,9 +121,14 @@ impl ManagedAvifDecoder {
                 .parser
                 .tile_data(tile_idx)
                 .map_err(|e| e.map_error(Error::Parse))?;
-            let frame =
-                self.backend
-                    .decode_frame(&tile_data, "Failed to decode grid tile", stop)?;
+            let sel =
+                crate::layer_select::LayerSelection::from_parser_tile(&self.parser, tile_idx)?;
+            let frame = self.backend.decode_frame_with_selection(
+                &tile_data,
+                sel,
+                "Failed to decode grid tile",
+                stop,
+            )?;
             let pixels = self.convert_tile_frame(frame, stop)?;
             row_tiles.push(pixels);
         }
@@ -174,6 +183,57 @@ pub(crate) fn stitch_tile_images(
     for (tile_idx, tile) in tile_images.iter().enumerate() {
         let row = tile_idx / cols;
         let col = tile_idx % cols;
+        let dst_x = col * tile_w;
+        let dst_y = row * tile_h;
+        stitch_tile_into_buffer(
+            tile,
+            &mut output,
+            dst_x,
+            dst_y,
+            output_width,
+            output_height,
+            bpp,
+        );
+    }
+
+    Ok(output)
+}
+
+/// Allocate a zero-filled `(output_width, output_height)` grid canvas and
+/// stitch only a sparse subset of decoded `(row, col, tile)` entries.
+pub(crate) fn stitch_sparse_grid_tiles(
+    decoded_tiles: &[(usize, usize, PixelBuf)],
+    tile_w: usize,
+    tile_h: usize,
+    output_width: usize,
+    output_height: usize,
+    fallback_descriptor: &PixelFormat,
+    alloc_pref: crate::alloc_util::AllocPref,
+) -> Result<PixelBuf> {
+    let descriptor = decoded_tiles
+        .first()
+        .map(|(_, _, t)| t.format())
+        .unwrap_or(fallback_descriptor);
+    let bpp = descriptor.layout().bytes_per_pixel();
+    let alloc_size = output_width
+        .checked_mul(output_height)
+        .and_then(|n| n.checked_mul(bpp))
+        .ok_or_else(|| at!(Error::OutOfMemory))?;
+    let data = crate::alloc_util::alloc_zeroed::<u8>(alloc_pref, true, alloc_size)?;
+    let mut output = PixelBuf::from_bytes(
+        data,
+        output_width as u32,
+        output_height as u32,
+        descriptor.clone(),
+    )
+    .map_err(|_| {
+        at!(Error::Decode {
+            code: -1,
+            msg: "failed to create output buffer for grid stitch",
+        })
+    })?;
+
+    for (row, col, tile) in decoded_tiles {
         let dst_x = col * tile_w;
         let dst_y = row * tile_h;
         stitch_tile_into_buffer(
@@ -290,10 +350,73 @@ pub(crate) fn validate_grid_row_coverage(
     Ok(())
 }
 
+/// Stitch a slice of optionally-decoded tiles (at horizontal column offset `start_col`)
+/// directly into a view representing coded canvas window
+/// `[window_x .. window_x + window_w) x [local_y0 .. local_y0 + strip_h)`.
+///
+/// Un-decoded (`None`) tiles leave the destination untouched (caller zero-fills
+/// when culling via `crop_hint`).
+#[expect(clippy::too_many_arguments, reason = "internal grid-row blitter")]
+pub(crate) fn stitch_tile_row_window_into_view(
+    tiles: &[Option<PixelBuf>],
+    start_col: usize,
+    tile_w: usize,
+    dst: &mut PixelViewMut<'_>,
+    window_x: usize,
+    window_w: usize,
+    local_y0: usize,
+    strip_h: usize,
+    bpp: usize,
+) {
+    let win_x1 = window_x + window_w;
+    for (col_off, maybe_tile) in tiles.iter().enumerate() {
+        let Some(tile) = maybe_tile.as_ref() else {
+            continue;
+        };
+        let col = start_col + col_off;
+        let tile_x0 = col * tile_w;
+        let tile_x1 = tile_x0 + tile.width() as usize;
+        let copy_x0 = tile_x0.max(window_x);
+        let copy_x1 = tile_x1.min(win_x1);
+        if copy_x0 >= copy_x1 {
+            continue;
+        }
+        let src_x = copy_x0 - tile_x0;
+        let dst_x = copy_x0 - window_x;
+        let copy_bytes = (copy_x1 - copy_x0) * bpp;
+        let dst_start = dst_x * bpp;
+        let src_start = src_x * bpp;
+        let tile_view = tile.as_view();
+        let tile_h = tile.height();
+        for dy in 0..strip_h {
+            let src_y = (local_y0 + dy) as u32;
+            if src_y < tile_h {
+                let src_row = tile_view.row(src_y);
+                let dst_row = dst.row_mut(dy as u32);
+                dst_row[dst_start..dst_start + copy_bytes]
+                    .copy_from_slice(&src_row[src_start..src_start + copy_bytes]);
+            }
+        }
+    }
+}
+
 /// Stitch one horizontal row of decoded grid tiles into a freshly allocated strip buffer.
+#[cfg(test)]
 pub(crate) fn stitch_tile_row(
     tiles: &[PixelBuf],
     output_width: u32,
+    strip_h: u32,
+    strip_desc: &PixelFormat,
+) -> Result<PixelBuf> {
+    stitch_tile_row_window(tiles, 0, output_width, 0, strip_h, strip_desc)
+}
+
+/// Stitch a cropped horizontal+vertical window of a decoded grid tile-row.
+pub(crate) fn stitch_tile_row_window(
+    tiles: &[PixelBuf],
+    window_x: u32,
+    window_w: u32,
+    local_y0: u32,
     strip_h: u32,
     strip_desc: &PixelFormat,
 ) -> Result<PixelBuf> {
@@ -315,17 +438,43 @@ pub(crate) fn stitch_tile_row(
             )));
         }
     }
-    if (first_w as usize).saturating_mul(tiles.len()) < output_width as usize {
+    if (first_w as usize).saturating_mul(tiles.len()) < (window_x as usize) + (window_w as usize) {
         return Err(at!(Error::Malformed(
             "grid tiles do not cover the declared output dimensions"
         )));
     }
     let bpp = strip_desc.layout().bytes_per_pixel();
-    let mut strip = PixelBuf::new(output_width, strip_h, strip_desc.clone())
+    let mut strip = PixelBuf::new(window_w, strip_h, strip_desc.clone())
         .map_err(|_| at!(Error::OutOfMemory))?;
     {
         let mut sm = strip.as_view_mut();
-        stitch_tile_row_into_view(tiles, &mut sm, output_width as usize, strip_h as usize, bpp);
+        let win_x1 = window_x as usize + window_w as usize;
+        let tile_w = first_w as usize;
+        for (col, tile) in tiles.iter().enumerate() {
+            let tile_x0 = col * tile_w;
+            let tile_x1 = tile_x0 + tile_w;
+            let copy_x0 = tile_x0.max(window_x as usize);
+            let copy_x1 = tile_x1.min(win_x1);
+            if copy_x0 >= copy_x1 {
+                continue;
+            }
+            let src_x = copy_x0 - tile_x0;
+            let dst_x = copy_x0 - window_x as usize;
+            let copy_bytes = (copy_x1 - copy_x0) * bpp;
+            let dst_start = dst_x * bpp;
+            let src_start = src_x * bpp;
+            let tile_view = tile.as_view();
+            let tile_h = tile.height();
+            for dy in 0..strip_h as usize {
+                let src_y = local_y0 as usize + dy;
+                if (src_y as u32) < tile_h {
+                    let src_row = tile_view.row(src_y as u32);
+                    let dst_row = sm.row_mut(dy as u32);
+                    dst_row[dst_start..dst_start + copy_bytes]
+                        .copy_from_slice(&src_row[src_start..src_start + copy_bytes]);
+                }
+            }
+        }
     }
     Ok(strip)
 }

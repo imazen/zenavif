@@ -6,26 +6,26 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif-parse.txt 340 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 45 lines (45 hidden + 0 excluded-feature)
+# files: zenavif-parse.txt 445 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 48 lines (48 hidden + 0 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 1
-#   pub types (struct/enum/trait/alias)        37
+#   pub types (struct/enum/trait/alias)        43
 #   pub consts/statics                         14
 #   free functions                              3
-#   inherent methods                          110
-#   struct fields                             118
+#   inherent methods                          193
+#   struct fields                             129
 #   enum variants                              13
 #   re-exports                                  3
-#   trait roster entries (type × trait)       164
-#   auto-trait-complete types                  35
-#   auto-trait exceptions                       1
+#   trait roster entries (type × trait)       178
+#   auto-trait-complete types                  40
+#   auto-trait exceptions                       2
 #
 # per-module pub lines:
-#   (root)                          299
+#   (root)                          399
 
-## items (299 lines)
+## items (399 lines)
 
 pub mod zenavif_parse
 pub use Stop
@@ -123,6 +123,7 @@ pub fn AvifParser<'data>::alpha_data(&self) -> core::option::Option<Result<alloc
 pub fn AvifParser<'data>::alpha_metadata(&self) -> core::option::Option<Result<AV1Metadata>>
 pub fn AvifParser<'data>::ambient_viewing(&self) -> core::option::Option<&AmbientViewingEnvironment>
 pub fn AvifParser<'data>::animation_color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn AvifParser<'data>::animation_dimensions(&self) -> core::option::Option<(u32, u32)>
 pub fn AvifParser<'data>::animation_exif(&self) -> core::option::Option<Result<alloc::borrow::Cow<'_, [u8]>>>
 pub fn AvifParser<'data>::animation_info(&self) -> core::option::Option<AnimationInfo>
 pub fn AvifParser<'data>::animation_nclx_color_info(&self) -> core::option::Option<&ColorInformation>
@@ -154,6 +155,8 @@ pub fn AvifParser<'data>::grid_config(&self) -> core::option::Option<&GridConfig
 pub fn AvifParser<'data>::grid_tile_count(&self) -> usize
 pub fn AvifParser<'data>::has_alpha_aux_items(&self) -> bool
 pub fn AvifParser<'data>::has_depth_map(&self) -> bool
+pub fn AvifParser<'data>::is_animation_frame_sync(&self, usize) -> core::option::Option<bool>
+pub fn AvifParser<'data>::is_overlay(&self) -> bool
 pub fn AvifParser<'data>::layer_selector(&self) -> core::option::Option<&LayerSelector>
 pub fn AvifParser<'data>::layered_image_indexing(&self) -> core::option::Option<&AV1LayeredImageIndexing>
 pub fn AvifParser<'data>::major_brand(&self) -> &[u8; 4]
@@ -161,13 +164,20 @@ pub fn AvifParser<'data>::mastering_display(&self) -> core::option::Option<&Mast
 pub fn AvifParser<'data>::mirror(&self) -> core::option::Option<&ImageMirror>
 pub fn AvifParser<'data>::nclx_color_info(&self) -> core::option::Option<&ColorInformation>
 pub fn AvifParser<'data>::operating_point(&self) -> core::option::Option<&OperatingPointSelector>
+pub fn AvifParser<'data>::overlay_config(&self) -> core::option::Option<&ImageOverlay>
+pub fn AvifParser<'data>::overlay_layer(&self, usize) -> core::option::Option<OverlayLayerRef<'_, 'data>>
+pub fn AvifParser<'data>::overlay_layer_count(&self) -> usize
 pub fn AvifParser<'data>::pixel_aspect_ratio(&self) -> core::option::Option<&PixelAspectRatio>
+pub fn AvifParser<'data>::pre_transforms(&self) -> &[ItemTransform]
 pub fn AvifParser<'data>::premultiplied_alpha(&self) -> bool
 pub fn AvifParser<'data>::primary_data(&self) -> Result<alloc::borrow::Cow<'_, [u8]>>
 pub fn AvifParser<'data>::primary_metadata(&self) -> Result<AV1Metadata>
 pub fn AvifParser<'data>::rotation(&self) -> core::option::Option<&ImageRotation>
 pub fn AvifParser<'data>::spatial_extents(&self) -> core::option::Option<&ImageSpatialExtents>
 pub fn AvifParser<'data>::tile_data(&self, usize) -> Result<alloc::borrow::Cow<'_, [u8]>>
+pub fn AvifParser<'data>::tile_layer_selector(&self, usize) -> core::option::Option<&LayerSelector>
+pub fn AvifParser<'data>::tile_layered_image_indexing(&self, usize) -> core::option::Option<&AV1LayeredImageIndexing>
+pub fn AvifParser<'data>::tile_operating_point(&self, usize) -> core::option::Option<&OperatingPointSelector>
 pub fn AvifParser<'data>::xmp(&self) -> core::option::Option<Result<alloc::borrow::Cow<'_, [u8]>>>
 #[non_exhaustive] pub struct BoxHeader
 pub const fn BoxHeader::checked_payload_offset(&self) -> core::option::Option<u64>
@@ -252,6 +262,11 @@ pub GridConfig::output_width: u32
 pub GridConfig::rows: u8
 pub struct ImageMirror
 pub ImageMirror::axis: u8
+#[non_exhaustive] pub struct ImageOverlay
+pub ImageOverlay::canvas_fill_value: [u16; 4]
+pub ImageOverlay::layer_offsets: alloc::vec::Vec<(i32, i32)>
+pub ImageOverlay::output_height: u32
+pub ImageOverlay::output_width: u32
 pub struct ImageRotation
 pub ImageRotation::angle: u16
 pub struct ImageSpatialExtents
@@ -262,6 +277,10 @@ pub fn ItemLocation::extents(&self) -> &[ExtentSource]
 pub fn ItemLocation::has_idat_extents(&self) -> bool
 pub fn ItemLocation::is_empty(&self) -> bool
 pub fn ItemLocation::total_known_len(&self) -> core::option::Option<u64>
+#[non_exhaustive] pub struct ItemTransform
+pub ItemTransform::clean_aperture: core::option::Option<CleanAperture>
+pub ItemTransform::mirror: core::option::Option<ImageMirror>
+pub ItemTransform::rotation: core::option::Option<ImageRotation>
 pub struct LayerSelector
 pub LayerSelector::layer_id: u16
 pub struct MasteringDisplayColourVolume
@@ -271,11 +290,53 @@ pub MasteringDisplayColourVolume::primaries: [(u16, u16); 3]
 pub MasteringDisplayColourVolume::white_point: (u16, u16)
 pub struct OperatingPointSelector
 pub OperatingPointSelector::op_index: u8
+pub struct OverlayLayerRef<'parser, 'data>
+pub fn OverlayLayerRef<'parser, 'data>::alpha_data(&self) -> core::option::Option<Result<alloc::borrow::Cow<'parser, [u8]>>>
+pub fn OverlayLayerRef<'parser, 'data>::alpha_tile_data(&self, usize) -> core::option::Option<Result<alloc::borrow::Cow<'parser, [u8]>>>
+pub fn OverlayLayerRef<'parser, 'data>::av1_config(&self) -> core::option::Option<&AV1Config>
+pub fn OverlayLayerRef<'parser, 'data>::clean_aperture(&self) -> core::option::Option<&CleanAperture>
+pub fn OverlayLayerRef<'parser, 'data>::color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn OverlayLayerRef<'parser, 'data>::grid_config(&self) -> core::option::Option<&GridConfig>
+pub fn OverlayLayerRef<'parser, 'data>::grid_tile_count(&self) -> usize
+pub fn OverlayLayerRef<'parser, 'data>::layer_selector(&self) -> core::option::Option<&LayerSelector>
+pub fn OverlayLayerRef<'parser, 'data>::layered_image_indexing(&self) -> core::option::Option<&AV1LayeredImageIndexing>
+pub fn OverlayLayerRef<'parser, 'data>::mirror(&self) -> core::option::Option<&ImageMirror>
+pub fn OverlayLayerRef<'parser, 'data>::nclx_color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn OverlayLayerRef<'parser, 'data>::operating_point(&self) -> core::option::Option<&OperatingPointSelector>
+pub fn OverlayLayerRef<'parser, 'data>::pre_transforms(&self) -> &[ItemTransform]
+pub fn OverlayLayerRef<'parser, 'data>::premultiplied_alpha(&self) -> bool
+pub fn OverlayLayerRef<'parser, 'data>::primary_data(&self) -> Result<alloc::borrow::Cow<'parser, [u8]>>
+pub fn OverlayLayerRef<'parser, 'data>::rotation(&self) -> core::option::Option<&ImageRotation>
+pub fn OverlayLayerRef<'parser, 'data>::spatial_extents(&self) -> core::option::Option<&ImageSpatialExtents>
+pub fn OverlayLayerRef<'parser, 'data>::tile_data(&self, usize) -> Result<alloc::borrow::Cow<'parser, [u8]>>
+pub fn OverlayLayerRef<'parser, 'data>::tile_layer_selector(&self, usize) -> core::option::Option<&LayerSelector>
+pub fn OverlayLayerRef<'parser, 'data>::tile_layered_image_indexing(&self, usize) -> core::option::Option<&AV1LayeredImageIndexing>
+pub fn OverlayLayerRef<'parser, 'data>::tile_operating_point(&self, usize) -> core::option::Option<&OperatingPointSelector>
+#[non_exhaustive] pub struct OwnedAnimationFrame
+pub OwnedAnimationFrame::alpha_data: core::option::Option<alloc::vec::Vec<u8>>
+pub OwnedAnimationFrame::data: alloc::vec::Vec<u8>
+pub OwnedAnimationFrame::duration_ms: u32
+pub OwnedAnimationFrame::is_sync: bool
 pub struct ParseOptions
 pub ParseOptions::lenient: bool
 pub struct PixelAspectRatio
 pub PixelAspectRatio::h_spacing: u32
 pub PixelAspectRatio::v_spacing: u32
+pub struct SeekableAnimationParser<R>
+pub fn SeekableAnimationParser<R>::animation_av1_config(&self) -> core::option::Option<&AV1Config>
+pub fn SeekableAnimationParser<R>::animation_color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn SeekableAnimationParser<R>::animation_dimensions(&self) -> (u32, u32)
+pub fn SeekableAnimationParser<R>::animation_exif(&mut self) -> core::option::Option<Result<alloc::vec::Vec<u8>>>
+pub fn SeekableAnimationParser<R>::animation_info(&self) -> AnimationInfo
+pub fn SeekableAnimationParser<R>::animation_nclx_color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn SeekableAnimationParser<R>::animation_premultiplied_alpha(&self) -> bool
+pub fn SeekableAnimationParser<R>::animation_xmp(&mut self) -> core::option::Option<Result<alloc::vec::Vec<u8>>>
+pub fn SeekableAnimationParser<R>::compatible_brands(&self) -> &[[u8; 4]]
+pub fn SeekableAnimationParser<R>::frame_timing(&self, usize) -> Result<AnimationFrameTiming>
+pub fn SeekableAnimationParser<R>::is_sync_frame(&self, usize) -> bool
+pub fn SeekableAnimationParser<R>::major_brand(&self) -> &[u8; 4]
+pub fn SeekableAnimationParser<R>::new(R, &DecodeConfig, &dyn enough::Stop) -> Result<Self>
+pub fn SeekableAnimationParser<R>::read_frame(&mut self, usize) -> Result<OwnedAnimationFrame>
 pub struct SparseAvifMeta
 pub fn SparseAvifMeta::alpha_extents(&self) -> core::option::Option<&ItemLocation>
 pub fn SparseAvifMeta::alpha_tile_extents(&self, usize) -> core::option::Option<&ItemLocation>
@@ -304,6 +365,7 @@ pub fn SparseAvifMeta::has_depth_map(&self) -> bool
 pub fn SparseAvifMeta::has_gain_map(&self) -> bool
 pub fn SparseAvifMeta::idat_range_in_meta(&self) -> core::option::Option<(usize, usize)>
 pub fn SparseAvifMeta::is_grid(&self) -> bool
+pub fn SparseAvifMeta::is_overlay(&self) -> bool
 pub fn SparseAvifMeta::layer_selector(&self) -> core::option::Option<&LayerSelector>
 pub fn SparseAvifMeta::layered_image_indexing(&self) -> core::option::Option<&AV1LayeredImageIndexing>
 pub fn SparseAvifMeta::major_brand(&self) -> &[u8; 4]
@@ -312,22 +374,60 @@ pub fn SparseAvifMeta::meta_file_offset(&self) -> u64
 pub fn SparseAvifMeta::mirror(&self) -> core::option::Option<&ImageMirror>
 pub fn SparseAvifMeta::nclx_color_info(&self) -> core::option::Option<&ColorInformation>
 pub fn SparseAvifMeta::operating_point(&self) -> core::option::Option<&OperatingPointSelector>
+pub fn SparseAvifMeta::overlay_config(&self) -> core::option::Option<&ImageOverlay>
+pub fn SparseAvifMeta::overlay_descriptor_extents(&self) -> core::option::Option<&ItemLocation>
+pub fn SparseAvifMeta::overlay_layer(&self, usize) -> core::option::Option<&SparseOverlayLayer>
+pub fn SparseAvifMeta::overlay_layer_count(&self) -> usize
+pub fn SparseAvifMeta::overlay_layer_mut(&mut self, usize) -> core::option::Option<&mut SparseOverlayLayer>
 pub fn SparseAvifMeta::parse(&[u8], &[u8], u64, &DecodeConfig, &dyn enough::Stop) -> Result<Self>
 pub fn SparseAvifMeta::parse_gain_map_metadata(&mut self, &[u8]) -> Result<GainMapMetadata>
 pub fn SparseAvifMeta::pixel_aspect_ratio(&self) -> core::option::Option<&PixelAspectRatio>
+pub fn SparseAvifMeta::pre_transforms(&self) -> &[ItemTransform]
 pub fn SparseAvifMeta::premultiplied_alpha(&self) -> bool
 pub fn SparseAvifMeta::primary_extents(&self) -> &ItemLocation
 pub fn SparseAvifMeta::resolve_grid(&mut self, &[u8]) -> Result<GridConfig>
+pub fn SparseAvifMeta::resolve_overlay(&mut self, &[u8]) -> Result<ImageOverlay>
 pub fn SparseAvifMeta::rotation(&self) -> core::option::Option<&ImageRotation>
 pub fn SparseAvifMeta::spatial_extents(&self) -> core::option::Option<&ImageSpatialExtents>
 pub fn SparseAvifMeta::tile_av1_config(&self) -> core::option::Option<&AV1Config>
 pub fn SparseAvifMeta::tile_extents(&self, usize) -> core::option::Option<&ItemLocation>
+pub fn SparseAvifMeta::tile_layer_selector(&self, usize) -> core::option::Option<&LayerSelector>
+pub fn SparseAvifMeta::tile_layered_image_indexing(&self, usize) -> core::option::Option<&AV1LayeredImageIndexing>
+pub fn SparseAvifMeta::tile_operating_point(&self, usize) -> core::option::Option<&OperatingPointSelector>
+pub fn SparseAvifMeta::tile_spatial_extents(&self) -> core::option::Option<&ImageSpatialExtents>
 pub fn SparseAvifMeta::xmp_extents(&self) -> core::option::Option<&ItemLocation>
+pub struct SparseOverlayLayer
+pub fn SparseOverlayLayer::alpha_extents(&self) -> core::option::Option<&ItemLocation>
+pub fn SparseOverlayLayer::alpha_tile_extents(&self, usize) -> core::option::Option<&ItemLocation>
+pub fn SparseOverlayLayer::av1_config(&self) -> core::option::Option<&AV1Config>
+pub fn SparseOverlayLayer::clean_aperture(&self) -> core::option::Option<&CleanAperture>
+pub fn SparseOverlayLayer::color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn SparseOverlayLayer::grid_config(&self) -> core::option::Option<&GridConfig>
+pub fn SparseOverlayLayer::grid_descriptor_extents(&self) -> core::option::Option<&ItemLocation>
+pub fn SparseOverlayLayer::grid_tile_count(&self) -> usize
+pub fn SparseOverlayLayer::is_grid(&self) -> bool
+pub fn SparseOverlayLayer::layer_selector(&self) -> core::option::Option<&LayerSelector>
+pub fn SparseOverlayLayer::layered_image_indexing(&self) -> core::option::Option<&AV1LayeredImageIndexing>
+pub fn SparseOverlayLayer::mirror(&self) -> core::option::Option<&ImageMirror>
+pub fn SparseOverlayLayer::nclx_color_info(&self) -> core::option::Option<&ColorInformation>
+pub fn SparseOverlayLayer::operating_point(&self) -> core::option::Option<&OperatingPointSelector>
+pub fn SparseOverlayLayer::pre_transforms(&self) -> &[ItemTransform]
+pub fn SparseOverlayLayer::premultiplied_alpha(&self) -> bool
+pub fn SparseOverlayLayer::primary_extents(&self) -> &ItemLocation
+pub fn SparseOverlayLayer::resolve_grid(&mut self, &[u8]) -> Result<GridConfig>
+pub fn SparseOverlayLayer::rotation(&self) -> core::option::Option<&ImageRotation>
+pub fn SparseOverlayLayer::spatial_extents(&self) -> core::option::Option<&ImageSpatialExtents>
+pub fn SparseOverlayLayer::tile_av1_config(&self) -> core::option::Option<&AV1Config>
+pub fn SparseOverlayLayer::tile_extents(&self, usize) -> core::option::Option<&ItemLocation>
+pub fn SparseOverlayLayer::tile_layer_selector(&self, usize) -> core::option::Option<&LayerSelector>
+pub fn SparseOverlayLayer::tile_layered_image_indexing(&self, usize) -> core::option::Option<&AV1LayeredImageIndexing>
+pub fn SparseOverlayLayer::tile_operating_point(&self, usize) -> core::option::Option<&OperatingPointSelector>
+pub fn SparseOverlayLayer::tile_spatial_extents(&self) -> core::option::Option<&ImageSpatialExtents>
 pub fn parse_box_header(&[u8], u64, core::option::Option<u64>) -> Result<BoxHeader>
 pub fn parse_exif_payload(&[u8]) -> Result<&[u8]>
 pub type Result<T, E> = core::result::Result<T, E>
 
-## trait impls (39 types)
+## trait impls (43 types)
 
 (bool, bool): From<ChromaSubsampling>
 AV1Config: Clone, Debug, Eq, PartialEq
@@ -356,20 +456,25 @@ GainMapChannel: Clone, Copy, Debug, Eq, From<&zenpixels::color::GainMapComponent
 GainMapMetadata: Clone, Debug, Eq, From<&zenpixels::color::GainMapMetadata>, PartialEq
 GridConfig: Clone, Debug, PartialEq
 ImageMirror: Clone, Copy, Debug, Eq, PartialEq
+ImageOverlay: Clone, Debug, Eq, PartialEq
 ImageRotation: Clone, Copy, Debug, Eq, PartialEq
 ImageSpatialExtents: Clone, Copy, Debug, Eq, PartialEq
 ItemLocation: Clone, Debug, Eq, PartialEq
+ItemTransform: Clone, Copy, Debug, Default, Eq, PartialEq
 LayerSelector: Clone, Copy, Debug, Eq, PartialEq
 MasteringDisplayColourVolume: Clone, Copy, Debug, Eq, PartialEq
 OperatingPointSelector: Clone, Copy, Debug, Eq, PartialEq
+OwnedAnimationFrame: Clone, Debug
 ParseOptions: Clone, Copy, Debug, Default
 PixelAspectRatio: Clone, Copy, Debug, Eq, PartialEq
 SparseAvifMeta: Clone, Debug
+SparseOverlayLayer: Clone, Debug
 core::io::error::Error: From<Error>
 zenpixels::color::GainMapComponent: TryFrom<&GainMapChannel>
 zenpixels::color::GainMapMetadata: TryFrom<&GainMapMetadata>
 
 ## auto traits
 
-35 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+40 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 Error: !RefUnwindSafe !UnwindSafe
+SeekableAnimationParser<R>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe

@@ -158,23 +158,49 @@ impl ManagedAvifDecoder {
     /// dimensions, color info, ICC profile, EXIF, XMP, orientation, and HDR metadata.
     /// Does NOT do full AV1 frame decoding.
     pub fn probe_info(&self) -> Result<ImageInfo> {
-        let primary_data = self
-            .parser
-            .primary_data()
-            .map_err(|e| e.map_error(Error::Parse))?;
-        if primary_data.is_empty() && self.parser.animation_info().is_some() {
-            return self.probe_animation_info();
+        if self.parser.overlay_config().is_none() && self.parser.grid_config().is_none() {
+            let primary_data = self
+                .parser
+                .primary_data()
+                .map_err(|e| e.map_error(Error::Parse))?;
+            if primary_data.is_empty() && self.parser.animation_info().is_some() {
+                return self.probe_animation_info();
+            }
         }
-        // Get dimensions from grid config or AV1 sequence header
-        let (width, height) = if let Some(grid) = self.parser.grid_config() {
+        // Get dimensions from overlay config, grid config, or AV1 sequence header.
+        let (width, height) = if let Some(ovl) = self.parser.overlay_config() {
+            (ovl.output_width, ovl.output_height)
+        } else if let Some(grid) = self.parser.grid_config() {
             (grid.output_width, grid.output_height)
+        } else if (self.parser.operating_point().is_some()
+            || self
+                .parser
+                .layer_selector()
+                .is_some_and(|l| l.layer_id != 0xFFFF))
+            && let Some(ispe) = self.parser.spatial_extents()
+        {
+            (ispe.width, ispe.height)
         } else {
+            let primary_data = self
+                .parser
+                .primary_data()
+                .map_err(|e| e.map_error(Error::Parse))?;
             let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(&primary_data)
                 .map_err(|e| e.map_error(Error::Parse))?;
             (meta.max_frame_width.get(), meta.max_frame_height.get())
         };
 
-        let has_alpha = self.parser.alpha_metadata().is_some();
+        let has_alpha = if let Some(ovl) = self.parser.overlay_config() {
+            self.parser.alpha_data().is_some()
+                || ovl.canvas_fill_value[3] < u16::MAX
+                || (0..self.parser.overlay_layer_count()).any(|i| {
+                    self.parser
+                        .overlay_layer(i)
+                        .is_some_and(|l| l.alpha_data().is_some() || l.alpha_tile_data(0).is_some())
+                })
+        } else {
+            self.parser.alpha_metadata().is_some()
+        };
 
         // AV1 config for bit depth
         let bit_depth = self.parser.av1_config().map(|c| c.bit_depth).unwrap_or(8);
@@ -216,6 +242,26 @@ impl ManagedAvifDecoder {
             })
             .unwrap_or(ChromaSampling::Cs420);
 
+        let tx_chroma = if self.parser.is_overlay() {
+            ChromaSampling::Cs444
+        } else {
+            chroma_sampling
+        };
+        let (width, height) = crate::overlay::apply_transforms_to_dims(
+            width,
+            height,
+            self.parser.pre_transforms(),
+            tx_chroma,
+            self.apply_clean_aperture,
+        )?;
+        let (width, height, _) = crate::clap::CleanApertureCrop::resolve_dims(
+            width,
+            height,
+            self.parser.clean_aperture().copied(),
+            tx_chroma,
+            self.apply_clean_aperture,
+        )?;
+
         Ok(ImageInfo {
             width,
             height,
@@ -253,7 +299,10 @@ impl ManagedAvifDecoder {
     /// Probe primary (single-frame or grid) metadata for the FFI decoder (`unsafe-asm`),
     /// deriving bitstream fields from `primary_metadata()` or tile 0 for grids.
     #[cfg(feature = "unsafe-asm")]
-    pub(crate) fn probe_ffi_info(parser: &zenavif_parse::AvifParser<'_>) -> Result<ImageInfo> {
+    pub(crate) fn probe_ffi_info(
+        parser: &zenavif_parse::AvifParser<'_>,
+        apply_clean_aperture: bool,
+    ) -> Result<ImageInfo> {
         let (width, height, metadata) = if let Some(grid) = parser.grid_config() {
             let tile0 = parser.tile_data(0).map_err(|e| e.map_error(Error::Parse))?;
             let meta = zenavif_parse::AV1Metadata::parse_av1_bitstream(&tile0)
@@ -287,6 +336,14 @@ impl ManagedAvifDecoder {
             ColorPrimaries(metadata.color_primaries),
             TransferCharacteristics(metadata.transfer_characteristics),
         );
+
+        let (width, height, _) = crate::clap::CleanApertureCrop::resolve_dims(
+            width,
+            height,
+            parser.clean_aperture().copied(),
+            chroma_sampling,
+            apply_clean_aperture,
+        )?;
 
         Ok(ImageInfo {
             width,

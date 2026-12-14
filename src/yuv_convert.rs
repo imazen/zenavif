@@ -1602,7 +1602,127 @@ pub(crate) fn yuv16_to_rgbx_strip<P: StripPixel>(
     out: &mut [P],
 ) {
     let mut scratch = YuvScratch::default();
+    yuv16_to_rgbx_strip_with_scratch(
+        sampling,
+        y_plane,
+        y_stride,
+        u_plane,
+        u_stride,
+        v_plane,
+        v_stride,
+        width,
+        total_height,
+        y_start,
+        strip_height,
+        range,
+        matrix,
+        bit_depth,
+        out,
+        &mut scratch,
+    );
+}
 
+/// 8-bit dispatch over sampling enum, generic over [`StripPixel`], reusing a
+/// caller-provided [`YuvScratch`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn yuv8_to_rgbx_strip_with_scratch<P: StripPixel>(
+    sampling: ChromaSubsampling,
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    u_stride: usize,
+    v_plane: &[u8],
+    v_stride: usize,
+    width: usize,
+    total_height: usize,
+    y_start: usize,
+    strip_height: usize,
+    range: YuvRange,
+    matrix: YuvMatrix,
+    out: &mut [P],
+    scratch: &mut YuvScratch,
+) {
+    match sampling {
+        ChromaSubsampling::Cs420 => incant!(
+            yuv420_strip_kernel::<u8, P>(
+                y_plane,
+                y_stride,
+                u_plane,
+                u_stride,
+                v_plane,
+                v_stride,
+                width,
+                total_height,
+                y_start,
+                strip_height,
+                range,
+                matrix,
+                8,
+                out,
+                scratch
+            ),
+            [v4x, v4, v3, neon, wasm128, scalar]
+        ),
+        ChromaSubsampling::Cs422 => incant!(
+            yuv422_strip_kernel::<u8, P>(
+                y_plane,
+                y_stride,
+                u_plane,
+                u_stride,
+                v_plane,
+                v_stride,
+                width,
+                y_start,
+                strip_height,
+                range,
+                matrix,
+                8,
+                out,
+                scratch
+            ),
+            [v4x, v4, v3, neon, wasm128, scalar]
+        ),
+        ChromaSubsampling::Cs444 => incant!(
+            yuv444_strip_kernel::<u8, P>(
+                y_plane,
+                y_stride,
+                u_plane,
+                u_stride,
+                v_plane,
+                v_stride,
+                width,
+                y_start,
+                strip_height,
+                range,
+                matrix,
+                8,
+                out
+            ),
+            [v4x, v4, v3, neon, wasm128, scalar]
+        ),
+    }
+}
+
+/// Same as [`yuv16_to_rgbx_strip`] reusing a caller-provided [`YuvScratch`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn yuv16_to_rgbx_strip_with_scratch<P: StripPixel>(
+    sampling: ChromaSubsampling,
+    y_plane: &[u16],
+    y_stride: usize,
+    u_plane: &[u16],
+    u_stride: usize,
+    v_plane: &[u16],
+    v_stride: usize,
+    width: usize,
+    total_height: usize,
+    y_start: usize,
+    strip_height: usize,
+    range: YuvRange,
+    matrix: YuvMatrix,
+    bit_depth: u8,
+    out: &mut [P],
+    scratch: &mut YuvScratch,
+) {
     match sampling {
         ChromaSubsampling::Cs420 => incant!(
             yuv420_strip_kernel::<u16, P>(
@@ -1620,7 +1740,7 @@ pub(crate) fn yuv16_to_rgbx_strip<P: StripPixel>(
                 matrix,
                 bit_depth,
                 out,
-                &mut scratch
+                scratch
             ),
             [v4x, v4, v3, neon, wasm128, scalar]
         ),
@@ -1639,7 +1759,7 @@ pub(crate) fn yuv16_to_rgbx_strip<P: StripPixel>(
                 matrix,
                 bit_depth,
                 out,
-                &mut scratch
+                scratch
             ),
             [v4x, v4, v3, neon, wasm128, scalar]
         ),

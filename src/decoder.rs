@@ -618,7 +618,10 @@ impl AvifDecoder {
         // error surface from the decode pipeline (carrying its whereat trace)
         // instead of as an eager container-parse rejection at construction.
         // See tests/whereat_trace_preservation.rs.
-        let info = match crate::decoder_managed::ManagedAvifDecoder::probe_ffi_info(&parser) {
+        let info = match crate::decoder_managed::ManagedAvifDecoder::probe_ffi_info(
+            &parser,
+            config.apply_clean_aperture,
+        ) {
             Ok(info) => {
                 // Reject oversized frames up front when a limit is configured.
                 if config.frame_size_limit > 0 {
@@ -684,30 +687,44 @@ impl AvifDecoder {
                     .tile_data(i)
                     .map_err(|e| e.map_error(Error::Parse))?;
                 let (tile_px, tile_info) =
-                    self.decode_coded_item(&data, FrameSupplements::default(), stop)?;
+                    self.decode_coded_item(&data, FrameSupplements::default(), false, stop)?;
                 if first_tile_info.is_none() {
                     first_tile_info = Some(tile_info);
                 }
                 tiles.push(tile_px);
             }
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-            let stitched = crate::decoder_managed::grid::stitch_tile_images(
+            let mut stitched = crate::decoder_managed::grid::stitch_tile_images(
                 tiles,
                 usize::from(grid.columns),
                 width as usize,
                 height as usize,
                 self.config.alloc_pref,
             )?;
-            if let Some(mut info) = first_tile_info {
-                info.width = width;
-                info.height = height;
+            let (out_w, out_h) = if let Some(ref mut info) = first_tile_info {
+                let (cw, ch, clap_crop) = crate::clap::CleanApertureCrop::resolve_dims(
+                    width,
+                    height,
+                    self.parser.clean_aperture().copied(),
+                    info.chroma_sampling,
+                    self.config.apply_clean_aperture,
+                )?;
+                if let Some(crop) = clap_crop {
+                    stitched = crop.apply(stitched, self.config.alloc_pref, stop)?;
+                }
+                info.width = cw;
+                info.height = ch;
                 info.has_alpha = false;
                 info.exif = std::mem::take(&mut self.info.exif);
                 info.xmp = std::mem::take(&mut self.info.xmp);
                 info.gain_map = std::mem::take(&mut self.info.gain_map);
                 info.depth_map = std::mem::take(&mut self.info.depth_map);
-                self.info = info;
-            }
+                self.info = info.clone();
+                (cw, ch)
+            } else {
+                (width, height)
+            };
+            let _ = (out_w, out_h);
             return Ok(stitched);
         }
         let primary_data = self
@@ -720,7 +737,8 @@ impl AvifDecoder {
             gain_map: self.info.gain_map.clone(),
             depth_map: self.info.depth_map.clone(),
         };
-        let (pixels, info) = self.decode_coded_item(&primary_data, sup, stop)?;
+        let (pixels, info) =
+            self.decode_coded_item(&primary_data, sup, self.config.apply_clean_aperture, stop)?;
         self.info = info;
         Ok(pixels)
     }
@@ -729,6 +747,7 @@ impl AvifDecoder {
         &self,
         data: &[u8],
         sup: FrameSupplements,
+        apply_clean_aperture: bool,
         stop: &(impl Stop + ?Sized),
     ) -> Result<(PixelBuf, ImageInfo)> {
         let mut ffi_dec = FfiFrameDecoder::new(&self.config);
@@ -746,6 +765,7 @@ impl AvifDecoder {
         let opts = FrameConvertOpts {
             prefer_8bit: self.config.prefer_8bit,
             native_gray: false,
+            apply_clean_aperture,
             alloc_pref: self.config.alloc_pref,
         };
         convert_ffi_to_image(primary, alpha, props, sup, opts, stop)
@@ -792,7 +812,7 @@ pub(crate) fn convert_ffi_to_image(
     let chroma_sampling = ffi_chroma_sampling(color_picture.layout());
     let has_alpha = alpha.is_some();
 
-    let info = ImageInfo {
+    let mut info = ImageInfo {
         width,
         height,
         bit_depth,
@@ -816,6 +836,13 @@ pub(crate) fn convert_ffi_to_image(
         gain_map: sup.gain_map,
         depth_map: sup.depth_map,
     };
+    let (cropped_w, cropped_h, clap_crop) = crate::clap::CleanApertureCrop::resolve_dims(
+        info.width,
+        info.height,
+        info.clean_aperture,
+        info.chroma_sampling,
+        opts.apply_clean_aperture,
+    )?;
 
     let resolved =
         resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
@@ -945,6 +972,12 @@ pub(crate) fn convert_ffi_to_image(
                 premultiplied,
             )?;
         }
+    }
+
+    if let Some(crop) = clap_crop {
+        image = crop.apply(image, opts.alloc_pref, stop)?;
+        info.width = cropped_w;
+        info.height = cropped_h;
     }
 
     if opts.prefer_8bit && bit_depth > 8 {

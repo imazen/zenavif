@@ -1,36 +1,65 @@
-//! Cache-optimal strip-based YUV→RGB conversion.
+//! Cache-optimal strip-based YUV→RGB(A)/Gray conversion.
 //!
-//! [`StripConverter`] holds decoded YUV frames from rav1d-safe and converts
-//! them to RGB(A) in cache-friendly strips rather than allocating a full-frame
-//! output buffer. For a 4K image this eliminates a ~33 MB RGBA allocation and
-//! reduces the working set from >1 MB to ~330 KB (16 rows × 4K width).
-//!
-//! The converter fuses chroma upsampling, YUV→RGB matrix, alpha attachment,
-//! and unpremultiply into a single pass per strip, keeping the output data
-//! hot in L1/L2 cache.
+//! [`StripConverter`] holds decoded YUV frames (from `rav1d-safe` or
+//! `zenav1-aom`) and converts them to RGB(A)/Gray in cache-friendly strips
+//! rather than allocating a full-frame output buffer. Supports 8-bit, 10-bit,
+//! and 12-bit planar YUV (4:2:0, 4:2:2, 4:4:4) as well as monochrome (4:0:0),
+//! optional alpha + premultiplication, `prefer_8bit`, `native_gray`, and `clap`
+//! cropping.
 
-// WIP: strip converter is implemented and tested but not yet wired into the public API
-#![allow(dead_code)]
 #![deny(unsafe_code)]
 
+use crate::alloc_util::{AllocPref, alloc_zeroed};
+use crate::convert::{
+    full_range_code_map, limited_to_full_8, limited_to_full_16, nearest_u8, state_widened_depth,
+    unpremultiply8, unpremultiply16,
+};
 use crate::error::{Error, Result};
 use crate::image::{ChromaSampling, ColorRange};
-use crate::yuv_convert::{self, YuvMatrix, YuvRange};
-use rgb::{Rgb, Rgba};
+use crate::yuv_convert::{self, ChromaSubsampling, YuvMatrix, YuvRange};
+use rav1d_safe::{Frame, Planes};
+use rgb::{Gray, Rgb, Rgba};
 use whereat::at;
 use zenpixels::{PixelBuf, PixelFormat};
 
-use rav1d_safe::{Frame, Planes};
+/// Decoded primary + optional alpha frame source held by [`StripConverter`].
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum StripFrameSource {
+    Rav1d {
+        primary: Frame,
+        alpha: Option<Frame>,
+    },
+    #[cfg(feature = "zenav1-aom")]
+    Aom {
+        primary: Box<aom_decode::frame::FrameDecode>,
+        alpha: Option<Box<aom_decode::frame::FrameDecode>>,
+    },
+}
+
+/// Parameters controlling per-strip conversion.
+#[derive(Clone, Copy)]
+pub(crate) struct StripConfig {
+    pub(crate) chroma_sampling: ChromaSampling,
+    pub(crate) bit_depth: u8,
+    pub(crate) yuv_range: YuvRange,
+    pub(crate) yuv_matrix: YuvMatrix,
+    pub(crate) alpha_range: ColorRange,
+    pub(crate) alpha_bit_depth: u8,
+    pub(crate) premultiplied: bool,
+    pub(crate) native_gray: bool,
+    pub(crate) prefer_8bit: bool,
+    pub(crate) buffer_width: usize,
+    pub(crate) buffer_height: usize,
+    pub(crate) pre_clap_width: usize,
+    pub(crate) pre_clap_height: usize,
+    pub(crate) crop_x: usize,
+    pub(crate) crop_y: usize,
+    pub(crate) display_width: usize,
+    pub(crate) display_height: usize,
+    pub(crate) alloc_pref: AllocPref,
+}
 
 /// Holds decoded YUV frames and converts strips on demand.
-///
-/// For 8-bit images, strips are converted using the custom SIMD-capable
-/// YUV conversion functions with correct bilinear chroma upsampling at
-/// strip boundaries (the full plane data is always available).
-///
-/// For 16-bit images, the full frame is converted at construction time
-/// and strips are sliced from the result. This is a fallback until
-/// 16-bit strip conversion is implemented.
 pub(crate) struct StripConverter {
     state: ConversionState,
     scratch: yuv_convert::YuvScratch,
@@ -41,86 +70,42 @@ pub(crate) struct StripConverter {
 
 #[allow(clippy::large_enum_variant)]
 enum ConversionState {
-    /// 8-bit: hold decoded frames, convert strips on demand.
-    Frames8 {
-        primary: Frame,
-        alpha: Option<Frame>,
-        chroma_sampling: ChromaSampling,
-        yuv_range: YuvRange,
-        yuv_matrix: YuvMatrix,
-        alpha_range: ColorRange,
-        premultiplied: bool,
-        #[allow(dead_code)]
-        buffer_width: usize,
-        buffer_height: usize,
+    /// True per-strip YUV→RGB(A)/Gray conversion (8/10/12-bit, planar or mono).
+    Streaming {
+        source: StripFrameSource,
+        cfg: StripConfig,
     },
-    /// 16-bit or monochrome: fully converted, slice strips.
+    /// Fallback (e.g. GBR identity matrix or FFI backend): slice from converted buffer.
     FullPixels(PixelBuf),
 }
 
 impl StripConverter {
-    /// Create a strip converter from decoded frames, if the format supports
-    /// per-strip conversion.
+    /// Create a streaming strip converter for 8/10/12-bit planar or monochrome frames.
     ///
-    /// For 8-bit color images, the frames are held and converted per-strip.
-    /// For formats without a strip path (16-bit, monochrome) the frames are
-    /// handed back in `Err` so the caller can run the full-conversion
-    /// fallback ([`Self::new_from_pixels`]) instead.
-    ///
-    /// Untrusted-input note (zenavif#18): this used to `panic!` on
-    /// unsupported (bit_depth, chroma) combinations. Since both values are
-    /// derived from the decoded (attacker-supplied) bitstream, a mismatch
-    /// between a caller's gate and this check must degrade to the fallback
-    /// path, never abort the process.
-    // result_large_err: the Ok variant holds the same frames plus more, so
-    // boxing the Err tuple would shrink nothing overall; this runs once per
-    // decoded image, not in a loop.
-    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
-    pub fn try_new(
-        primary: Frame,
-        alpha: Option<Frame>,
-        chroma_sampling: ChromaSampling,
-        yuv_range: YuvRange,
-        yuv_matrix: YuvMatrix,
-        alpha_range: ColorRange,
-        premultiplied: bool,
-        display_width: usize,
-        display_height: usize,
-        buffer_width: usize,
-        buffer_height: usize,
+    /// Returns `Err(source)` if the frame planes do not match the expected
+    /// depth/layout so the caller can fall back cleanly.
+    #[allow(clippy::result_large_err)]
+    pub fn try_new_from_source(
+        source: StripFrameSource,
+        cfg: StripConfig,
         descriptor: PixelFormat,
-    ) -> Result<Self, (Frame, Option<Frame>)> {
-        let bit_depth = primary.bit_depth();
-
-        if bit_depth == 8 && !matches!(chroma_sampling, ChromaSampling::Monochrome) {
-            Ok(StripConverter {
-                state: ConversionState::Frames8 {
-                    primary,
-                    alpha,
-                    chroma_sampling,
-                    yuv_range,
-                    yuv_matrix,
-                    alpha_range,
-                    premultiplied,
-                    buffer_width,
-                    buffer_height,
-                },
-                scratch: yuv_convert::YuvScratch::default(),
-                descriptor,
-                display_width,
-                display_height,
-            })
-        } else {
-            // No strip path for this format (16-bit or monochrome): hand
-            // the frames back for full conversion + new_from_pixels.
-            Err((primary, alpha))
+    ) -> Result<Self, StripFrameSource> {
+        if !matches!(cfg.bit_depth, 8 | 10 | 12) {
+            return Err(source);
         }
+        if !validate_source_planes(&source, cfg.bit_depth, cfg.chroma_sampling) {
+            return Err(source);
+        }
+        Ok(StripConverter {
+            state: ConversionState::Streaming { source, cfg },
+            scratch: yuv_convert::YuvScratch::default(),
+            descriptor,
+            display_width: cfg.display_width,
+            display_height: cfg.display_height,
+        })
     }
 
-    /// Create a strip converter from already-converted pixels.
-    ///
-    /// Used for 16-bit and monochrome images where strip conversion
-    /// is not yet implemented.
+    /// Create a strip converter from already-converted pixels (fallback path).
     pub fn new_from_pixels(pixels: PixelBuf) -> Self {
         let w = pixels.width() as usize;
         let h = pixels.height() as usize;
@@ -146,316 +131,747 @@ impl StripConverter {
         self.display_height
     }
 
-    /// Returns true if this converter does actual strip conversion
-    /// (vs. slicing from a fully-converted buffer).
-    #[allow(dead_code)]
+    /// Returns true if this converter converts strips on demand rather than
+    /// slicing from a pre-materialized full pixel buffer.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_true_streaming(&self) -> bool {
-        matches!(self.state, ConversionState::Frames8 { .. })
+        matches!(self.state, ConversionState::Streaming { .. })
     }
 
-    /// Compute optimal strip height for cache efficiency.
-    ///
-    /// Targets keeping the working set (YUV input + RGB output for the strip)
-    /// within L2 cache (~256 KB). For YUV420, strip height must be even.
+    /// Compute optimal strip height for L2 cache efficiency (~256 KB working set).
+    /// For YUV420, strip height is rounded to an even number.
     pub fn optimal_strip_height(&self) -> usize {
         let width = self.display_width;
         let bpp = self.descriptor.layout().bytes_per_pixel();
-        // Bytes per row of output
         let row_bytes_out = width * bpp;
-        // Approximate bytes per row of input (Y + U/2 + V/2 for 420)
-        let row_bytes_in = width + width; // conservative: Y + U + V at worst
+        let in_sample_bytes = match &self.state {
+            ConversionState::Streaming { cfg, .. } if cfg.bit_depth > 8 => 2,
+            _ => 1,
+        };
+        let row_bytes_in = width * 2 * in_sample_bytes;
         let total_per_row = row_bytes_out + row_bytes_in;
 
-        // Target ~256 KB working set (fits in L2)
         let target_bytes: usize = 256 * 1024;
         let mut h = target_bytes.checked_div(total_per_row).unwrap_or(16);
-
-        // Clamp to reasonable bounds
         h = h.clamp(2, 64);
 
-        // For YUV420, strip height must be even (2 luma rows per chroma row)
-        if let ConversionState::Frames8 {
-            chroma_sampling: ChromaSampling::Cs420,
+        if let ConversionState::Streaming {
+            cfg:
+                StripConfig {
+                    chroma_sampling: ChromaSampling::Cs420,
+                    ..
+                },
             ..
         } = &self.state
         {
-            h &= !1; // round down to even
+            h &= !1;
             if h == 0 {
                 h = 2;
             }
         }
-
         h
     }
 
-    /// Convert a strip of rows, writing into the provided `PixelBuf`.
-    ///
-    /// The buffer must have dimensions `(display_width, strip_height)` and
-    /// a compatible descriptor.
+    /// Convert `strip_height` rows starting at `y_start` into `out_buf`.
     pub fn convert_strip(
         &mut self,
         y_start: usize,
         strip_height: usize,
         out_buf: &mut PixelBuf,
     ) -> Result<()> {
+        if strip_height == 0 {
+            return Ok(());
+        }
+        if y_start
+            .checked_add(strip_height)
+            .is_none_or(|end| end > self.display_height)
+        {
+            return Err(at!(Error::InvalidBuffer(
+                "strip row range exceeds display height".into(),
+            )));
+        }
+        if (out_buf.width() as usize) < self.display_width
+            || (out_buf.height() as usize) < strip_height
+        {
+            return Err(at!(Error::InvalidBuffer(
+                "strip output buffer is smaller than strip dimensions".into(),
+            )));
+        }
+
         match &self.state {
-            ConversionState::Frames8 {
-                primary,
-                alpha,
-                chroma_sampling,
-                yuv_range,
-                yuv_matrix,
-                alpha_range,
-                premultiplied,
-                buffer_width: _,
-                buffer_height,
-            } => Self::convert_strip_8bit(
-                self.display_width,
+            ConversionState::Streaming { source, cfg } => convert_streaming_strip(
+                source,
+                *cfg,
                 &mut self.scratch,
-                primary,
-                alpha.as_ref(),
-                *chroma_sampling,
-                *yuv_range,
-                *yuv_matrix,
-                *alpha_range,
-                *premultiplied,
-                *buffer_height,
                 y_start,
                 strip_height,
                 out_buf,
             ),
             ConversionState::FullPixels(pixels) => {
-                // Copy the strip from the full pixel buffer
                 let bpp = pixels.format().layout().bytes_per_pixel();
                 let src_slice = pixels.as_view();
                 let mut dst = out_buf.as_view_mut();
-                let width = self.display_width;
+                let copy_bytes = self.display_width * bpp;
                 for row in 0..strip_height {
                     let src_row = src_slice.row((y_start + row) as u32);
                     let dst_row = dst.row_mut(row as u32);
-                    let copy_bytes = width * bpp;
                     dst_row[..copy_bytes].copy_from_slice(&src_row[..copy_bytes]);
                 }
                 Ok(())
             }
         }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn convert_strip_8bit(
-        width: usize,
-        scratch: &mut yuv_convert::YuvScratch,
-        primary: &Frame,
-        alpha: Option<&Frame>,
-        chroma_sampling: ChromaSampling,
-        yuv_range: YuvRange,
-        yuv_matrix: YuvMatrix,
-        alpha_range: ColorRange,
-        premultiplied: bool,
-        buffer_height: usize,
-        y_start: usize,
-        strip_height: usize,
-        out_buf: &mut PixelBuf,
-    ) -> Result<()> {
-        let Planes::Depth8(planes) = primary.planes() else {
-            return Err(at!(Error::Decode {
-                code: -1,
-                msg: "Expected 8-bit planes",
-            }));
-        };
-
-        let y_view = planes.y();
-        if !matches!(chroma_sampling, ChromaSampling::Cs444) {
-            scratch
-                .try_prepare_8(width)
-                .map_err(|_| at!(Error::OutOfMemory))?;
+fn validate_source_planes(
+    source: &StripFrameSource,
+    bit_depth: u8,
+    chroma: ChromaSampling,
+) -> bool {
+    match source {
+        StripFrameSource::Rav1d { primary, alpha } => {
+            let primary_ok = match (bit_depth, primary.planes()) {
+                (8, Planes::Depth8(p)) => {
+                    matches!(chroma, ChromaSampling::Monochrome)
+                        || (p.u().is_some() && p.v().is_some())
+                }
+                (10 | 12, Planes::Depth16(p)) => {
+                    matches!(chroma, ChromaSampling::Monochrome)
+                        || (p.u().is_some() && p.v().is_some())
+                }
+                _ => false,
+            };
+            let alpha_ok = match alpha {
+                None => true,
+                Some(a) if bit_depth == 8 => matches!(a.planes(), Planes::Depth8(_)),
+                Some(a) => matches!(a.planes(), Planes::Depth16(_)),
+            };
+            primary_ok && alpha_ok
         }
-
-        let has_alpha = alpha.is_some();
-
-        if has_alpha {
-            // Convert YUV → RGBA8 (alpha=255), then overwrite alpha channel
-            let mut view = out_buf.as_view_mut();
-            let mut img = crate::pixel::as_imgref_mut::<Rgba<u8>>(&mut view).ok_or_else(|| {
-                at!(Error::Decode {
-                    code: -1,
-                    msg: "expected RGBA8 buffer for alpha image",
-                })
-            })?;
-            let out_rgba = img.buf_mut();
-
-            let u_view = planes
-                .u()
-                .ok_or_else(|| at!(Error::Malformed("Missing U plane")))?;
-            let v_view = planes
-                .v()
-                .ok_or_else(|| at!(Error::Malformed("Missing V plane")))?;
-
-            match chroma_sampling {
-                ChromaSampling::Cs420 => yuv_convert::yuv420_to_rgba8_strip_with_scratch(
-                    y_view.as_slice(),
-                    y_view.stride(),
-                    u_view.as_slice(),
-                    u_view.stride(),
-                    v_view.as_slice(),
-                    v_view.stride(),
-                    width,
-                    buffer_height,
-                    y_start,
-                    strip_height,
-                    yuv_range,
-                    yuv_matrix,
-                    out_rgba,
-                    scratch,
-                ),
-                ChromaSampling::Cs422 => yuv_convert::yuv422_to_rgba8_strip_with_scratch(
-                    y_view.as_slice(),
-                    y_view.stride(),
-                    u_view.as_slice(),
-                    u_view.stride(),
-                    v_view.as_slice(),
-                    v_view.stride(),
-                    width,
-                    y_start,
-                    strip_height,
-                    yuv_range,
-                    yuv_matrix,
-                    out_rgba,
-                    scratch,
-                ),
-                ChromaSampling::Cs444 => yuv_convert::yuv444_to_rgba8_strip(
-                    y_view.as_slice(),
-                    y_view.stride(),
-                    u_view.as_slice(),
-                    u_view.stride(),
-                    v_view.as_slice(),
-                    v_view.stride(),
-                    width,
-                    y_start,
-                    strip_height,
-                    yuv_range,
-                    yuv_matrix,
-                    out_rgba,
-                ),
-                ChromaSampling::Monochrome => {
-                    return Err(at!(Error::Decode {
-                        code: -1,
-                        msg: "Monochrome should not reach strip chroma conversion",
-                    }));
-                }
-            }
-
-            // Fuse alpha attachment while RGBA data is hot in cache
-            if let Some(alpha_frame) = alpha {
-                let Planes::Depth8(alpha_planes) = alpha_frame.planes() else {
-                    return Err(at!(Error::Decode {
-                        code: -1,
-                        msg: "Expected 8-bit alpha plane",
-                    }));
-                };
-                let alpha_y = alpha_planes.y();
-
-                for row in 0..strip_height {
-                    let src_y = y_start + row;
-                    if src_y >= alpha_y.height() {
-                        break;
-                    }
-                    let alpha_row = alpha_y.row(src_y);
-                    let out_row = &mut out_rgba[row * width..(row + 1) * width];
-                    for (px, &a) in out_row.iter_mut().zip(alpha_row.iter()) {
-                        px.a = match alpha_range {
-                            ColorRange::Full => a,
-                            ColorRange::Limited => limited_to_full_8(a),
-                        };
-                    }
-                    if premultiplied {
-                        crate::convert::unpremultiply8(out_row);
-                    }
-                }
-            }
-        } else {
-            // Convert YUV → RGB8
-            let mut view = out_buf.as_view_mut();
-            let mut img = crate::pixel::as_imgref_mut::<Rgb<u8>>(&mut view).ok_or_else(|| {
-                at!(Error::Decode {
-                    code: -1,
-                    msg: "expected RGB8 buffer for non-alpha image",
-                })
-            })?;
-            let out_rgb = img.buf_mut();
-
-            let u_view = planes
-                .u()
-                .ok_or_else(|| at!(Error::Malformed("Missing U plane")))?;
-            let v_view = planes
-                .v()
-                .ok_or_else(|| at!(Error::Malformed("Missing V plane")))?;
-
-            match chroma_sampling {
-                ChromaSampling::Cs420 => yuv_convert::yuv420_to_rgb8_strip_with_scratch(
-                    y_view.as_slice(),
-                    y_view.stride(),
-                    u_view.as_slice(),
-                    u_view.stride(),
-                    v_view.as_slice(),
-                    v_view.stride(),
-                    width,
-                    buffer_height,
-                    y_start,
-                    strip_height,
-                    yuv_range,
-                    yuv_matrix,
-                    out_rgb,
-                    scratch,
-                ),
-                ChromaSampling::Cs422 => yuv_convert::yuv422_to_rgb8_strip_with_scratch(
-                    y_view.as_slice(),
-                    y_view.stride(),
-                    u_view.as_slice(),
-                    u_view.stride(),
-                    v_view.as_slice(),
-                    v_view.stride(),
-                    width,
-                    y_start,
-                    strip_height,
-                    yuv_range,
-                    yuv_matrix,
-                    out_rgb,
-                    scratch,
-                ),
-                ChromaSampling::Cs444 => yuv_convert::yuv444_to_rgb8_strip(
-                    y_view.as_slice(),
-                    y_view.stride(),
-                    u_view.as_slice(),
-                    u_view.stride(),
-                    v_view.as_slice(),
-                    v_view.stride(),
-                    width,
-                    y_start,
-                    strip_height,
-                    yuv_range,
-                    yuv_matrix,
-                    out_rgb,
-                ),
-                ChromaSampling::Monochrome => {
-                    return Err(at!(Error::Decode {
-                        code: -1,
-                        msg: "Monochrome should not reach strip chroma conversion",
-                    }));
-                }
-            }
+        #[cfg(feature = "zenav1-aom")]
+        StripFrameSource::Aom { primary, alpha } => {
+            let _ = (primary, alpha);
+            true
         }
-
-        Ok(())
     }
 }
 
-/// Scale a limited-range Y value to full range (8-bit).
-/// Duplicated from convert.rs to avoid making it pub.
-#[inline]
-fn limited_to_full_8(y: u8) -> u8 {
-    let y = y as i32;
-    ((y - 16).max(0) * 255 / 219).min(255) as u8
+fn to_chroma_subsampling(sampling: ChromaSampling) -> Option<ChromaSubsampling> {
+    match sampling {
+        ChromaSampling::Cs420 => Some(ChromaSubsampling::Cs420),
+        ChromaSampling::Cs422 => Some(ChromaSubsampling::Cs422),
+        ChromaSampling::Cs444 => Some(ChromaSubsampling::Cs444),
+        ChromaSampling::Monochrome => None,
+    }
+}
+
+fn has_alpha_source(source: &StripFrameSource) -> bool {
+    match source {
+        StripFrameSource::Rav1d { alpha, .. } => alpha.is_some(),
+        #[cfg(feature = "zenav1-aom")]
+        StripFrameSource::Aom { alpha, .. } => alpha.is_some(),
+    }
+}
+
+fn convert_streaming_strip(
+    source: &StripFrameSource,
+    cfg: StripConfig,
+    scratch: &mut yuv_convert::YuvScratch,
+    y_start: usize,
+    strip_height: usize,
+    out_buf: &mut PixelBuf,
+) -> Result<()> {
+    let has_alpha = has_alpha_source(source);
+    let src_y_start = cfg.crop_y + y_start;
+    let direct_out = cfg.buffer_width == cfg.display_width
+        && cfg.crop_x == 0
+        && !(cfg.prefer_8bit && cfg.bit_depth > 8);
+    let bw = cfg.buffer_width;
+    let dw = cfg.display_width;
+
+    if cfg.bit_depth == 8 {
+        if cfg.chroma_sampling == ChromaSampling::Monochrome && cfg.native_gray && !has_alpha {
+            if direct_out {
+                let mut view = out_buf.as_view_mut();
+                let mut img =
+                    crate::pixel::as_imgref_mut::<Gray<u8>>(&mut view).ok_or_else(|| {
+                        at!(Error::InvalidBuffer("expected GRAY8 strip buffer".into()))
+                    })?;
+                let out = &mut img.buf_mut()[..dw * strip_height];
+                yuv8_to_pixels::<Gray<u8>>(source, cfg, scratch, src_y_start, strip_height, out)?;
+            } else {
+                let mut tmp = alloc_zeroed::<Gray<u8>>(cfg.alloc_pref, true, bw * strip_height)?;
+                yuv8_to_pixels::<Gray<u8>>(
+                    source,
+                    cfg,
+                    scratch,
+                    src_y_start,
+                    strip_height,
+                    &mut tmp,
+                )?;
+                copy_cropped_rows(&tmp, bw, cfg.crop_x, dw, strip_height, out_buf)?;
+            }
+            return Ok(());
+        }
+        if has_alpha {
+            if direct_out {
+                let mut view = out_buf.as_view_mut();
+                let mut img =
+                    crate::pixel::as_imgref_mut::<Rgba<u8>>(&mut view).ok_or_else(|| {
+                        at!(Error::InvalidBuffer("expected RGBA8 strip buffer".into()))
+                    })?;
+                let out = &mut img.buf_mut()[..dw * strip_height];
+                yuv8_to_pixels::<Rgba<u8>>(source, cfg, scratch, src_y_start, strip_height, out)?;
+                attach_alpha8_strip(source, cfg, src_y_start, strip_height, out)?;
+            } else {
+                let mut tmp = alloc_zeroed::<Rgba<u8>>(cfg.alloc_pref, true, bw * strip_height)?;
+                yuv8_to_pixels::<Rgba<u8>>(
+                    source,
+                    cfg,
+                    scratch,
+                    src_y_start,
+                    strip_height,
+                    &mut tmp,
+                )?;
+                attach_alpha8_strip(source, cfg, src_y_start, strip_height, &mut tmp)?;
+                copy_cropped_rows(&tmp, bw, cfg.crop_x, dw, strip_height, out_buf)?;
+            }
+            return Ok(());
+        }
+        if direct_out {
+            let mut view = out_buf.as_view_mut();
+            let mut img = crate::pixel::as_imgref_mut::<Rgb<u8>>(&mut view)
+                .ok_or_else(|| at!(Error::InvalidBuffer("expected RGB8 strip buffer".into())))?;
+            let out = &mut img.buf_mut()[..dw * strip_height];
+            yuv8_to_pixels::<Rgb<u8>>(source, cfg, scratch, src_y_start, strip_height, out)?;
+        } else {
+            let mut tmp = alloc_zeroed::<Rgb<u8>>(cfg.alloc_pref, true, bw * strip_height)?;
+            yuv8_to_pixels::<Rgb<u8>>(source, cfg, scratch, src_y_start, strip_height, &mut tmp)?;
+            copy_cropped_rows(&tmp, bw, cfg.crop_x, dw, strip_height, out_buf)?;
+        }
+        return Ok(());
+    }
+
+    // 10-bit or 12-bit path: native-depth u16 -> widened full u16 -> alpha -> optional prefer_8bit / crop.
+    let widen = full_range_code_map(cfg.bit_depth, 16);
+    let max_native = u16::MAX >> (16 - cfg.bit_depth);
+    let wmap = |v: u16| widen.map_code(v.min(max_native));
+
+    if cfg.chroma_sampling == ChromaSampling::Monochrome && cfg.native_gray && !has_alpha {
+        if direct_out {
+            let mut view = out_buf.as_view_mut();
+            let mut img = crate::pixel::as_imgref_mut::<Gray<u16>>(&mut view)
+                .ok_or_else(|| at!(Error::InvalidBuffer("expected GRAY16 strip buffer".into())))?;
+            let out = &mut img.buf_mut()[..dw * strip_height];
+            yuv16_to_pixels::<Gray<u16>>(source, cfg, scratch, src_y_start, strip_height, out)?;
+            for px in out.iter_mut() {
+                *px = Gray::new(wmap(px.value()));
+            }
+        } else {
+            let mut tmp = alloc_zeroed::<Gray<u16>>(cfg.alloc_pref, true, bw * strip_height)?;
+            yuv16_to_pixels::<Gray<u16>>(
+                source,
+                cfg,
+                scratch,
+                src_y_start,
+                strip_height,
+                &mut tmp,
+            )?;
+            for px in tmp.iter_mut() {
+                *px = Gray::new(wmap(px.value()));
+            }
+            if cfg.prefer_8bit {
+                downscale_cropped_rows::<Gray<u16>, Gray<u8>>(
+                    &tmp,
+                    bw,
+                    cfg.crop_x,
+                    dw,
+                    strip_height,
+                    |px| Gray::new(nearest_u8(px.value())),
+                    out_buf,
+                )?;
+            } else {
+                copy_cropped_rows(&tmp, bw, cfg.crop_x, dw, strip_height, out_buf)?;
+            }
+        }
+    } else if has_alpha {
+        if direct_out {
+            let mut view = out_buf.as_view_mut();
+            let mut img = crate::pixel::as_imgref_mut::<Rgba<u16>>(&mut view)
+                .ok_or_else(|| at!(Error::InvalidBuffer("expected RGBA16 strip buffer".into())))?;
+            let out = &mut img.buf_mut()[..dw * strip_height];
+            yuv16_to_pixels::<Rgba<u16>>(source, cfg, scratch, src_y_start, strip_height, out)?;
+            for px in out.iter_mut() {
+                px.r = wmap(px.r);
+                px.g = wmap(px.g);
+                px.b = wmap(px.b);
+            }
+            attach_alpha16_strip(source, cfg, src_y_start, strip_height, out)?;
+        } else {
+            let mut tmp = alloc_zeroed::<Rgba<u16>>(cfg.alloc_pref, true, bw * strip_height)?;
+            yuv16_to_pixels::<Rgba<u16>>(
+                source,
+                cfg,
+                scratch,
+                src_y_start,
+                strip_height,
+                &mut tmp,
+            )?;
+            for px in tmp.iter_mut() {
+                px.r = wmap(px.r);
+                px.g = wmap(px.g);
+                px.b = wmap(px.b);
+            }
+            attach_alpha16_strip(source, cfg, src_y_start, strip_height, &mut tmp)?;
+            if cfg.prefer_8bit {
+                downscale_cropped_rows::<Rgba<u16>, Rgba<u8>>(
+                    &tmp,
+                    bw,
+                    cfg.crop_x,
+                    dw,
+                    strip_height,
+                    |px| Rgba {
+                        r: nearest_u8(px.r),
+                        g: nearest_u8(px.g),
+                        b: nearest_u8(px.b),
+                        a: nearest_u8(px.a),
+                    },
+                    out_buf,
+                )?;
+            } else {
+                copy_cropped_rows(&tmp, bw, cfg.crop_x, dw, strip_height, out_buf)?;
+            }
+        }
+    } else if direct_out {
+        let mut view = out_buf.as_view_mut();
+        let mut img = crate::pixel::as_imgref_mut::<Rgb<u16>>(&mut view)
+            .ok_or_else(|| at!(Error::InvalidBuffer("expected RGB16 strip buffer".into())))?;
+        let out = &mut img.buf_mut()[..dw * strip_height];
+        yuv16_to_pixels::<Rgb<u16>>(source, cfg, scratch, src_y_start, strip_height, out)?;
+        for px in out.iter_mut() {
+            px.r = wmap(px.r);
+            px.g = wmap(px.g);
+            px.b = wmap(px.b);
+        }
+    } else {
+        let mut tmp = alloc_zeroed::<Rgb<u16>>(cfg.alloc_pref, true, bw * strip_height)?;
+        yuv16_to_pixels::<Rgb<u16>>(source, cfg, scratch, src_y_start, strip_height, &mut tmp)?;
+        for px in tmp.iter_mut() {
+            px.r = wmap(px.r);
+            px.g = wmap(px.g);
+            px.b = wmap(px.b);
+        }
+        if cfg.prefer_8bit {
+            downscale_cropped_rows::<Rgb<u16>, Rgb<u8>>(
+                &tmp,
+                bw,
+                cfg.crop_x,
+                dw,
+                strip_height,
+                |px| Rgb {
+                    r: nearest_u8(px.r),
+                    g: nearest_u8(px.g),
+                    b: nearest_u8(px.b),
+                },
+                out_buf,
+            )?;
+        } else {
+            copy_cropped_rows(&tmp, bw, cfg.crop_x, dw, strip_height, out_buf)?;
+        }
+    }
+
+    if !cfg.prefer_8bit && (!has_alpha || !cfg.premultiplied) {
+        let alpha_bits = if has_alpha {
+            cfg.alpha_bit_depth
+        } else {
+            cfg.bit_depth
+        };
+        state_widened_depth(out_buf, cfg.bit_depth, alpha_bits);
+    }
+
+    Ok(())
+}
+
+fn copy_cropped_rows<P: bytemuck::Pod + zenpixels::PixelElement>(
+    src: &[P],
+    src_stride: usize,
+    crop_x: usize,
+    dst_width: usize,
+    strip_height: usize,
+    out_buf: &mut PixelBuf,
+) -> Result<()> {
+    let dst_stride = out_buf.width() as usize;
+    let mut dst_view = out_buf.as_view_mut();
+    let mut img = crate::pixel::as_imgref_mut::<P>(&mut dst_view).ok_or_else(|| {
+        at!(Error::InvalidBuffer(
+            "strip output pixel layout mismatch".into()
+        ))
+    })?;
+    let dst = img.buf_mut();
+    for row in 0..strip_height {
+        let s = &src[row * src_stride + crop_x..][..dst_width];
+        let d = &mut dst[row * dst_stride..][..dst_width];
+        d.copy_from_slice(s);
+    }
+    Ok(())
+}
+
+fn downscale_cropped_rows<Src: Copy, Dst: bytemuck::Pod + zenpixels::PixelElement>(
+    src: &[Src],
+    src_stride: usize,
+    crop_x: usize,
+    dst_width: usize,
+    strip_height: usize,
+    map: impl Fn(Src) -> Dst,
+    out_buf: &mut PixelBuf,
+) -> Result<()> {
+    let dst_stride = out_buf.width() as usize;
+    let mut dst_view = out_buf.as_view_mut();
+    let mut img = crate::pixel::as_imgref_mut::<Dst>(&mut dst_view).ok_or_else(|| {
+        at!(Error::InvalidBuffer(
+            "strip output pixel layout mismatch".into()
+        ))
+    })?;
+    let dst = img.buf_mut();
+    for row in 0..strip_height {
+        let s = &src[row * src_stride + crop_x..][..dst_width];
+        let d = &mut dst[row * dst_stride..][..dst_width];
+        for (dp, &sp) in d.iter_mut().zip(s.iter()) {
+            *dp = map(sp);
+        }
+    }
+    Ok(())
+}
+
+fn yuv8_to_pixels<P: yuv_convert::StripPixel>(
+    source: &StripFrameSource,
+    cfg: StripConfig,
+    scratch: &mut yuv_convert::YuvScratch,
+    y_start: usize,
+    strip_height: usize,
+    out: &mut [P],
+) -> Result<()> {
+    match source {
+        StripFrameSource::Rav1d { primary, .. } => {
+            let Planes::Depth8(planes) = primary.planes() else {
+                return Err(at!(Error::Decode {
+                    code: -1,
+                    msg: "Expected 8-bit planes",
+                }));
+            };
+            let y_view = planes.y();
+            let Some(sampling) = to_chroma_subsampling(cfg.chroma_sampling) else {
+                yuv_convert::yuv400_to_rgbx_strip::<u8, P>(
+                    y_view.as_slice(),
+                    y_view.stride(),
+                    cfg.buffer_width,
+                    y_start,
+                    strip_height,
+                    cfg.yuv_range,
+                    8,
+                    out,
+                );
+                return Ok(());
+            };
+            let u_view = planes
+                .u()
+                .ok_or_else(|| at!(Error::Malformed("Missing U plane")))?;
+            let v_view = planes
+                .v()
+                .ok_or_else(|| at!(Error::Malformed("Missing V plane")))?;
+            if !matches!(sampling, ChromaSubsampling::Cs444) {
+                scratch
+                    .try_prepare_8(cfg.buffer_width)
+                    .map_err(|_| at!(Error::OutOfMemory))?;
+            }
+            yuv_convert::yuv8_to_rgbx_strip_with_scratch::<P>(
+                sampling,
+                y_view.as_slice(),
+                y_view.stride(),
+                u_view.as_slice(),
+                u_view.stride(),
+                v_view.as_slice(),
+                v_view.stride(),
+                cfg.buffer_width,
+                cfg.buffer_height,
+                y_start,
+                strip_height,
+                cfg.yuv_range,
+                cfg.yuv_matrix,
+                out,
+                scratch,
+            );
+            Ok(())
+        }
+        #[cfg(feature = "zenav1-aom")]
+        StripFrameSource::Aom { primary, .. } => {
+            let Some(sampling) = to_chroma_subsampling(cfg.chroma_sampling) else {
+                yuv_convert::yuv400_to_rgbx_strip::<u16, P>(
+                    &primary.y,
+                    cfg.buffer_width,
+                    cfg.buffer_width,
+                    y_start,
+                    strip_height,
+                    cfg.yuv_range,
+                    8,
+                    out,
+                );
+                return Ok(());
+            };
+            yuv_convert::yuv16_to_rgbx_strip_with_scratch::<P>(
+                sampling,
+                &primary.y,
+                cfg.buffer_width,
+                &primary.u,
+                primary.width_uv,
+                &primary.v,
+                primary.width_uv,
+                cfg.buffer_width,
+                cfg.buffer_height,
+                y_start,
+                strip_height,
+                cfg.yuv_range,
+                cfg.yuv_matrix,
+                8,
+                out,
+                scratch,
+            );
+            Ok(())
+        }
+    }
+}
+
+fn yuv16_to_pixels<P: yuv_convert::StripPixel>(
+    source: &StripFrameSource,
+    cfg: StripConfig,
+    scratch: &mut yuv_convert::YuvScratch,
+    y_start: usize,
+    strip_height: usize,
+    out: &mut [P],
+) -> Result<()> {
+    match source {
+        StripFrameSource::Rav1d { primary, .. } => {
+            let Planes::Depth16(planes) = primary.planes() else {
+                return Err(at!(Error::Decode {
+                    code: -1,
+                    msg: "Expected 16-bit planes",
+                }));
+            };
+            let y_view = planes.y();
+            let Some(sampling) = to_chroma_subsampling(cfg.chroma_sampling) else {
+                yuv_convert::yuv400_to_rgbx_strip::<u16, P>(
+                    y_view.as_slice(),
+                    y_view.stride(),
+                    cfg.buffer_width,
+                    y_start,
+                    strip_height,
+                    cfg.yuv_range,
+                    cfg.bit_depth,
+                    out,
+                );
+                return Ok(());
+            };
+            let u_view = planes
+                .u()
+                .ok_or_else(|| at!(Error::Malformed("Missing U plane")))?;
+            let v_view = planes
+                .v()
+                .ok_or_else(|| at!(Error::Malformed("Missing V plane")))?;
+            yuv_convert::yuv16_to_rgbx_strip_with_scratch::<P>(
+                sampling,
+                y_view.as_slice(),
+                y_view.stride(),
+                u_view.as_slice(),
+                u_view.stride(),
+                v_view.as_slice(),
+                v_view.stride(),
+                cfg.buffer_width,
+                cfg.buffer_height,
+                y_start,
+                strip_height,
+                cfg.yuv_range,
+                cfg.yuv_matrix,
+                cfg.bit_depth,
+                out,
+                scratch,
+            );
+            Ok(())
+        }
+        #[cfg(feature = "zenav1-aom")]
+        StripFrameSource::Aom { primary, .. } => {
+            let Some(sampling) = to_chroma_subsampling(cfg.chroma_sampling) else {
+                yuv_convert::yuv400_to_rgbx_strip::<u16, P>(
+                    &primary.y,
+                    cfg.buffer_width,
+                    cfg.buffer_width,
+                    y_start,
+                    strip_height,
+                    cfg.yuv_range,
+                    cfg.bit_depth,
+                    out,
+                );
+                return Ok(());
+            };
+            yuv_convert::yuv16_to_rgbx_strip_with_scratch::<P>(
+                sampling,
+                &primary.y,
+                cfg.buffer_width,
+                &primary.u,
+                primary.width_uv,
+                &primary.v,
+                primary.width_uv,
+                cfg.buffer_width,
+                cfg.buffer_height,
+                y_start,
+                strip_height,
+                cfg.yuv_range,
+                cfg.yuv_matrix,
+                cfg.bit_depth,
+                out,
+                scratch,
+            );
+            Ok(())
+        }
+    }
+}
+
+fn attach_alpha8_strip(
+    source: &StripFrameSource,
+    cfg: StripConfig,
+    y_start: usize,
+    strip_height: usize,
+    out_rgba: &mut [Rgba<u8>],
+) -> Result<()> {
+    let bw = cfg.buffer_width;
+    let active_w = cfg.pre_clap_width.min(bw);
+    match source {
+        StripFrameSource::Rav1d {
+            alpha: Some(alpha_frame),
+            ..
+        } => {
+            let Planes::Depth8(alpha_planes) = alpha_frame.planes() else {
+                return Err(at!(Error::Decode {
+                    code: -1,
+                    msg: "Expected 8-bit alpha plane",
+                }));
+            };
+            let alpha_y = alpha_planes.y();
+            for row in 0..strip_height {
+                let src_y = y_start + row;
+                if src_y >= alpha_y.height() || src_y >= cfg.pre_clap_height {
+                    break;
+                }
+                let alpha_row = &alpha_y.row(src_y)[..active_w.min(alpha_y.width())];
+                let out_row = &mut out_rgba[row * bw..][..alpha_row.len()];
+                for (px, &a) in out_row.iter_mut().zip(alpha_row.iter()) {
+                    px.a = match cfg.alpha_range {
+                        ColorRange::Full => a,
+                        ColorRange::Limited => limited_to_full_8(a),
+                    };
+                }
+                if cfg.premultiplied {
+                    unpremultiply8(out_row);
+                }
+            }
+            Ok(())
+        }
+        #[cfg(feature = "zenav1-aom")]
+        StripFrameSource::Aom {
+            alpha: Some(alpha_frame),
+            ..
+        } => {
+            for row in 0..strip_height {
+                let src_y = y_start + row;
+                if src_y >= alpha_frame.height || src_y >= cfg.pre_clap_height {
+                    break;
+                }
+                let alpha_row =
+                    &alpha_frame.y[src_y * alpha_frame.width..][..active_w.min(alpha_frame.width)];
+                let out_row = &mut out_rgba[row * bw..][..alpha_row.len()];
+                for (px, &a16) in out_row.iter_mut().zip(alpha_row.iter()) {
+                    let a = a16 as u8;
+                    px.a = match cfg.alpha_range {
+                        ColorRange::Full => a,
+                        ColorRange::Limited => limited_to_full_8(a),
+                    };
+                }
+                if cfg.premultiplied {
+                    unpremultiply8(out_row);
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn attach_alpha16_strip(
+    source: &StripFrameSource,
+    cfg: StripConfig,
+    y_start: usize,
+    strip_height: usize,
+    out_rgba: &mut [Rgba<u16>],
+) -> Result<()> {
+    let bw = cfg.buffer_width;
+    let active_w = cfg.pre_clap_width.min(bw);
+    let alpha_bd = cfg.alpha_bit_depth;
+    let map = full_range_code_map(alpha_bd, 16);
+    let max = u16::MAX >> (16 - alpha_bd);
+    let write_row = |out_row: &mut [Rgba<u16>], alpha_row: &[u16]| {
+        for (px, &y) in out_row.iter_mut().zip(alpha_row.iter()) {
+            let a = match cfg.alpha_range {
+                ColorRange::Full => y,
+                ColorRange::Limited => limited_to_full_16(y, alpha_bd),
+            };
+            px.a = map.map_code(a.min(max));
+        }
+        if cfg.premultiplied {
+            unpremultiply16(out_row);
+        }
+    };
+
+    match source {
+        StripFrameSource::Rav1d {
+            alpha: Some(alpha_frame),
+            ..
+        } => {
+            let Planes::Depth16(alpha_planes) = alpha_frame.planes() else {
+                return Err(at!(Error::Decode {
+                    code: -1,
+                    msg: "Expected 16-bit alpha plane",
+                }));
+            };
+            let alpha_y = alpha_planes.y();
+            for row in 0..strip_height {
+                let src_y = y_start + row;
+                if src_y >= alpha_y.height() || src_y >= cfg.pre_clap_height {
+                    break;
+                }
+                let alpha_row = &alpha_y.row(src_y)[..active_w.min(alpha_y.width())];
+                let out_row = &mut out_rgba[row * bw..][..alpha_row.len()];
+                write_row(out_row, alpha_row);
+            }
+            Ok(())
+        }
+        #[cfg(feature = "zenav1-aom")]
+        StripFrameSource::Aom {
+            alpha: Some(alpha_frame),
+            ..
+        } => {
+            for row in 0..strip_height {
+                let src_y = y_start + row;
+                if src_y >= alpha_frame.height || src_y >= cfg.pre_clap_height {
+                    break;
+                }
+                let alpha_row =
+                    &alpha_frame.y[src_y * alpha_frame.width..][..active_w.min(alpha_frame.width)];
+                let out_row = &mut out_rgba[row * bw..][..alpha_row.len()];
+                write_row(out_row, alpha_row);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -472,7 +888,6 @@ mod tests {
         let chroma_w = width / 2;
         let chroma_h = height / 2;
 
-        // Generate test YUV data
         let mut y_plane = vec![0u8; width * height];
         let mut u_plane = vec![128u8; chroma_w * chroma_h];
         let mut v_plane = vec![128u8; chroma_w * chroma_h];
@@ -489,7 +904,6 @@ mod tests {
             }
         }
 
-        // Full-frame conversion
         let full = crate::yuv_convert::yuv420_to_rgb8(
             &y_plane,
             width,
@@ -503,7 +917,6 @@ mod tests {
             YuvMatrix::Bt709,
         );
 
-        // Strip conversion with various strip heights
         for strip_h in [2, 4, 6, 8, 16] {
             let mut strip_result = vec![RGB8::default(); width * height];
             let mut y_start = 0;
@@ -536,7 +949,6 @@ mod tests {
         }
     }
 
-    /// Verify RGBA8 strip produces correct alpha=255.
     #[test]
     fn rgba_strip_has_alpha_255() {
         let width = 8;

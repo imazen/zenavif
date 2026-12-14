@@ -52,9 +52,13 @@ fn pixel_fingerprint(bytes: &[u8]) -> u64 {
 
 /// Decode and return `(width, height, fingerprint)`.
 fn decode_fingerprint(path: &str) -> (u32, u32, u64) {
+    decode_fingerprint_with(path, &DecoderConfig::new().threads(1))
+}
+
+/// Decode with explicit [`DecoderConfig`] and return `(width, height, fingerprint)`.
+fn decode_fingerprint_with(path: &str, config: &DecoderConfig) -> (u32, u32, u64) {
     let data = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-    let config = DecoderConfig::new().threads(1);
-    let image = decode_with(&data, &config, &Unstoppable)
+    let image = decode_with(&data, config, &Unstoppable)
         .unwrap_or_else(|e| panic!("{path} must still decode under strict parsing: {e}"));
     let p = image.as_view();
     let (w, h, stride) = (
@@ -117,17 +121,27 @@ fn extended_pixi_decodes_byte_identically_under_strict_parsing() {
     );
 }
 
-/// `clap`/`irot`/`imir` present but mislabelled non-essential: warned, applied,
-/// and the pixels are unchanged from when the decoders parsed leniently.
+/// `clap`/`irot`/`imir` present but mislabelled non-essential: warned, `clap`
+/// applied by default (`(8, 10)` clean aperture crop before orientation), and
+/// uncropped coded pixels preserved when `apply_clean_aperture(false)`.
 #[test]
 fn mislabelled_non_essential_transform_decodes_byte_identically() {
-    let got = decode_fingerprint(CLAP_NON_ESSENTIAL);
+    let got_clap = decode_fingerprint(CLAP_NON_ESSENTIAL);
     assert_eq!(
-        got,
+        got_clap,
+        (8, 10, 0xf9d7_8fb3_eadc_1951),
+        "clap_irot_imir_non_essential.avif with apply_clean_aperture(true) pixels changed (w, h, fnv1a64)"
+    );
+
+    let got_uncropped = decode_fingerprint_with(
+        CLAP_NON_ESSENTIAL,
+        &DecoderConfig::new().threads(1).apply_clean_aperture(false),
+    );
+    assert_eq!(
+        got_uncropped,
         // Canonical rounding. Replicating the same 10-bit codes gives the earlier 0x6899_8027_5c22_4c26.
         (12, 34, 0x83a1_5686_b320_2709),
-        "clap_irot_imir_non_essential.avif pixels changed (w, h, fnv1a64) — this \
-         file's transforms must still be applied exactly as before"
+        "clap_irot_imir_non_essential.avif with apply_clean_aperture(false) pixels changed (w, h, fnv1a64)"
     );
 }
 

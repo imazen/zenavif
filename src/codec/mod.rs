@@ -52,6 +52,7 @@ mod encoder;
 mod gain_map;
 #[cfg(feature = "encode")]
 mod gain_map_encode;
+mod grid_crop;
 mod incremental;
 mod info;
 #[cfg(feature = "inventory")]
@@ -59,7 +60,7 @@ mod inventory;
 mod negotiate;
 #[cfg(feature = "encode")]
 mod operating_point;
-mod orientation;
+pub(crate) mod orientation;
 mod seekable;
 mod streaming;
 mod threads;

@@ -23,18 +23,19 @@ use fallible_collections::TryReserveError;
 use std::borrow::Cow;
 use std::convert::{TryFrom, TryInto as _};
 
-use std::io::{Read, Take};
+use std::io::{Read, Seek, SeekFrom, Take};
 use std::num::NonZeroU32;
 #[cfg(feature = "eager")]
 use std::ops::Range;
 
 mod meta_graph;
 use meta_graph::{
-    AvifInternalMeta, ConstructionMethod, ExtentRange, ItemExtents, ItemProperty,
-    extract_meta_items, get_item_extents, parse_grid_descriptor, parse_tone_map_image,
-    read_amve, read_av1c, read_avif_meta, read_avif_meta_scoped, read_avif_meta_sparse,
-    read_cclv, read_clap, read_clli, read_colr, read_hdlr, read_imir, read_irot, read_mdcv,
-    read_pasp, resolve_grid_layout, retain_color_property,
+    AvifInternalMeta, ExtentRange, InternalItemTransform, ItemExtents, ItemLayering,
+    ResolvedExtent, extract_meta_items, get_item_extents, parse_grid_descriptor,
+    parse_iovl_descriptor, parse_tone_map_image, read_amve, read_av1c, read_avif_meta,
+    read_avif_meta_scoped, read_avif_meta_sparse, read_cclv, read_clap, read_clli, read_colr,
+    read_hdlr, read_imir, read_irot, read_mdcv, read_pasp, resolve_grid_layout,
+    retain_color_property,
 };
 
 mod obu;
@@ -45,7 +46,8 @@ pub use crate::boxes::FourCC;
 
 mod sparse;
 pub use sparse::{
-    BoxHeader, ExtentSource, ItemLocation, SparseAvifMeta, parse_box_header, parse_exif_payload,
+    BoxHeader, ExtentSource, ItemLocation, SparseAvifMeta, SparseOverlayLayer, parse_box_header,
+    parse_exif_payload,
 };
 
 /// This crate can be used from C.
@@ -1115,6 +1117,46 @@ pub struct GridConfig {
     pub output_height: u32,
 }
 
+/// Spatial transform step applied to an image item (`clap` -> `irot` -> `imir`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct ItemTransform {
+    /// Clean aperture crop, if any.
+    pub clean_aperture: Option<CleanAperture>,
+    /// Rotation (`irot`), if any.
+    pub rotation: Option<ImageRotation>,
+    /// Mirroring (`imir`), if any.
+    pub mirror: Option<ImageMirror>,
+}
+
+impl From<InternalItemTransform> for ItemTransform {
+    fn from(tx: InternalItemTransform) -> Self {
+        Self {
+            clean_aperture: tx.clean_aperture,
+            rotation: tx.rotation,
+            mirror: tx.mirror,
+        }
+    }
+}
+
+/// Parsed `ImageOverlay` (`iovl`) derived-item descriptor (ISO 23008-12 § 6.6.2.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ImageOverlay {
+    /// 16-bit RGBA canvas fill color `[R, G, B, A]` (`0..=65535`).
+    pub canvas_fill_value: [u16; 4],
+    /// Output canvas width in pixels.
+    pub output_width: u32,
+    /// Output canvas height in pixels.
+    pub output_height: u32,
+    /// Signed `(horizontal_offset, vertical_offset)` for each layer in `dimg` order.
+    pub layer_offsets: std::vec::Vec<(i32, i32)>,
+}
+
+fn to_public_transforms(src: &[InternalItemTransform]) -> std::vec::Vec<ItemTransform> {
+    src.iter().copied().map(ItemTransform::from).collect()
+}
+
 /// Frame information for animated AVIF
 #[cfg(feature = "eager")]
 #[deprecated(since = "1.5.0", note = "Use `AvifParser::frame()` which returns `FrameRef` instead")]
@@ -1213,6 +1255,22 @@ struct SampleTable {
     /// Precomputed byte offset for each sample, derived from
     /// sample_to_chunk + chunk_offsets + sample_sizes during parsing.
     sample_offsets: TryVec<u64>,
+    /// Optional 1-based sync-sample indices from `stss`. When `None`, every
+    /// sample is a sync frame per ISO/IEC 14496-12 § 8.6.2.
+    sync_samples: Option<TryVec<u32>>,
+}
+
+impl SampleTable {
+    #[inline]
+    fn is_sync_sample(&self, index: usize) -> bool {
+        let Some(ref sync) = self.sync_samples else {
+            return true;
+        };
+        let Ok(sample_num) = u32::try_from(index.saturating_add(1)) else {
+            return false;
+        };
+        sync.contains(&sample_num)
+    }
 }
 
 /// A track reference entry (e.g., auxl, cdsc) parsed from a `tref` sub-box.
@@ -1246,6 +1304,8 @@ pub struct AnimationSpatialMetadata {
 /// Codec properties extracted from a `stsd` VisualSampleEntry.
 #[derive(Debug, Clone, Default)]
 struct TrackCodecConfig {
+    width: u16,
+    height: u16,
     av1_config: Option<AV1Config>,
     color_info: Option<ColorInformation>,
     nclx_color_info: Option<ColorInformation>,
@@ -1687,6 +1747,9 @@ pub struct AvifParser<'data> {
     alpha_aux_present: bool,
     grid_config: Option<GridConfig>,
     tiles: TryVec<ItemExtents>,
+    tile_layerings: TryVec<ItemLayering>,
+    overlay_config: Option<ImageOverlay>,
+    overlay_layers: TryVec<ParserOverlayLayer>,
     animation_data: Option<AnimationParserData>,
     premultiplied_alpha: bool,
     spatial_extents: Option<ImageSpatialExtents>,
@@ -1696,6 +1759,7 @@ pub struct AvifParser<'data> {
     rotation: Option<ImageRotation>,
     mirror: Option<ImageMirror>,
     clean_aperture: Option<CleanAperture>,
+    pre_transforms: std::vec::Vec<ItemTransform>,
     pixel_aspect_ratio: Option<PixelAspectRatio>,
     content_light_level: Option<ContentLightLevel>,
     mastering_display: Option<MasteringDisplayColourVolume>,
@@ -1718,9 +1782,162 @@ pub struct AvifParser<'data> {
     compatible_brands: std::vec::Vec<[u8; 4]>,
 }
 
+struct ParserOverlayLayer {
+    primary: ItemExtents,
+    alpha: Option<ItemExtents>,
+    premultiplied_alpha: bool,
+    grid_config: Option<GridConfig>,
+    tiles: TryVec<ItemExtents>,
+    alpha_tiles: TryVec<ItemExtents>,
+    tile_layerings: TryVec<ItemLayering>,
+    spatial_extents: Option<ImageSpatialExtents>,
+    av1_config: Option<AV1Config>,
+    color_info: Option<ColorInformation>,
+    nclx_color_info: Option<ColorInformation>,
+    rotation: Option<ImageRotation>,
+    mirror: Option<ImageMirror>,
+    clean_aperture: Option<CleanAperture>,
+    pre_transforms: std::vec::Vec<ItemTransform>,
+    layering: ItemLayering,
+}
+
+/// Borrowed handle to a single composited input layer of an `iovl` overlay item.
+pub struct OverlayLayerRef<'parser, 'data> {
+    parser: &'parser AvifParser<'data>,
+    layer: &'parser ParserOverlayLayer,
+}
+
+impl<'parser, 'data> OverlayLayerRef<'parser, 'data> {
+    /// Coded bitstream of this layer (if not a grid).
+    pub fn primary_data(&self) -> Result<Cow<'parser, [u8]>> {
+        self.parser.resolve_item(&self.layer.primary)
+    }
+
+    /// Auxiliary alpha bitstream of this layer (if single-item alpha is present).
+    pub fn alpha_data(&self) -> Option<Result<Cow<'parser, [u8]>>> {
+        self.layer.alpha.as_ref().map(|item| self.parser.resolve_item(item))
+    }
+
+    /// Whether the layer's color values are premultiplied by its alpha.
+    pub fn premultiplied_alpha(&self) -> bool {
+        self.layer.premultiplied_alpha
+    }
+
+    /// Grid configuration if this overlay layer is itself a `grid` derived item.
+    pub fn grid_config(&self) -> Option<&GridConfig> {
+        self.layer.grid_config.as_ref()
+    }
+
+    /// Number of grid tiles in this overlay layer (`0` if not a grid).
+    pub fn grid_tile_count(&self) -> usize {
+        self.layer.tiles.len()
+    }
+
+    /// Coded bitstream for grid tile `index` when this layer is a grid.
+    pub fn tile_data(&self, index: usize) -> Result<Cow<'parser, [u8]>> {
+        let item = self
+            .layer
+            .tiles
+            .get(index)
+            .ok_or_else(|| at!(Error::InvalidData("overlay tile index out of bounds")))?;
+        self.parser.resolve_item(item)
+    }
+
+    /// Alpha grid tile `index` when this grid layer has per-tile alpha or an alpha grid.
+    pub fn alpha_tile_data(&self, index: usize) -> Option<Result<Cow<'parser, [u8]>>> {
+        self.layer
+            .alpha_tiles
+            .get(index)
+            .map(|item| self.parser.resolve_item(item))
+    }
+
+    /// Spatial extents (`ispe`), if declared.
+    pub fn spatial_extents(&self) -> Option<&ImageSpatialExtents> {
+        self.layer.spatial_extents.as_ref()
+    }
+
+    /// AV1 codec configuration (`av1C`), if declared.
+    pub fn av1_config(&self) -> Option<&AV1Config> {
+        self.layer.av1_config.as_ref()
+    }
+
+    /// Preferred color property (ICC > nclx).
+    pub fn color_info(&self) -> Option<&ColorInformation> {
+        self.layer.color_info.as_ref()
+    }
+
+    /// `nclx` color property.
+    pub fn nclx_color_info(&self) -> Option<&ColorInformation> {
+        self.layer.nclx_color_info.as_ref()
+    }
+
+    /// Outer rotation (`irot`), if any.
+    pub fn rotation(&self) -> Option<&ImageRotation> {
+        self.layer.rotation.as_ref()
+    }
+
+    /// Outer mirror (`imir`), if any.
+    pub fn mirror(&self) -> Option<&ImageMirror> {
+        self.layer.mirror.as_ref()
+    }
+
+    /// Outer clean aperture (`clap`), if any.
+    pub fn clean_aperture(&self) -> Option<&CleanAperture> {
+        self.layer.clean_aperture.as_ref()
+    }
+
+    /// Earlier `iden` transform steps preceding the outer transform.
+    pub fn pre_transforms(&self) -> &[ItemTransform] {
+        &self.layer.pre_transforms
+    }
+
+    /// Operating point selector (`a1op`), if any.
+    pub fn operating_point(&self) -> Option<&OperatingPointSelector> {
+        self.layer.layering.operating_point.as_ref()
+    }
+
+    /// Layer selector (`lsel`), if any.
+    pub fn layer_selector(&self) -> Option<&LayerSelector> {
+        self.layer.layering.layer_selector.as_ref()
+    }
+
+    /// Layered image indexing (`a1lx`), if any.
+    pub fn layered_image_indexing(&self) -> Option<&AV1LayeredImageIndexing> {
+        self.layer.layering.layered_image_indexing.as_ref()
+    }
+
+    /// Per-tile `a1op` when this overlay layer is a grid.
+    pub fn tile_operating_point(&self, index: usize) -> Option<&OperatingPointSelector> {
+        self.layer
+            .tile_layerings
+            .get(index)?
+            .operating_point
+            .as_ref()
+    }
+
+    /// Per-tile `lsel` when this overlay layer is a grid.
+    pub fn tile_layer_selector(&self, index: usize) -> Option<&LayerSelector> {
+        self.layer
+            .tile_layerings
+            .get(index)?
+            .layer_selector
+            .as_ref()
+    }
+
+    /// Per-tile `a1lx` when this overlay layer is a grid.
+    pub fn tile_layered_image_indexing(&self, index: usize) -> Option<&AV1LayeredImageIndexing> {
+        self.layer
+            .tile_layerings
+            .get(index)?
+            .layered_image_indexing
+            .as_ref()
+    }
+}
+
 struct AnimationParserData {
     media_timescale: u32,
     sample_table: SampleTable,
+    #[allow(dead_code)]
     alpha_media_timescale: Option<u32>,
     alpha_sample_table: Option<SampleTable>,
     loop_count: u64,
@@ -1754,6 +1971,452 @@ struct ParsedStructure {
     animation_data: Option<ParsedAnimationData>,
     major_brand: [u8; 4],
     compatible_brands: std::vec::Vec<[u8; 4]>,
+}
+
+fn compute_frame_timing(anim: &AnimationParserData, index: usize) -> Result<AnimationFrameTiming> {
+    if index >= anim.sample_table.sample_sizes.len() {
+        return Err(at!(Error::InvalidData("frame index out of bounds")));
+    }
+    if anim.media_timescale == 0 {
+        return Err(at!(Error::InvalidData("animation has zero media timescale")));
+    }
+    let mut remaining = index as u64;
+    let mut pts = 0u64;
+    for entry in &anim.sample_table.time_to_sample {
+        let count = u64::from(entry.sample_count);
+        let consumed = remaining.min(count);
+        // A single run fits u64 (both factors originate from u32).
+        pts = pts
+            .checked_add(consumed * u64::from(entry.sample_delta))
+            .ok_or_else(|| at!(Error::InvalidData("animation timestamp overflow")))?;
+        if remaining < count {
+            return Ok(AnimationFrameTiming {
+                timescale: anim.media_timescale,
+                pts_in_timescales: pts,
+                duration_in_timescales: entry.sample_delta,
+            });
+        }
+        remaining -= count;
+    }
+    Err(at!(Error::InvalidData("frame timing not found")))
+}
+
+fn calculate_frame_duration_for(st: &SampleTable, timescale: u32, index: usize) -> u32 {
+    let mut current_sample: usize = 0;
+    for entry in &st.time_to_sample {
+        if current_sample.saturating_add(entry.sample_count as usize) > index {
+            let duration_ms = if timescale > 0 {
+                ((entry.sample_delta as u64) * 1000) / (timescale as u64)
+            } else {
+                0
+            };
+            return u32::try_from(duration_ms).unwrap_or(u32::MAX);
+        }
+        current_sample = current_sample.saturating_add(entry.sample_count as usize);
+    }
+    0
+}
+
+fn calculate_sample_location_for(st: &SampleTable, index: usize) -> Result<(u64, u32)> {
+    let offset = *st
+        .sample_offsets
+        .get(index)
+        .ok_or_else(|| at!(Error::InvalidData("sample index out of bounds")))?;
+    let size = st
+        .sample_sizes
+        .get(index)
+        .ok_or_else(|| at!(Error::InvalidData("sample index out of bounds")))?;
+    Ok((offset, size))
+}
+
+/// Owned animation frame sample read on demand by [`SeekableAnimationParser`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct OwnedAnimationFrame {
+    /// AV1 temporal unit bytes for this frame.
+    pub data: std::vec::Vec<u8>,
+    /// Optional AV1 alpha temporal unit bytes for this frame.
+    pub alpha_data: Option<std::vec::Vec<u8>>,
+    /// Frame display duration in milliseconds (`0` if timescale is zero).
+    pub duration_ms: u32,
+    /// `true` if both color and alpha (when present) are marked as sync frames
+    /// (keyframe / all-intra) in `stss` (or if `stss` is absent).
+    pub is_sync: bool,
+}
+
+/// Streaming, seekable `moov` / `mdat` animation parser over `Read + Seek`.
+///
+/// Parses only `ftyp` and `moov` boxes on construction (skipping `mdat` via
+/// `seek` without reading pixel sample payloads) and reads individual sample
+/// payloads on demand in [`Self::read_frame`].
+pub struct SeekableAnimationParser<R> {
+    reader: R,
+    total_len: u64,
+    mdat_bounds: TryVec<MdatBounds>,
+    animation_data: AnimationParserData,
+    peak_memory_limit: Option<u64>,
+    major_brand: [u8; 4],
+    compatible_brands: std::vec::Vec<[u8; 4]>,
+}
+
+fn read_exact_or_eof_seekable<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<bool> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(at!(Error::UnexpectedEOF));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(at!(Error::from(e))),
+        }
+    }
+    Ok(true)
+}
+
+fn read_box_payload_seekable<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    len: u64,
+    limit: Option<u64>,
+) -> Result<std::vec::Vec<u8>> {
+    if let Some(cap) = limit
+        && len > cap
+    {
+        return Err(at!(Error::ResourceLimitExceeded(
+            "box payload exceeds peak_memory_limit",
+        )));
+    }
+    let size = usize::try_from(len).map_err(|_| at!(Error::OutOfMemory))?;
+    reader.seek(SeekFrom::Start(offset)).map_err(|e| at!(Error::from(e)))?;
+    let mut buf = std::vec::Vec::new();
+    buf.try_reserve_exact(size).map_err(|_| at!(Error::OutOfMemory))?;
+    buf.resize(size, 0);
+    reader.read_exact(&mut buf).map_err(|e| at!(Error::from(e)))?;
+    Ok(buf)
+}
+
+impl<R: Read + Seek> SeekableAnimationParser<R> {
+    /// Walk top-level boxes via `Seek`, parsing only `ftyp` + `moov` without
+    /// reading any `mdat` payloads.
+    pub fn new(mut reader: R, config: &DecodeConfig, stop: &dyn Stop) -> Result<Self> {
+        let total_len = reader.seek(SeekFrom::End(0)).map_err(|e| at!(Error::from(e)))?;
+        reader.seek(SeekFrom::Start(0)).map_err(|e| at!(Error::from(e)))?;
+
+        let parse_opts = ParseOptions { lenient: config.lenient };
+        let tracker = ResourceTracker::new(config);
+        let mut offset = 0u64;
+        let mut major_brand = None;
+        let mut compatible_brands = std::vec::Vec::new();
+        let mut mdat_bounds = TryVec::new();
+        let mut parsed_anim: Option<ParsedAnimationData> = None;
+
+        while offset < total_len {
+            stop.check().map_err(|e| at!(Error::from(e)))?;
+            reader.seek(SeekFrom::Start(offset)).map_err(|e| at!(Error::from(e)))?;
+
+            let mut hdr = [0u8; 16];
+            if !read_exact_or_eof_seekable(&mut reader, &mut hdr[..8])? {
+                break;
+            }
+            let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let hdr_slice = if size32 == 1 {
+                reader.read_exact(&mut hdr[8..16]).map_err(|e| at!(Error::from(e)))?;
+                &hdr[..16]
+            } else {
+                &hdr[..8]
+            };
+            let box_hdr = parse_box_header(hdr_slice, offset, Some(total_len))?;
+            let payload_off = box_hdr.payload_offset();
+            let payload_len = box_hdr
+                .payload_len(Some(total_len))
+                .ok_or_else(|| at!(Error::UnexpectedEOF))?;
+            let box_end = box_hdr
+                .end_offset()
+                .ok_or_else(|| at!(Error::UnexpectedEOF))?;
+            if box_end > total_len {
+                return Err(at!(Error::UnexpectedEOF));
+            }
+
+            if major_brand.is_none() {
+                if box_hdr.fourcc() != *b"ftyp" {
+                    return Err(at!(Error::InvalidData("'ftyp' box must occur first")));
+                }
+                let ftyp_bytes = read_box_payload_seekable(
+                    &mut reader,
+                    payload_off,
+                    payload_len,
+                    Some(64 * 1024),
+                )?;
+                let mut cur = std::io::Cursor::new(&ftyp_bytes[..]);
+                let mut off_r = OffsetReader::new(&mut cur);
+                let mut b = BMFFBox {
+                    head: RawBoxHeader {
+                        name: BoxType::FileTypeBox,
+                        size: box_hdr.size(),
+                        offset: 0,
+                        uuid: None,
+                    },
+                    content: <_ as Read>::take(&mut off_r as &mut dyn BoxRead, payload_len),
+                };
+                let ftyp = read_ftyp(&mut b)?;
+                if ftyp.major_brand != b"avif" && ftyp.major_brand != b"avis" {
+                    return Err(at!(Error::InvalidData("ftyp must be 'avif' or 'avis'")));
+                }
+                major_brand = Some(ftyp.major_brand.value);
+                compatible_brands = ftyp.compatible_brands.iter().map(|c| c.value).collect();
+            } else {
+                match &box_hdr.fourcc().value {
+                    b"moov" => {
+                        let moov_bytes = read_box_payload_seekable(
+                            &mut reader,
+                            payload_off,
+                            payload_len,
+                            config.peak_memory_limit,
+                        )?;
+                        let mut cur = std::io::Cursor::new(&moov_bytes[..]);
+                        let mut off_r = OffsetReader::new(&mut cur);
+                        let mut b = BMFFBox {
+                            head: RawBoxHeader {
+                                name: BoxType::MovieBox,
+                                size: box_hdr.size(),
+                                offset: 0,
+                                uuid: None,
+                            },
+                            content: <_ as Read>::take(&mut off_r as &mut dyn BoxRead, payload_len),
+                        };
+                        let tracks = read_moov(&mut b, stop, &parse_opts)?;
+                        if !tracks.is_empty() {
+                            parsed_anim = Some(associate_tracks(tracks)?);
+                        }
+                    }
+                    b"mdat" if payload_len > 0 => {
+                        mdat_bounds
+                            .push(MdatBounds {
+                                offset: payload_off,
+                                length: payload_len,
+                            })
+                            .map_err(|e| at!(Error::from(e)))?;
+                    }
+                    _ => {}
+                }
+            }
+
+            offset = box_end;
+            if box_hdr.is_eof_sized() {
+                break;
+            }
+        }
+
+        let major_brand = major_brand.ok_or_else(|| at!(Error::InvalidData("'ftyp' box must occur first")))?;
+        let anim = parsed_anim
+            .ok_or_else(|| at!(Error::InvalidData("not an animated AVIF (moov missing)")))?;
+        tracker.validate_animation_frames(anim.color_sample_table.sample_sizes.len() as u32)?;
+
+        let animation_data = AnimationParserData {
+            media_timescale: anim.color_timescale,
+            sample_table: anim.color_sample_table,
+            alpha_media_timescale: anim.alpha_timescale,
+            alpha_sample_table: anim.alpha_sample_table,
+            loop_count: anim.loop_count,
+            codec_config: anim.color_codec_config,
+            premultiplied_alpha: anim.premultiplied_alpha,
+            sidecars: anim.sidecars,
+        };
+
+        Ok(Self {
+            reader,
+            total_len,
+            mdat_bounds,
+            animation_data,
+            peak_memory_limit: config.peak_memory_limit,
+            major_brand,
+            compatible_brands,
+        })
+    }
+
+    /// Major brand (`ftyp`).
+    pub fn major_brand(&self) -> &[u8; 4] {
+        &self.major_brand
+    }
+
+    /// Compatible brands (`ftyp`).
+    pub fn compatible_brands(&self) -> &[[u8; 4]] {
+        &self.compatible_brands
+    }
+
+    /// Animation metadata (`moov`).
+    pub fn animation_info(&self) -> AnimationInfo {
+        AnimationInfo {
+            frame_count: self.animation_data.sample_table.sample_sizes.len(),
+            loop_count: self.animation_data.loop_count,
+            hdr: self.animation_data.codec_config.hdr,
+            spatial: self.animation_data.codec_config.spatial,
+            has_alpha: self.animation_data.alpha_sample_table.is_some(),
+            timescale: self.animation_data.media_timescale,
+        }
+    }
+
+    /// Coded `(width, height)` declared by the color track's `stsd` sample entry
+    /// (may be `(0, 0)` if omitted in the sample entry).
+    pub fn animation_dimensions(&self) -> (u32, u32) {
+        (
+            u32::from(self.animation_data.codec_config.width),
+            u32::from(self.animation_data.codec_config.height),
+        )
+    }
+
+    /// `av1C` codec config from the animation color sample entry, if present.
+    pub fn animation_av1_config(&self) -> Option<&AV1Config> {
+        self.animation_data.codec_config.av1_config.as_ref()
+    }
+
+    /// Preferred color info (`colr`) from the animation color sample entry.
+    pub fn animation_color_info(&self) -> Option<&ColorInformation> {
+        self.animation_data.codec_config.color_info.as_ref()
+    }
+
+    /// `nclx` color info from the animation color sample entry.
+    pub fn animation_nclx_color_info(&self) -> Option<&ColorInformation> {
+        self.animation_data.codec_config.nclx_color_info.as_ref()
+    }
+
+    /// Whether the animation color track is premultiplied by its alpha track.
+    pub fn animation_premultiplied_alpha(&self) -> bool {
+        self.animation_data.premultiplied_alpha
+    }
+
+    /// Exact timing for frame `index`.
+    pub fn frame_timing(&self, index: usize) -> Result<AnimationFrameTiming> {
+        compute_frame_timing(&self.animation_data, index)
+    }
+
+    /// Whether frame `index` is marked as a sync (keyframe / all-intra) frame.
+    pub fn is_sync_frame(&self, index: usize) -> bool {
+        if !self.animation_data.sample_table.is_sync_sample(index) {
+            return false;
+        }
+        if let Some(ref alpha_st) = self.animation_data.alpha_sample_table
+            && index < alpha_st.sample_sizes.len()
+            && !alpha_st.is_sync_sample(index)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn read_sample_bytes(&mut self, offset: u64, size: u32) -> Result<std::vec::Vec<u8>> {
+        let len = u64::from(size);
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| at!(Error::InvalidData("sample end overflow")))?;
+        if end > self.total_len {
+            return Err(at!(Error::UnexpectedEOF));
+        }
+        if !self.mdat_bounds.is_empty()
+            && !self
+                .mdat_bounds
+                .iter()
+                .any(|m| offset >= m.offset && end <= m.offset.saturating_add(m.length))
+        {
+            return Err(at!(Error::InvalidData("animation sample extent outside mdat")));
+        }
+        read_box_payload_seekable(&mut self.reader, offset, len, self.peak_memory_limit)
+    }
+
+    /// Read frame `index` (color + optional alpha payload) directly from `mdat` via `seek`.
+    pub fn read_frame(&mut self, index: usize) -> Result<OwnedAnimationFrame> {
+        if index >= self.animation_data.sample_table.sample_sizes.len() {
+            return Err(at!(Error::InvalidData("frame index out of bounds")));
+        }
+        let duration_ms = calculate_frame_duration_for(
+            &self.animation_data.sample_table,
+            self.animation_data.media_timescale,
+            index,
+        );
+        let (offset, size) =
+            calculate_sample_location_for(&self.animation_data.sample_table, index)?;
+        let is_sync = self.is_sync_frame(index);
+        let data = self.read_sample_bytes(offset, size)?;
+
+        let alpha_data = if let Some(ref alpha_st) = self.animation_data.alpha_sample_table {
+            if index < alpha_st.sample_sizes.len() {
+                let (a_off, a_size) = calculate_sample_location_for(alpha_st, index)?;
+                Some(self.read_sample_bytes(a_off, a_size)?)
+            } else {
+                warn!("alpha track has fewer frames than color track (index {})", index);
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(OwnedAnimationFrame {
+            data,
+            alpha_data,
+            duration_ms,
+            is_sync,
+        })
+    }
+
+    fn read_track_sidecar_item(&mut self, item: &ItemExtents) -> Result<std::vec::Vec<u8>> {
+        let mut out = std::vec::Vec::new();
+        for ext in &item.extents {
+            match ext {
+                ResolvedExtent::Idat(r) => {
+                    let slice =
+                        AvifParser::resolve_idat_extent_slice(self.animation_data.sidecars.idat.as_deref(), r)?;
+                    out.extend_from_slice(slice);
+                }
+                ResolvedExtent::File(r) => {
+                    let (start, end) = AvifParser::extent_byte_range_with(
+                        usize::try_from(self.total_len).unwrap_or(usize::MAX),
+                        &self.mdat_bounds,
+                        r,
+                    )?;
+                    let len = end.saturating_sub(start) as u64;
+                    let chunk =
+                        read_box_payload_seekable(&mut self.reader, start as u64, len, self.peak_memory_limit)?;
+                    out.extend_from_slice(&chunk);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read color-track EXIF (with 4-byte AVIF prefix stripped), if present.
+    pub fn animation_exif(&mut self) -> Option<Result<std::vec::Vec<u8>>> {
+        let mut item_clone = TryVec::new();
+        let item = self.animation_data.sidecars.exif.as_ref()?;
+        for e in &item.extents {
+            if item_clone.push(e.clone()).is_err() {
+                return Some(Err(at!(Error::OutOfMemory)));
+            }
+        }
+        let cloned = ItemExtents { extents: item_clone };
+        Some(self.read_track_sidecar_item(&cloned).and_then(|raw| {
+            match AvifParser::strip_exif(Cow::Owned(raw))? {
+                Cow::Owned(v) => Ok(v),
+                Cow::Borrowed(s) => Ok(s.to_vec()),
+            }
+        }))
+    }
+
+    /// Read color-track XMP, if present.
+    pub fn animation_xmp(&mut self) -> Option<Result<std::vec::Vec<u8>>> {
+        let mut item_clone = TryVec::new();
+        let item = self.animation_data.sidecars.xmp.as_ref()?;
+        for e in &item.extents {
+            if item_clone.push(e.clone()).is_err() {
+                return Some(Err(at!(Error::OutOfMemory)));
+            }
+        }
+        let cloned = ItemExtents { extents: item_clone };
+        Some(self.read_track_sidecar_item(&cloned))
+    }
 }
 
 impl<'data> AvifParser<'data> {
@@ -1936,11 +2599,14 @@ impl<'data> AvifParser<'data> {
                 raw,
                 mdat_bounds: parsed.mdat_bounds,
                 idat: None,
-                primary: ItemExtents { construction_method: ConstructionMethod::File, extents: TryVec::new() },
+                primary: ItemExtents::default(),
                 alpha: None,
                 alpha_aux_present: false,
                 grid_config: None,
                 tiles: TryVec::new(),
+                tile_layerings: TryVec::new(),
+                overlay_config: None,
+                overlay_layers: TryVec::new(),
                 animation_data,
                 premultiplied_alpha,
                 spatial_extents: None,
@@ -1950,6 +2616,7 @@ impl<'data> AvifParser<'data> {
                 rotation: track_config.spatial.rotation,
                 mirror: track_config.spatial.mirror,
                 clean_aperture: track_config.spatial.clean_aperture,
+                pre_transforms: std::vec::Vec::new(),
                 pixel_aspect_ratio: track_config.spatial.pixel_aspect_ratio,
                 content_light_level: track_config.hdr.content_light_level,
                 mastering_display: track_config.hdr.mastering_display,
@@ -1986,34 +2653,105 @@ impl<'data> AvifParser<'data> {
         let xmp_item = extracted.xmp_item;
         let alpha_aux_present = extracted.alpha_aux_present;
 
-        let (grid_config, tiles) = if extracted.is_grid {
-
-            // The grid item's own data is the ImageGrid descriptor — the
-            // authoritative rows/columns/output size (imazen/zenavif#55).
-            let descriptor = match primary.construction_method {
-                ConstructionMethod::File => Some(Self::resolve_extents_from_raw(
+        let (grid_config, tiles, tile_layerings) = if extracted.is_grid {
+            let descriptor = if extracted.explicit_grid_prop.is_none() {
+                let d = Self::resolve_extents_from_raw(
                     raw.as_ref(),
                     &parsed.mdat_bounds,
+                    meta.idat.as_deref(),
                     &primary,
-                )?),
-                ConstructionMethod::Idat => Some(
-                    Self::resolve_idat_extents(meta.idat.as_deref(), &primary.extents)?
-                        .into_owned(),
-                ),
-                ConstructionMethod::Item => None,
+                )?;
+                Some(parse_grid_descriptor(&d)?)
+            } else {
+                None
             };
-            let descriptor = descriptor
-                .map(|d| parse_grid_descriptor(&d))
-                .transpose()?;
-
-            let grid_config = Self::calculate_grid_config(&meta, &extracted.tile_ids, descriptor)?;
-
-            // Enforce total_megapixels_limit on grid output dimensions on the
-            // default zero-copy path (the eager path also calls this at
-            // calculate_grid_config sites). H1 of the 2026-05-06 audit.
+            let grid_config = resolve_grid_layout(
+                extracted.explicit_grid_prop.as_ref(),
+                descriptor,
+                extracted.spatial_extents,
+                extracted.first_tile_spatial_extents,
+            )?;
             tracker.validate_total_megapixels(grid_config.output_width, grid_config.output_height)?;
+            (Some(grid_config), extracted.tiles, extracted.tile_layerings)
+        } else {
+            (None, TryVec::new(), TryVec::new())
+        };
 
-            (Some(grid_config), extracted.tiles)
+        let mut spatial_extents = extracted.spatial_extents;
+        let (overlay_config, overlay_layers) = if extracted.is_overlay {
+            let iovl_bytes = Self::resolve_extents_from_raw(
+                raw.as_ref(),
+                &parsed.mdat_bounds,
+                meta.idat.as_deref(),
+                &primary,
+            )?;
+            let parsed_iovl = parse_iovl_descriptor(&iovl_bytes, extracted.overlay_layers.len())?;
+            tracker.validate_total_megapixels(parsed_iovl.output_width, parsed_iovl.output_height)?;
+            if spatial_extents.is_none() {
+                spatial_extents = Some(ImageSpatialExtents {
+                    width: parsed_iovl.output_width,
+                    height: parsed_iovl.output_height,
+                });
+            }
+            let overlay_cfg = ImageOverlay {
+                canvas_fill_value: parsed_iovl.canvas_fill_value,
+                output_width: parsed_iovl.output_width,
+                output_height: parsed_iovl.output_height,
+                layer_offsets: parsed_iovl.layer_offsets.into_iter().collect(),
+            };
+            let mut layers = TryVec::new();
+            for layer in extracted.overlay_layers {
+                let layer_grid = if layer.is_grid {
+                    let desc = if layer.explicit_grid_prop.is_none() {
+                        let d = Self::resolve_extents_from_raw(
+                            raw.as_ref(),
+                            &parsed.mdat_bounds,
+                            meta.idat.as_deref(),
+                            &layer.primary,
+                        )?;
+                        Some(parse_grid_descriptor(&d)?)
+                    } else {
+                        None
+                    };
+                    let gc = resolve_grid_layout(
+                        layer.explicit_grid_prop.as_ref(),
+                        desc,
+                        layer.spatial_extents,
+                        layer.first_tile_spatial_extents,
+                    )?;
+                    let expected = usize::from(gc.rows) * usize::from(gc.columns);
+                    if expected == 0 || expected != layer.tiles.len() {
+                        return Err(at!(Error::InvalidData(
+                            "overlay grid tile count does not match rows * columns",
+                        )));
+                    }
+                    tracker.validate_total_megapixels(gc.output_width, gc.output_height)?;
+                    Some(gc)
+                } else {
+                    None
+                };
+                layers
+                    .push(ParserOverlayLayer {
+                        primary: layer.primary,
+                        alpha: layer.alpha,
+                        premultiplied_alpha: layer.premultiplied_alpha,
+                        grid_config: layer_grid,
+                        tiles: layer.tiles,
+                        alpha_tiles: layer.alpha_tiles,
+                        tile_layerings: layer.tile_layerings,
+                        spatial_extents: layer.spatial_extents,
+                        av1_config: layer.av1_config,
+                        color_info: layer.color_info,
+                        nclx_color_info: layer.nclx_color_info,
+                        rotation: layer.rotation,
+                        mirror: layer.mirror,
+                        clean_aperture: layer.clean_aperture,
+                        pre_transforms: to_public_transforms(&layer.pre_transforms),
+                        layering: layer.layering,
+                    })
+                    .map_err(|e| at!(Error::from(e)))?;
+            }
+            (Some(overlay_cfg), layers)
         } else {
             (None, TryVec::new())
         };
@@ -2023,35 +2761,25 @@ impl<'data> AvifParser<'data> {
             if let (Some(tmap_extents), Some(gmap_extents)) =
                 (extracted.tmap_item, extracted.gain_map)
             {
-                let tmap_data = match tmap_extents.construction_method {
-                    ConstructionMethod::File => Self::resolve_extents_from_raw(
-                        raw.as_ref(),
-                        &parsed.mdat_bounds,
-                        &tmap_extents,
-                    )?,
-                    ConstructionMethod::Idat => {
-                        Self::resolve_idat_extents(meta.idat.as_deref(), &tmap_extents.extents)?
-                            .into_owned()
-                    }
-                    ConstructionMethod::Item => {
-                        return Err(at!(Error::Unsupported(
-                            "tmap item must use file or idat construction method"
-                        )));
-                    }
-                };
+                let tmap_data = Self::resolve_extents_from_raw(
+                    raw.as_ref(),
+                    &parsed.mdat_bounds,
+                    meta.idat.as_deref(),
+                    &tmap_extents,
+                )?;
                 let metadata = parse_tone_map_image(&tmap_data)?;
                 (Some(metadata), Some(gmap_extents), extracted.gain_map_color_info)
             } else {
                 (None, None, None)
             };
 
-        let spatial_extents = extracted.spatial_extents;
         let av1_config = extracted.av1_config;
         let color_info = extracted.color_info;
         let nclx_color_info = extracted.nclx_color_info;
         let rotation = extracted.rotation;
         let mirror = extracted.mirror;
         let clean_aperture = extracted.clean_aperture;
+        let pre_transforms = to_public_transforms(&extracted.pre_transforms);
         let pixel_aspect_ratio = extracted.pixel_aspect_ratio;
         let content_light_level = extracted.content_light_level;
         let mastering_display = extracted.mastering_display;
@@ -2079,6 +2807,9 @@ impl<'data> AvifParser<'data> {
             alpha_aux_present,
             grid_config,
             tiles,
+            tile_layerings,
+            overlay_config,
+            overlay_layers,
             animation_data,
             premultiplied_alpha,
             spatial_extents,
@@ -2088,6 +2819,7 @@ impl<'data> AvifParser<'data> {
             rotation,
             mirror,
             clean_aperture,
+            pre_transforms,
             pixel_aspect_ratio,
             content_light_level,
             mastering_display,
@@ -2115,89 +2847,100 @@ impl<'data> AvifParser<'data> {
     // Internal helpers
     // ========================================
 
-    /// Get item extents (construction method + ranges) from metadata.
-    fn get_item_extents(meta: &AvifInternalMeta, item_id: u32) -> Result<ItemExtents> {
-        get_item_extents(meta, item_id)
-    }
-
-    /// Resolve file-based item extents from a raw buffer during `build()`,
-    /// before `self` exists. Returns owned data (small payloads like tmap).
+    /// Resolve flattened file/idat item extents from raw container + idat buffers during `build()`.
     fn resolve_extents_from_raw(
         raw: &[u8],
         mdat_bounds: &[MdatBounds],
+        idat: Option<&[u8]>,
         item: &ItemExtents,
     ) -> Result<std::vec::Vec<u8>> {
-        if item.construction_method != ConstructionMethod::File {
-            return Err(at!(Error::Unsupported("tmap item must use file construction method")));
-        }
         let mut data = std::vec::Vec::new();
-        for extent in &item.extents {
-            let file_offset = extent.start();
-            let start = usize::try_from(file_offset).map_err(|e| at!(Error::from(e)))?;
-            let end = match extent {
-                ExtentRange::WithLength(range) => {
-                    let len = range.end.checked_sub(range.start)
-                        .ok_or_else(|| at!(Error::InvalidData("extent range start > end")))?;
-                    start.checked_add(usize::try_from(len).map_err(|e| at!(Error::from(e)))?)
-                        .ok_or_else(|| at!(Error::InvalidData("extent end overflow")))?
+        for ext in &item.extents {
+            let slice = match ext {
+                ResolvedExtent::File(extent) => {
+                    let (start, end) = Self::extent_byte_range_with(raw.len(), mdat_bounds, extent)?;
+                    raw.get(start..end)
+                        .ok_or_else(|| at!(Error::InvalidData("extent out of bounds in raw buffer")))?
                 }
-                ExtentRange::ToEnd(_) => {
-                    // Find the mdat that contains this offset
-                    let mut found_end = raw.len();
-                    for mdat in mdat_bounds {
-                        if file_offset >= mdat.offset && file_offset < mdat.offset + mdat.length {
-                            found_end = usize::try_from(mdat.offset + mdat.length).map_err(|e| at!(Error::from(e)))?;
-                            break;
+                ResolvedExtent::Idat(extent) => {
+                    let idat_data = idat.ok_or_else(|| {
+                        at!(Error::InvalidData("idat box missing for idat extent"))
+                    })?;
+                    let start = usize::try_from(extent.start()).map_err(|e| at!(Error::from(e)))?;
+                    match extent {
+                        ExtentRange::WithLength(range) => {
+                            let end = usize::try_from(range.end).map_err(|e| at!(Error::from(e)))?;
+                            idat_data
+                                .get(start..end)
+                                .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?
                         }
+                        ExtentRange::ToEnd(_) => idat_data
+                            .get(start..)
+                            .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?,
                     }
-                    found_end
                 }
             };
-            let slice = raw.get(start..end)
-                .ok_or_else(|| at!(Error::InvalidData("tmap extent out of bounds")))?;
             data.extend_from_slice(slice);
         }
         Ok(data)
     }
 
     /// Resolve an item's data from the raw buffer, returning `Cow::Borrowed`
-    /// for single-extent file items and `Cow::Owned` for multi-extent or idat.
+    /// for single-extent items and `Cow::Owned` for multi-extent items.
     fn resolve_item(&self, item: &ItemExtents) -> Result<Cow<'_, [u8]>> {
         self.resolve_item_with_idat(item, self.idat.as_deref())
     }
 
     fn resolve_item_with_idat<'a>(&'a self, item: &ItemExtents, idat: Option<&'a [u8]>) -> Result<Cow<'a, [u8]>> {
-        match item.construction_method {
-            ConstructionMethod::Idat => Self::resolve_idat_extents(idat, &item.extents),
-            ConstructionMethod::File => self.resolve_file_extents(&item.extents),
-            ConstructionMethod::Item => Err(at!(Error::Unsupported("construction_method 'item' not supported"))),
-        }
-    }
-
-    /// Resolve file-based extents from the raw buffer.
-    fn resolve_file_extents(&self, extents: &[ExtentRange]) -> Result<Cow<'_, [u8]>> {
-        let raw = self.raw.as_ref();
-
-        // Fast path: single extent → borrow directly from raw
-        if extents.len() == 1 {
-            let extent = &extents[0];
-            let (start, end) = self.extent_byte_range(extent)?;
-            let slice = raw.get(start..end).ok_or_else(|| at!(Error::InvalidData("extent out of bounds in raw buffer")))?;
-            return Ok(Cow::Borrowed(slice));
+        if item.extents.len() == 1 {
+            return match &item.extents[0] {
+                ResolvedExtent::File(extent) => {
+                    let (start, end) = self.extent_byte_range(extent)?;
+                    let slice = self.raw.as_ref().get(start..end)
+                        .ok_or_else(|| at!(Error::InvalidData("extent out of bounds in raw buffer")))?;
+                    Ok(Cow::Borrowed(slice))
+                }
+                ResolvedExtent::Idat(extent) => Self::resolve_idat_extent_slice(idat, extent).map(Cow::Borrowed),
+            };
         }
 
-        // Multi-extent: concatenate into owned buffer
         let mut data = TryVec::new();
-        for extent in extents {
-            let (start, end) = self.extent_byte_range(extent)?;
-            let slice = raw.get(start..end).ok_or_else(|| at!(Error::InvalidData("extent out of bounds in raw buffer")))?;
+        for ext in &item.extents {
+            let slice = match ext {
+                ResolvedExtent::File(extent) => {
+                    let (start, end) = self.extent_byte_range(extent)?;
+                    self.raw.as_ref().get(start..end)
+                        .ok_or_else(|| at!(Error::InvalidData("extent out of bounds in raw buffer")))?
+                }
+                ResolvedExtent::Idat(extent) => Self::resolve_idat_extent_slice(idat, extent)?,
+            };
             data.extend_from_slice(slice).map_err(|e| at!(Error::from(e)))?;
         }
         Ok(Cow::Owned(data.into_iter().collect()))
     }
 
-    /// Convert an ExtentRange to a (start, end) byte range within the raw buffer.
-    fn extent_byte_range(&self, extent: &ExtentRange) -> Result<(usize, usize)> {
+    fn resolve_idat_extent_slice<'a>(idat: Option<&'a [u8]>, extent: &ExtentRange) -> Result<&'a [u8]> {
+        let idat_data = idat
+            .ok_or_else(|| at!(Error::InvalidData("idat box missing for idat extent")))?;
+        let start = usize::try_from(extent.start()).map_err(|e| at!(Error::from(e)))?;
+        match extent {
+            ExtentRange::WithLength(range) => {
+                let end = usize::try_from(range.end).map_err(|e| at!(Error::from(e)))?;
+                idat_data.get(start..end)
+                    .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))
+            }
+            ExtentRange::ToEnd(_) => {
+                idat_data.get(start..)
+                    .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))
+            }
+        }
+    }
+
+    fn extent_byte_range_with(
+        raw_len: usize,
+        mdat_bounds: &[MdatBounds],
+        extent: &ExtentRange,
+    ) -> Result<(usize, usize)> {
         let file_offset = extent.start();
         let start = usize::try_from(file_offset).map_err(|e| at!(Error::from(e)))?;
 
@@ -2210,56 +2953,32 @@ impl<'data> AvifParser<'data> {
                 Ok((start, end))
             }
             ExtentRange::ToEnd(_) => {
-                // Find the mdat that contains this offset and use its bounds
-                for mdat in &self.mdat_bounds {
+                for mdat in mdat_bounds {
                     if file_offset >= mdat.offset && file_offset < mdat.offset + mdat.length {
                         let end = usize::try_from(mdat.offset + mdat.length).map_err(|e| at!(Error::from(e)))?;
                         return Ok((start, end));
                     }
                 }
-                // Fall back to end of raw buffer
-                Ok((start, self.raw.len()))
+                Ok((start, raw_len))
             }
         }
     }
 
-    /// Resolve idat-based extents.
-    fn resolve_idat_extents<'a>(idat: Option<&'a [u8]>, extents: &[ExtentRange]) -> Result<Cow<'a, [u8]>> {
-        let idat_data = idat
-            .ok_or_else(|| at!(Error::InvalidData("idat box missing but construction_method is Idat")))?;
+    /// Convert an ExtentRange to a (start, end) byte range within the raw buffer.
+    fn extent_byte_range(&self, extent: &ExtentRange) -> Result<(usize, usize)> {
+        Self::extent_byte_range_with(self.raw.len(), &self.mdat_bounds, extent)
+    }
 
+    /// Resolve idat-based extents.
+    #[cfg(test)]
+    fn resolve_idat_extents<'a>(idat: Option<&'a [u8]>, extents: &[ExtentRange]) -> Result<Cow<'a, [u8]>> {
         if extents.len() == 1 {
-            let extent = &extents[0];
-            let start = usize::try_from(extent.start()).map_err(|e| at!(Error::from(e)))?;
-            let slice = match extent {
-                ExtentRange::WithLength(range) => {
-                    let end = usize::try_from(range.end).map_err(|e| at!(Error::from(e)))?;
-                    idat_data.get(start..end)
-                        .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?
-                }
-                ExtentRange::ToEnd(_) => {
-                    idat_data.get(start..)
-                        .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?
-                }
-            };
-            return Ok(Cow::Borrowed(slice));
+            return Self::resolve_idat_extent_slice(idat, &extents[0]).map(Cow::Borrowed);
         }
 
-        // Multi-extent idat: concatenate
         let mut data = TryVec::new();
         for extent in extents {
-            let start = usize::try_from(extent.start()).map_err(|e| at!(Error::from(e)))?;
-            let slice = match extent {
-                ExtentRange::WithLength(range) => {
-                    let end = usize::try_from(range.end).map_err(|e| at!(Error::from(e)))?;
-                    idat_data.get(start..end)
-                        .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?
-                }
-                ExtentRange::ToEnd(_) => {
-                    idat_data.get(start..)
-                        .ok_or_else(|| at!(Error::InvalidData("idat extent out of bounds")))?
-                }
-            };
+            let slice = Self::resolve_idat_extent_slice(idat, extent)?;
             data.extend_from_slice(slice).map_err(|e| at!(Error::from(e)))?;
         }
         Ok(Cow::Owned(data.into_iter().collect()))
@@ -2272,30 +2991,7 @@ impl<'data> AvifParser<'data> {
     pub fn frame_timing(&self, index: usize) -> Result<AnimationFrameTiming> {
         let anim = self.animation_data.as_ref()
             .ok_or_else(|| at!(Error::InvalidData("not an animated AVIF")))?;
-        if index >= anim.sample_table.sample_sizes.len() {
-            return Err(at!(Error::InvalidData("frame index out of bounds")));
-        }
-        if anim.media_timescale == 0 {
-            return Err(at!(Error::InvalidData("animation has zero media timescale")));
-        }
-        let mut remaining = index as u64;
-        let mut pts = 0u64;
-        for entry in &anim.sample_table.time_to_sample {
-            let count = u64::from(entry.sample_count);
-            let consumed = remaining.min(count);
-            // A single run fits u64 (both factors originate from u32).
-            pts = pts.checked_add(consumed * u64::from(entry.sample_delta))
-                .ok_or_else(|| at!(Error::InvalidData("animation timestamp overflow")))?;
-            if remaining < count {
-                return Ok(AnimationFrameTiming {
-                    timescale: anim.media_timescale,
-                    pts_in_timescales: pts,
-                    duration_in_timescales: entry.sample_delta,
-                });
-            }
-            remaining -= count;
-        }
-        Err(at!(Error::InvalidData("frame timing not found")))
+        compute_frame_timing(anim, index)
     }
 
     /// Resolve a single animation frame from the raw buffer.
@@ -2307,8 +3003,9 @@ impl<'data> AvifParser<'data> {
             return Err(at!(Error::InvalidData("frame index out of bounds")));
         }
 
-        let duration_ms = self.calculate_frame_duration(&anim.sample_table, anim.media_timescale, index)?;
-        let (offset, size) = self.calculate_sample_location(&anim.sample_table, index)?;
+        let duration_ms =
+            calculate_frame_duration_for(&anim.sample_table, anim.media_timescale, index);
+        let (offset, size) = calculate_sample_location_for(&anim.sample_table, index)?;
 
         let start = usize::try_from(offset).map_err(|e| at!(Error::from(e)))?;
         let end = start.checked_add(size as usize)
@@ -2320,15 +3017,13 @@ impl<'data> AvifParser<'data> {
 
         // Resolve alpha frame if alpha track exists and has this index
         let alpha_data = if let Some(ref alpha_st) = anim.alpha_sample_table {
-            let alpha_timescale = anim.alpha_media_timescale.unwrap_or(anim.media_timescale);
             if index < alpha_st.sample_sizes.len() {
-                let (a_offset, a_size) = self.calculate_sample_location(alpha_st, index)?;
+                let (a_offset, a_size) = calculate_sample_location_for(alpha_st, index)?;
                 let a_start = usize::try_from(a_offset).map_err(|e| at!(Error::from(e)))?;
                 let a_end = a_start.checked_add(a_size as usize)
                     .ok_or_else(|| at!(Error::InvalidData("alpha frame end overflow")))?;
                 let a_slice = raw.get(a_start..a_end)
                     .ok_or_else(|| at!(Error::InvalidData("alpha frame not found in raw buffer")))?;
-                let _ = alpha_timescale; // timescale used for duration, which comes from color track
                 Some(Cow::Borrowed(a_slice))
             } else {
                 warn!("alpha track has fewer frames than color track (index {})", index);
@@ -2343,87 +3038,6 @@ impl<'data> AvifParser<'data> {
             alpha_data,
             duration_ms,
         })
-    }
-
-    /// Calculate grid configuration from metadata.
-    ///
-    /// Precedence: explicit `ImageGrid` property, then the grid item's own
-    /// descriptor, then `ispe` exact-division fallback.
-    fn calculate_grid_config(
-        meta: &AvifInternalMeta,
-        tile_ids: &[u32],
-        descriptor: Option<GridConfig>,
-    ) -> Result<GridConfig> {
-        let explicit = meta.properties.iter().find_map(|prop| {
-            if prop.item_id == meta.primary_item_id
-                && let ItemProperty::ImageGrid(grid) = &prop.property
-            {
-                Some(grid)
-            } else {
-                None
-            }
-        });
-        let grid_dims = meta.properties.iter().find_map(|p| {
-            if p.item_id == meta.primary_item_id
-                && let ItemProperty::ImageSpatialExtents(e) = &p.property
-            {
-                Some(*e)
-            } else {
-                None
-            }
-        });
-        let tile_dims = tile_ids.first().and_then(|&tile_id| {
-            meta.properties.iter().find_map(|p| {
-                if p.item_id == tile_id
-                    && let ItemProperty::ImageSpatialExtents(e) = &p.property
-                {
-                    Some(*e)
-                } else {
-                    None
-                }
-            })
-        });
-        resolve_grid_layout(explicit, descriptor, grid_dims, tile_dims)
-    }
-
-    /// Calculate frame duration from sample table.
-    fn calculate_frame_duration(
-        &self,
-        st: &SampleTable,
-        timescale: u32,
-        index: usize,
-    ) -> Result<u32> {
-        let mut current_sample: usize = 0;
-        for entry in &st.time_to_sample {
-            // `sample_count` is attacker-controlled (stts box). Use saturating
-            // adds so a crafted table whose counts sum past usize::MAX cannot
-            // overflow on 32-bit targets (i686/wasm32). Saturation is correct
-            // here: sample indices are monotonic, so a saturated accumulator is
-            // still `> index` and the comparison stays well-defined.
-            if current_sample.saturating_add(entry.sample_count as usize) > index {
-                let duration_ms = if timescale > 0 {
-                    ((entry.sample_delta as u64) * 1000) / (timescale as u64)
-                } else {
-                    0
-                };
-                return Ok(u32::try_from(duration_ms).unwrap_or(u32::MAX));
-            }
-            current_sample = current_sample.saturating_add(entry.sample_count as usize);
-        }
-        Ok(0)
-    }
-
-    /// Look up precomputed sample location (offset and size) from sample table.
-    fn calculate_sample_location(&self, st: &SampleTable, index: usize) -> Result<(u64, u32)> {
-        let offset = *st
-            .sample_offsets
-            .get(index)
-            .ok_or_else(|| at!(Error::InvalidData("sample index out of bounds")))?;
-        let size = st
-            .sample_sizes
-            .get(index)
-            .ok_or_else(|| at!(Error::InvalidData("sample index out of bounds")))?;
-        Ok((offset, size))
     }
 
     // ========================================
@@ -2491,6 +3105,27 @@ impl<'data> AvifParser<'data> {
     /// alpha track. Independent of the poster item's `prem` reference.
     pub fn animation_premultiplied_alpha(&self) -> Option<bool> {
         self.animation_data.as_ref().map(|a| a.premultiplied_alpha)
+    }
+
+    /// Whether animation frame `index` is marked as a sync frame (`stss`).
+    pub fn is_animation_frame_sync(&self, index: usize) -> Option<bool> {
+        let anim = self.animation_data.as_ref()?;
+        if !anim.sample_table.is_sync_sample(index) {
+            return Some(false);
+        }
+        if let Some(ref alpha_st) = anim.alpha_sample_table
+            && index < alpha_st.sample_sizes.len()
+            && !alpha_st.is_sync_sample(index)
+        {
+            return Some(false);
+        }
+        Some(true)
+    }
+
+    /// Coded `(width, height)` from the animation color track's `stsd`, if animated.
+    pub fn animation_dimensions(&self) -> Option<(u32, u32)> {
+        let cfg = &self.animation_data.as_ref()?.codec_config;
+        (cfg.width > 0 && cfg.height > 0).then(|| (u32::from(cfg.width), u32::from(cfg.height)))
     }
 
     /// Get animation metadata (if animated).
@@ -2600,6 +3235,53 @@ impl<'data> AvifParser<'data> {
     /// Get AV1 layered image indexing for the primary item, if present.
     pub fn layered_image_indexing(&self) -> Option<&AV1LayeredImageIndexing> {
         self.layered_image_indexing.as_ref()
+    }
+
+    /// Operating point selector (`a1op`) for grid tile `index`, if present.
+    pub fn tile_operating_point(&self, index: usize) -> Option<&OperatingPointSelector> {
+        self.tile_layerings.get(index)?.operating_point.as_ref()
+    }
+
+    /// Layer selector (`lsel`) for grid tile `index`, if present.
+    pub fn tile_layer_selector(&self, index: usize) -> Option<&LayerSelector> {
+        self.tile_layerings.get(index)?.layer_selector.as_ref()
+    }
+
+    /// AV1 layered image indexing (`a1lx`) for grid tile `index`, if present.
+    pub fn tile_layered_image_indexing(&self, index: usize) -> Option<&AV1LayeredImageIndexing> {
+        self.tile_layerings
+            .get(index)?
+            .layered_image_indexing
+            .as_ref()
+    }
+
+    /// Earlier `iden` spatial transform steps preceding [`Self::clean_aperture`] /
+    /// [`Self::rotation`] / [`Self::mirror`].
+    pub fn pre_transforms(&self) -> &[ItemTransform] {
+        &self.pre_transforms
+    }
+
+    /// `true` when the primary item is (or unwraps to) an `iovl` overlay item.
+    pub fn is_overlay(&self) -> bool {
+        self.overlay_config.is_some()
+    }
+
+    /// Parsed `iovl` overlay configuration, if primary is an `iovl` derived item.
+    pub fn overlay_config(&self) -> Option<&ImageOverlay> {
+        self.overlay_config.as_ref()
+    }
+
+    /// Number of composited input layers in the `iovl` overlay (`0` if not an overlay).
+    pub fn overlay_layer_count(&self) -> usize {
+        self.overlay_layers.len()
+    }
+
+    /// Borrowed handle to `iovl` layer `index` in compositing order.
+    pub fn overlay_layer(&self, index: usize) -> Option<OverlayLayerRef<'_, 'data>> {
+        self.overlay_layers.get(index).map(|layer| OverlayLayerRef {
+            parser: self,
+            layer,
+        })
     }
 
     /// Get EXIF metadata for the primary item, if present.
@@ -3441,6 +4123,12 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
 
     let mut extractor = ItemDataExtractor { mdats: &mut mdats, idat: meta.idat.as_ref() };
 
+    if extracted.is_overlay {
+        return Err(at!(Error::Unsupported(
+            "iovl derived overlay items are not supported in deprecated read_avif; use AvifParser",
+        )));
+    }
+
     if extracted.is_grid {
         let descriptor = if extracted.explicit_grid_prop.is_none() {
             let mut desc_bytes = TryVec::new();
@@ -3537,58 +4225,56 @@ struct ItemDataExtractor<'a> {
 #[cfg(feature = "eager")]
 impl ItemDataExtractor<'_> {
     fn extract_extents(&mut self, item: &ItemExtents, buf: &mut TryVec<u8>) -> Result<()> {
-        match item.construction_method {
-            ConstructionMethod::File => self.extract_from_mdat(&item.extents, buf),
-            ConstructionMethod::Idat => self.extract_from_idat(&item.extents, buf),
-            ConstructionMethod::Item => Err(at!(Error::Unsupported("construction_method 'item' not supported"))),
-        }
-    }
-
-    fn extract_from_mdat(&mut self, extents: &[ExtentRange], buf: &mut TryVec<u8>) -> Result<()> {
-        for extent in extents {
-            let mut found = false;
-            for mdat in self.mdats.iter_mut() {
-                if mdat.matches_extent(extent) {
-                    if buf.is_empty() {
-                        *buf = core::mem::take(&mut mdat.data);
-                    } else {
-                        buf.append(&mut mdat.data).map_err(|e| at!(Error::from(e)))?;
-                    }
-                    found = true;
-                    break;
-                } else if mdat.contains_extent(extent) {
-                    mdat.read_extent(extent, buf)?;
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return Err(at!(Error::InvalidData("iloc contains an extent that is not in mdat")));
+        for ext in &item.extents {
+            match ext {
+                ResolvedExtent::File(extent) => self.extract_single_mdat(extent, buf)?,
+                ResolvedExtent::Idat(extent) => self.extract_single_idat(extent, buf)?,
             }
         }
         Ok(())
     }
 
-    fn extract_from_idat(&self, extents: &[ExtentRange], buf: &mut TryVec<u8>) -> Result<()> {
-        let idat_data = self.idat.ok_or_else(|| at!(Error::InvalidData("idat box missing but construction_method is Idat")))?;
-        for extent in extents {
-            match extent {
-                ExtentRange::WithLength(range) => {
-                    let start = usize::try_from(range.start).map_err(|_| at!(Error::InvalidData("extent start too large")))?;
-                    let end = usize::try_from(range.end).map_err(|_| at!(Error::InvalidData("extent end too large")))?;
-                    if end > idat_data.len() {
-                        return Err(at!(Error::InvalidData("extent exceeds idat size")));
-                    }
-                    buf.extend_from_slice(&idat_data[start..end]).map_err(|_| at!(Error::OutOfMemory))?;
-                },
-                ExtentRange::ToEnd(range) => {
-                    let start = usize::try_from(range.start).map_err(|_| at!(Error::InvalidData("extent start too large")))?;
-                    if start >= idat_data.len() {
-                        return Err(at!(Error::InvalidData("extent start exceeds idat size")));
-                    }
-                    buf.extend_from_slice(&idat_data[start..]).map_err(|_| at!(Error::OutOfMemory))?;
-                },
+    fn extract_single_mdat(&mut self, extent: &ExtentRange, buf: &mut TryVec<u8>) -> Result<()> {
+        let mut found = false;
+        for mdat in self.mdats.iter_mut() {
+            if mdat.matches_extent(extent) {
+                if buf.is_empty() {
+                    *buf = core::mem::take(&mut mdat.data);
+                } else {
+                    buf.append(&mut mdat.data).map_err(|e| at!(Error::from(e)))?;
+                }
+                found = true;
+                break;
+            } else if mdat.contains_extent(extent) {
+                mdat.read_extent(extent, buf)?;
+                found = true;
+                break;
             }
+        }
+        if !found {
+            return Err(at!(Error::InvalidData("iloc contains an extent that is not in mdat")));
+        }
+        Ok(())
+    }
+
+    fn extract_single_idat(&self, extent: &ExtentRange, buf: &mut TryVec<u8>) -> Result<()> {
+        let idat_data = self.idat.ok_or_else(|| at!(Error::InvalidData("idat box missing for idat extent")))?;
+        match extent {
+            ExtentRange::WithLength(range) => {
+                let start = usize::try_from(range.start).map_err(|_| at!(Error::InvalidData("extent start too large")))?;
+                let end = usize::try_from(range.end).map_err(|_| at!(Error::InvalidData("extent end too large")))?;
+                if end > idat_data.len() {
+                    return Err(at!(Error::InvalidData("extent exceeds idat size")));
+                }
+                buf.extend_from_slice(&idat_data[start..end]).map_err(|_| at!(Error::OutOfMemory))?;
+            },
+            ExtentRange::ToEnd(range) => {
+                let start = usize::try_from(range.start).map_err(|_| at!(Error::InvalidData("extent start too large")))?;
+                if start >= idat_data.len() {
+                    return Err(at!(Error::InvalidData("extent start exceeds idat size")));
+                }
+                buf.extend_from_slice(&idat_data[start..]).map_err(|_| at!(Error::OutOfMemory))?;
+            },
         }
         Ok(())
     }
@@ -3596,19 +4282,21 @@ impl ItemDataExtractor<'_> {
 
 #[cfg(feature = "eager")]
 fn resolve_track_sidecar_eager(item: &ItemExtents, sidecars: &TrackSidecars, mdats: &[MediaDataBox]) -> Result<std::vec::Vec<u8>> {
-    match item.construction_method {
-        ConstructionMethod::Idat => Ok(AvifParser::resolve_idat_extents(sidecars.idat.as_deref(), &item.extents)?.into_owned()),
-        ConstructionMethod::File => {
-            let mut bytes = TryVec::new();
-            for extent in &item.extents {
+    let mut bytes = TryVec::new();
+    for ext in &item.extents {
+        match ext {
+            ResolvedExtent::Idat(extent) => {
+                let slice = AvifParser::resolve_idat_extent_slice(sidecars.idat.as_deref(), extent)?;
+                bytes.extend_from_slice(slice).map_err(|e| at!(Error::from(e)))?;
+            }
+            ResolvedExtent::File(extent) => {
                 let mdat = mdats.iter().find(|mdat| mdat.contains_extent(extent))
                     .ok_or_else(|| at!(Error::InvalidData("track metadata extent outside mdat")))?;
                 mdat.read_extent(extent, &mut bytes)?;
             }
-            Ok(bytes.into_iter().collect())
         }
-        ConstructionMethod::Item => Err(at!(Error::Unsupported("construction_method 'item' not supported"))),
     }
+    Ok(bytes.into_iter().collect())
 }
 
 /// Decode the animation sample table into per-frame buffers + duration. Sample-size count is
@@ -3873,16 +4561,22 @@ fn read_stsd(src: &mut BMFFBox<'_, '_>) -> Result<TrackCodecConfig> {
             continue;
         }
 
-        // Skip VisualSampleEntry fixed fields (78 bytes total):
-        //   reserved[6] + data_ref_index[2] + pre_defined[2] + reserved[2] +
-        //   pre_defined[12] + width[2] + height[2] + horiz_res[4] + vert_res[4] +
-        //   reserved[4] + frame_count[2] + compressorname[32] + depth[2] + pre_defined[2]
+        // Skip VisualSampleEntry header up to width/height (24 bytes):
+        //   reserved[6] + data_ref_index[2] + pre_defined[2] + reserved[2] + pre_defined[12]
+        // Then width[2] + height[2], then remaining 50 bytes.
         const VISUAL_SAMPLE_ENTRY_SIZE: u64 = 78;
         if entry_box.bytes_left() < VISUAL_SAMPLE_ENTRY_SIZE {
             skip_box_remain(&mut entry_box)?;
             continue;
         }
-        skip(&mut entry_box, VISUAL_SAMPLE_ENTRY_SIZE)?;
+        skip(&mut entry_box, 24)?;
+        let width = be_u16(&mut entry_box)?;
+        let height = be_u16(&mut entry_box)?;
+        if config.width == 0 && width > 0 && height > 0 {
+            config.width = width;
+            config.height = height;
+        }
+        skip(&mut entry_box, 50)?;
 
         // Parse sub-boxes within the VisualSampleEntry for av1C and colr
         let mut sub_iter = entry_box.box_iter();
@@ -3937,6 +4631,7 @@ fn read_stbl(
     let mut sample_to_chunk = TryVec::new();
     let mut sample_sizes = SampleSizes::Variable(TryVec::new());
     let mut chunk_offsets = TryVec::new();
+    let mut sync_samples = None;
     let mut codec_config = TrackCodecConfig::default();
 
     let mut iter = src.box_iter();
@@ -3947,6 +4642,9 @@ fn read_stbl(
             }
             BoxType::TimeToSampleBox => {
                 time_to_sample = read_stts(&mut b)?;
+            }
+            BoxType::SyncSampleBox => {
+                sync_samples = Some(read_stss(&mut b)?);
             }
             BoxType::SampleToChunkBox => {
                 sample_to_chunk = read_stsc(&mut b)?;
@@ -3975,7 +4673,22 @@ fn read_stbl(
         time_to_sample,
         sample_sizes,
         sample_offsets,
+        sync_samples,
     }, codec_config))
+}
+
+fn read_stss(src: &mut BMFFBox<'_, '_>) -> Result<TryVec<u32>> {
+    let (_version, _flags) = read_fullbox_extra(src)?;
+    let entry_count = be_u32(src)?;
+    if u64::from(entry_count) * 4 > src.bytes_left() {
+        return Err(at!(Error::InvalidData("stss entry count exceeds box size")));
+    }
+    let mut sync_samples = TryVec::with_capacity((entry_count as usize).min(4096))
+        .map_err(|e| at!(Error::from(e)))?;
+    for _ in 0..entry_count {
+        sync_samples.push(be_u32(src)?).map_err(|e| at!(Error::from(e)))?;
+    }
+    Ok(sync_samples)
 }
 
 /// Flatten sample_to_chunk + chunk_offsets + sample_sizes into per-sample byte offsets.
@@ -4162,9 +4875,9 @@ fn read_trak(src: &mut BMFFBox<'_, '_>, stop: &dyn Stop, options: &ParseOptions)
                 let mut result = TrackSidecars::default();
                 for info in &meta.item_infos {
                     if info.item_type == b"Exif" && result.exif.is_none() {
-                        result.exif = Some(AvifParser::get_item_extents(&meta, info.item_id)?);
+                        result.exif = Some(get_item_extents(&meta, info.item_id)?);
                     } else if info.is_xmp && result.xmp.is_none() {
-                        result.xmp = Some(AvifParser::get_item_extents(&meta, info.item_id)?);
+                        result.xmp = Some(get_item_extents(&meta, info.item_id)?);
                     }
                 }
                 result.idat = meta.idat;
@@ -4568,6 +5281,7 @@ mod sample_offset_overflow_tests {
             time_to_sample: TryVec::new(),
             sample_sizes: SampleSizes::Variable(sample_sizes),
             sample_offsets,
+            sync_samples: None,
         };
         let mut mdats: [MediaDataBox; 0] = [];
         let result = extract_animation_frames(&sample_table, 1, &mut mdats[..]);
@@ -4659,16 +5373,16 @@ mod sidecar_extent_tests {
         bytes.extend_from_slice(b"abcdefgh").unwrap();
         let sidecars = TrackSidecars { idat: Some(bytes), ..TrackSidecars::default() };
         let mut extents = TryVec::new();
-        extents.push(ExtentRange::WithLength(4..6)).unwrap();
-        extents.push(ExtentRange::WithLength(1..3)).unwrap();
-        let item = ItemExtents { construction_method: ConstructionMethod::Idat, extents };
+        extents.push(ResolvedExtent::Idat(ExtentRange::WithLength(4..6))).unwrap();
+        extents.push(ResolvedExtent::Idat(ExtentRange::WithLength(1..3))).unwrap();
+        let item = ItemExtents { extents };
         assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[]).unwrap(), b"efbc");
         let mut bytes = TryVec::new(); bytes.extend_from_slice(b"abcdefgh").unwrap();
         let mdat = MediaDataBox { offset: 100, data: bytes };
         let mut extents = TryVec::new();
-        extents.push(ExtentRange::WithLength(104..106)).unwrap();
-        extents.push(ExtentRange::ToEnd(106..)).unwrap();
-        let item = ItemExtents { construction_method: ConstructionMethod::File, extents };
+        extents.push(ResolvedExtent::File(ExtentRange::WithLength(104..106))).unwrap();
+        extents.push(ResolvedExtent::File(ExtentRange::ToEnd(106..))).unwrap();
+        let item = ItemExtents { extents };
         assert_eq!(resolve_track_sidecar_eager(&item, &sidecars, &[mdat]).unwrap(), b"efgh");
         assert!(resolve_track_sidecar_eager(&item, &sidecars, &[]).is_err());
     }

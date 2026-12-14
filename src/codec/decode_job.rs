@@ -106,6 +106,20 @@ impl AvifDecodeJob {
         self
     }
 
+    /// Random-access streaming animation frame decoder from `Read + Seek`:
+    /// parses only `ftyp` + `moov` up front without buffering `mdat` payloads
+    /// and reads each frame's sample bytes on demand.
+    pub fn animation_frame_decoder_from_reader<
+        R: std::io::Read + std::io::Seek + Send + 'static,
+    >(
+        self,
+        reader: R,
+        preferred: &[PixelFormat],
+    ) -> Result<AvifAnimationFrameDecoder, At<CodecError>> {
+        self.animation_frame_decoder_from_reader_inner(reader, preferred)
+            .map_err(zencodec::CodecError::of)
+    }
+
     /// Check input data size against limits.
     fn check_input_size(&self, data: &[u8]) -> Result<(), At<Error>> {
         self.limits
@@ -365,7 +379,7 @@ impl AvifDecodeJob {
         } else {
             decoder.probe_info()?
         };
-        if decoder.animation_info().is_some() {
+        if decoder.animation_info().is_some() && self.config.inner.apply_clean_aperture {
             super::animation_spatial::AnimationCrop::resolve(&mut native_info)?;
         }
         // `convert_native_info` reports the Preserve view (stored dims +
@@ -614,6 +628,9 @@ impl AvifDecodeJob {
                 grid_rows: 0,
                 grid_cols: 0,
                 current_grid_row: 0,
+                grid_coded_y: 0,
+                grid_coded_height: 0,
+                grid_clap: None,
                 expected_tile: None,
                 strip_descriptor: strip_descriptor.clone(),
                 strip_buffer: None,
@@ -667,6 +684,9 @@ impl AvifDecodeJob {
                 grid_rows: 0,
                 grid_cols: 0,
                 current_grid_row: 0,
+                grid_coded_y: 0,
+                grid_coded_height: 0,
+                grid_clap: None,
                 expected_tile: None,
                 strip_descriptor: strip_descriptor.clone(),
                 strip_buffer: None,
@@ -699,8 +719,14 @@ impl AvifDecodeJob {
                 usize::from(grid.columns),
                 decoder.grid_tile_count(),
             )?;
-            let output_width = grid.output_width;
-            let output_height = grid.output_height;
+            let (output_width, output_height, grid_clap) =
+                crate::clap::CleanApertureCrop::resolve_dims(
+                    grid.output_width,
+                    grid.output_height,
+                    native_info.clean_aperture,
+                    native_info.chroma_sampling,
+                    self.effective_config().apply_clean_aperture,
+                )?;
 
             let base_desc = if native_info.bit_depth > 8 {
                 if native_info.has_alpha {
@@ -728,6 +754,9 @@ impl AvifDecodeJob {
                 grid_rows: grid.rows as u32,
                 grid_cols: grid.columns as u32,
                 current_grid_row: 0,
+                grid_coded_y: 0,
+                grid_coded_height: grid.output_height,
+                grid_clap,
                 expected_tile: None,
                 strip_descriptor: strip_descriptor.clone(),
                 strip_buffer: None,
@@ -768,6 +797,9 @@ impl AvifDecodeJob {
             grid_rows: 0,
             grid_cols: 0,
             current_grid_row: 0,
+            grid_coded_y: 0,
+            grid_coded_height: 0,
+            grid_clap: None,
             expected_tile: None,
             strip_descriptor: desc.clone(),
             strip_buffer: None,
@@ -805,10 +837,56 @@ impl AvifDecodeJob {
         let probe_dec = crate::ManagedAvifDecoder::new_for_animation(&data, &cfg)?;
         let mut native_info = probe_dec.probe_animation_info()?;
         self.check_decode_limits(&native_info)?;
-        let crop = super::animation_spatial::AnimationCrop::resolve(&mut native_info)?;
+        let crop = if cfg.apply_clean_aperture {
+            super::animation_spatial::AnimationCrop::resolve(&mut native_info)?
+        } else {
+            None
+        };
         drop(probe_dec);
 
         let anim_dec = crate::AnimationDecoder::new(&data, &cfg)?;
+        let probe = crate::detect::probe(&data).ok();
+        self.finish_animation_frame_decoder(anim_dec, native_info, crop, probe, &cfg, preferred)
+    }
+
+    fn animation_frame_decoder_from_reader_inner<
+        R: std::io::Read + std::io::Seek + Send + 'static,
+    >(
+        self,
+        reader: R,
+        preferred: &[PixelFormat],
+    ) -> Result<AvifAnimationFrameDecoder, At<Error>> {
+        if let Some(ref policy) = self.policy
+            && !policy.resolve_animation(true)
+        {
+            return Err(at!(Error::UnsupportedOperation(
+                zencodec::UnsupportedOperation::AnimationDecode,
+            )));
+        }
+        if let Some(pulse) = &self.pulse {
+            pulse.check().map_err(|e| at!(Error::Cancelled(e)))?;
+        }
+        let cfg = self.effective_config();
+        let mut anim_dec = crate::AnimationDecoder::from_reader(reader, &cfg)?;
+        let mut native_info = anim_dec.probe_animation_info()?;
+        self.check_decode_limits(&native_info)?;
+        let crop = if cfg.apply_clean_aperture {
+            super::animation_spatial::AnimationCrop::resolve(&mut native_info)?
+        } else {
+            None
+        };
+        self.finish_animation_frame_decoder(anim_dec, native_info, crop, None, &cfg, preferred)
+    }
+
+    fn finish_animation_frame_decoder(
+        self,
+        anim_dec: crate::AnimationDecoder,
+        native_info: crate::image::ImageInfo,
+        crop: Option<super::animation_spatial::AnimationCrop>,
+        probe: Option<crate::detect::AvifProbe>,
+        cfg: &crate::DecoderConfig,
+        preferred: &[PixelFormat],
+    ) -> Result<AvifAnimationFrameDecoder, At<Error>> {
         let anim_info = anim_dec.info().clone();
 
         // `convert_native_info` reports the Preserve view (stored dims +
@@ -824,8 +902,7 @@ impl AvifDecodeJob {
             loop_count: Some(codec_loop_count(anim_info.loop_count)?),
             random_access: true,
         });
-        // Attach source encoding details to the shared animation ImageInfo.
-        if let Ok(probe) = crate::detect::probe(&data) {
+        if let Some(probe) = probe {
             base_info = base_info.with_source_encoding_details(probe);
         }
         if let Some(ref policy) = self.policy {

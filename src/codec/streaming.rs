@@ -49,6 +49,9 @@ pub struct AvifStreamingDecoder {
     pub(super) grid_rows: u32,
     pub(super) grid_cols: u32,
     pub(super) current_grid_row: u32,
+    pub(super) grid_coded_y: u32,
+    pub(super) grid_coded_height: u32,
+    pub(super) grid_clap: Option<crate::clap::CleanApertureCrop>,
     pub(super) expected_tile: Option<(u32, u32, PixelFormat)>,
     /// Pixel descriptor with CICP metadata for strip buffers.
     pub(super) strip_descriptor: PixelFormat,
@@ -86,10 +89,18 @@ pub struct AvifStreamingDecoder {
 
 impl AvifStreamingDecoder {
     /// Stitch decoded tiles horizontally into `self.strip_buffer`.
-    fn stitch_tiles(&mut self, tiles: &[PixelBuf], strip_h: u32) -> crate::error::Result<()> {
-        let strip = crate::decoder_managed::grid::stitch_tile_row(
+    fn stitch_tiles(
+        &mut self,
+        tiles: &[PixelBuf],
+        local_y0: u32,
+        strip_h: u32,
+    ) -> crate::error::Result<()> {
+        let win_x = self.grid_clap.map_or(0, |c| c.x);
+        let strip = crate::decoder_managed::grid::stitch_tile_row_window(
             tiles,
+            win_x,
             self.output_width,
+            local_y0,
             strip_h,
             &self.strip_descriptor,
         )?;
@@ -189,47 +200,66 @@ impl AvifStreamingDecoder {
         }
 
         if self.decoder.is_some() {
-            // Grid path: decode one tile-row per call.
-            if self.current_grid_row >= self.grid_rows {
-                if self.y_offset < self.output_height {
-                    return Err(at!(Error::Malformed(
-                        "grid tiles do not cover the declared output dimensions"
-                    )));
+            // Grid path: decode one tile-row per call, advancing past any
+            // tile rows cropped out by `clap`.
+            loop {
+                if self.current_grid_row >= self.grid_rows {
+                    if self.y_offset < self.output_height {
+                        return Err(at!(Error::Malformed(
+                            "grid tiles do not cover the declared output dimensions"
+                        )));
+                    }
+                    return Ok(None);
                 }
-                return Ok(None);
-            }
 
-            let tiles = self
-                .decoder
-                .as_mut()
-                .expect(GRID_DECODER_JUST_CHECKED)
-                .decode_tile_row(
-                    self.current_grid_row as usize,
+                let tiles = self
+                    .decoder
+                    .as_mut()
+                    .expect(GRID_DECODER_JUST_CHECKED)
+                    .decode_tile_row(
+                        self.current_grid_row as usize,
+                        self.grid_cols as usize,
+                        &self.pulse,
+                    )?;
+
+                let coded_w = self
+                    .grid_clap
+                    .map_or(self.output_width as usize, |c| (c.x + c.width) as usize);
+                crate::decoder_managed::grid::validate_grid_row_coverage(
+                    &tiles,
+                    &mut self.expected_tile,
+                    self.grid_rows as usize,
                     self.grid_cols as usize,
-                    &self.pulse,
+                    coded_w,
+                    self.grid_coded_height as usize,
                 )?;
 
-            crate::decoder_managed::grid::validate_grid_row_coverage(
-                &tiles,
-                &mut self.expected_tile,
-                self.grid_rows as usize,
-                self.grid_cols as usize,
-                self.output_width as usize,
-                self.output_height as usize,
-            )?;
+                let tile_h = tiles[0].height();
+                let row_h = tile_h.min(self.grid_coded_height.saturating_sub(self.grid_coded_y));
+                self.current_grid_row += 1;
+                if row_h == 0 {
+                    return Ok(None);
+                }
+                let row_y0 = self.grid_coded_y;
+                let row_y1 = row_y0 + row_h;
+                self.grid_coded_y = row_y1;
 
-            let tile_h = tiles[0].height();
-            let strip_h = tile_h.min(self.output_height.saturating_sub(self.y_offset));
-            if strip_h == 0 {
-                return Ok(None);
+                let (crop_y0, crop_y1) = self
+                    .grid_clap
+                    .map_or((0, self.output_height), |c| (c.y, c.y + c.height));
+                let ov_y0 = row_y0.max(crop_y0);
+                let ov_y1 = row_y1.min(crop_y1);
+                if ov_y0 >= ov_y1 {
+                    continue;
+                }
+                let local_y0 = ov_y0 - row_y0;
+                let strip_h = ov_y1 - ov_y0;
+                self.stitch_tiles(&tiles, local_y0, strip_h)?;
+
+                let y = self.y_offset;
+                self.y_offset += strip_h;
+                return self.emit(y);
             }
-
-            self.stitch_tiles(&tiles, strip_h)?;
-            self.current_grid_row += 1;
-
-            let y = self.y_offset;
-            self.y_offset += strip_h;
-            return self.emit(y);
         }
 
         // Non-grid: convert strip from decoded YUV frames on demand.
@@ -279,6 +309,9 @@ mod tests {
             grid_rows: 1,
             grid_cols: 2,
             current_grid_row: 0,
+            grid_coded_y: 0,
+            grid_coded_height: 4,
+            grid_clap: None,
             expected_tile: None,
             strip_descriptor: PixelFormat::RGB16_SRGB,
             strip_buffer: None,
@@ -293,7 +326,7 @@ mod tests {
         let tile16 = PixelBuf::new(4, 4, PixelFormat::RGB16_SRGB).unwrap();
         let tile8 = PixelBuf::new(4, 4, PixelFormat::RGB8_SRGB).unwrap();
         let err = dec
-            .stitch_tiles(&[tile16, tile8], 4)
+            .stitch_tiles(&[tile16, tile8], 0, 4)
             .expect_err("mixed 16-bit and 8-bit tiles must error instead of panicking");
         assert!(
             matches!(err.error(), Error::Malformed(_)),
