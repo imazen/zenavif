@@ -415,15 +415,16 @@ pub(crate) struct ExtentBounds<'a> {
     pub(crate) idat_len: Option<u64>,
 }
 
+pub(crate) fn enclosing_mdat_end_in_pairs(ranges: &[(u64, u64)], offset: u64) -> Option<u64> {
+    let idx = ranges.partition_point(|&(start, _)| start <= offset);
+    let (start, end) = *ranges.get(idx.checked_sub(1)?)?;
+    (offset >= start && offset < end).then_some(end)
+}
+
 impl ExtentBounds<'_> {
     fn enclosing_mdat_end(&self, offset: u64) -> Option<u64> {
         let ranges = self.mdat_ranges?;
-        for &(start, end) in ranges {
-            if offset >= start && offset < end {
-                return Some(end);
-            }
-        }
-        None
+        enclosing_mdat_end_in_pairs(ranges, offset)
     }
 }
 
@@ -3929,5 +3930,29 @@ mod tests {
             rejected,
             "repeated small slices inheriting 400 to_end_bounds each must exhaust MAX_ILOC_WORK_BUDGET"
         );
+    }
+
+    #[test]
+    fn many_mdat_boxes_enclosing_lookup_uses_binary_search_accurately() {
+        let mut ranges = Vec::with_capacity(20_000);
+        for i in 0..20_000u64 {
+            let start = i * 100 + 8;
+            let end = start + 64;
+            ranges.push((start, end));
+        }
+        let bounds = ExtentBounds {
+            mdat_ranges: Some(&ranges),
+            idat_len: None,
+        };
+        assert_eq!(bounds.enclosing_mdat_end(0), None);
+        assert_eq!(bounds.enclosing_mdat_end(8), Some(72));
+        assert_eq!(bounds.enclosing_mdat_end(71), Some(72));
+        // Half-open upper bound: exact end falls outside.
+        assert_eq!(bounds.enclosing_mdat_end(72), None);
+        assert_eq!(
+            bounds.enclosing_mdat_end(19_999 * 100 + 40),
+            Some(19_999 * 100 + 72)
+        );
+        assert_eq!(bounds.enclosing_mdat_end(19_999 * 100 + 72), None);
     }
 }

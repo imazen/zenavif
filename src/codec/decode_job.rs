@@ -663,6 +663,7 @@ impl AvifDecodeJob {
             let (pixels, native_info) = decoder.decode_full(&pulse)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
+            super::seekable::check_negotiate_memory_limit(&self.limits, &pixels, preferred)?;
             let pixels = negotiate_format(
                 pixels,
                 preferred,

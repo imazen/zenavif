@@ -2672,6 +2672,7 @@ impl<'data> AvifParser<'data> {
                     .map_err(|e| at!(Error::from(e)))?;
             }
         }
+        mdat_pairs.sort_unstable_by_key(|&(start, end)| (start, end));
         let idat_len = meta.idat.as_ref().map(|d| d.len() as u64);
         let extracted = extract_meta_items_with_bounds(
             &meta,
@@ -4205,6 +4206,7 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
                 .map_err(|e| at!(Error::from(e)))?;
         }
     }
+    mdat_pairs.sort_unstable_by_key(|&(start, end)| (start, end));
     let idat_len = meta.idat.as_ref().map(|d| d.len() as u64);
     let extracted = extract_meta_items_with_bounds(
         &meta,

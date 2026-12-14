@@ -4185,3 +4185,574 @@ fn controlled_single_pass_obu_pruning_enforces_storage_budget() {
     assert_eq!(budget_ok.reserved_bytes(), 0);
     assert_eq!(budget_ok.reserved_objects(), 0);
 }
+
+#[test]
+fn grid_strip_streaming_stays_within_strip_plus_one_tile_budget() {
+    // 1x4 grid of 150x150 tiles (`1 tile = 67,500 B`, `1-row strip = 600x150x3 = 270,000 B`).
+    // Incremental strip stitching peaks at `strip + 1 tile = 337,500 B` instead of retaining
+    // all 4 converted tiles simultaneously (`4 * 67,500 + 270,000 = 540,000 B`).
+    let anim = std::fs::read("zenavif-parse/tests/colors-animated-8bpc.avif").unwrap();
+    let anim_p = AvifParser::from_bytes(&anim).unwrap();
+    let tile_bytes = anim_p.primary_data().unwrap().into_owned();
+    let av1c = anim_p.av1_config().cloned().unwrap();
+
+    let grid_desc = grid_descriptor(1, 4, 600, 150);
+    let avif_grid = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &grid_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(600, 150),            // 1
+                    prop_ispe(150, 150),            // 2
+                    prop_av1c(&av1c),               // 3
+                    prop_colr_nclx(1, 13, 6, true), // 4
+                ],
+                &[
+                    (1, &[(1, false), (4, false)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                    (3, &[(2, false), (3, true), (4, false)]),
+                    (4, &[(2, false), (3, true), (4, false)]),
+                    (5, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2, 3, 4, 5])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, grid_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 3,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 4,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 5,
+                    method: 0,
+                    extents: vec![(0, mdat_off, tile_bytes.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[
+                    infe_v2(1, b"grid"),
+                    infe_v2(2, b"av01"),
+                    infe_v2(3, b"av01"),
+                    infe_v2(4, b"av01"),
+                    infe_v2(5, b"av01"),
+                ]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &tile_bytes,
+    );
+
+    let expected_cat = zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+        zencodec::errors::LimitKind::Memory,
+    ));
+    let below_peak = zencodec::ResourceLimits::default().with_max_memory(337_499);
+    let exact_peak = zencodec::ResourceLimits::default().with_max_memory(337_500);
+
+    use zencodec::decode::StreamingDecode as _;
+    // 1. 1 byte below `strip + 1 tile` must fail across streaming, seekable, incremental, and controlled.
+    let mut stream_fail = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_peak)
+        .streaming_decoder(Cow::Borrowed(&avif_grid), &[])
+        .unwrap();
+    let err_stream = loop {
+        match stream_fail.next_batch() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("streaming grid must fail 1 byte below strip + 1 tile"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(err_stream.error().category(), expected_cat);
+
+    use zencodec::CodecErrorExt as _;
+    let mut shim_fail = ReadAtShim(SpyReadAt::new(avif_grid.clone()));
+    let mut sink_fail = CollectSink::new();
+    let err_seek = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_peak)
+        .push_decoder_from_source(&mut shim_fail, &mut sink_fail, &[])
+        .unwrap_err();
+    assert_eq!(err_seek.error_category(), Some(expected_cat));
+
+    let mut inc_fail = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_peak)
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut src_inc_fail = SpyReadAt::new(avif_grid.clone());
+    let mut sink_inc_fail = CollectSink::new();
+    let err_inc = drive_from_read_at(
+        &mut *inc_fail,
+        &mut src_inc_fail,
+        &mut sink_inc_fail,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_inc.error_category(), Some(expected_cat));
+
+    let budget_fail = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl_fail = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_peak)
+        .dyn_controlled_decoder(&[], budget_fail.clone())
+        .unwrap();
+    let mut pdec_fail = PolicyDecoder::new(ctrl_fail, PolicySet::new());
+    let mut src_c_fail = SliceReadAt::new(&avif_grid);
+    let mut sink_c_fail = CollectSink::new();
+    let err_ctrl = drive_from_read_at(
+        &mut pdec_fail,
+        &mut src_c_fail,
+        &mut sink_c_fail,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_ctrl.error_category(), Some(expected_cat));
+    drop(pdec_fail);
+    assert_eq!(budget_fail.reserved_bytes(), 0);
+    assert_eq!(budget_fail.reserved_objects(), 0);
+
+    // 2. Exact `strip + 1 tile` (337,500 B, far below 540,000 B) must succeed across ALL strip paths.
+    let mut stream_ok = AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_peak)
+        .streaming_decoder(Cow::Borrowed(&avif_grid), &[])
+        .unwrap();
+    let mut stream_rows = Vec::new();
+    while let Some((_y, view)) = stream_ok.next_batch().unwrap() {
+        for r in 0..view.height() {
+            stream_rows.extend_from_slice(view.row(r));
+        }
+    }
+    assert_eq!(stream_rows.len(), 270_000);
+
+    let mut shim_ok = ReadAtShim(SpyReadAt::new(avif_grid.clone()));
+    let mut sink_ok = CollectSink::new();
+    let seek_info = AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_peak)
+        .push_decoder_from_source(&mut shim_ok, &mut sink_ok, &[])
+        .unwrap();
+    assert_eq!((seek_info.width, seek_info.height), (600, 150));
+    assert_eq!(sink_ok.bytes(), stream_rows.as_slice());
+
+    let mut inc_ok = AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_peak)
+        .dyn_incremental_decoder(&[])
+        .unwrap();
+    let mut src_inc_ok = SpyReadAt::new(avif_grid.clone());
+    let mut sink_inc_ok = CollectSink::new();
+    drive_from_read_at(
+        &mut *inc_ok,
+        &mut src_inc_ok,
+        &mut sink_inc_ok,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(sink_inc_ok.bytes(), stream_rows.as_slice());
+
+    let budget_ok = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl_ok = AvifDecoderConfig::new()
+        .job()
+        .with_limits(exact_peak)
+        .dyn_controlled_decoder(&[], budget_ok.clone())
+        .unwrap();
+    let mut pdec_ok = PolicyDecoder::new(ctrl_ok, PolicySet::new());
+    let mut src_c_ok = SliceReadAt::new(&avif_grid);
+    let mut sink_c_ok = CollectSink::new();
+    drive_from_read_at(
+        &mut pdec_ok,
+        &mut src_c_ok,
+        &mut sink_c_ok,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(sink_c_ok.bytes(), stream_rows.as_slice());
+    drop(pdec_ok);
+    assert_eq!(budget_ok.reserved_bytes(), 0);
+    assert_eq!(budget_ok.reserved_objects(), 0);
+}
+
+#[test]
+fn sixteen_bit_iovl_outer_irot_negotiated_rgb8_fits_canvas_plus_rgb8() {
+    // 200x200 16-bit `iovl` (`RGB16 = 240,000 B`) with direct outer `irot(90)` under
+    // `OrientationHint::Correct`, requested as `RGB8_SRGB` (`120,000 B`).
+    // Format negotiation happens BEFORE orientation bake:
+    //   peak = max(canvas_16 + rgb8, 2 * rgb8) = 240,000 + 120,000 = 360,000 B
+    // (NOT `2 * rgb16 = 480,000 B`).
+    use zencodec::decode::StreamingDecode as _;
+    let mono10 = std::fs::read("tests/vectors/zenavif/mono_gradient_10b_full.avif").unwrap();
+    let mono_p = AvifParser::from_bytes(&mono10).unwrap();
+    let layer_data = mono_p.primary_data().unwrap().into_owned();
+    let av1c = mono_p.av1_config().cloned().unwrap();
+    let ispe = mono_p.spatial_extents().unwrap();
+    let (lw, lh) = (ispe.width, ispe.height);
+    assert!(
+        u64::from(lw) * u64::from(lh) * 6 + 240_000 <= 360_000,
+        "10-bit layer must be small enough that canvas + layer fits 360,000 B"
+    );
+
+    let iovl_desc = iovl_descriptor(0, [0, 0, 0, u16::MAX], 200, 200, &[(0, 0)]);
+    let avif = assemble_avif_with_mdat(
+        |mdat_off| {
+            let idat_box = plain_box(b"idat", &iovl_desc);
+            let props = iprp_box(
+                &[
+                    prop_ispe(200, 200),            // 1
+                    prop_ispe(lw, lh),              // 2
+                    prop_av1c(&av1c),               // 3
+                    prop_colr_nclx(1, 13, 6, true), // 4
+                    prop_irot(90),                  // 5
+                ],
+                &[
+                    (1, &[(1, false), (4, false), (5, true)]),
+                    (2, &[(2, false), (3, true), (4, false)]),
+                ],
+            );
+            let iref = iref_box(&[iref_single(b"dimg", 1, &[2])]);
+            let iloc = iloc_v1_u32(&[
+                IlocItemSpec {
+                    item_id: 1,
+                    method: 1,
+                    extents: vec![(0, 0, iovl_desc.len() as u64)],
+                },
+                IlocItemSpec {
+                    item_id: 2,
+                    method: 0,
+                    extents: vec![(0, mdat_off, layer_data.len() as u64)],
+                },
+            ]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iinf_v0(&[infe_v2(1, b"iovl"), infe_v2(2, b"av01")]),
+                iref,
+                iloc,
+                props,
+                idat_box,
+            ]
+            .concat()
+        },
+        &layer_data,
+    );
+
+    let expected_cat = zencodec::ErrorCategory::Resource(zencodec::errors::ResourceError::Limits(
+        zencodec::errors::LimitKind::Memory,
+    ));
+    let pref_rgb8 = [PixelFormat::RGB8_SRGB];
+    let fit_rgb8 = zencodec::ResourceLimits::default().with_max_memory(360_000);
+    let below_rgb8 = zencodec::ResourceLimits::default().with_max_memory(359_999);
+
+    // 1. At `360,000 B` (`canvas_16 + rgb8`, below `2 * rgb16 = 480,000 B`), requesting RGB8
+    //    must SUCCEED across all 5 decoder paths!
+    let out_buf = AvifDecoderConfig::new()
+        .job()
+        .with_limits(fit_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .decoder(Cow::Borrowed(&avif), &pref_rgb8)
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(
+        out_buf.pixels().format().layout(),
+        PixelFormat::RGB8_SRGB.layout()
+    );
+    assert_eq!((out_buf.info().width, out_buf.info().height), (200, 200));
+
+    let mut stream_ok = AvifDecoderConfig::new()
+        .job()
+        .with_limits(fit_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .streaming_decoder(Cow::Borrowed(&avif), &pref_rgb8)
+        .unwrap();
+    let mut stream_px = Vec::new();
+    while let Some((_y, view)) = stream_ok.next_batch().unwrap() {
+        for r in 0..view.height() {
+            stream_px.extend_from_slice(view.row(r));
+        }
+    }
+    assert_eq!(stream_px.len(), 120_000);
+
+    use zencodec::CodecErrorExt as _;
+    let mut shim_ok = ReadAtShim(SpyReadAt::new(avif.clone()));
+    let mut sink_ok = CollectSink::new();
+    let seek_info = AvifDecoderConfig::new()
+        .job()
+        .with_limits(fit_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .push_decoder_from_source(&mut shim_ok, &mut sink_ok, &pref_rgb8)
+        .unwrap();
+    assert_eq!((seek_info.width, seek_info.height), (200, 200));
+    assert_eq!(sink_ok.bytes(), stream_px.as_slice());
+
+    let mut inc_ok = AvifDecoderConfig::new()
+        .job()
+        .with_limits(fit_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .dyn_incremental_decoder(&pref_rgb8)
+        .unwrap();
+    let mut src_inc_ok = SpyReadAt::new(avif.clone());
+    let mut sink_inc_ok = CollectSink::new();
+    drive_from_read_at(
+        &mut *inc_ok,
+        &mut src_inc_ok,
+        &mut sink_inc_ok,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(sink_inc_ok.bytes(), stream_px.as_slice());
+
+    let budget_ok = StorageBudget::new(16 * 1024 * 1024, 1024);
+    let ctrl_ok = AvifDecoderConfig::new()
+        .job()
+        .with_limits(fit_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .dyn_controlled_decoder(&pref_rgb8, budget_ok.clone())
+        .unwrap();
+    let mut pdec_ok = PolicyDecoder::new(ctrl_ok, PolicySet::new());
+    let mut src_c_ok = SliceReadAt::new(&avif);
+    let mut sink_c_ok = CollectSink::new();
+    drive_from_read_at(
+        &mut pdec_ok,
+        &mut src_c_ok,
+        &mut sink_c_ok,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(sink_c_ok.bytes(), stream_px.as_slice());
+    drop(pdec_ok);
+    assert_eq!(budget_ok.reserved_bytes(), 0);
+    assert_eq!(budget_ok.reserved_objects(), 0);
+
+    // 2. 1 byte below `canvas_16 + rgb8` (359,999 B) must reject cleanly across all 5 paths.
+    let err_buf = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .decoder(Cow::Borrowed(&avif), &pref_rgb8)
+        .unwrap()
+        .decode()
+        .unwrap_err();
+    assert_eq!(err_buf.error().category(), expected_cat);
+
+    let err_stream = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .streaming_decoder(Cow::Borrowed(&avif), &pref_rgb8)
+        .err()
+        .expect("streaming must reject 1B below canvas + rgb8");
+    assert_eq!(err_stream.error().category(), expected_cat);
+
+    let mut shim_fail = ReadAtShim(SpyReadAt::new(avif.clone()));
+    let mut sink_fail = CollectSink::new();
+    let err_seek = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .push_decoder_from_source(&mut shim_fail, &mut sink_fail, &pref_rgb8)
+        .unwrap_err();
+    assert_eq!(err_seek.error_category(), Some(expected_cat));
+
+    let mut inc_fail = AvifDecoderConfig::new()
+        .job()
+        .with_limits(below_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .dyn_incremental_decoder(&pref_rgb8)
+        .unwrap();
+    let mut src_inc_fail = SpyReadAt::new(avif.clone());
+    let mut sink_inc_fail = CollectSink::new();
+    let err_inc = drive_from_read_at(
+        &mut *inc_fail,
+        &mut src_inc_fail,
+        &mut sink_inc_fail,
+        None,
+        DriveOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_inc.error_category(), Some(expected_cat));
+
+    // 3. With native RGB16 (`preferred = &[]`), 360,000 B is NOT enough for `2 * rgb16 = 480,000 B`,
+    //    so orientation bake must reject cleanly across paths.
+    let err_native = AvifDecoderConfig::new()
+        .job()
+        .with_limits(fit_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .decoder(Cow::Borrowed(&avif), &[])
+        .unwrap()
+        .decode()
+        .unwrap_err();
+    assert_eq!(err_native.error().category(), expected_cat);
+
+    let mut shim_nat = ReadAtShim(SpyReadAt::new(avif.clone()));
+    let mut sink_nat = CollectSink::new();
+    let err_seek_nat = AvifDecoderConfig::new()
+        .job()
+        .with_limits(fit_rgb8)
+        .with_orientation(OrientationHint::Correct)
+        .push_decoder_from_source(&mut shim_nat, &mut sink_nat, &[])
+        .unwrap_err();
+    assert_eq!(err_seek_nat.error_category(), Some(expected_cat));
+}
+
+#[test]
+fn a1lx_truncated_to_lower_visible_layer_rejected_across_backends() {
+    let k03 = std::fs::read("tests/vectors/libavif/kodim03_yuv420_8bpc.avif").unwrap();
+    let k23 = std::fs::read("tests/vectors/libavif/kodim23_yuv420_8bpc.avif").unwrap();
+    let p0 = AvifParser::from_bytes(&k03).unwrap();
+    let p1 = AvifParser::from_bytes(&k23).unwrap();
+    let obu0 = p0.primary_data().unwrap();
+    let obu1 = p1.primary_data().unwrap();
+    let av1c = p0.av1_config().cloned().unwrap();
+
+    fn tag_obus_spatial(data: &[u8], spatial_id: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 8);
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let b0 = data[pos];
+            let obu_type = (b0 >> 3) & 0x0F;
+            let has_ext = (b0 & 0x04) != 0;
+            let has_size = (b0 & 0x02) != 0;
+            let mut cur = pos + 1 + usize::from(has_ext);
+            let end = if has_size {
+                let mut sz = 0usize;
+                for i in 0..8u32 {
+                    let byte = data[cur];
+                    cur += 1;
+                    sz |= usize::from(byte & 0x7F) << (i * 7);
+                    if (byte & 0x80) == 0 {
+                        break;
+                    }
+                }
+                cur + sz
+            } else {
+                data.len()
+            };
+            if matches!(obu_type, 1 | 2) {
+                if spatial_id == 0 {
+                    out.extend_from_slice(&data[pos..end]);
+                }
+            } else {
+                out.push((b0 & !0x04) | 0x06); // ext=1, size=1
+                out.push((spatial_id & 3) << 3);
+                let payload = &data[cur..end];
+                let mut s = payload.len();
+                loop {
+                    let mut byte = (s & 0x7F) as u8;
+                    s >>= 7;
+                    if s != 0 {
+                        byte |= 0x80;
+                    }
+                    out.push(byte);
+                    if s == 0 {
+                        break;
+                    }
+                }
+                out.extend_from_slice(payload);
+            }
+            pos = end;
+        }
+        out
+    }
+
+    let mut combined = tag_obus_spatial(&obu0, 0);
+    let layer0_len = combined.len() as u32;
+    combined.extend_from_slice(&tag_obus_spatial(&obu1, 1));
+
+    // `lsel = 1`, while `a1lx` caps layers 0+1 at `layer0_len` so only layer 0 survives the slice.
+    let avif = assemble_avif_with_mdat(
+        |mdat_off| {
+            let props = iprp_box(
+                &[
+                    prop_ispe(768, 512),
+                    prop_av1c(&av1c),
+                    prop_colr_nclx(1, 13, 6, true),
+                    prop_a1op(0),
+                    prop_lsel(1),
+                    prop_a1lx([layer0_len - 4, 4, 0], true),
+                ],
+                &[(
+                    1,
+                    &[
+                        (1, false),
+                        (2, true),
+                        (3, false),
+                        (4, true),
+                        (5, true),
+                        (6, false),
+                    ],
+                )],
+            );
+            let iloc = iloc_v1_u32(&[IlocItemSpec {
+                item_id: 1,
+                method: 0,
+                extents: vec![(0, mdat_off, combined.len() as u64)],
+            }]);
+            [
+                hdlr_pict(),
+                pitm_v0(1),
+                iloc,
+                iinf_v0(&[infe_v2(1, b"av01")]),
+                props,
+            ]
+            .concat()
+        },
+        &combined,
+    );
+
+    let err_rav1d = ManagedAvifDecoder::new(
+        &avif,
+        &DecoderConfig::new().decode_backend(DecodeBackend::Rav1dSafe),
+    )
+    .unwrap()
+    .decode(&Unstoppable)
+    .unwrap_err();
+    assert!(
+        matches!(err_rav1d.error(), zenavif::Error::Decode { .. }),
+        "Rav1dSafe must reject truncated a1lx leaving only lower layer, got {:?}",
+        err_rav1d.error()
+    );
+
+    #[cfg(feature = "zenav1-aom")]
+    {
+        let err_aom = ManagedAvifDecoder::new(
+            &avif,
+            &DecoderConfig::new().decode_backend(DecodeBackend::Zenav1Aom),
+        )
+        .unwrap()
+        .decode(&Unstoppable)
+        .unwrap_err();
+        assert!(
+            matches!(err_aom.error(), zenavif::Error::Decode { .. }),
+            "Zenav1Aom must reject truncated a1lx leaving only lower layer, got {:?}",
+            err_aom.error()
+        );
+    }
+}

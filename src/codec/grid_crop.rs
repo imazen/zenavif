@@ -7,10 +7,9 @@
 //! dimensions.
 
 use super::color::spec_for_source;
-use super::seekable::finalize_strip;
+use super::seekable::finalize_strip_budgeted;
 use crate::clap::CleanApertureCrop;
 use crate::convert::descriptor_with_cicp;
-use crate::decoder_managed::grid::{check_grid_tile_uniformity, stitch_tile_row_window_into_view};
 use crate::error::{Error, Result};
 use crate::image::{ChromaSampling, ImageInfo as NativeImageInfo};
 use whereat::at;
@@ -234,54 +233,30 @@ pub(super) fn grid_native_descriptor(
     spec_for_source(cicp, source_color)
 }
 
-/// Build one streaming grid row strip for either an un-decoded row (`tiles.is_empty()` -> zeroed)
-/// or a sparsely decoded `[col_start..col_end)` slice, applying `clap` horizontal windowing
-/// and `finalize_strip`.
-#[expect(clippy::too_many_arguments, reason = "shared grid-row culled stitcher")]
-pub(super) fn build_culled_grid_row_strip(
-    tiles: Vec<PixelBuf>,
-    subset: GridTileSubset,
-    expected_tile: &mut Option<(u32, u32, PixelFormat)>,
+/// Build a zeroed row strip for an un-decoded culled grid row, enforcing `max_memory_bytes`.
+#[expect(clippy::too_many_arguments, reason = "shared culled zero-row builder")]
+pub(super) fn build_zero_grid_row_strip(
+    expected_tile: Option<(u32, u32, PixelFormat)>,
     probe_native: &NativeImageInfo,
     prefer_8bit: bool,
-    win_x: u32,
     out_w: u32,
-    local_y0: u32,
     strip_h: u32,
     strip_target: Option<&PixelFormat>,
     source_color: &zencodec::decode::SourceColor,
+    limits: &zencodec::ResourceLimits,
 ) -> Result<PixelBuf> {
-    for tile in &tiles {
-        check_grid_tile_uniformity(expected_tile, tile)?;
-        if tile.width() != subset.tile_w || tile.height() != subset.tile_h {
-            return Err(at!(Error::Malformed(
-                "grid tiles decoded to non-uniform dimensions"
-            )));
+    let native_desc = match expected_tile {
+        Some((_, _, ref fmt)) => {
+            spec_for_source(descriptor_with_cicp(fmt, probe_native), source_color)
         }
-    }
-    let native_desc = match tiles.first() {
-        Some(t) => spec_for_source(descriptor_with_cicp(t.format(), probe_native), source_color),
         None => grid_native_descriptor(probe_native, prefer_8bit, source_color),
     };
-    let bpp = native_desc.layout().bytes_per_pixel();
-    let mut strip =
-        PixelBuf::new(out_w, strip_h, native_desc).map_err(|_| at!(Error::OutOfMemory))?;
-    if !tiles.is_empty() {
-        let opt_tiles: Vec<Option<PixelBuf>> = tiles.into_iter().map(Some).collect();
-        let mut sm = strip.as_view_mut();
-        stitch_tile_row_window_into_view(
-            &opt_tiles,
-            subset.col_start,
-            subset.tile_w as usize,
-            &mut sm,
-            win_x as usize,
-            out_w as usize,
-            local_y0 as usize,
-            strip_h as usize,
-            bpp,
-        );
-    }
-    finalize_strip(strip, strip_target, source_color)
+    let strip_bytes = u64::from(out_w)
+        .saturating_mul(u64::from(strip_h))
+        .saturating_mul(native_desc.layout().bytes_per_pixel() as u64);
+    super::seekable::check_memory_limit(limits, strip_bytes)?;
+    let strip = PixelBuf::new(out_w, strip_h, native_desc).map_err(|_| at!(Error::OutOfMemory))?;
+    finalize_strip_budgeted(strip, strip_target, source_color, limits)
 }
 
 #[cfg(test)]

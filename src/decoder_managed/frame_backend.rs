@@ -73,6 +73,27 @@ pub(crate) enum Av1FrameBackend {
     },
 }
 
+#[cfg(any(feature = "unsafe-asm", feature = "zenav1-aom"))]
+fn validate_single_frame_visible_layers(
+    sel: LayerSelection,
+    visible_spatial_ids: &[u8],
+) -> Result<()> {
+    if visible_spatial_ids.len() > 1 {
+        return Err(at!(Error::Unsupported(
+            "multi-layer dependent stream requires safe Rav1dSafe backend"
+        )));
+    }
+    if let Some(target) = sel.target_layer
+        && !visible_spatial_ids.contains(&target)
+    {
+        return Err(at!(Error::Decode {
+            code: -1,
+            msg: "lsel target spatial layer is not visible in decoded stream",
+        }));
+    }
+    Ok(())
+}
+
 /// Separate synchronous FFI frame backend so `DecodedAv1Frame` remains `Send`
 /// for async coroutine decoders even when `unsafe-asm` is enabled.
 #[cfg(feature = "unsafe-asm")]
@@ -106,11 +127,7 @@ impl FfiFrameBackend {
         }
         let resolved =
             sel.resolve_for_single_frame_decoder(data, self.alloc_pref, self.max_memory_bytes)?;
-        if resolved.visible_spatial_ids.as_slice().len() > 1 {
-            return Err(at!(Error::Unsupported(
-                "multi-layer dependent stream requires safe Rav1dSafe backend"
-            )));
-        }
+        validate_single_frame_visible_layers(sel, resolved.visible_spatial_ids.as_slice())?;
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
         self.ffi.decode_frame(resolved.bytes.as_slice())
     }
@@ -320,11 +337,7 @@ impl Av1FrameBackend {
                 alloc_pref,
                 ..
             } => {
-                if visible_spatial_ids.len() > 1 {
-                    return Err(at!(Error::Unsupported(
-                        "multi-layer dependent stream requires Rav1dSafe backend"
-                    )));
-                }
+                validate_single_frame_visible_layers(sel, visible_spatial_ids)?;
                 super::aom::decode_item_aom(data, *frame_size_limit, *alloc_pref, stop)
                     .map(DecodedAv1Frame::Zenav1Aom)
             }

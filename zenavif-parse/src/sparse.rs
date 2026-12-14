@@ -298,15 +298,23 @@ impl ItemLocation {
         mdat_ranges: &[(u64, u64)],
         total_len: Option<u64>,
     ) -> Result<()> {
-        for &(anchor, req_end) in self.to_end_bounds.iter() {
-            let mut found_mdat = None;
-            for &(start, end) in mdat_ranges {
-                if anchor >= start && anchor < end {
-                    found_mdat = Some(end);
-                    break;
-                }
+        if self.to_end_bounds.is_empty() {
+            return Ok(());
+        }
+        let mut sorted_buf: crate::TryVec<(u64, u64)>;
+        let ranges: &[(u64, u64)] = if mdat_ranges.windows(2).all(|w| w[0].0 <= w[1].0) {
+            mdat_ranges
+        } else {
+            sorted_buf =
+                crate::TryVec::with_capacity(mdat_ranges.len()).map_err(|e| at!(Error::from(e)))?;
+            for &r in mdat_ranges {
+                sorted_buf.push(r).map_err(|e| at!(Error::from(e)))?;
             }
-            if let Some(end) = found_mdat {
+            sorted_buf.sort_unstable_by_key(|&(start, end)| (start, end));
+            &sorted_buf
+        };
+        for &(anchor, req_end) in self.to_end_bounds.iter() {
+            if let Some(end) = crate::meta_graph::enclosing_mdat_end_in_pairs(ranges, anchor) {
                 if let Some(total) = total_len
                     && end > total
                 {

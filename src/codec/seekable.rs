@@ -43,7 +43,7 @@ use crate::convert::descriptor_with_cicp;
 use crate::decoder_managed::cicp_map::color_fields_from_container;
 use crate::decoder_managed::frame_backend::{Av1FrameBackend, DecodedAv1Frame};
 use crate::decoder_managed::frame_convert::{ContainerProps, FrameConvertOpts, FrameSupplements};
-pub(super) use crate::decoder_managed::grid::{check_grid_tile_count, validate_grid_row_coverage};
+pub(super) use crate::decoder_managed::grid::{GridRowStripStitcher, check_grid_tile_count};
 use crate::error::{Error, Result};
 use crate::image::{
     AvifDepthMap, AvifGainMap, ChromaSampling, ColorPrimaries, ColorRange,
@@ -138,6 +138,34 @@ pub(super) fn check_memory_limit(limits: &ResourceLimits, bytes: u64) -> Result<
         .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))
 }
 
+/// Push an `MdatRange` while preserving ascending `payload_offset` order for
+/// `O(log M)` `partition_point` lookups.
+pub(super) fn push_mdat_range(mdat_ranges: &mut Vec<MdatRange>, range: MdatRange) {
+    let needs_sort = mdat_ranges
+        .last()
+        .is_some_and(|prev| prev.payload_offset > range.payload_offset);
+    mdat_ranges.push(range);
+    if needs_sort {
+        mdat_ranges.sort_unstable_by_key(|m| (m.payload_offset, m.payload_len));
+    }
+}
+
+fn enclosing_mdat_end(mdat_ranges: &[MdatRange], offset: u64) -> Result<Option<u64>> {
+    let idx = mdat_ranges.partition_point(|m| m.payload_offset <= offset);
+    let Some(mdat) = idx.checked_sub(1).and_then(|i| mdat_ranges.get(i)) else {
+        return Ok(None);
+    };
+    let end = mdat
+        .payload_offset
+        .checked_add(mdat.payload_len)
+        .ok_or_else(|| {
+            at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                "mdat end overflow"
+            )))
+        })?;
+    Ok((offset >= mdat.payload_offset && offset < end).then_some(end))
+}
+
 /// Resolve any [`ExtentSource`] into an absolute `(offset, len)` file byte range,
 /// validating overflow, half-open `mdat` containment (matching `AvifParser`),
 /// `idat` containment, and known EOF bounds BEFORE any buffer allocation.
@@ -165,23 +193,13 @@ pub(super) fn resolve_extent_range(
             // Half-open `mdat` containment (`start <= offset < end`), matching
             // `AvifParser::extent_byte_range` so an offset at an `mdat`'s exact
             // end does not return an empty range instead of falling through.
-            for mdat in mdat_ranges {
-                let end = mdat
-                    .payload_offset
-                    .checked_add(mdat.payload_len)
-                    .ok_or_else(|| {
-                        at!(Error::Parse(zenavif_parse::Error::InvalidData(
-                            "mdat end overflow"
-                        )))
-                    })?;
-                if *offset >= mdat.payload_offset && *offset < end {
-                    if let Some(total) = total_len
-                        && end > total
-                    {
-                        return Err(at!(Error::UnexpectedEof("mdat extent extends past EOF")));
-                    }
-                    return Ok((*offset, end - *offset));
+            if let Some(end) = enclosing_mdat_end(mdat_ranges, *offset)? {
+                if let Some(total) = total_len
+                    && end > total
+                {
+                    return Err(at!(Error::UnexpectedEof("mdat extent extends past EOF")));
                 }
+                return Ok((*offset, end - *offset));
             }
             let total = total_len
                 .ok_or_else(|| at!(Error::UnexpectedEof("unknown length for EOF-sized extent")))?;
@@ -197,40 +215,30 @@ pub(super) fn resolve_extent_range(
             offset,
             max_len,
         } => {
-            for mdat in mdat_ranges {
-                let end = mdat
-                    .payload_offset
-                    .checked_add(mdat.payload_len)
-                    .ok_or_else(|| {
-                        at!(Error::Parse(zenavif_parse::Error::InvalidData(
-                            "mdat end overflow"
-                        )))
-                    })?;
-                if *anchor_offset >= mdat.payload_offset && *anchor_offset < end {
-                    if *offset < *anchor_offset || *offset >= end {
-                        return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
-                            "iloc item_offset extent exceeds referenced item bounds"
-                        ))));
-                    }
-                    if let Some(total) = total_len
-                        && end > total
-                    {
-                        return Err(at!(Error::UnexpectedEof("mdat extent extends past EOF")));
-                    }
-                    let avail = end - *offset;
-                    let len = match max_len {
-                        Some(req) => {
-                            if *req > avail {
-                                return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
-                                    "iloc item_offset extent exceeds referenced item bounds"
-                                ))));
-                            }
-                            *req
-                        }
-                        None => avail,
-                    };
-                    return Ok((*offset, len));
+            if let Some(end) = enclosing_mdat_end(mdat_ranges, *anchor_offset)? {
+                if *offset < *anchor_offset || *offset >= end {
+                    return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                        "iloc item_offset extent exceeds referenced item bounds"
+                    ))));
                 }
+                if let Some(total) = total_len
+                    && end > total
+                {
+                    return Err(at!(Error::UnexpectedEof("mdat extent extends past EOF")));
+                }
+                let avail = end - *offset;
+                let len = match max_len {
+                    Some(req) => {
+                        if *req > avail {
+                            return Err(at!(Error::Parse(zenavif_parse::Error::InvalidData(
+                                "iloc item_offset extent exceeds referenced item bounds"
+                            ))));
+                        }
+                        *req
+                    }
+                    None => avail,
+                };
+                return Ok((*offset, len));
             }
             let total = total_len
                 .ok_or_else(|| at!(Error::UnexpectedEof("unknown length for EOF-sized extent")))?;
@@ -315,22 +323,7 @@ pub(super) fn check_location_to_end_bounds(
     total_len: Option<u64>,
 ) -> Result<()> {
     for &(anchor, req_end) in loc.to_end_anchor_bounds() {
-        let mut found_end = None;
-        for mdat in mdat_ranges {
-            let end = mdat
-                .payload_offset
-                .checked_add(mdat.payload_len)
-                .ok_or_else(|| {
-                    at!(Error::Parse(zenavif_parse::Error::InvalidData(
-                        "mdat end overflow"
-                    )))
-                })?;
-            if anchor >= mdat.payload_offset && anchor < end {
-                found_end = Some(end);
-                break;
-            }
-        }
-        if let Some(end) = found_end {
+        if let Some(end) = enclosing_mdat_end(mdat_ranges, anchor)? {
             if let Some(total) = total_len
                 && end > total
             {
@@ -1109,6 +1102,28 @@ pub(super) fn sparse_frame_to_strip_converter(
     )
 }
 
+/// Apply optional negotiated strip reduction, enforcing `max_memory_bytes`
+/// if converting allocates a second strip buffer, and re-attach source origin & HDR.
+pub(super) fn finalize_strip_budgeted(
+    strip: PixelBuf,
+    strip_target: Option<&PixelFormat>,
+    source_color: &zencodec::decode::SourceColor,
+    limits: &ResourceLimits,
+) -> Result<PixelBuf> {
+    if let Some(target) = strip_target
+        && *target != *strip.format()
+    {
+        let cur_bytes = u64::from(strip.width())
+            .saturating_mul(u64::from(strip.height()))
+            .saturating_mul(strip.format().layout().bytes_per_pixel() as u64);
+        let dst_bytes = u64::from(strip.width())
+            .saturating_mul(u64::from(strip.height()))
+            .saturating_mul(target.layout().bytes_per_pixel() as u64);
+        check_memory_limit(limits, cur_bytes.saturating_add(dst_bytes))?;
+    }
+    finalize_strip(strip, strip_target, source_color)
+}
+
 /// Apply optional negotiated strip reduction, re-attaching source origin & HDR.
 pub(super) fn finalize_strip(
     strip: PixelBuf,
@@ -1328,6 +1343,25 @@ pub(super) struct FinalizedImage {
     pub reconstructed_gm: Option<PixelBuf>,
 }
 
+pub(super) fn check_negotiate_memory_limit(
+    limits: &ResourceLimits,
+    pixels: &PixelBuf,
+    preferred: &[PixelFormat],
+) -> Result<()> {
+    if let Some(target) = negotiate_strip_descriptor(pixels.format(), preferred)
+        && target.layout() != pixels.format().layout()
+    {
+        let cur_bytes = u64::from(pixels.width())
+            .saturating_mul(u64::from(pixels.height()))
+            .saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
+        let out_bytes = u64::from(pixels.width())
+            .saturating_mul(u64::from(pixels.height()))
+            .saturating_mul(target.layout().bytes_per_pixel() as u64);
+        check_memory_limit(limits, cur_bytes.saturating_add(out_bytes))?;
+    }
+    Ok(())
+}
+
 /// Complete whole-image decode + HDR reconstruction / negotiation + orientation
 /// bake from already-decoded primary (+ optional alpha) or grid tile pixels.
 #[allow(clippy::too_many_arguments)]
@@ -1361,6 +1395,7 @@ pub(super) fn finalize_whole_image(
         reconstructed_gm = Some(gm_buf);
         hdr
     } else {
+        check_negotiate_memory_limit(&job.limits, &pixels, preferred)?;
         negotiate_format(pixels, preferred, mono_source)
     };
     if super::orientation::will_auto_orient(job.orientation)
@@ -1725,10 +1760,13 @@ fn push_decoder_from_source_inner(
             }
             meta_payload = Some((buf, header.offset(), header.payload_offset()));
         } else if header.fourcc() == *b"mdat" {
-            mdat_ranges.push(MdatRange {
-                payload_offset: header.payload_offset(),
-                payload_len,
-            });
+            push_mdat_range(
+                &mut mdat_ranges,
+                MdatRange {
+                    payload_offset: header.payload_offset(),
+                    payload_len,
+                },
+            );
         }
 
         offset = box_end;
@@ -1792,10 +1830,13 @@ fn push_decoder_from_source_inner(
                 .checked_add(payload_len)
                 .ok_or_else(|| at!(Error::Malformed("box end overflow")))?;
             if header.fourcc() == *b"mdat" {
-                mdat_ranges.push(MdatRange {
-                    payload_offset: header.payload_offset(),
-                    payload_len,
-                });
+                push_mdat_range(
+                    &mut mdat_ranges,
+                    MdatRange {
+                        payload_offset: header.payload_offset(),
+                        payload_len,
+                    },
+                );
             }
             offset = box_end;
             if header.is_eof_sized() {
@@ -1992,6 +2033,8 @@ fn push_decoder_from_source_inner(
                 &mut av1,
                 gain_map,
                 super::orientation::will_auto_orient(job.orientation),
+                plan.reconstruct_headroom.is_some(),
+                preferred,
                 stop,
             )?
         } else if meta.is_grid() {
@@ -2297,7 +2340,9 @@ fn push_decoder_from_source_inner(
 
         for row in 0..grid_rows {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
-            let strip = if let Some(sub) = subset {
+            let strip = if let Some(sub) = subset
+                && (row < sub.row_start || row >= sub.row_end)
+            {
                 let row_h = sub.tile_h.min(coded_h.saturating_sub(coded_y_offset));
                 if row_h == 0 {
                     break;
@@ -2310,79 +2355,40 @@ fn push_decoder_from_source_inner(
                 if ov_y0 >= ov_y1 {
                     continue;
                 }
-                let local_y0 = ov_y0 - row_y0;
                 let strip_h = ov_y1 - ov_y0;
-                let row_tiles = if row >= sub.row_start && row < sub.row_end {
-                    let mut v = Vec::with_capacity(sub.col_end - sub.col_start);
-                    for col in sub.col_start..sub.col_end {
-                        let tile_idx = row * cols + col;
-                        let sel =
-                            crate::layer_select::LayerSelection::from_sparse_tile(&meta, tile_idx)?;
-                        let loc = meta
-                            .tile_extents(tile_idx)
-                            .ok_or_else(|| at!(Error::Malformed("tile index out of bounds")))?
-                            .clone();
-                        let tile_bytes = read_item_for_layer(
-                            source,
-                            &loc,
-                            &mdat_ranges,
-                            idat_range,
-                            &mut total_len,
-                            &job.limits,
-                            cfg.alloc_pref,
-                            &sel,
-                        )?;
-                        let frame = av1.decode_frame_with_selection(
-                            &tile_bytes,
-                            sel,
-                            "Failed to decode grid tile",
-                            stop,
-                        )?;
-                        let (tw, th, tbd, tmono) = frame.dims_depth_mono();
-                        let ch = if tmono && tile_opts.native_gray {
-                            1u64
-                        } else {
-                            3
-                        };
-                        let conv_bpp = if tbd > 8 {
-                            if tile_opts.prefer_8bit {
-                                ch * 3
-                            } else {
-                                ch * 2
-                            }
-                        } else {
-                            ch
-                        };
-                        check_memory_limit(
-                            &job.limits,
-                            u64::from(tw)
-                                .saturating_mul(u64::from(th))
-                                .saturating_mul(conv_bpp),
-                        )?;
-                        let (tile_px, _) =
-                            convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
-                        v.push(tile_px);
-                    }
-                    v
-                } else {
-                    Vec::new()
-                };
-                super::grid_crop::build_culled_grid_row_strip(
-                    row_tiles,
-                    sub,
-                    &mut expected_tile,
+                super::grid_crop::build_zero_grid_row_strip(
+                    expected_tile.clone(),
                     &probe_native,
                     cfg.prefer_8bit,
-                    win_x,
                     out_w,
-                    local_y0,
                     strip_h,
                     plan.strip_target.as_ref(),
                     &source_color,
+                    &job.limits,
                 )?
             } else {
-                let mut row_tiles: Vec<PixelBuf> = Vec::with_capacity(cols);
-                for col in 0..cols {
+                let col_range = match subset {
+                    Some(sub) => sub.col_start..sub.col_end,
+                    None => 0..cols,
+                };
+                let mut row_stitcher = GridRowStripStitcher::new(
+                    grid_rows,
+                    cols,
+                    coded_w,
+                    coded_h,
+                    coded_y_offset,
+                    crop_y0,
+                    crop_y1,
+                    win_x,
+                    out_w,
+                    job.limits.max_memory_bytes,
+                )
+                .with_native_gray(tile_opts.native_gray);
+                if let Some(sub) = subset {
+                    row_stitcher = row_stitcher.with_required_tile_dims(sub.tile_w, sub.tile_h);
+                }
+                for col in col_range {
+                    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                     let tile_idx = row * cols + col;
                     let sel =
                         crate::layer_select::LayerSelection::from_sparse_tile(&meta, tile_idx)?;
@@ -2407,66 +2413,34 @@ fn push_decoder_from_source_inner(
                         stop,
                     )?;
                     let (tw, th, tbd, tmono) = frame.dims_depth_mono();
-                    let ch = if tmono && tile_opts.native_gray {
-                        1u64
-                    } else {
-                        3
-                    };
-                    let conv_bpp = if tbd > 8 {
-                        if tile_opts.prefer_8bit {
-                            ch * 3
-                        } else {
-                            ch * 2
-                        }
-                    } else {
-                        ch
-                    };
-                    check_memory_limit(
-                        &job.limits,
-                        u64::from(tw)
-                            .saturating_mul(u64::from(th))
-                            .saturating_mul(conv_bpp),
+                    row_stitcher.precheck_decoded_tile(
+                        tw,
+                        th,
+                        tbd,
+                        tmono,
+                        tile_opts.prefer_8bit,
                     )?;
                     let (tile_px, _) =
                         convert_sparse_frame(&meta, frame, None, tile_opts, None, stop)?;
-                    row_tiles.push(tile_px);
+                    row_stitcher.push_tile_at(col, tile_px, &mut expected_tile, |fmt| {
+                        spec_for_source(descriptor_with_cicp(fmt, &probe_native), &source_color)
+                    })?;
                 }
-
-                validate_grid_row_coverage(
-                    &row_tiles,
-                    &mut expected_tile,
-                    grid_rows,
-                    cols,
-                    coded_w as usize,
-                    coded_h as usize,
-                )?;
-
-                let tile_h = row_tiles[0].height();
-                let row_h = tile_h.min(coded_h.saturating_sub(coded_y_offset));
-                if row_h == 0 {
+                let row_empty = row_stitcher.row_empty();
+                let (next_y, maybe_strip) = row_stitcher.take_strip();
+                coded_y_offset = next_y;
+                if row_empty {
                     break;
                 }
-                let row_y0 = coded_y_offset;
-                let row_y1 = row_y0 + row_h;
-                coded_y_offset = row_y1;
-                let ov_y0 = row_y0.max(crop_y0);
-                let ov_y1 = row_y1.min(crop_y1);
-                if ov_y0 >= ov_y1 {
+                let Some(strip) = maybe_strip else {
                     continue;
-                }
-                let local_y0 = ov_y0 - row_y0;
-                let strip_h = ov_y1 - ov_y0;
-                let cicp_desc = descriptor_with_cicp(row_tiles[0].format(), &probe_native);
-                let native_desc = spec_for_source(cicp_desc, &source_color);
-                let strip = crate::decoder_managed::grid::stitch_tile_row_window(
-                    &row_tiles,
-                    win_x,
-                    out_w,
-                    local_y0,
-                    strip_h,
-                    &native_desc,
-                )?;
-                finalize_strip(strip, plan.strip_target.as_ref(), &source_color)?
+                };
+                finalize_strip_budgeted(
+                    strip,
+                    plan.strip_target.as_ref(),
+                    &source_color,
+                    &job.limits,
+                )?
             };
 
             let strip_h = strip.height();
@@ -2573,6 +2547,8 @@ fn decode_overlay_from_source(
     av1: &mut Av1FrameBackend,
     gain_map: Option<AvifGainMap>,
     bake_outer_orient: bool,
+    reconstruct_hdr: bool,
+    preferred: &[PixelFormat],
     stop: &(impl Stop + ?Sized),
 ) -> Result<(PixelBuf, NativeImageInfo)> {
     use crate::pixel::PixelBufExt as _;
@@ -2610,27 +2586,18 @@ fn decode_overlay_from_source(
         cfg.alloc_pref,
         limits.max_memory_bytes,
     )?;
-    let outer_rot = if bake_outer_orient {
-        meta.rotation()
-    } else {
-        None
-    };
-    let outer_mir = if bake_outer_orient {
-        meta.mirror()
-    } else {
-        None
-    };
-    crate::overlay::check_iovl_transform_budget(
+    crate::overlay::check_iovl_finalize_budget(
         overlay.output_width,
         overlay.output_height,
-        canvas.dst_bpp() as u64,
-        Some(ChromaSampling::Cs444),
+        canvas.canvas_fmt(),
         meta.pre_transforms(),
         meta.clean_aperture().copied(),
-        outer_rot,
-        outer_mir,
+        meta.rotation(),
+        meta.mirror(),
         cfg.apply_clean_aperture,
-        0,
+        bake_outer_orient,
+        reconstruct_hdr,
+        preferred,
         limits.max_memory_bytes,
     )?;
 
@@ -2857,17 +2824,18 @@ fn decode_overlay_from_source(
     }
 
     let mut pixels = canvas.into_pixel_buf()?;
-    crate::overlay::check_iovl_transform_budget(
+    crate::overlay::check_iovl_finalize_budget(
         pixels.width(),
         pixels.height(),
-        pixels.format().layout().bytes_per_pixel() as u64,
-        Some(ChromaSampling::Cs444),
+        pixels.format(),
         meta.pre_transforms(),
         meta.clean_aperture().copied(),
-        outer_rot,
-        outer_mir,
+        meta.rotation(),
+        meta.mirror(),
         cfg.apply_clean_aperture,
-        0,
+        bake_outer_orient,
+        reconstruct_hdr,
+        preferred,
         limits.max_memory_bytes,
     )?;
     if !meta.pre_transforms().is_empty() {
@@ -2895,4 +2863,47 @@ fn decode_overlay_from_source(
     info.gain_map = gain_map;
     let desc = descriptor_with_cicp(pixels.format(), &info);
     Ok((pixels.retag(desc), info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_mdat_ranges_binary_search_extent_bounds() {
+        let mut mdats = Vec::with_capacity(20_000);
+        for i in 0..20_000u64 {
+            push_mdat_range(
+                &mut mdats,
+                MdatRange {
+                    payload_offset: i * 100 + 8,
+                    payload_len: 64,
+                },
+            );
+        }
+        let target_anchor = 19_999 * 100 + 8;
+        let resolved = resolve_extent_range(
+            &ExtentSource::FileRangeToEnd {
+                offset: target_anchor + 10,
+            },
+            &mdats,
+            None,
+            Some(2_100_000),
+        )
+        .unwrap();
+        assert_eq!(resolved, (target_anchor + 10, 54));
+
+        let err = resolve_extent_range(
+            &ExtentSource::FileRangeToEndSlice {
+                anchor_offset: target_anchor,
+                offset: target_anchor + 10,
+                max_len: Some(55),
+            },
+            &mdats,
+            None,
+            Some(2_100_000),
+        )
+        .unwrap_err();
+        assert!(matches!(err.error(), Error::Parse(_)));
+    }
 }

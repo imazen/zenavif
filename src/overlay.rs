@@ -510,6 +510,88 @@ pub(crate) fn check_iovl_transform_budget(
     )
 }
 
+/// Enforce `max_memory_bytes` for post-composite `iovl` stages in exact execution order:
+/// 1. Any `pre_transforms` + `clean_aperture` on the composite canvas (`canvas_bpp`).
+/// 2. Format negotiation (`canvas_fmt -> out_fmt`) or HDR reconstruction BEFORE orientation bake.
+/// 3. Outer `irot`/`imir` orientation bake (`2 * out_bytes`) on the negotiated format.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_iovl_finalize_budget(
+    canvas_w: u32,
+    canvas_h: u32,
+    canvas_fmt: &PixelFormat,
+    pre_transforms: &[ItemTransform],
+    outer_clap: Option<zenavif_parse::CleanAperture>,
+    outer_rot: Option<&zenavif_parse::ImageRotation>,
+    outer_mir: Option<&zenavif_parse::ImageMirror>,
+    apply_clap: bool,
+    bake_outer_orient: bool,
+    reconstruct_hdr: bool,
+    preferred: &[PixelFormat],
+    max_memory_bytes: Option<u64>,
+) -> Result<()> {
+    let canvas_bpp = canvas_fmt.layout().bytes_per_pixel() as u64;
+    let pre_peak = compute_transform_peak_bytes(
+        canvas_w,
+        canvas_h,
+        canvas_bpp,
+        Some(ChromaSampling::Cs444),
+        pre_transforms,
+        outer_clap,
+        None,
+        None,
+        apply_clap,
+    )?;
+    check_iovl_memory_budget(max_memory_bytes, pre_peak)?;
+
+    let (tx_w, tx_h) = apply_transforms_to_dims(
+        canvas_w,
+        canvas_h,
+        pre_transforms,
+        ChromaSampling::Cs444,
+        apply_clap,
+    )?;
+    let (post_w, post_h, _) =
+        CleanApertureCrop::resolve_dims(tx_w, tx_h, outer_clap, ChromaSampling::Cs444, apply_clap)?;
+    let post_bytes = u64::from(post_w)
+        .saturating_mul(u64::from(post_h))
+        .saturating_mul(canvas_bpp);
+
+    let negotiated = if reconstruct_hdr {
+        None
+    } else {
+        crate::codec::negotiate::negotiate_strip_descriptor(canvas_fmt, preferred)
+    };
+    let out_bpp = if reconstruct_hdr {
+        16u64
+    } else if let Some(ref target) = negotiated {
+        target.layout().bytes_per_pixel() as u64
+    } else {
+        canvas_bpp
+    };
+    let out_bytes = u64::from(post_w)
+        .saturating_mul(u64::from(post_h))
+        .saturating_mul(out_bpp);
+
+    let convert_peak = if reconstruct_hdr
+        || negotiated
+            .as_ref()
+            .is_some_and(|t| t.layout() != canvas_fmt.layout())
+    {
+        post_bytes.saturating_add(out_bytes)
+    } else {
+        post_bytes
+    };
+
+    let orient_peak =
+        if bake_outer_orient && !avif_to_orientation(outer_rot, outer_mir).is_identity() {
+            out_bytes.saturating_mul(2)
+        } else {
+            out_bytes
+        };
+
+    check_iovl_memory_budget(max_memory_bytes, convert_peak.max(orient_peak))
+}
+
 fn compute_canvas_format(
     has_alpha: bool,
     output_16: bool,
@@ -634,6 +716,10 @@ impl IovlCanvas {
 
     pub(crate) fn dst_bpp(&self) -> usize {
         self.dst_bpp
+    }
+
+    pub(crate) fn canvas_fmt(&self) -> &PixelFormat {
+        &self.canvas_fmt
     }
 
     fn upgrade_format_if_needed(

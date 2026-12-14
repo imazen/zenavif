@@ -348,7 +348,7 @@ fn collapse_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
 /// other reduction `preferred` can express, so a caller asking for `Rgb8` got
 /// `Rgb16` or `Rgba8` — 2x or 1.33x the bytes per pixel, in a different
 /// layout, with no error.
-pub(super) fn negotiate_strip_descriptor(
+pub(crate) fn negotiate_strip_descriptor(
     native: &PixelFormat,
     preferred: &[PixelFormat],
 ) -> Option<PixelFormat> {

@@ -89,26 +89,6 @@ pub struct AvifStreamingDecoder {
 }
 
 impl AvifStreamingDecoder {
-    /// Stitch decoded tiles horizontally into `self.strip_buffer`.
-    fn stitch_tiles(
-        &mut self,
-        tiles: &[PixelBuf],
-        local_y0: u32,
-        strip_h: u32,
-    ) -> crate::error::Result<()> {
-        let win_x = self.grid_clap.map_or(0, |c| c.x);
-        let strip = crate::decoder_managed::grid::stitch_tile_row_window(
-            tiles,
-            win_x,
-            self.output_width,
-            local_y0,
-            strip_h,
-            &self.strip_descriptor,
-        )?;
-        self.strip_buffer = Some(strip);
-        Ok(())
-    }
-
     /// Hand out the strip sitting in `strip_buffer`, applying the negotiated
     /// reduction and re-attaching the colour context.
     ///
@@ -213,46 +193,64 @@ impl AvifStreamingDecoder {
                     return Ok(None);
                 }
 
-                let tiles = self
-                    .decoder
-                    .as_mut()
-                    .expect(GRID_DECODER_JUST_CHECKED)
-                    .decode_tile_row(
-                        self.current_grid_row as usize,
-                        self.grid_cols as usize,
-                        &self.pulse,
-                    )?;
-
-                crate::decoder_managed::grid::validate_grid_row_coverage(
-                    &tiles,
-                    &mut self.expected_tile,
-                    self.grid_rows as usize,
-                    self.grid_cols as usize,
-                    self.grid_coded_width as usize,
-                    self.grid_coded_height as usize,
-                )?;
-
-                let tile_h = tiles[0].height();
-                let row_h = tile_h.min(self.grid_coded_height.saturating_sub(self.grid_coded_y));
-                self.current_grid_row += 1;
-                if row_h == 0 {
-                    return Ok(None);
-                }
-                let row_y0 = self.grid_coded_y;
-                let row_y1 = row_y0 + row_h;
-                self.grid_coded_y = row_y1;
-
+                let win_x = self.grid_clap.map_or(0, |c| c.x);
                 let (crop_y0, crop_y1) = self
                     .grid_clap
                     .map_or((0, self.output_height), |c| (c.y, c.y + c.height));
-                let ov_y0 = row_y0.max(crop_y0);
-                let ov_y1 = row_y1.min(crop_y1);
-                if ov_y0 >= ov_y1 {
-                    continue;
+                let max_memory_bytes = self.decoder.as_ref().and_then(|d| d.max_memory_bytes());
+                let mut stitcher = crate::decoder_managed::grid::GridRowStripStitcher::new(
+                    self.grid_rows as usize,
+                    self.grid_cols as usize,
+                    self.grid_coded_width,
+                    self.grid_coded_height,
+                    self.grid_coded_y,
+                    crop_y0,
+                    crop_y1,
+                    win_x,
+                    self.output_width,
+                    max_memory_bytes,
+                );
+                let strip_desc = self.strip_descriptor.clone();
+                let mut expected_tile = self.expected_tile.take();
+                let res = self
+                    .decoder
+                    .as_mut()
+                    .expect(GRID_DECODER_JUST_CHECKED)
+                    .decode_tile_row_into_strip_stitcher(
+                        self.current_grid_row as usize,
+                        self.grid_cols as usize,
+                        &mut stitcher,
+                        &mut expected_tile,
+                        &strip_desc,
+                        &self.pulse,
+                    );
+                self.expected_tile = expected_tile;
+                res?;
+                self.current_grid_row += 1;
+                if stitcher.row_empty() {
+                    return Ok(None);
                 }
-                let local_y0 = ov_y0 - row_y0;
-                let strip_h = ov_y1 - ov_y0;
-                self.stitch_tiles(&tiles, local_y0, strip_h)?;
+                let (next_y, maybe_strip) = stitcher.take_strip();
+                self.grid_coded_y = next_y;
+                let Some(strip) = maybe_strip else {
+                    continue;
+                };
+                let strip_h = strip.height();
+                if let (Some(limit), Some(target)) = (max_memory_bytes, &self.output_descriptor) {
+                    let cur_bytes = u64::from(strip.width())
+                        .saturating_mul(u64::from(strip.height()))
+                        .saturating_mul(strip.format().layout().bytes_per_pixel() as u64);
+                    let dst_bytes = u64::from(strip.width())
+                        .saturating_mul(u64::from(strip.height()))
+                        .saturating_mul(target.layout().bytes_per_pixel() as u64);
+                    if cur_bytes.saturating_add(dst_bytes) > limit {
+                        return Err(at!(Error::ResourceLimit(format!(
+                            "grid strip reduction requires {} bytes, exceeding max_memory_bytes {limit}",
+                            cur_bytes.saturating_add(dst_bytes)
+                        ))));
+                    }
+                }
+                self.strip_buffer = Some(strip);
 
                 let y = self.y_offset;
                 self.y_offset += strip_h;
@@ -297,35 +295,17 @@ mod tests {
 
     #[test]
     fn streaming_stitch_tiles_rejects_mismatched_tile_formats() {
-        let mut dec = AvifStreamingDecoder {
-            info: ImageInfo::new(8, 4, zencodec::ImageFormat::Avif),
-            y_offset: 0,
-            output_width: 8,
-            output_height: 4,
-            decoder: None,
-            pulse: zencodec::SharedPulse::default(),
-            grid_rows: 1,
-            grid_cols: 2,
-            current_grid_row: 0,
-            grid_coded_y: 0,
-            grid_coded_width: 8,
-            grid_coded_height: 4,
-            grid_clap: None,
-            expected_tile: None,
-            strip_descriptor: PixelFormat::RGB16_SRGB,
-            strip_buffer: None,
-            strip_converter: None,
-            strip_height: 4,
-            strip_hdr: zenpixels::HdrMetadata::default(),
-            strip_origin: zenpixels::ColorOrigin::default(),
-            baked: None,
-            output_descriptor: None,
-            output_buffer: None,
-        };
         let tile16 = PixelBuf::new(4, 4, PixelFormat::RGB16_SRGB).unwrap();
         let tile8 = PixelBuf::new(4, 4, PixelFormat::RGB8_SRGB).unwrap();
-        let err = dec
-            .stitch_tiles(&[tile16, tile8], 0, 4)
+        let mut stitcher = crate::decoder_managed::grid::GridRowStripStitcher::new(
+            1, 2, 8, 4, 0, 0, 4, 0, 8, None,
+        );
+        let mut expected = None;
+        stitcher
+            .push_tile_at(0, tile16, &mut expected, |_| PixelFormat::RGB16_SRGB)
+            .unwrap();
+        let err = stitcher
+            .push_tile_at(1, tile8, &mut expected, |_| PixelFormat::RGB16_SRGB)
             .expect_err("mixed 16-bit and 8-bit tiles must error instead of panicking");
         assert!(
             matches!(err.error(), Error::Malformed(_)),

@@ -57,7 +57,7 @@ mod incremental;
 mod info;
 #[cfg(feature = "inventory")]
 mod inventory;
-mod negotiate;
+pub(crate) mod negotiate;
 #[cfg(feature = "encode")]
 mod operating_point;
 pub(crate) mod orientation;

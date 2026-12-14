@@ -34,16 +34,16 @@ use super::seekable::{
     PlannedExtent, any_item_needs_mdat_bounds, build_avif_probe, build_decode_details,
     build_decode_plan, build_probe_native_info, check_grid_tile_count, check_input_limit,
     check_location_to_end_bounds, check_memory_limit, compute_streams_before_eof,
-    convert_sparse_frame, decode_exif_lenient, finalize_strip, finalize_whole_image,
-    location_needs_eof_bounds, needs_av1_seq_header_peek, parse_config_from,
-    plan_bounded_prefix_read, plan_item_read_with_limit, reject_grid_alpha, resolve_extent_range,
-    sparse_frame_to_strip_converter, validate_grid_row_coverage,
+    convert_sparse_frame, decode_exif_lenient, finalize_strip, finalize_strip_budgeted,
+    finalize_whole_image, location_needs_eof_bounds, needs_av1_seq_header_peek, parse_config_from,
+    plan_bounded_prefix_read, plan_item_read_with_limit, push_mdat_range, reject_grid_alpha,
+    resolve_extent_range, sparse_frame_to_strip_converter,
 };
 use crate::alloc_util::{AllocPref, alloc_zeroed};
 use crate::convert::descriptor_with_cicp;
 use crate::decoder_managed::frame_backend::{Av1FrameBackend, DecodedAv1Frame};
 use crate::decoder_managed::frame_convert::FrameConvertOpts;
-use crate::decoder_managed::grid::check_grid_tile_uniformity;
+use crate::decoder_managed::grid::GridRowStripStitcher;
 use crate::error::Error;
 use crate::image::{AvifDepthMap, AvifGainMap};
 
@@ -527,10 +527,13 @@ async fn scan_remaining_mdat_headers<S: DecodeBufStrategy>(
             .checked_add(payload_len)
             .ok_or_else(|| at!(Error::Malformed("box end overflow")))?;
         if header.fourcc() == *b"mdat" {
-            mdat_ranges.push(MdatRange {
-                payload_offset: header.payload_offset(),
-                payload_len,
-            });
+            push_mdat_range(
+                mdat_ranges,
+                MdatRange {
+                    payload_offset: header.payload_offset(),
+                    payload_len,
+                },
+            );
         }
         offset = box_end;
         if header.is_eof_sized() {
@@ -960,7 +963,7 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn decode_grid_tile_row<S: DecodeBufStrategy>(
+async fn decode_grid_tile_row_into_strip_stitcher<S: DecodeBufStrategy>(
     ctx: &mut CoroutineContext,
     strategy: &S,
     av1: &mut Av1FrameBackend,
@@ -976,10 +979,12 @@ async fn decode_grid_tile_row<S: DecodeBufStrategy>(
     job_pulse: Option<&zencodec::SharedPulse>,
     peek_cache: &mut Option<PeekPrefixCache<S::Bytes>>,
     tile_opts: FrameConvertOpts,
-    mut expected_tile: Option<&mut Option<(u32, u32, PixelFormat)>>,
+    expected_tile: &mut Option<(u32, u32, PixelFormat)>,
+    row_stitcher: &mut GridRowStripStitcher,
+    probe_native: &crate::image::ImageInfo,
+    source_color: &zencodec::decode::SourceColor,
     stop: &(impl Stop + ?Sized),
-) -> Result<Vec<PixelBuf>, S::Error> {
-    let mut row_tiles: Vec<PixelBuf> = Vec::with_capacity(col_range.len());
+) -> Result<(), S::Error> {
     if strategy.can_batch_tile_row() {
         let tile_buffers = read_tile_row_batched(
             ctx,
@@ -999,7 +1004,8 @@ async fn decode_grid_tile_row<S: DecodeBufStrategy>(
         .await?;
         for (col_off, tile_buf) in tile_buffers.into_iter().enumerate() {
             check_job_pulse(job_pulse)?;
-            let tile_idx = row * cols + col_range.start + col_off;
+            let col = col_range.start + col_off;
+            let tile_idx = row * cols + col;
             let tile_sel = crate::layer_select::LayerSelection::from_sparse_tile(meta, tile_idx)?;
             let frame = decode_item_with_selection(
                 av1,
@@ -1010,31 +1016,11 @@ async fn decode_grid_tile_row<S: DecodeBufStrategy>(
                 stop,
             )?;
             let (tw, th, tbd, tmono) = frame.dims_depth_mono();
-            let ch = if tmono && tile_opts.native_gray {
-                1u64
-            } else {
-                3
-            };
-            let conv_bpp = if tbd > 8 {
-                if tile_opts.prefer_8bit {
-                    ch * 3
-                } else {
-                    ch * 2
-                }
-            } else {
-                ch
-            };
-            check_memory_limit(
-                limits,
-                u64::from(tw)
-                    .saturating_mul(u64::from(th))
-                    .saturating_mul(conv_bpp),
-            )?;
+            row_stitcher.precheck_decoded_tile(tw, th, tbd, tmono, tile_opts.prefer_8bit)?;
             let (tile_px, _) = convert_sparse_frame(meta, frame, None, tile_opts, None, stop)?;
-            if let Some(ref mut expected) = expected_tile {
-                check_grid_tile_uniformity(expected, &tile_px)?;
-            }
-            row_tiles.push(tile_px);
+            row_stitcher.push_tile_at(col, tile_px, expected_tile, |fmt| {
+                spec_for_source(descriptor_with_cicp(fmt, probe_native), source_color)
+            })?;
         }
     } else {
         for col in col_range {
@@ -1072,34 +1058,14 @@ async fn decode_grid_tile_row<S: DecodeBufStrategy>(
                 stop,
             )?;
             let (tw, th, tbd, tmono) = frame.dims_depth_mono();
-            let ch = if tmono && tile_opts.native_gray {
-                1u64
-            } else {
-                3
-            };
-            let conv_bpp = if tbd > 8 {
-                if tile_opts.prefer_8bit {
-                    ch * 3
-                } else {
-                    ch * 2
-                }
-            } else {
-                ch
-            };
-            check_memory_limit(
-                limits,
-                u64::from(tw)
-                    .saturating_mul(u64::from(th))
-                    .saturating_mul(conv_bpp),
-            )?;
+            row_stitcher.precheck_decoded_tile(tw, th, tbd, tmono, tile_opts.prefer_8bit)?;
             let (tile_px, _) = convert_sparse_frame(meta, frame, None, tile_opts, None, stop)?;
-            if let Some(ref mut expected) = expected_tile {
-                check_grid_tile_uniformity(expected, &tile_px)?;
-            }
-            row_tiles.push(tile_px);
+            row_stitcher.push_tile_at(col, tile_px, expected_tile, |fmt| {
+                spec_for_source(descriptor_with_cicp(fmt, probe_native), source_color)
+            })?;
         }
     }
-    Ok(row_tiles)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1566,10 +1532,13 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             .await?;
             meta_payload = Some((buf, header.offset(), header.payload_offset(), box_end));
         } else if header.fourcc() == *b"mdat" {
-            mdat_ranges.push(MdatRange {
-                payload_offset: header.payload_offset(),
-                payload_len,
-            });
+            push_mdat_range(
+                &mut mdat_ranges,
+                MdatRange {
+                    payload_offset: header.payload_offset(),
+                    payload_len,
+                },
+            );
         } else if header.fourcc() == *b"moov" {
             saw_moov = true;
         }
@@ -1956,6 +1925,8 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 &mut av1,
                 gain_map.clone(),
                 super::orientation::will_auto_orient(job.orientation),
+                plan.reconstruct_headroom.is_some(),
+                &preferred,
                 stop,
             )
             .await?
@@ -2331,7 +2302,9 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
 
         for row in 0..grid_rows {
             check_job_pulse(job_pulse.as_ref())?;
-            let strip = if let Some(sub) = subset {
+            let strip = if let Some(sub) = subset
+                && (row < sub.row_start || row >= sub.row_end)
+            {
                 let row_h = sub.tile_h.min(coded_h.saturating_sub(coded_y_offset));
                 if row_h == 0 {
                     break;
@@ -2344,54 +2317,46 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 if ov_y0 >= ov_y1 {
                     continue;
                 }
-                let local_y0 = ov_y0 - row_y0;
                 let strip_h = ov_y1 - ov_y0;
-                let row_tiles = if row >= sub.row_start && row < sub.row_end {
-                    decode_grid_tile_row(
-                        &mut ctx,
-                        &strategy,
-                        &mut av1,
-                        &meta,
-                        row,
-                        cols,
-                        sub.col_start..sub.col_end,
-                        &mdat_ranges,
-                        idat_range,
-                        &known_total,
-                        &mut total_len,
-                        &job.limits,
-                        job_pulse.as_ref(),
-                        &mut peek_cache,
-                        tile_opts,
-                        None,
-                        stop,
-                    )
-                    .await?
-                } else {
-                    Vec::new()
-                };
-                super::grid_crop::build_culled_grid_row_strip(
-                    row_tiles,
-                    sub,
-                    &mut expected_tile,
+                super::grid_crop::build_zero_grid_row_strip(
+                    expected_tile.clone(),
                     &probe_native,
                     cfg.prefer_8bit,
-                    win_x,
                     out_w,
-                    local_y0,
                     strip_h,
                     plan.strip_target.as_ref(),
                     &source_color,
+                    &job.limits,
                 )?
             } else {
-                let row_tiles = decode_grid_tile_row(
+                let col_range = match subset {
+                    Some(sub) => sub.col_start..sub.col_end,
+                    None => 0..cols,
+                };
+                let mut row_stitcher = GridRowStripStitcher::new(
+                    grid_rows,
+                    cols,
+                    coded_w,
+                    coded_h,
+                    coded_y_offset,
+                    crop_y0,
+                    crop_y1,
+                    win_x,
+                    out_w,
+                    job.limits.max_memory_bytes,
+                )
+                .with_native_gray(tile_opts.native_gray);
+                if let Some(sub) = subset {
+                    row_stitcher = row_stitcher.with_required_tile_dims(sub.tile_w, sub.tile_h);
+                }
+                decode_grid_tile_row_into_strip_stitcher(
                     &mut ctx,
                     &strategy,
                     &mut av1,
                     &meta,
                     row,
                     cols,
-                    0..cols,
+                    col_range,
                     &mdat_ranges,
                     idat_range,
                     &known_total,
@@ -2400,46 +2365,28 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                     job_pulse.as_ref(),
                     &mut peek_cache,
                     tile_opts,
-                    Some(&mut expected_tile),
+                    &mut expected_tile,
+                    &mut row_stitcher,
+                    &probe_native,
+                    &source_color,
                     stop,
                 )
                 .await?;
-
-                validate_grid_row_coverage(
-                    &row_tiles,
-                    &mut expected_tile,
-                    grid_rows,
-                    cols,
-                    coded_w as usize,
-                    coded_h as usize,
-                )?;
-
-                let tile_h = row_tiles[0].height();
-                let row_h = tile_h.min(coded_h.saturating_sub(coded_y_offset));
-                if row_h == 0 {
+                let row_empty = row_stitcher.row_empty();
+                let (next_y, maybe_strip) = row_stitcher.take_strip();
+                coded_y_offset = next_y;
+                if row_empty {
                     break;
                 }
-                let row_y0 = coded_y_offset;
-                let row_y1 = row_y0 + row_h;
-                coded_y_offset = row_y1;
-                let ov_y0 = row_y0.max(crop_y0);
-                let ov_y1 = row_y1.min(crop_y1);
-                if ov_y0 >= ov_y1 {
+                let Some(strip) = maybe_strip else {
                     continue;
-                }
-                let local_y0 = ov_y0 - row_y0;
-                let strip_h = ov_y1 - ov_y0;
-                let cicp_desc = descriptor_with_cicp(row_tiles[0].format(), &probe_native);
-                let native_desc = spec_for_source(cicp_desc, &source_color);
-                let strip = crate::decoder_managed::grid::stitch_tile_row_window(
-                    &row_tiles,
-                    win_x,
-                    out_w,
-                    local_y0,
-                    strip_h,
-                    &native_desc,
-                )?;
-                finalize_strip(strip, plan.strip_target.as_ref(), &source_color)?
+                };
+                finalize_strip_budgeted(
+                    strip,
+                    plan.strip_target.as_ref(),
+                    &source_color,
+                    &job.limits,
+                )?
             };
 
             let strip_h = strip.height();
@@ -2627,6 +2574,8 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
     av1: &mut Av1FrameBackend,
     gain_map: Option<AvifGainMap>,
     bake_outer_orient: bool,
+    reconstruct_hdr: bool,
+    preferred: &[PixelFormat],
     stop: &(impl Stop + ?Sized),
 ) -> Result<(PixelBuf, crate::image::ImageInfo), S::Error> {
     use crate::decoder_managed::frame_convert::{ContainerProps, FrameSupplements};
@@ -2665,27 +2614,18 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
         cfg.alloc_pref,
         limits.max_memory_bytes,
     )?;
-    let outer_rot = if bake_outer_orient {
-        meta.rotation()
-    } else {
-        None
-    };
-    let outer_mir = if bake_outer_orient {
-        meta.mirror()
-    } else {
-        None
-    };
-    crate::overlay::check_iovl_transform_budget(
+    crate::overlay::check_iovl_finalize_budget(
         overlay.output_width,
         overlay.output_height,
-        canvas.dst_bpp() as u64,
-        Some(crate::image::ChromaSampling::Cs444),
+        canvas.canvas_fmt(),
         meta.pre_transforms(),
         meta.clean_aperture().copied(),
-        outer_rot,
-        outer_mir,
+        meta.rotation(),
+        meta.mirror(),
         cfg.apply_clean_aperture,
-        0,
+        bake_outer_orient,
+        reconstruct_hdr,
+        preferred,
         limits.max_memory_bytes,
     )?;
 
@@ -2932,17 +2872,18 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
     }
 
     let mut pixels = canvas.into_pixel_buf()?;
-    crate::overlay::check_iovl_transform_budget(
+    crate::overlay::check_iovl_finalize_budget(
         pixels.width(),
         pixels.height(),
-        pixels.format().layout().bytes_per_pixel() as u64,
-        Some(crate::image::ChromaSampling::Cs444),
+        pixels.format(),
         meta.pre_transforms(),
         meta.clean_aperture().copied(),
-        outer_rot,
-        outer_mir,
+        meta.rotation(),
+        meta.mirror(),
         cfg.apply_clean_aperture,
-        0,
+        bake_outer_orient,
+        reconstruct_hdr,
+        preferred,
         limits.max_memory_bytes,
     )?;
     if !meta.pre_transforms().is_empty() {

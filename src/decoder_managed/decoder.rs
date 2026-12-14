@@ -216,6 +216,10 @@ impl ManagedAvifDecoder {
         self.parser.grid_tile_count()
     }
 
+    pub(crate) fn max_memory_bytes(&self) -> Option<u64> {
+        self.max_memory_bytes
+    }
+
     pub(super) fn convert_opts(&self) -> FrameConvertOpts {
         FrameConvertOpts {
             prefer_8bit: self.prefer_8bit,

@@ -52,6 +52,7 @@ impl Deref for LayerBytes<'_> {
 }
 
 /// Error from budgeted layer OBU resolution (native codec error or `StorageBudget` exhaustion).
+#[derive(Debug)]
 pub(crate) enum LayerResolveError {
     Native(At<Error>),
     Budget(BudgetError),
@@ -360,6 +361,7 @@ struct ScannedObus {
     /// Bitmask of `spatial_id`s (`0..=3`) present in the selected operating point.
     op_spatial_mask: u8,
     visible_spatial_ids: VisibleSpatialIds,
+    #[allow(dead_code)]
     op_idc: u16,
     needs_pruning: bool,
     kept_bytes: usize,
@@ -385,6 +387,21 @@ impl ScannedObus {
     }
 }
 
+#[inline]
+fn should_keep_obu(obu: ObuSpan, op_idc: u16, mode: PruneMode) -> bool {
+    if matches!(obu.obu_type, 1 | 2) {
+        return true;
+    }
+    if !obu_in_operating_point(obu, op_idc) {
+        return false;
+    }
+    match mode {
+        PruneMode::OperatingPointOnly => true,
+        PruneMode::UpTo(t) => obu.spatial_id <= t,
+        PruneMode::Exact(t) => obu.spatial_id == t,
+    }
+}
+
 fn scan_obus(
     data: &[u8],
     op_index: u8,
@@ -403,6 +420,10 @@ fn scan_obus(
     let mut kept_target_only_bytes = 0usize;
     let mut target_frame_count = 0usize;
     let mut target_all_keyframes = true;
+    let keep_mode = match target_for_prune_check {
+        Some(t) => PruneMode::UpTo(t),
+        None => PruneMode::OperatingPointOnly,
+    };
 
     let mut pos = 0usize;
     while pos < data.len() {
@@ -447,15 +468,15 @@ fn scan_obus(
             }
         }
         let span_len = obu.end - obu.start;
-        let is_header = matches!(obu.obu_type, 1 | 2);
-        let keep =
-            is_header || (in_op && target_for_prune_check.is_none_or(|t| obu.spatial_id <= t));
+        let keep = should_keep_obu(obu, op_idc, keep_mode);
         if keep {
             kept_bytes = kept_bytes.saturating_add(span_len);
         } else {
             needs_pruning = true;
         }
-        if is_header || (in_op && target_for_prune_check == Some(obu.spatial_id)) {
+        if let Some(t) = target_for_prune_check
+            && should_keep_obu(obu, op_idc, PruneMode::Exact(t))
+        {
             kept_target_only_bytes = kept_target_only_bytes.saturating_add(span_len);
         }
         pos = obu.end;
@@ -486,7 +507,6 @@ enum PruneMode {
 #[derive(Clone, Copy)]
 struct PrunePlan {
     op_index: u8,
-    initial_op_idc: u16,
     kept_bytes: usize,
     mode: PruneMode,
     alloc_pref: crate::alloc_util::AllocPref,
@@ -525,7 +545,9 @@ fn prune_obus_budgeted<'a>(
             plan.kept_bytes,
         )?),
     };
-    let mut op_idc = plan.initial_op_idc;
+    // Match `scan_obus` initial `op_idc = 0` so pre-Sequence-Header OBUs follow
+    // the exact same operating-point mask progression in both passes.
+    let mut op_idc = 0u16;
     let mut pos = 0usize;
     while pos < sliced.len() {
         let Some(obu) = parse_obu_span(sliced, pos) else {
@@ -537,19 +559,20 @@ fn prune_obus_budgeted<'a>(
         {
             op_idc = idc;
         }
-        let in_op = obu_in_operating_point(obu, op_idc);
-        let spatial_ok = match plan.mode {
-            PruneMode::OperatingPointOnly => true,
-            PruneMode::UpTo(t) => obu.spatial_id <= t,
-            PruneMode::Exact(t) => obu.spatial_id == t,
-        };
-        let keep = matches!(obu.obu_type, 1 | 2) || (in_op && spatial_ok);
-        if keep {
+        if should_keep_obu(obu, op_idc, plan.mode) {
             let span = &sliced[obu.start..obu.end];
             match &mut out {
                 OutBuf::Vec(v) => v.extend_from_slice(span),
                 OutBuf::Admitted { buf, write_pos } => {
-                    let end = *write_pos + span.len();
+                    let end = write_pos
+                        .checked_add(span.len())
+                        .ok_or_else(|| at!(Error::Malformed("pruned OBU byte count overflow")))?;
+                    if end > plan.kept_bytes {
+                        return Err(at!(Error::Malformed(
+                            "pruned OBU byte count exceeds planned size"
+                        ))
+                        .into());
+                    }
                     buf.as_mut_slice()[*write_pos..end].copy_from_slice(span);
                     *write_pos = end;
                 }
@@ -557,13 +580,20 @@ fn prune_obus_budgeted<'a>(
         }
         pos = obu.end;
     }
-    Ok(match out {
-        OutBuf::Vec(v) => LayerBytes::Owned(v),
-        OutBuf::Admitted { buf, write_pos } => {
-            debug_assert_eq!(write_pos, plan.kept_bytes);
-            LayerBytes::Admitted(buf)
+    match out {
+        OutBuf::Vec(v) => {
+            if v.len() != plan.kept_bytes {
+                return Err(at!(Error::Malformed("pruned OBU byte count mismatch")).into());
+            }
+            Ok(LayerBytes::Owned(v))
         }
-    })
+        OutBuf::Admitted { buf, write_pos } => {
+            if write_pos != plan.kept_bytes {
+                return Err(at!(Error::Malformed("pruned OBU byte count mismatch")).into());
+            }
+            Ok(LayerBytes::Admitted(buf))
+        }
+    }
 }
 
 impl LayerSelection {
@@ -830,7 +860,6 @@ impl LayerSelection {
                 data,
                 PrunePlan {
                     op_index: self.op_index,
-                    initial_op_idc: scanned.op_idc,
                     kept_bytes: scanned.kept_bytes,
                     mode: PruneMode::OperatingPointOnly,
                     alloc_pref,
@@ -907,11 +936,20 @@ impl LayerSelection {
             (data, false)
         };
 
-        // Re-scan if `a1lx` truncated `data`, then prune in a SINGLE pass.
+        // Re-scan if `a1lx` truncated `data`, then re-verify `target` survived
+        // the `a1lx` slice before pruning in a SINGLE pass.
         let final_scan = if sliced.len() == data.len() {
             scanned
         } else {
-            scan_obus(sliced, self.op_index, Some(target), true)?
+            let rescan = scan_obus(sliced, self.op_index, Some(target), true)?;
+            if (rescan.op_spatial_mask & (1u8 << target)) == 0 {
+                return Err(at!(Error::Decode {
+                    code: -1,
+                    msg: "lsel target spatial layer not present in a1lx slice",
+                })
+                .into());
+            }
+            rescan
         };
 
         let exact_only = single_frame_only && final_scan.target_is_independent_keyframe;
@@ -942,7 +980,6 @@ impl LayerSelection {
             sliced,
             PrunePlan {
                 op_index: self.op_index,
-                initial_op_idc: final_scan.op_idc,
                 kept_bytes,
                 mode,
                 alloc_pref,
@@ -951,6 +988,13 @@ impl LayerSelection {
             storage,
         )?;
         let pruned_scan = scan_obus(filtered.as_slice(), self.op_index, Some(target), true)?;
+        if (pruned_scan.op_spatial_mask & (1u8 << target)) == 0 {
+            return Err(at!(Error::Decode {
+                code: -1,
+                msg: "lsel target spatial layer not present after pruning",
+            })
+            .into());
+        }
         Ok(ResolvedLayerData {
             bytes: filtered,
             visible_spatial_ids: pruned_scan.visible_spatial_ids,
@@ -1151,7 +1195,6 @@ mod tests {
                 None,
                 None,
             )
-            .ok()
             .unwrap();
         assert_eq!(resolved.visible_spatial_ids.as_slice(), &[1]);
         assert_eq!(
@@ -1194,7 +1237,6 @@ mod tests {
                 None,
                 Some(&exact_budget),
             )
-            .ok()
             .expect("single-pass Exact pruning must fit within exact kept bytes and 1 object slot");
         assert!(matches!(resolved.bytes, LayerBytes::Admitted(_)));
         assert_eq!(resolved.bytes.len(), expected_kept);
@@ -1222,5 +1264,91 @@ mod tests {
         ));
         assert_eq!(under_budget.reserved_bytes(), 0);
         assert_eq!(under_budget.reserved_objects(), 0);
+    }
+
+    #[test]
+    fn pre_sequence_header_obu_sizing_and_copy_stay_consistent_with_a1op() {
+        // Metadata OBU (obu_type=5) with extension header (spatial_id=0, temporal_id=0, has_size=1)
+        // placed BEFORE SequenceHeader (op_index=1 -> op_idc=0x0601 excludes spatial_id=0).
+        // Sizing pass (`op_idc=0` initially) counts pre_meta, and copy pass must match it!
+        let pre_meta = vec![0x2E, 0x00, 0x04, 0x11, 0x22, 0x33, 0x44];
+        let seq = make_2op_seq_obu();
+        let frame0 = make_frame_obu(0, 8);
+        let frame1 = make_frame_obu(1, 10);
+
+        let mut payload = vec![0x12, 0x00];
+        payload.extend_from_slice(&pre_meta);
+        payload.extend_from_slice(&seq);
+        payload.extend_from_slice(&frame0);
+        payload.extend_from_slice(&frame1);
+
+        let sel = LayerSelection {
+            op_index: 1,
+            target_layer: None,
+            a1lx: None,
+        };
+        let expected_len = 2 + pre_meta.len() + seq.len() + frame1.len();
+
+        let vec_res = sel
+            .resolve_for_backend_with_storage(
+                true,
+                &payload,
+                crate::alloc_util::AllocPref::Fallible,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(vec_res.bytes.len(), expected_len);
+
+        let budget = StorageBudget::new(expected_len, 1);
+        let admitted_res = sel
+            .resolve_for_backend_with_storage(
+                true,
+                &payload,
+                crate::alloc_util::AllocPref::Fallible,
+                None,
+                Some(&budget),
+            )
+            .unwrap();
+        assert_eq!(admitted_res.bytes.as_slice(), vec_res.bytes.as_slice());
+        assert_eq!(budget.reserved_bytes(), expected_len);
+    }
+
+    #[test]
+    fn a1lx_truncating_target_layer_leaves_only_lower_layer_is_rejected() {
+        let seq = make_2op_seq_obu();
+        let frame0 = make_frame_obu(0, 12);
+        let frame1 = make_frame_obu(1, 14);
+        let layer0_end = 2 + seq.len() + frame0.len();
+
+        let mut payload = vec![0x12, 0x00];
+        payload.extend_from_slice(&seq);
+        payload.extend_from_slice(&frame0);
+        payload.extend_from_slice(&frame1);
+
+        // `a1lx` claims layer 0 + layer 1 end at `layer0_end`, cutting off `frame1`
+        // so only visible layer 0 remains in `sliced`.
+        let sel = LayerSelection {
+            op_index: 0,
+            target_layer: Some(1),
+            a1lx: Some(AV1LayeredImageIndexing {
+                layer_sizes: [(layer0_end - 4) as u32, 4, 0],
+            }),
+        };
+
+        let err = sel
+            .resolve_for_backend_with_storage(
+                true,
+                &payload,
+                crate::alloc_util::AllocPref::Fallible,
+                None,
+                None,
+            )
+            .err()
+            .expect("truncated a1lx leaving only lower layer must error, not decode layer 0");
+        match err {
+            LayerResolveError::Native(e) => assert!(matches!(e.error(), Error::Decode { .. })),
+            other => panic!("expected Decode error, got {other:?}"),
+        }
     }
 }

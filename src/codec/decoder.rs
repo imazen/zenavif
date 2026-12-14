@@ -244,6 +244,7 @@ impl AvifDecoder<'_> {
             // BaseOnly / Components — or ReconstructHdr on a file with
             // no gain map, where the base IS the only rendition and an
             // honest SDR output is the correct rendering.
+            super::seekable::check_negotiate_memory_limit(&self.limits, &pixels, &self.preferred)?;
             negotiate_format(pixels, &self.preferred, mono_source)
         };
         // Orientation policy: `Correct` bakes the intrinsic `irot`/`imir`

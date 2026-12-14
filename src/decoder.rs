@@ -1746,64 +1746,65 @@ mod tests {
             p.extend_from_slice(payload);
             mk_box(fourcc, &p)
         }
-        let build_avif = |payload: &[u8], a1op_idx: u8, lsel_id: u16, layer0_len: u32| {
-            let ftyp = mk_box(b"ftyp", b"avif\0\0\0\0avifmif1");
-            let hdlr = mk_full(
-                b"hdlr",
-                0,
-                [0; 3],
-                &[
-                    0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                ],
-            );
-            let pitm = mk_full(b"pitm", 0, [0; 3], &1u16.to_be_bytes());
-            let infe = mk_full(b"infe", 2, [0; 3], &[0, 1, 0, 0, b'a', b'v', b'0', b'1', 0]);
-            let mut iinf_p = vec![0u8, 1];
-            iinf_p.extend_from_slice(&infe);
-            let iinf = mk_full(b"iinf", 0, [0; 3], &iinf_p);
-            let ispe = mk_full(b"ispe", 0, [0; 3], &[0, 0, 3, 0, 0, 0, 2, 0]); // 768x512
-            let av1c = mk_box(b"av1C", &[0x81, 0x00, 0x0C, 0x00]); // 8-bit 4:2:0
-            let a1op = mk_box(b"a1op", &[a1op_idx]);
-            let lsel = mk_box(b"lsel", &lsel_id.to_be_bytes());
-            let mut a1lx_p = vec![1u8]; // large=1 (u32 sizes)
-            a1lx_p.extend_from_slice(&layer0_len.to_be_bytes());
-            a1lx_p.extend_from_slice(&0u32.to_be_bytes());
-            a1lx_p.extend_from_slice(&0u32.to_be_bytes());
-            let a1lx = mk_box(b"a1lx", &a1lx_p);
-            let ipco = mk_box(b"ipco", &[ispe, av1c, a1op, lsel, a1lx].concat());
-            let ipma = mk_full(
-                b"ipma",
-                0,
-                [0; 3],
-                &[0, 0, 0, 1, 0, 1, 5, 0x81, 0x82, 0x83, 0x84, 0x05],
-            );
-            let iprp = mk_box(b"iprp", &[ipco, ipma].concat());
-            let build_meta = |mdat_off: u32| {
-                let mut iloc_p = vec![0x44, 0x00, 0, 1];
-                iloc_p.extend_from_slice(&1u16.to_be_bytes());
-                iloc_p.extend_from_slice(&0u16.to_be_bytes());
-                iloc_p.extend_from_slice(&0u16.to_be_bytes());
-                iloc_p.extend_from_slice(&1u16.to_be_bytes());
-                iloc_p.extend_from_slice(&mdat_off.to_be_bytes());
-                iloc_p.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-                let iloc = mk_full(b"iloc", 1, [0; 3], &iloc_p);
-                mk_full(
-                    b"meta",
+        let build_avif =
+            |payload: &[u8], a1op_idx: u8, lsel_id: u16, layer0_len: u32, layer1_len: u32| {
+                let ftyp = mk_box(b"ftyp", b"avif\0\0\0\0avifmif1");
+                let hdlr = mk_full(
+                    b"hdlr",
                     0,
                     [0; 3],
-                    &[hdlr.clone(), pitm.clone(), iloc, iinf.clone(), iprp.clone()].concat(),
-                )
+                    &[
+                        0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    ],
+                );
+                let pitm = mk_full(b"pitm", 0, [0; 3], &1u16.to_be_bytes());
+                let infe = mk_full(b"infe", 2, [0; 3], &[0, 1, 0, 0, b'a', b'v', b'0', b'1', 0]);
+                let mut iinf_p = vec![0u8, 1];
+                iinf_p.extend_from_slice(&infe);
+                let iinf = mk_full(b"iinf", 0, [0; 3], &iinf_p);
+                let ispe = mk_full(b"ispe", 0, [0; 3], &[0, 0, 3, 0, 0, 0, 2, 0]); // 768x512
+                let av1c = mk_box(b"av1C", &[0x81, 0x00, 0x0C, 0x00]); // 8-bit 4:2:0
+                let a1op = mk_box(b"a1op", &[a1op_idx]);
+                let lsel = mk_box(b"lsel", &lsel_id.to_be_bytes());
+                let mut a1lx_p = vec![1u8]; // large=1 (u32 sizes)
+                a1lx_p.extend_from_slice(&layer0_len.to_be_bytes());
+                a1lx_p.extend_from_slice(&layer1_len.to_be_bytes());
+                a1lx_p.extend_from_slice(&0u32.to_be_bytes());
+                let a1lx = mk_box(b"a1lx", &a1lx_p);
+                let ipco = mk_box(b"ipco", &[ispe, av1c, a1op, lsel, a1lx].concat());
+                let ipma = mk_full(
+                    b"ipma",
+                    0,
+                    [0; 3],
+                    &[0, 0, 0, 1, 0, 1, 5, 0x81, 0x82, 0x83, 0x84, 0x05],
+                );
+                let iprp = mk_box(b"iprp", &[ipco, ipma].concat());
+                let build_meta = |mdat_off: u32| {
+                    let mut iloc_p = vec![0x44, 0x00, 0, 1];
+                    iloc_p.extend_from_slice(&1u16.to_be_bytes());
+                    iloc_p.extend_from_slice(&0u16.to_be_bytes());
+                    iloc_p.extend_from_slice(&0u16.to_be_bytes());
+                    iloc_p.extend_from_slice(&1u16.to_be_bytes());
+                    iloc_p.extend_from_slice(&mdat_off.to_be_bytes());
+                    iloc_p.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    let iloc = mk_full(b"iloc", 1, [0; 3], &iloc_p);
+                    mk_full(
+                        b"meta",
+                        0,
+                        [0; 3],
+                        &[hdlr.clone(), pitm.clone(), iloc, iinf.clone(), iprp.clone()].concat(),
+                    )
+                };
+                let mdat_off = (ftyp.len() + build_meta(0).len() + 8) as u32;
+                [ftyp, build_meta(mdat_off), mk_box(b"mdat", payload)].concat()
             };
-            let mdat_off = (ftyp.len() + build_meta(0).len() + 8) as u32;
-            [ftyp, build_meta(mdat_off), mk_box(b"mdat", payload)].concat()
-        };
 
         let mut combined = tag_obus_spatial(&obu0, 0, false);
         let layer0_len = combined.len() as u32;
         combined.extend_from_slice(&tag_obus_spatial(&obu1, 1, false));
 
         // 1. `a1op > 0` must return Unsupported rather than decoding operating point 0.
-        let avif_op1 = build_avif(&combined, 1, 1, layer0_len);
+        let avif_op1 = build_avif(&combined, 1, 1, layer0_len, 0);
         let mut ffi_op1 = AvifDecoder::new(&avif_op1, &DecoderConfig::default()).unwrap();
         let err_op1 = ffi_op1.decode(&enough::Unstoppable).unwrap_err();
         assert!(
@@ -1819,7 +1820,7 @@ mod tests {
         let mut dep_payload = tag_obus_spatial(&obu_anim, 0, false);
         let dep_l0 = dep_payload.len() as u32;
         dep_payload.extend_from_slice(&tag_obus_spatial(&obu_anim, 1, true));
-        let avif_dep = build_avif(&dep_payload, 0, 1, dep_l0);
+        let avif_dep = build_avif(&dep_payload, 0, 1, dep_l0, 0);
         let mut ffi_dep = AvifDecoder::new(&avif_dep, &DecoderConfig::default()).unwrap();
         let err_dep = ffi_dep.decode(&enough::Unstoppable).unwrap_err();
         assert!(
@@ -1830,7 +1831,7 @@ mod tests {
         // 3. Independent 2-layer (`kodim03` at sid=0 + `kodim23` keyframe at sid=1, `a1op=0, lsel=1`):
         //    FFI `AvifDecoder` must strip layer 0 and decode layer 1 (`kodim23`) bit-identically to
         //    both `ManagedAvifDecoder` and standalone `kodim23` (and distinct from `kodim03`).
-        let avif = build_avif(&combined, 0, 1, layer0_len);
+        let avif = build_avif(&combined, 0, 1, layer0_len, 0);
         let mut managed = crate::ManagedAvifDecoder::new(&avif, &DecoderConfig::default()).unwrap();
         let managed_px = managed.decode(&enough::Unstoppable).unwrap();
         let mut ffi = AvifDecoder::new(&avif, &DecoderConfig::default()).unwrap();
@@ -1848,5 +1849,15 @@ mod tests {
             assert_eq!(fv.row(y), mv.row(y), "managed parity row {y} mismatch");
             assert_eq!(fv.row(y), rv.row(y), "kodim23 parity row {y} mismatch");
         }
+
+        // 4. Truncated `a1lx` (`layer_sizes` stops at `layer0_len`, leaving only visible layer 0)
+        //    must error rather than decoding layer 0 as if it were `lsel=1`.
+        let avif_trunc = build_avif(&combined, 0, 1, layer0_len - 4, 4);
+        let mut ffi_trunc = AvifDecoder::new(&avif_trunc, &DecoderConfig::default()).unwrap();
+        let err_trunc = ffi_trunc.decode(&enough::Unstoppable).unwrap_err();
+        assert!(
+            matches!(err_trunc.error(), Error::Decode { .. }),
+            "expected Decode error for truncated a1lx leaving layer 0, got {err_trunc}"
+        );
     }
 }
