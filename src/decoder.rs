@@ -683,7 +683,8 @@ impl AvifDecoder {
                     .parser
                     .tile_data(i)
                     .map_err(|e| e.map_error(Error::Parse))?;
-                let (tile_px, tile_info) = self.decode_coded_item(&data, stop)?;
+                let (tile_px, tile_info) =
+                    self.decode_coded_item(&data, FrameSupplements::default(), stop)?;
                 if first_tile_info.is_none() {
                     first_tile_info = Some(tile_info);
                 }
@@ -701,6 +702,10 @@ impl AvifDecoder {
                 info.width = width;
                 info.height = height;
                 info.has_alpha = false;
+                info.exif = std::mem::take(&mut self.info.exif);
+                info.xmp = std::mem::take(&mut self.info.xmp);
+                info.gain_map = std::mem::take(&mut self.info.gain_map);
+                info.depth_map = std::mem::take(&mut self.info.depth_map);
                 self.info = info;
             }
             return Ok(stitched);
@@ -709,7 +714,13 @@ impl AvifDecoder {
             .parser
             .primary_data()
             .map_err(|e| e.map_error(Error::Parse))?;
-        let (pixels, info) = self.decode_coded_item(&primary_data, stop)?;
+        let sup = FrameSupplements {
+            exif: self.info.exif.clone(),
+            xmp: self.info.xmp.clone(),
+            gain_map: self.info.gain_map.clone(),
+            depth_map: self.info.depth_map.clone(),
+        };
+        let (pixels, info) = self.decode_coded_item(&primary_data, sup, stop)?;
         self.info = info;
         Ok(pixels)
     }
@@ -717,6 +728,7 @@ impl AvifDecoder {
     fn decode_coded_item(
         &self,
         data: &[u8],
+        sup: FrameSupplements,
         stop: &(impl Stop + ?Sized),
     ) -> Result<(PixelBuf, ImageInfo)> {
         let mut ffi_dec = FfiFrameDecoder::new(&self.config);
@@ -731,12 +743,6 @@ impl AvifDecoder {
         };
 
         let props = ContainerProps::from_parser(&self.parser, MetadataSource::Primary);
-        let sup = FrameSupplements {
-            exif: self.info.exif.clone(),
-            xmp: self.info.xmp.clone(),
-            gain_map: self.info.gain_map.clone(),
-            depth_map: self.info.depth_map.clone(),
-        };
         let opts = FrameConvertOpts {
             prefer_8bit: self.config.prefer_8bit,
             native_gray: false,
