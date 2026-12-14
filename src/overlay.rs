@@ -526,6 +526,7 @@ pub(crate) fn check_iovl_finalize_budget(
     apply_clap: bool,
     bake_outer_orient: bool,
     reconstruct_hdr: bool,
+    mono_source: bool,
     preferred: &[PixelFormat],
     max_memory_bytes: Option<u64>,
 ) -> Result<()> {
@@ -556,31 +557,23 @@ pub(crate) fn check_iovl_finalize_budget(
         .saturating_mul(u64::from(post_h))
         .saturating_mul(canvas_bpp);
 
-    let negotiated = if reconstruct_hdr {
-        None
+    let (convert_peak, out_bpp) = if reconstruct_hdr {
+        let hdr_bytes = u64::from(post_w)
+            .saturating_mul(u64::from(post_h))
+            .saturating_mul(16);
+        (post_bytes.saturating_add(hdr_bytes), 16)
     } else {
-        crate::codec::negotiate::negotiate_strip_descriptor(canvas_fmt, preferred)
-    };
-    let out_bpp = if reconstruct_hdr {
-        16u64
-    } else if let Some(ref target) = negotiated {
-        target.layout().bytes_per_pixel() as u64
-    } else {
-        canvas_bpp
+        crate::codec::negotiate::negotiate_peak_bytes(
+            canvas_fmt,
+            post_w,
+            post_h,
+            preferred,
+            mono_source,
+        )
     };
     let out_bytes = u64::from(post_w)
         .saturating_mul(u64::from(post_h))
         .saturating_mul(out_bpp);
-
-    let convert_peak = if reconstruct_hdr
-        || negotiated
-            .as_ref()
-            .is_some_and(|t| t.layout() != canvas_fmt.layout())
-    {
-        post_bytes.saturating_add(out_bytes)
-    } else {
-        post_bytes
-    };
 
     let orient_peak =
         if bake_outer_orient && !avif_to_orientation(outer_rot, outer_mir).is_identity() {

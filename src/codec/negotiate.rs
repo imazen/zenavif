@@ -352,6 +352,7 @@ pub(crate) fn negotiate_strip_descriptor(
     native: &PixelFormat,
     preferred: &[PixelFormat],
 ) -> Option<PixelFormat> {
+    // If any preferred descriptor matches native, no conversion allocation occurs.
     if preferred.is_empty() || preferred.iter().any(|p| format_matches(p, native)) {
         return None;
     }
@@ -367,6 +368,55 @@ pub(crate) fn negotiate_strip_descriptor(
                 .and_then(|pixels| apply_strip_reduction(pixels, target.clone()))
                 .is_some()
         })
+}
+
+/// Estimate `(peak_bytes, final_out_bpp)` for [`negotiate_format`] given `native`,
+/// dimensions `(w, h)`, `preferred`, and `source_is_gray`.
+///
+/// Accounts for intermediate allocations that descriptor-only probing misses —
+/// specifically the `Gray16` buffer allocated by `collapse_neutral_rgb` when a
+/// 10/12-bit monochrome `RGB16` image is negotiated to `Gray8`.
+pub(crate) fn negotiate_peak_bytes(
+    native: &PixelFormat,
+    w: u32,
+    h: u32,
+    preferred: &[PixelFormat],
+    source_is_gray: bool,
+) -> (u64, u64) {
+    let px_count = u64::from(w).saturating_mul(u64::from(h));
+    let native_bpp = native.layout().bytes_per_pixel() as u64;
+    let native_bytes = px_count.saturating_mul(native_bpp);
+    if preferred.is_empty() || preferred.iter().any(|p| format_matches(p, native)) {
+        return (native_bytes, native_bpp);
+    }
+    for pref in preferred {
+        if pref.layout().sample().byte_size() > native.layout().sample().byte_size() {
+            continue;
+        }
+        if pref.layout().order() == zenpixels::ChannelOrder::Gray {
+            if source_is_gray && pref.layout().sample() == SampleType::U8 {
+                if native.layout() == zenpixels::SampleLayout::RGB16 {
+                    // `collapse_neutral_rgb` allocates `Gray16` (2 bpp) while `RGB16` (6 bpp) is live,
+                    // then drops `RGB16` and downscales `Gray16 -> Gray8`.
+                    return (native_bytes.saturating_add(px_count.saturating_mul(2)), 1);
+                }
+                if native.layout().order() == zenpixels::ChannelOrder::Gray {
+                    return (native_bytes.saturating_add(px_count), 1);
+                }
+            }
+            continue;
+        }
+        if let Some(target) = negotiate_strip_descriptor(native, core::slice::from_ref(pref)) {
+            let out_bpp = target.layout().bytes_per_pixel() as u64;
+            let peak = if target.layout() != native.layout() {
+                native_bytes.saturating_add(px_count.saturating_mul(out_bpp))
+            } else {
+                native_bytes
+            };
+            return (peak, out_bpp);
+        }
+    }
+    (native_bytes, native_bpp)
 }
 
 /// Convert one strip to the descriptor [`negotiate_strip_descriptor`] chose.

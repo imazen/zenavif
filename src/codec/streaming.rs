@@ -109,9 +109,12 @@ impl AvifStreamingDecoder {
                         msg: "negotiated strip conversion failed after its plan was probed",
                     })
                 })?;
-            self.strip_buffer = Some(
-                PixelBuf::new(dims.0, dims.1, native_desc).map_err(|_| at!(Error::OutOfMemory))?,
-            );
+            if self.decoder.is_none() {
+                self.strip_buffer = Some(
+                    PixelBuf::new(dims.0, dims.1, native_desc)
+                        .map_err(|_| at!(Error::OutOfMemory))?,
+                );
+            }
             self.output_buffer = Some(converted);
             let slice = self
                 .output_buffer
@@ -181,6 +184,10 @@ impl AvifStreamingDecoder {
         }
 
         if self.decoder.is_some() {
+            // Release previous row's native/converted strips BEFORE decoding or
+            // allocating the next grid row so peak memory stays `strip + 1 tile`.
+            self.strip_buffer = None;
+            self.output_buffer = None;
             // Grid path: decode one tile-row per call, advancing past any
             // tile rows cropped out by `clap`.
             loop {

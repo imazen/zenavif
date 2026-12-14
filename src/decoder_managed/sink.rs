@@ -13,7 +13,10 @@ use super::frame_convert::{
     ContainerProps, FrameConvertOpts, FrameSupplements, build_rav1d_frame_info,
     check_rav1d_alpha_dims, convert_rav1d_to_image,
 };
-use super::grid::{check_grid_tile_count, stitch_tile_row_into_view, validate_grid_row_coverage};
+use super::grid::{
+    TileRowBudgetSpec, blit_tile_into_strip_view, check_grid_tile_count,
+    check_grid_tile_uniformity, check_tile_row_strip_budget,
+};
 use super::metadata::MetadataSource;
 use crate::cicp_resolve::ResolvedMatrix;
 use crate::error::{Error, Result};
@@ -526,11 +529,136 @@ impl ManagedAvifDecoder {
         for grid_row in 0..grid_rows {
             stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-            // Decode and convert tiles for this row one at a time.
-            // Each tile is decoded then converted before the next, so at most
-            // one raw Frame + one converted PixelBuf per tile is live.
-            let mut row_tiles: Vec<PixelBuf> = Vec::with_capacity(cols);
-            for col in 0..cols {
+            // Decode, convert, and blit one tile at a time directly into the sink
+            // buffer so peak memory stays `strip + 1 tile` instead of retaining all tiles.
+            let tile0_idx = grid_row * cols;
+            let tile0_data = self
+                .parser
+                .tile_data(tile0_idx)
+                .map_err(|e| e.map_error(Error::Parse))?;
+            let sel0 =
+                crate::layer_select::LayerSelection::from_parser_tile(&self.parser, tile0_idx)?;
+            let frame0 = self.backend.decode_frame_with_selection(
+                &tile0_data,
+                sel0,
+                "Failed to decode grid tile",
+                stop,
+            )?;
+            let (tw0, th0, tbd0, tmono0) = frame0.dims_depth_mono();
+            if tw0 == 0 || th0 == 0 {
+                return Err(at!(Error::Malformed("grid tile has zero dimensions")));
+            }
+            if (tw0 as usize).saturating_mul(cols) < output_width
+                || (th0 as usize).saturating_mul(grid_rows) < output_height
+            {
+                return Err(at!(Error::Malformed(
+                    "grid tiles do not cover the declared output dimensions"
+                )));
+            }
+            let row_h = (th0 as usize).min(output_height.saturating_sub(y_offset));
+            let row_y0 = y_offset;
+            let row_y1 = y_offset + row_h;
+            y_offset = row_y1;
+            let ov_y0 = row_y0.max(crop_y);
+            let ov_y1 = row_y1.min(crop_y + crop_h);
+            let overlaps = row_h > 0 && ov_y0 < ov_y1;
+            let strip_h = if overlaps { ov_y1 - ov_y0 } else { 0 };
+            check_tile_row_strip_budget(
+                self.max_memory_bytes,
+                TileRowBudgetSpec {
+                    tile_w: tw0,
+                    tile_h: th0,
+                    bit_depth: tbd0,
+                    is_monochrome: tmono0,
+                    native_gray: self.native_gray,
+                    prefer_8bit: self.prefer_8bit,
+                    strip_w: if overlaps { crop_w as u32 } else { 0 },
+                    strip_h: strip_h as u32,
+                    strip_already_allocated: false,
+                },
+            )?;
+
+            let pixels0 = self.convert_tile_frame(frame0, stop)?;
+            check_grid_tile_uniformity(&mut expected_tile, &pixels0)?;
+            if row_h == 0 {
+                break;
+            }
+            if !overlaps {
+                drop(pixels0);
+                for col in 1..cols {
+                    stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
+                    let tile_idx = grid_row * cols + col;
+                    let tile_data = self
+                        .parser
+                        .tile_data(tile_idx)
+                        .map_err(|e| e.map_error(Error::Parse))?;
+                    let sel = crate::layer_select::LayerSelection::from_parser_tile(
+                        &self.parser,
+                        tile_idx,
+                    )?;
+                    let frame = self.backend.decode_frame_with_selection(
+                        &tile_data,
+                        sel,
+                        "Failed to decode grid tile",
+                        stop,
+                    )?;
+                    let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+                    check_tile_row_strip_budget(
+                        self.max_memory_bytes,
+                        TileRowBudgetSpec {
+                            tile_w: tw,
+                            tile_h: th,
+                            bit_depth: tbd,
+                            is_monochrome: tmono,
+                            native_gray: self.native_gray,
+                            prefer_8bit: self.prefer_8bit,
+                            strip_w: 0,
+                            strip_h: 0,
+                            strip_already_allocated: false,
+                        },
+                    )?;
+                    let pixels = self.convert_tile_frame(frame, stop)?;
+                    check_grid_tile_uniformity(&mut expected_tile, &pixels)?;
+                }
+                continue;
+            }
+
+            let local_y0 = ov_y0 - row_y0;
+            // Get descriptor from the first tile, described with the container's
+            // CICP (zenavif#37) — the streaming grid path does the same.
+            let desc = crate::convert::descriptor_with_cicp(pixels0.format(), &grid_info);
+            let bpp = desc.layout().bytes_per_pixel();
+            let tile_w = pixels0.width() as usize;
+
+            // Signal begin on the first overlapping strip.
+            if !began {
+                sink.begin(crop_w as u32, crop_h as u32, desc.clone())
+                    .map_err(|e| at!(Error::Io(e.to_string())))?;
+                began = true;
+            }
+
+            // Provide buffer from sink and blit one tile at a time directly into it.
+            let mut sink_buf = sink
+                .provide_next_buffer(
+                    zencodec::decode::RowStrip::new(emitted_y, crop_w as u32, strip_h as u32),
+                    &desc,
+                )
+                .map_err(|e| at!(Error::Io(e.to_string())))?;
+            blit_tile_into_strip_view(
+                &pixels0,
+                0,
+                tile_w,
+                &mut sink_buf,
+                crop_x,
+                crop_w,
+                local_y0,
+                strip_h,
+                bpp,
+            );
+            drop(pixels0);
+
+            for col in 1..cols {
+                stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
                 let tile_idx = grid_row * cols + col;
                 let tile_data = self
                     .parser
@@ -544,65 +672,26 @@ impl ManagedAvifDecoder {
                     "Failed to decode grid tile",
                     stop,
                 )?;
+                let (tw, th, tbd, tmono) = frame.dims_depth_mono();
+                check_tile_row_strip_budget(
+                    self.max_memory_bytes,
+                    TileRowBudgetSpec {
+                        tile_w: tw,
+                        tile_h: th,
+                        bit_depth: tbd,
+                        is_monochrome: tmono,
+                        native_gray: self.native_gray,
+                        prefer_8bit: self.prefer_8bit,
+                        strip_w: crop_w as u32,
+                        strip_h: strip_h as u32,
+                        strip_already_allocated: true,
+                    },
+                )?;
                 let pixels = self.convert_tile_frame(frame, stop)?;
-                row_tiles.push(pixels);
-            }
-
-            validate_grid_row_coverage(
-                &row_tiles,
-                &mut expected_tile,
-                grid_rows,
-                cols,
-                output_width,
-                output_height,
-            )?;
-
-            // Get descriptor and tile height from the first tile, described
-            // with the container's CICP (zenavif#37) — the streaming grid path
-            // does the same to its stitched strips.
-            let desc = crate::convert::descriptor_with_cicp(row_tiles[0].format(), &grid_info);
-            let bpp = desc.layout().bytes_per_pixel();
-            let tile_w = row_tiles[0].width() as usize;
-            let tile_h = row_tiles[0].height() as usize;
-
-            // Last tile-row may be clipped to output dimensions
-            let row_h = tile_h.min(output_height.saturating_sub(y_offset));
-            if row_h == 0 {
-                break;
-            }
-            let row_y0 = y_offset;
-            let row_y1 = y_offset + row_h;
-            y_offset += row_h;
-
-            let ov_y0 = row_y0.max(crop_y);
-            let ov_y1 = row_y1.min(crop_y + crop_h);
-            if ov_y0 >= ov_y1 {
-                continue;
-            }
-            let local_y0 = ov_y0 - row_y0;
-            let strip_h = ov_y1 - ov_y0;
-
-            // Signal begin on the first overlapping strip
-            if !began {
-                sink.begin(crop_w as u32, crop_h as u32, desc.clone())
-                    .map_err(|e| at!(Error::Io(e.to_string())))?;
-                began = true;
-            }
-
-            // Provide buffer from sink and stitch cropped window directly into it
-            let mut sink_buf = sink
-                .provide_next_buffer(
-                    zencodec::decode::RowStrip::new(emitted_y, crop_w as u32, strip_h as u32),
-                    &desc,
-                )
-                .map_err(|e| at!(Error::Io(e.to_string())))?;
-            if crop_x == 0 && crop_w == output_width && local_y0 == 0 {
-                stitch_tile_row_into_view(&row_tiles, &mut sink_buf, output_width, strip_h, bpp);
-            } else {
-                let opt_tiles: Vec<Option<PixelBuf>> = row_tiles.into_iter().map(Some).collect();
-                super::grid::stitch_tile_row_window_into_view(
-                    &opt_tiles,
-                    0,
+                check_grid_tile_uniformity(&mut expected_tile, &pixels)?;
+                blit_tile_into_strip_view(
+                    &pixels,
+                    col,
                     tile_w,
                     &mut sink_buf,
                     crop_x,

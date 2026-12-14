@@ -663,12 +663,14 @@ impl AvifDecodeJob {
             let (pixels, native_info) = decoder.decode_full(&pulse)?;
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
-            super::seekable::check_negotiate_memory_limit(&self.limits, &pixels, preferred)?;
-            let pixels = negotiate_format(
-                pixels,
+            let mono_source = native_info.monochrome && !native_info.has_alpha;
+            super::seekable::check_negotiate_memory_limit(
+                &self.limits,
+                &pixels,
                 preferred,
-                native_info.monochrome && !native_info.has_alpha,
-            );
+                mono_source,
+            )?;
+            let pixels = negotiate_format(pixels, preferred, mono_source);
             let (baked, _orientation, w, h) = {
                 if will_auto_orient(self.orientation)
                     && !intrinsic_orientation(&native_info).is_identity()
@@ -1009,14 +1011,19 @@ impl AvifDecodeJob {
             inner: sink,
             preferred,
             source_color: native_source_color(&probe_info),
+            max_memory_bytes: self.limits.max_memory_bytes,
             resolved: None,
             scratch: None,
             pending: None,
+            budget_err: None,
         };
-        let native_info =
-            decoder.decode_to_sink_with_frame_info(stop, &mut recorder, |rec, info| {
-                rec.source_color = native_source_color(info);
-            })?;
+        let res = decoder.decode_to_sink_with_frame_info(stop, &mut recorder, |rec, info| {
+            rec.source_color = native_source_color(info);
+        });
+        if let Some(err) = recorder.budget_err.take() {
+            return Err(err);
+        }
+        let native_info = res?;
         let recorded = recorder
             .resolved
             .map(|(native, target)| target.unwrap_or(native));
@@ -1064,6 +1071,7 @@ struct NegotiatingSink<'s> {
     inner: &'s mut dyn zencodec::decode::DecodeRowSink,
     preferred: &'s [PixelFormat],
     source_color: zencodec::SourceColor,
+    max_memory_bytes: Option<u64>,
     /// `(stamped native, negotiated target)`, decided from the first
     /// descriptor the codec announces. `None` until then.
     resolved: Option<(PixelFormat, Option<PixelFormat>)>,
@@ -1072,6 +1080,8 @@ struct NegotiatingSink<'s> {
     /// Geometry of the strip currently staged in `scratch`, awaiting
     /// conversion into the caller's sink.
     pending: Option<zencodec::decode::RowStrip>,
+    /// Preserved `ResourceLimit` error when strip staging/reduction exceeds `max_memory_bytes`.
+    budget_err: Option<At<Error>>,
 }
 
 impl NegotiatingSink<'_> {
@@ -1110,6 +1120,23 @@ impl NegotiatingSink<'_> {
         let Some((_stamped, Some(target))) = &self.resolved else {
             return Ok(());
         };
+        if let Some(limit) = self.max_memory_bytes {
+            let cur_bytes = u64::from(staged.width())
+                .saturating_mul(u64::from(staged.height()))
+                .saturating_mul(staged.format().layout().bytes_per_pixel() as u64);
+            let dst_bytes = u64::from(staged.width())
+                .saturating_mul(u64::from(staged.height()))
+                .saturating_mul(target.layout().bytes_per_pixel() as u64);
+            let req = cur_bytes.saturating_add(dst_bytes);
+            if req > limit {
+                self.budget_err = Some(at!(Error::ResourceLimit(format!(
+                    "push_decoder strip conversion requires {req} bytes, exceeding max_memory_bytes {limit}"
+                ))));
+                return Err(zencodec::decode::SinkError::from(
+                    "max_memory_bytes exceeded during strip conversion",
+                ));
+            }
+        }
         let converted = apply_strip_reduction(staged, target.clone()).ok_or_else(|| {
             zencodec::decode::SinkError::from(
                 "negotiated strip conversion failed after its plan was probed",
@@ -1169,6 +1196,19 @@ impl zencodec::decode::DecodeRowSink for NegotiatingSink<'_> {
             // Reduction: stage the strip in the native format, convert on the
             // next call (or at `finish`).
             Some(_) => {
+                if let Some(limit) = self.max_memory_bytes {
+                    let scratch_bytes = u64::from(strip.width)
+                        .saturating_mul(u64::from(strip.height))
+                        .saturating_mul(stamped.layout().bytes_per_pixel() as u64);
+                    if scratch_bytes > limit {
+                        self.budget_err = Some(at!(Error::ResourceLimit(format!(
+                            "push_decoder strip staging requires {scratch_bytes} bytes, exceeding max_memory_bytes {limit}"
+                        ))));
+                        return Err(zencodec::decode::SinkError::from(
+                            "max_memory_bytes exceeded during strip staging",
+                        ));
+                    }
+                }
                 self.pending = Some(strip);
                 self.scratch = Some(
                     zenpixels::PixelBuf::new(strip.width, strip.height, stamped)

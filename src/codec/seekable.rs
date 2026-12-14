@@ -32,7 +32,8 @@ use super::gain_map::{
 };
 use super::info::{apply_decode_policy, convert_native_info};
 use super::negotiate::{
-    apply_strip_reduction, negotiate_format, negotiate_strip_descriptor, wants_gray_output,
+    apply_strip_reduction, negotiate_format, negotiate_peak_bytes, negotiate_strip_descriptor,
+    wants_gray_output,
 };
 use super::orientation::{
     apply_reported_orientation, bake_orientation, intrinsic_orientation,
@@ -1347,19 +1348,16 @@ pub(super) fn check_negotiate_memory_limit(
     limits: &ResourceLimits,
     pixels: &PixelBuf,
     preferred: &[PixelFormat],
+    source_is_gray: bool,
 ) -> Result<()> {
-    if let Some(target) = negotiate_strip_descriptor(pixels.format(), preferred)
-        && target.layout() != pixels.format().layout()
-    {
-        let cur_bytes = u64::from(pixels.width())
-            .saturating_mul(u64::from(pixels.height()))
-            .saturating_mul(pixels.format().layout().bytes_per_pixel() as u64);
-        let out_bytes = u64::from(pixels.width())
-            .saturating_mul(u64::from(pixels.height()))
-            .saturating_mul(target.layout().bytes_per_pixel() as u64);
-        check_memory_limit(limits, cur_bytes.saturating_add(out_bytes))?;
-    }
-    Ok(())
+    let (peak_bytes, _) = negotiate_peak_bytes(
+        pixels.format(),
+        pixels.width(),
+        pixels.height(),
+        preferred,
+        source_is_gray,
+    );
+    check_memory_limit(limits, peak_bytes)
 }
 
 /// Complete whole-image decode + HDR reconstruction / negotiation + orientation
@@ -1395,7 +1393,7 @@ pub(super) fn finalize_whole_image(
         reconstructed_gm = Some(gm_buf);
         hdr
     } else {
-        check_negotiate_memory_limit(&job.limits, &pixels, preferred)?;
+        check_negotiate_memory_limit(&job.limits, &pixels, preferred, mono_source)?;
         negotiate_format(pixels, preferred, mono_source)
     };
     if super::orientation::will_auto_orient(job.orientation)
@@ -2586,6 +2584,8 @@ fn decode_overlay_from_source(
         cfg.alloc_pref,
         limits.max_memory_bytes,
     )?;
+    let mono_source =
+        probe_native.monochrome && !canvas.canvas_fmt().layout().order().has_alpha_slot();
     crate::overlay::check_iovl_finalize_budget(
         overlay.output_width,
         overlay.output_height,
@@ -2597,6 +2597,7 @@ fn decode_overlay_from_source(
         cfg.apply_clean_aperture,
         bake_outer_orient,
         reconstruct_hdr,
+        mono_source,
         preferred,
         limits.max_memory_bytes,
     )?;
@@ -2824,6 +2825,7 @@ fn decode_overlay_from_source(
     }
 
     let mut pixels = canvas.into_pixel_buf()?;
+    let mono_source = probe_native.monochrome && !pixels.format().layout().order().has_alpha_slot();
     crate::overlay::check_iovl_finalize_budget(
         pixels.width(),
         pixels.height(),
@@ -2835,6 +2837,7 @@ fn decode_overlay_from_source(
         cfg.apply_clean_aperture,
         bake_outer_orient,
         reconstruct_hdr,
+        mono_source,
         preferred,
         limits.max_memory_bytes,
     )?;

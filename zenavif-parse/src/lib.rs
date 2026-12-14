@@ -2247,6 +2247,9 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
                 break;
             }
         }
+        if mdat_bounds.windows(2).any(|w| w[0].offset > w[1].offset) {
+            mdat_bounds.sort_unstable_by_key(|m| (m.offset, m.length));
+        }
 
         let major_brand = major_brand.ok_or_else(|| at!(Error::InvalidData("'ftyp' box must occur first")))?;
         let anim = parsed_anim
@@ -2579,6 +2582,9 @@ impl<'data> AvifParser<'data> {
             }
 
             check_parser_state(&b.head, &b.content)?;
+        }
+        if mdat_bounds.windows(2).any(|w| w[0].offset > w[1].offset) {
+            mdat_bounds.sort_unstable_by_key(|m| (m.offset, m.length));
         }
 
         // meta is required for still images, but pure AVIF sequences (avis brand)
@@ -2973,6 +2979,13 @@ impl<'data> AvifParser<'data> {
         }
     }
 
+    fn find_enclosing_mdat(mdat_bounds: &[MdatBounds], offset: u64) -> Option<(u64, u64)> {
+        let idx = mdat_bounds.partition_point(|m| m.offset <= offset);
+        let mdat = mdat_bounds.get(idx.checked_sub(1)?)?;
+        let end = mdat.offset.checked_add(mdat.length)?;
+        (offset >= mdat.offset && offset < end).then_some((mdat.offset, end))
+    }
+
     fn extent_byte_range_with(
         raw_len: usize,
         mdat_bounds: &[MdatBounds],
@@ -2990,34 +3003,29 @@ impl<'data> AvifParser<'data> {
                 Ok((start, end))
             }
             ExtentRange::ToEnd(_) => {
-                for mdat in mdat_bounds {
-                    if file_offset >= mdat.offset && file_offset < mdat.offset + mdat.length {
-                        let end = usize::try_from(mdat.offset + mdat.length).map_err(|e| at!(Error::from(e)))?;
-                        return Ok((start, end));
-                    }
+                if let Some((_m_start, m_end)) = Self::find_enclosing_mdat(mdat_bounds, file_offset) {
+                    let end = usize::try_from(m_end).map_err(|e| at!(Error::from(e)))?;
+                    return Ok((start, end));
                 }
                 Ok((start, raw_len))
             }
             ExtentRange::ToEndBounded { source_start, offset, max_len, required_end } => {
-                for mdat in mdat_bounds {
-                    let m_end = mdat.offset + mdat.length;
-                    if *source_start >= mdat.offset && *source_start < m_end {
-                        if *offset < *source_start || *offset >= m_end || *required_end > m_end {
-                            return Err(at!(Error::InvalidData("iloc item_offset extent exceeds referenced item bounds")));
-                        }
-                        let end = match max_len {
-                            Some(req) => {
-                                let clamped_end = offset.checked_add(*req)
-                                    .ok_or_else(|| at!(Error::InvalidData("extent end overflow")))?;
-                                if clamped_end > m_end {
-                                    return Err(at!(Error::InvalidData("iloc item_offset extent exceeds referenced item bounds")));
-                                }
-                                usize::try_from(clamped_end).map_err(|e| at!(Error::from(e)))?
-                            }
-                            None => usize::try_from(m_end).map_err(|e| at!(Error::from(e)))?,
-                        };
-                        return Ok((start, end));
+                if let Some((_m_start, m_end)) = Self::find_enclosing_mdat(mdat_bounds, *source_start) {
+                    if *offset < *source_start || *offset >= m_end || *required_end > m_end {
+                        return Err(at!(Error::InvalidData("iloc item_offset extent exceeds referenced item bounds")));
                     }
+                    let end = match max_len {
+                        Some(req) => {
+                            let clamped_end = offset.checked_add(*req)
+                                .ok_or_else(|| at!(Error::InvalidData("extent end overflow")))?;
+                            if clamped_end > m_end {
+                                return Err(at!(Error::InvalidData("iloc item_offset extent exceeds referenced item bounds")));
+                            }
+                            usize::try_from(clamped_end).map_err(|e| at!(Error::from(e)))?
+                        }
+                        None => usize::try_from(m_end).map_err(|e| at!(Error::from(e)))?,
+                    };
+                    return Ok((start, end));
                 }
                 if *required_end > raw_len as u64 {
                     return Err(at!(Error::InvalidData("iloc item_offset extent exceeds referenced item bounds")));
@@ -5648,5 +5656,105 @@ mod sidecar_extent_tests {
             content: <_ as Read>::take(&mut reader as &mut dyn BoxRead, payload_len),
         };
         read_avif_meta_scoped(&mut bmff, &ParseOptions::default(), false).unwrap()
+    }
+
+    #[test]
+    fn buffered_multi_mdat_open_ended_extent_lookup_uses_binary_search() {
+        let mut mdats = std::vec::Vec::with_capacity(20_000);
+        for i in 0..20_000u64 {
+            mdats.push(MdatBounds {
+                offset: i * 100 + 8,
+                length: 64,
+            });
+        }
+        let anchor = 19_999 * 100 + 8;
+        let to_end = ExtentRange::ToEnd((anchor + 10)..);
+        assert_eq!(
+            AvifParser::extent_byte_range_with(2_100_000, &mdats, &to_end).unwrap(),
+            ((anchor + 10) as usize, (anchor + 64) as usize)
+        );
+        let bounded = ExtentRange::ToEndBounded {
+            source_start: anchor,
+            offset: anchor + 12,
+            max_len: Some(20),
+            required_end: anchor + 32,
+        };
+        assert_eq!(
+            AvifParser::extent_byte_range_with(2_100_000, &mdats, &bounded).unwrap(),
+            ((anchor + 12) as usize, (anchor + 32) as usize)
+        );
+        let escaped = ExtentRange::ToEndBounded {
+            source_start: anchor,
+            offset: anchor + 12,
+            max_len: Some(53),
+            required_end: anchor + 65,
+        };
+        assert!(AvifParser::extent_byte_range_with(2_100_000, &mdats, &escaped).is_err());
+
+        // Real buffered multi-mdat AVIF (`ToEnd` extent in mdat #1 followed by mdat #2)
+        // matches single-mdat primary data cleanly.
+        let sample = include_bytes!("../tests/colors-animated-8bpc.avif");
+        let parsed_ref = AvifParser::from_bytes(sample).unwrap();
+        let expected_primary = parsed_ref.primary_data().unwrap().into_owned();
+
+        let mk_box = |fourcc: &[u8; 4], payload: &[u8]| -> std::vec::Vec<u8> {
+            let mut out = std::vec::Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        };
+        let mk_full = |fourcc: &[u8; 4], v: u8, payload: &[u8]| -> std::vec::Vec<u8> {
+            let mut p = std::vec::Vec::with_capacity(4 + payload.len());
+            p.push(v);
+            p.extend_from_slice(&[0u8; 3]);
+            p.extend_from_slice(payload);
+            mk_box(fourcc, &p)
+        };
+        let ftyp = mk_box(b"ftyp", b"avif\0\0\0\0avifmif1");
+        let hdlr = mk_full(
+            b"hdlr",
+            0,
+            &[0, 0, 0, 0, b'p', b'i', b'c', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let pitm = mk_full(b"pitm", 0, &1u16.to_be_bytes());
+        let infe = mk_full(b"infe", 2, &[0, 1, 0, 0, b'a', b'v', b'0', b'1', 0]);
+        let iinf = mk_full(b"iinf", 0, &[&[0u8, 1][..], infe.as_slice()].concat());
+        let av1c = parsed_ref.av1_config().unwrap();
+        let ispe = mk_full(b"ispe", 0, &[0, 0, 0, 150, 0, 0, 0, 150]);
+        let av1c_box = mk_box(
+            b"av1C",
+            &[
+                0x81,
+                (av1c.profile << 5) | av1c.level,
+                (u8::from(av1c.bit_depth > 8) << 6) | 0x0C,
+                0x00,
+            ],
+        );
+        let ipco = mk_box(b"ipco", &[ispe, av1c_box].concat());
+        let ipma = mk_full(b"ipma", 0, &[0, 0, 0, 1, 0, 1, 2, 0x01, 0x82]);
+        let iprp = mk_box(b"iprp", &[ipco, ipma].concat());
+        let build_meta = |mdat1_payload_off: u32| {
+            // length_size = 0 (ToEnd!) pointing at mdat #1 payload
+            let mut iloc_p = std::vec![0x40, 0x00, 0, 1];
+            iloc_p.extend_from_slice(&1u16.to_be_bytes());
+            iloc_p.extend_from_slice(&0u16.to_be_bytes());
+            iloc_p.extend_from_slice(&0u16.to_be_bytes());
+            iloc_p.extend_from_slice(&1u16.to_be_bytes());
+            iloc_p.extend_from_slice(&mdat1_payload_off.to_be_bytes());
+            let iloc = mk_full(b"iloc", 1, &iloc_p);
+            mk_full(b"meta", 0, &[hdlr.clone(), pitm.clone(), iloc, iinf.clone(), iprp.clone()].concat())
+        };
+        let mdat0 = mk_box(b"mdat", b"FIRST_MDAT_NOISE");
+        let mdat1_off = (ftyp.len() + build_meta(0).len() + mdat0.len() + 8) as u32;
+        let mut avif = std::vec::Vec::new();
+        avif.extend_from_slice(&ftyp);
+        avif.extend_from_slice(&build_meta(mdat1_off));
+        avif.extend_from_slice(&mdat0);
+        avif.extend_from_slice(&mk_box(b"mdat", &expected_primary));
+        avif.extend_from_slice(&mk_box(b"mdat", b"TRAILING_MDAT_NOISE"));
+
+        let multi = AvifParser::from_bytes(&avif).unwrap();
+        assert_eq!(multi.primary_data().unwrap().as_ref(), expected_primary.as_slice());
     }
 }

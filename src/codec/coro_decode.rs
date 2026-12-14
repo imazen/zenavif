@@ -2614,6 +2614,8 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
         cfg.alloc_pref,
         limits.max_memory_bytes,
     )?;
+    let mono_source =
+        probe_native.monochrome && !canvas.canvas_fmt().layout().order().has_alpha_slot();
     crate::overlay::check_iovl_finalize_budget(
         overlay.output_width,
         overlay.output_height,
@@ -2625,6 +2627,7 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
         cfg.apply_clean_aperture,
         bake_outer_orient,
         reconstruct_hdr,
+        mono_source,
         preferred,
         limits.max_memory_bytes,
     )?;
@@ -2872,6 +2875,7 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
     }
 
     let mut pixels = canvas.into_pixel_buf()?;
+    let mono_source = probe_native.monochrome && !pixels.format().layout().order().has_alpha_slot();
     crate::overlay::check_iovl_finalize_budget(
         pixels.width(),
         pixels.height(),
@@ -2883,6 +2887,7 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
         cfg.apply_clean_aperture,
         bake_outer_orient,
         reconstruct_hdr,
+        mono_source,
         preferred,
         limits.max_memory_bytes,
     )?;

@@ -1580,17 +1580,20 @@ fn extract_source_unit<'a>(
         tracker.validate_total_megapixels(e.width, e.height)?;
     }
 
-    let av1_config = chain_outer_to_inner.iter().find_map(|&id| {
-        meta.properties.iter().find_map(|p| {
-            if p.item_id == id
-                && let ItemProperty::AV1Config(c) = &p.property
-            {
-                Some(c.clone())
-            } else {
-                None
-            }
+    let av1_config = chain_outer_to_inner
+        .iter()
+        .find_map(|&id| {
+            meta.properties.iter().find_map(|p| {
+                if p.item_id == id
+                    && let ItemProperty::AV1Config(c) = &p.property
+                {
+                    Some(c.clone())
+                } else {
+                    None
+                }
+            })
         })
-    });
+        .or_else(|| first_tile_av1_config.clone());
     let (color_info, nclx_color_info) = chain_color_properties(meta, chain_outer_to_inner);
     let ResolvedChainTransforms {
         clean_aperture,
