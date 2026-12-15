@@ -22,3 +22,9 @@ final-status-level = "flaky"
 [[profile.ci.overrides]]
 filter = 'test(cancel::native::tests)'
 threads-required = "num-cpus"
+
+[profile.ci-seams]
+inherits = "ci"
+
+[profile.ci-seams.junit]
+path = "junit.xml"

@@ -3,9 +3,11 @@ name: link-u corpus
 on:
   push:
     branches: [main]
+    tags: ['v*', '*-v*']
   pull_request:
     branches: [main, feat/zenpixels-0.5]
-  # Allow manual trigger for debugging
+  schedule:
+    - cron: '17 5 * * 1'
   workflow_dispatch:
 
 concurrency:
@@ -30,10 +32,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]') }}
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/clone-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -75,10 +76,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/clone-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -133,7 +133,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: ./.github/actions/clone-siblings
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: i686-unknown-linux-gnu
@@ -170,7 +169,6 @@ jobs:
           bash scripts/download-linku-samples.sh
 
       - name: Decode all link-u samples (i686)
-        # Mount workspace parent so cross sees ../zenanalyze.
         env:
-          CROSS_CONTAINER_OPTS: "--security-opt seccomp=unconfined -v ${{ github.workspace }}/..:${{ github.workspace }}/.."
+          CROSS_CONTAINER_OPTS: "--security-opt seccomp=unconfined"
         run: cross test --target i686-unknown-linux-gnu --test linku_corpus -- --ignored --nocapture linku_decode_all

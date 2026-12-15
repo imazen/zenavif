@@ -3,8 +3,15 @@ description: Install FFmpeg and ffprobe, and require the VP8/VP9/AV1 test capabi
 runs:
   using: composite
   steps:
+    - name: Check for a usable preinstalled oracle
+      id: preinstalled
+      shell: bash
+      run: |
+        if bash scripts/check-ffmpeg-oracle.sh >/dev/null 2>&1; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+        fi
     - name: Install FFmpeg (Linux, native architecture)
-      if: runner.os == 'Linux'
+      if: runner.os == 'Linux' && steps.preinstalled.outputs.ready != 'true'
       shell: bash
       run: |
         sudo apt-get update
@@ -20,13 +27,19 @@ runs:
         fi
         sudo apt-get install -y ffmpeg
     - name: Install FFmpeg (macOS, native architecture)
-      if: runner.os == 'macOS'
+      if: runner.os == 'macOS' && steps.preinstalled.outputs.ready != 'true'
       shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
       run: |
-        brew install ffmpeg-full
-        printf '%s\n' "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+        # The regular formula omits libaom-av1. Reuse a capable keg or pour its bottle.
+        ffmpeg_bin="$(brew --prefix ffmpeg-full)/bin"
+        if ! PATH="$ffmpeg_bin:$PATH" bash scripts/check-ffmpeg-oracle.sh >/dev/null 2>&1; then
+          brew install --force-bottle ffmpeg-full
+        fi
+        printf '%s\n' "$ffmpeg_bin" >> "$GITHUB_PATH"
     - name: Install FFmpeg (Windows x64 oracle)
-      if: runner.os == 'Windows'
+      if: runner.os == 'Windows' && steps.preinstalled.outputs.ready != 'true'
       # Windows 11 ARM executes the external x64 oracle through emulation; Rust stays native.
       shell: pwsh
       run: |
