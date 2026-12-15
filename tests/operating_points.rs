@@ -689,7 +689,7 @@ fn svt_exposes_fast_decode_tiers_and_collapses_aliased_speeds_and_lossless() {
         // Normal) while keeping deblocking active until Fastest.
         let with_tune = |tune: u8| {
             let mut cfg = AvifEncoderConfig::new();
-            let mut svt = cfg.inner().svt_params().clone();
+            let mut svt = cfg.inner().svt_params();
             svt.tune = tune;
             *cfg.inner_mut() = cfg
                 .inner()

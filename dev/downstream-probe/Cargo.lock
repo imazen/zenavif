@@ -710,9 +710,9 @@ dependencies = [
 
 [[package]]
 name = "rav1d-safe"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc93ee3b7fb1a8ca4e742f06be55bb817518e73065b5b3bcd8dee55fed9c3aa8"
+checksum = "3f9463198dd61af31f187053fcfa398a6b064fa60113abe9063c054546f24b88"
 dependencies = [
  "aligned",
  "archmage",
@@ -1101,9 +1101,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "zenav1-svt"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4d2ff629b108d260520a0ccac7252e19759d88532199192a9ced0d5481315be"
+checksum = "d0f8c7c009676445495f0369b772bfc36b933736b55fd5670ad8375c315e5186"
 dependencies = [
  "almost-enough",
  "enough",
@@ -1117,9 +1117,9 @@ dependencies = [
 
 [[package]]
 name = "zenav1-svt-dsp"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd893a0d3bca6eeb518b4569426706d3ad13dbd035df9097b53640c018ee38af"
+checksum = "29783b03ce03a38844bed7f753999f7d831fe8d25498f771ef86fb5437e66e1b"
 dependencies = [
  "archmage",
  "magetypes",
@@ -1128,9 +1128,9 @@ dependencies = [
 
 [[package]]
 name = "zenav1-svt-encoder"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21d3c0840ba2c098a3304605297a8c7f5f643f5ac1667018e55bf76c6490e1ac"
+checksum = "59117d110c98e13ef85df1007672ed777037204a85da0a88441ffde2bbdca40d"
 dependencies = [
  "almost-enough",
  "archmage",
@@ -1332,9 +1332,9 @@ dependencies = [
 
 [[package]]
 name = "zenrav1e"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e920089c9f9a3ef3ad938a46f90aa430c09cbf6020737c39c9cf7fa3c72b507e"
+checksum = "a2977a551736a7593a4e27f4066207338fa9d6c338a0e584a3b059215b442d09"
 dependencies = [
  "aligned-vec",
  "arbitrary",

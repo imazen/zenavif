@@ -9,16 +9,15 @@
 
 ## summary
 #
-#   pub consts/statics                          1
 #   inherent methods                           15
 #   re-exports                                  1
 #   trait roster entries (type × trait)         1
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                           17
+#   (root)                           16
 
-## items (17 lines)
+## items (16 lines)
 
 pub use StopToken
 pub fn Encoder<'exif_slice>::with_animation_stop_ref<'call>(self, &'call dyn enough::Stop) -> Encoder<'call> where 'exif_slice: 'call
@@ -36,7 +35,6 @@ pub fn Encoder<'exif_slice>::with_still_image_tuning(self, bool) -> Self
 pub fn Encoder<'exif_slice>::with_stop(self, almost_enough::stop_token::StopToken) -> Self
 pub fn Encoder<'exif_slice>::with_trellis(self, bool) -> Self
 pub fn Encoder<'exif_slice>::with_vaq(self, bool, f64) -> Self
-pub const FRAME_HINTS_LIVE: bool
 
 ## trait impls (1 types)
 

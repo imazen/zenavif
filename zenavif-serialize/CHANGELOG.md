@@ -8,7 +8,7 @@
 - Parse the gain-map payload's `OBU_SEQUENCE_HEADER` in `add_gain_map` so `pixi` channel count/depth, `av1C`, and the `tmap` item's `colr` box agree with the bitstream.
 
 ### Changed
-- Update workspace repository and `whereat` links to `imazen/zenavif`, and bump dev-dependencies (`zenrav1e` `0.2.0`, `zenavif-parse` `0.7.1`).
+- Update workspace repository and `whereat` links to `imazen/zenavif`, and bump dev-dependencies (`zenrav1e` `0.2.1`, `zenavif-parse` `0.7.1`).
 
 ## [0.2.0] - 2026-12-10
 

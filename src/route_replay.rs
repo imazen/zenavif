@@ -184,9 +184,9 @@ impl ResolvedRoute {
     pub fn to_replay_json(&self, implementation_id: &str) -> Result<String, RouteError> {
         validate_portable(&self.config, implementation_id)?;
         self.config.validate_still_input(self.source)?;
-        #[cfg(not(feature = "zenav1-svt"))]
+        #[cfg(not(all(feature = "zenav1-svt", feature = "__expert")))]
         let requested_enhancements = 0;
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
         let requested_enhancements = enhancement_bits(self.request.svt_enhancements);
         serde_json::to_string(&Replay {
             schema: 2,
@@ -219,11 +219,11 @@ impl ResolvedRoute {
             .with_policy(record.policy)
             .with_backend(record.selection);
         request.effort = record.effort.map(Effort::new).transpose()?;
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
         {
             request.svt_enhancements = enhancements_from_bits(record.requested_enhancements)?;
         }
-        #[cfg(not(feature = "zenav1-svt"))]
+        #[cfg(not(all(feature = "zenav1-svt", feature = "__expert")))]
         if record.requested_enhancements != 0 {
             return Err(error("SVT enhancements unavailable"));
         }
@@ -275,7 +275,7 @@ impl ResolvedRoute {
                 ));
             }
         }
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
         if enhancement_bits(request.svt_enhancements)
             & !enhancement_bits(config.svt_route_enhancements)
             != 0
@@ -324,20 +324,22 @@ impl ResolvedRoute {
 }
 #[cfg(feature = "zenav1-svt")]
 fn enhancement_bits(set: svtav1::avif::ZenEnhancements) -> u8 {
-    u8::from(set.contains(SvtEnhancement::AomScreenTools))
-        | (u8::from(set.contains(SvtEnhancement::DeepSearch)) << 1)
+    use svtav1::avif::ZenEnhancement;
+    u8::from(set.contains(ZenEnhancement::AomScreenTools))
+        | (u8::from(set.contains(ZenEnhancement::DeepSearch)) << 1)
 }
 #[cfg(feature = "zenav1-svt")]
 fn enhancements_from_bits(bits: u8) -> Result<svtav1::avif::ZenEnhancements, RouteError> {
+    use svtav1::avif::ZenEnhancement;
     if bits & !3 != 0 {
         return Err(error("unknown SVT enhancement bits"));
     }
     let mut set = svtav1::avif::ZenEnhancements::default();
     if bits & 1 != 0 {
-        set = set.with(SvtEnhancement::AomScreenTools);
+        set = set.with(ZenEnhancement::AomScreenTools);
     }
     if bits & 2 != 0 {
-        set = set.with(SvtEnhancement::DeepSearch);
+        set = set.with(ZenEnhancement::DeepSearch);
     }
     Ok(set)
 }

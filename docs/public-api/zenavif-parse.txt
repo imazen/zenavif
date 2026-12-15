@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenavif-parse.txt 453 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 48 lines (48 hidden + 0 excluded-feature)
+# files: zenavif-parse.txt 452 lines (supported surface) | zenavif-parse.features.txt 66 added (features: c_api,eager,zencodec) | zenavif-parse.internal.txt 49 lines (49 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -14,7 +14,7 @@
 #   pub types (struct/enum/trait/alias)        43
 #   pub consts/statics                         14
 #   free functions                              3
-#   inherent methods                          197
+#   inherent methods                          196
 #   struct fields                             132
 #   enum variants                              14
 #   re-exports                                  3
@@ -23,9 +23,9 @@
 #   auto-trait exceptions                       2
 #
 # per-module pub lines:
-#   (root)                          407
+#   (root)                          406
 
-## items (407 lines)
+## items (406 lines)
 
 pub mod zenavif_parse
 pub use Stop
@@ -280,7 +280,6 @@ pub struct ItemLocation
 pub fn ItemLocation::extents(&self) -> &[ExtentSource]
 pub fn ItemLocation::has_idat_extents(&self) -> bool
 pub fn ItemLocation::is_empty(&self) -> bool
-pub fn ItemLocation::to_end_anchor_bounds(&self) -> &[(u64, u64)]
 pub fn ItemLocation::total_known_len(&self) -> core::option::Option<u64>
 pub fn ItemLocation::validate_to_end_bounds(&self, &[(u64, u64)], core::option::Option<u64>) -> Result<()>
 #[non_exhaustive] pub struct ItemTransform

@@ -470,9 +470,9 @@ dependencies = [
 
 [[package]]
 name = "rav1d-safe"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc93ee3b7fb1a8ca4e742f06be55bb817518e73065b5b3bcd8dee55fed9c3aa8"
+checksum = "3f9463198dd61af31f187053fcfa398a6b064fa60113abe9063c054546f24b88"
 dependencies = [
  "aligned",
  "archmage",

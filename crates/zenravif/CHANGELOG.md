@@ -7,7 +7,7 @@
 ### Native animation sample contract and Pulse wiring
 
 - Wire `Encoder::with_pulse(SharedPulse)` behind the `stop` feature (`how-far`) for cooperative progress reporting and cancellation on color tracks alongside `CancellationToken` and timeouts, preserving cancellation-only stop on parallel alpha tracks.
-- Update `zenrav1e` dependency to published crates.io `0.2.0` and `zenavif-serialize` to `0.2.1`.
+- Update `zenrav1e` dependency to published crates.io `0.2.1` and `zenavif-serialize` to `0.2.1`.
 - Honor explicit 12-bit animation for color and alpha, including profile-2
   container configuration. U16 animation samples are low-bit codes, validated
   before encoding; incompatible word type/depth combinations are rejected.

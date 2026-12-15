@@ -44,7 +44,7 @@ println!("{}x{}", image.width(), image.height());
 - Decodes gain maps (ISO 21496-1) and depth auxiliary images from AVIF containers
 - Encodes AVIF with optional gain map embedding via `GainMapConfig` (requires `encode` feature)
 - Encodes AVIF with [zenravif](https://lib.rs/crates/zenravif) or the pure-Rust SVT-AV1 port [zenav1-svt](https://github.com/imazen/zenav1-svt) (optional `encode` feature)
-- 100% safe Rust by default. Zero `unsafe` in the decode path.
+- `#![forbid(unsafe_code)]` by default in `zenavif`, `zenavif-parse`, `zenavif-serialize`, and `zenmp4`, with pure-Rust defaults across the AV1 codec backends (transitive dependencies may still use `unsafe`; assembly / C FFI paths remain opt-in behind `unsafe-asm` and `encode-asm`).
 - Cooperative cancellation and progress reporting via the [`enough`](https://crates.io/crates/enough) and [`how-far`](https://crates.io/crates/how-far) crates (`zencodec` `Pulse` / `SharedPulse`)
 
 Container inventory is opt-in with `inventory`; see the [metadata integration report](docs/METADATA_INTEGRATION.md) for the feature boundary and validation.
@@ -208,8 +208,7 @@ an `imgref::ImgRef` of the matching `rgb` pixel type (e.g.
 
 ## Encoder configuration guide
 
-The rest of this guide measures and tunes the default **zenravif** backend;
-zenav1-svt's speed dial maps onto SVT presets and is tuned with `SvtTuning`.
+With `encode`, automatic routing prefers **zenav1-svt** when eligible (tuned via `SvtTuning` and mapped onto SVT presets), falling back to **zenav1-aom** (with `zenav1-aom-encode`) and **zenravif**; the measurements and tuning knobs below cover the **zenravif** backend (`.backend(Av1Backend::Zenravif)`).
 
 ### Speed vs quality tradeoffs
 
@@ -282,10 +281,13 @@ The encoder matches output bit depth to input type by default:
 - `encode_rgb16` / `encode_rgba16` → 10-bit AV1
 
 Override with `.bit_depth(EncodeBitDepth::Ten)` or
-`.bit_depth(EncodeBitDepth::Twelve)` for explicit 10/12-bit native output,
-including RGB/RGBA animation. Twelve-bit output uses AV1 profile 2 and needs
-`Av1Backend::Zenravif` (the default) or `Av1Backend::Zenav1Aom`; zenav1-svt
-rejects it. Packed RGB16 input/output spans 0..65535; the
+`.bit_depth(EncodeBitDepth::Twelve)` for explicit 10/12-bit native output.
+Automatic routing chooses **zenav1-svt** by default when eligible and falls
+back to **zenav1-aom** (with `zenav1-aom-encode`, still-only) or **zenravif**
+where needed: twelve-bit output uses AV1 profile 2, where `Av1Backend::Zenravif`
+supports both stills and RGB/RGBA animation, `Av1Backend::Zenav1Aom` supports
+stills only (monochrome, 4:2:0, and 4:4:4/GBR), and `Av1Backend::Zenav1Svt`
+rejects 12-bit. Packed RGB16 input/output spans 0..65535; the
 encoder scales it to the requested coded precision, including low code bits.
 
 The zencodec animation adapter preserves exact rational frame durations and

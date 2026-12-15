@@ -100,8 +100,8 @@ rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8",
 # 165444d4 updates rav1d-safe deps (enough 0.4.5, zenbench 0.1.11, zenutils-apidoc 0.1.1) on top of 7d73e89b.
 # 1c1377c4 bumps rav1d-safe archmage to 0.9.33; all of the above ships in the
 # published rav1d-safe 0.7.0 (tag v0.7.0 = 875900ed).
-# Published rav1d-safe 0.8.0 (includes Decoder::set_pulse and Error::Cancelled(StopReason)).
-rav1d-safe = { version = "0.8.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+# Published rav1d-safe 0.8.1 (includes Decoder::set_pulse and Error::Cancelled(StopReason)).
+rav1d-safe = { version = "0.8.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 # zenav1-aom pure-Rust AV1 KEY-frame decoder — second decode backend (feature
 # `zenav1-aom`). Git-rev pinned to imazen/zenav1-aom main (crate unpublished;
 # intra decode is conformance-clean vs libaom v3.14.1 at this rev). This rev
@@ -126,7 +126,7 @@ rav1d-safe = { version = "0.8.0", default-features = false, features = ["bitdept
 # (2026-08-06, retained for history: the path dep was taken so the
 # decode-backend work and the in-repo zenav1-aom work could land together
 # without a publish/rev round-trip.)
-aom-decode = { package = "zenav1-aom-decode", version = "0.1.0", optional = true }
+aom-decode = { package = "zenav1-aom-decode", version = "0.2.0", optional = true }
 # zenav1-aom pure-Rust AV1 KEY-frame ENCODER -- third encode backend (feature
 # `zenav1-aom-encode`). Same repository as `aom-decode` above, DIFFERENT crate
 # (`zenav1-aom-encode`, lib name `aom_encode`) and a NEWER rev: `encode_key_frame`
@@ -188,7 +188,7 @@ aom-decode = { package = "zenav1-aom-decode", version = "0.1.0", optional = true
 # `#[non_exhaustive]` (struct literals -> `allintra_speed0` + field mutation /
 # `KeyFramePlanes::new`). The seam explicitly keeps palette/IntraBC search
 # disabled, as at fbea6b4, so this cancellation update adds no screen searches.
-aom-encode = { package = "zenav1-aom-encode", version = "0.1.0", optional = true }
+aom-encode = { package = "zenav1-aom-encode", version = "0.2.0", optional = true }
 archmage = { version = "0.9.33", features = ["macros", "avx512"] }
 magetypes = { version = "0.9.33" }
 safe_unaligned_simd = "0.2.5"
@@ -308,8 +308,8 @@ ravif = { package = "zenravif", version = "0.2.0", path = "crates/zenravif", def
 # `__expert`-gated upstream), and the two uncalibrated `ZenEnhancement`
 # variants (`AomIntraEdgeFilter`, `AomRestorationUnitSearch`) were REMOVED
 # upstream — `AomScreenTools`/`DeepSearch` are the surviving set.
-# zenav1-svt: pure-Rust SVT-AV1 encoder (0.1.1 includes FastDecode + Pulse/stop wiring).
-svtav1 = { package = "zenav1-svt", version = "0.1.1", optional = true }
+# zenav1-svt: pure-Rust SVT-AV1 encoder (0.2.0 includes FastDecode + Pulse/stop wiring).
+svtav1 = { package = "zenav1-svt", version = "0.2.0", optional = true }
 # AVIF container muxer for the zenav1-svt backend (the zenravif backend muxes
 # inside zenravif; this backend muxes in-crate).
 zenavif-serialize = { path = "zenavif-serialize", version = "0.2.1", optional = true }
@@ -361,9 +361,9 @@ linear-srgb = { version = "0.7.1" }
 # AV1 video sessions (`media` feature): the zencodec-media VideoDecoder over
 # rav1d-safe and, with `media-encode`, the VideoEncoder over zenrav1e.
 # zencodec-media 0.1.0 is the published zenpixels 0.6 cohort. The
-# zenrav1e rev is the one zenravif pins, so the graph holds one zenrav1e.
+# zenrav1e version matches zenravif, so the graph holds one zenrav1e.
 zencodec-media = { version = "0.1.0", optional = true }
-zenrav1e = { version = "0.2.0", default-features = false, features = ["stop"], optional = true }
+zenrav1e = { version = "0.2.1", default-features = false, features = ["stop"], optional = true }
 num-traits = { version = "0.2.19", default-features = false, optional = true }
 
 [dev-dependencies]

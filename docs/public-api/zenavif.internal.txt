@@ -13,16 +13,16 @@
 #   pub types (struct/enum/trait/alias)        20
 #   pub consts/statics                         19
 #   free functions                             45
-#   inherent methods                          117
+#   inherent methods                          119
 #   struct fields                              50
 #   enum variants                              45
-#   re-exports                                  5
+#   re-exports                                  6
 #   trait roster entries (type × trait)       127
 #   auto-trait-complete types                  16
 #
 # per-module pub lines:
 #   (root)                           49
-#   backend_router                    6
+#   backend_router                    9
 #   backend_tuner                     1
 #   expert                           34
 #   fast_heads                       48
@@ -39,7 +39,7 @@
 #   yuv_convert_libyuv_autovec        1
 #   yuv_convert_libyuv_simd           1
 
-## items (305 lines)
+## items (308 lines)
 
 #[non_exhaustive] pub enum sweep::KnobProbe
 #[non_exhaustive] pub struct expert::InternalParams
@@ -92,7 +92,9 @@ pub fn anchor_quantizer_for_zensim(f64) -> f64 [also: two_pass_zensim]
 pub fn anchor_zensim_for_quantizer(f64) -> f64 [also: two_pass_zensim]
 pub fn backend_router::BackendSelection::assert_fields_are_eq(&self)
 pub fn backend_router::NativeSettings::assert_fields_are_eq(&self)
+pub fn backend_router::ResolvedRoute::svt_enhancements(&self) -> svtav1_encoder::enhancements::ZenEnhancements
 pub fn backend_router::RouteError::assert_fields_are_eq(&self)
+pub fn backend_router::RoutingRequest::with_svt_enhancement(self, svtav1_encoder::enhancements::ZenEnhancement) -> Self
 pub fn backend_router::StillInput::assert_fields_are_eq(&self)
 pub fn backend_router::StillPolicy::assert_fields_are_eq(&self)
 pub fn backend_tuner::AllowedBackends::assert_fields_are_eq(&self)
@@ -248,6 +250,7 @@ pub struct sweep::SweepCell
 pub struct sweep::SweepPlan
 pub use FRAME_HINTS_LIVE
 pub use SPATIAL_HINTS_LIVE
+pub use backend_router::SvtEnhancement
 pub use backend_router::SvtFilmGrainTable
 pub use two_pass::FRAME_HINTS_LIVE
 pub use two_pass_zensim::SPATIAL_HINTS_LIVE

@@ -10,7 +10,7 @@
 - **Automatic encoder backend selection until `.backend(..)` is called:** `zenav1-svt` is preferred automatically when eligible, falling back to `zenav1-aom` (with `zenav1-aom-encode`) and `zenravif`; `.backend(..)` remains strict (`Av1Backend::Svtav1` deprecated in favor of `Av1Backend::Zenav1Svt`).
 - **Exact lossless enforcement:** lossless requests are coded losslessly or refused explicitly on every backend/feature combination (`zenravif` refuses lossless without `encode-imazen`; `zenav1-aom` codes lossless 4:4:4 RGB identity and narrows 16-bit identity/alpha to the nearest code).
 - **Removed unused `Error::ColorConversion(yuv::YuvError)`** and `From<yuv::YuvError>` (`yuv` is dev-only).
-- **`SvtTuning::sharpness`** now uses `i8` (`-7..=7`) matching SVT's native range; `zenravif` and `zenav1-svt` animation reject unsupported foreign controls explicitly instead of ignoring them.
+- **`SvtTuning::sharpness`** now uses `i8` (`-7..=7`) matching SVT's native range; `zenravif` and `zenav1-svt` animation reject unsupported foreign controls explicitly instead of ignoring them; experimental SVT routing enhancements (`backend_router::SvtEnhancement`, `RoutingRequest::with_svt_enhancement`, and `ResolvedRoute::svt_enhancements`) are gated behind `__expert`.
 
 ### Added
 
@@ -22,7 +22,7 @@
 
 ### Changed and fixed
 
-- Resolve published crates.io Wave 1 codec backends (`rav1d-safe 0.8.0`, `zenrav1e 0.2.0`, `zenav1-svt 0.1.1`, `zenav1-aom-decode 0.1.0`, `zenav1-aom-encode 0.1.0`) and workspace crates; trim `/tests/**`, `/benches/**`, `/examples/**` from published `.crate` `include` lists.
+- Resolve published crates.io codec backends (`rav1d-safe 0.8.1`, `zenrav1e 0.2.1`, `zenav1-svt 0.2.0`, `zenav1-aom-decode 0.2.0`, `zenav1-aom-encode 0.2.0`) and workspace crates; trim `/tests/**`, `/benches/**`, `/examples/**` from published `.crate` `include` lists.
 - Harden container, overlay, grid, `clap`, `idat`, and memory budgets across Wave 3B/3C, decode bit-depth `ExactDepth` tagging, and native `StopToken` re-export under `encode`.
 
 ### Details (pre-0.2.0 development notes)
