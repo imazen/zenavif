@@ -19,6 +19,9 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: write
+
 env:
   ZENAVIF_NO_CODEC_CORPUS: "1"
 
@@ -35,12 +38,21 @@ jobs:
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
 
+    - name: Install NASM for asm features
+      if: inputs.crate == 'zenavif' || inputs.crate == 'zenravif'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y nasm
+
     - name: Route crate to directory and tag
       id: route
       env:
         CRATE: ${{ inputs.crate }}
         VERSION: ${{ inputs.version }}
       run: |
+        set -euo pipefail
         case "$CRATE" in
           zenavif)           DIR=.;                 TAG="v${VERSION}" ;;
           zenravif)          DIR=crates/zenravif;   TAG="zenravif-v${VERSION}" ;;
@@ -61,6 +73,7 @@ jobs:
         DIR: ${{ steps.route.outputs.dir }}
         INPUT_VERSION: ${{ steps.route.outputs.version }}
       run: |
+        set -euo pipefail
         VERSION=$(grep '^version = ' "$DIR/Cargo.toml" | head -1 | sed 's/.*= "\(.*\)"/\1/')
         if [ "$INPUT_VERSION" != "$VERSION" ]; then
           echo "Input version $INPUT_VERSION does not match $CRATE Cargo.toml version $VERSION"
@@ -71,11 +84,25 @@ jobs:
       env:
         TAG: ${{ steps.route.outputs.tag }}
       run: |
-        REMOTE_DEREF=$(git ls-remote origin "refs/tags/${TAG}^{}" | awk '{print $1}')
-        REMOTE_DIRECT=$(git ls-remote origin "refs/tags/${TAG}" | awk '{print $1}')
-        EXISTING="${REMOTE_DEREF:-$REMOTE_DIRECT}"
-        if [ -n "$EXISTING" ] && [ "$EXISTING" != "$GITHUB_SHA" ]; then
-          echo "Tag $TAG already points to $EXISTING, expected tested commit $GITHUB_SHA"
+        set -euo pipefail
+        LS_REMOTE=$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")
+        DIRECT_SHA=""
+        PEEL_SHA=""
+        while IFS=$'\t' read -r sha ref; do
+          [ -n "${sha:-}" ] || continue
+          if [ "$ref" = "refs/tags/${TAG}^{}" ]; then
+            PEEL_SHA="$sha"
+          elif [ "$ref" = "refs/tags/${TAG}" ]; then
+            DIRECT_SHA="$sha"
+          fi
+        done <<< "$LS_REMOTE"
+        EXISTING="${PEEL_SHA:-$DIRECT_SHA}"
+        if [ -z "$EXISTING" ]; then
+          echo "Tag $TAG does not exist on origin; tag the tested commit ($GITHUB_SHA) first"
+          exit 1
+        fi
+        if [ "$EXISTING" != "$GITHUB_SHA" ]; then
+          echo "Tag $TAG resolves to $EXISTING, expected tested commit $GITHUB_SHA"
           exit 1
         fi
 
@@ -96,6 +123,7 @@ jobs:
       if: steps.route.outputs.crate == 'zenavif' && steps.vectors-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
+        set -euo pipefail
         bash scripts/download-avif-test-vectors.sh
         bash scripts/download-linku-samples.sh
 

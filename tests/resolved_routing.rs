@@ -517,8 +517,16 @@ fn portable_replay_without_expert_rejects_nonzero_config_enhancements() {
     let json = route.to_replay_json("test-svt-build").unwrap();
     let mut record: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(record["requested_enhancements"], serde_json::json!(0));
-    record["config"]["svt_enhancements"] = serde_json::json!(2);
-    assert!(ResolvedRoute::from_replay_json(&record.to_string(), "test-svt-build").is_err());
+    assert_eq!(
+        record["config"]["svt_route_enhancements"],
+        serde_json::json!(0)
+    );
+    record["config"]["svt_route_enhancements"] = serde_json::json!(2);
+    let err = ResolvedRoute::from_replay_json(&record.to_string(), "test-svt-build").unwrap_err();
+    assert!(
+        err.to_string().contains("SVT enhancements unavailable"),
+        "unexpected error: {err}"
+    );
 }
 
 #[cfg(all(
