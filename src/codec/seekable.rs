@@ -926,10 +926,17 @@ fn predict_reconstruct_hdr_format(
                         .filter(|&p| p != Primaries::Unknown)
                 }
                 Some(zenavif_parse::ColorInformation::Nclx {
-                    color_primaries, ..
-                }) => u8::try_from(*color_primaries)
+                    color_primaries,
+                    transfer_characteristics,
+                    ..
+                }) => u8::try_from(*transfer_characteristics)
                     .ok()
-                    .and_then(Primaries::from_cicp),
+                    .and_then(Transfer::from_cicp)
+                    .and_then(|_| {
+                        u8::try_from(*color_primaries)
+                            .ok()
+                            .and_then(Primaries::from_cicp)
+                    }),
                 None => None,
             };
             alt.ok_or_else(|| {
@@ -3036,7 +3043,7 @@ mod tests {
     }
 
     #[test]
-    fn predict_reconstruct_hdr_format_does_not_truncate_u16_alt_primaries() {
+    fn predict_reconstruct_hdr_format_does_not_truncate_u16_alt_cicp() {
         let native_info = NativeImageInfo {
             width: 16,
             height: 16,
@@ -3067,17 +3074,32 @@ mod tests {
             alternate_hdr_headroom_d: 1,
             channels: [channel; 3],
         };
-        let alt_overflow = zenavif_parse::ColorInformation::Nclx {
+        let primaries_overflow = zenavif_parse::ColorInformation::Nclx {
             color_primaries: 0x0109,
             transfer_characteristics: 16,
             matrix_coefficients: 9,
             full_range: false,
         };
-        let err = predict_reconstruct_hdr_format(&native_info, &tmap_meta, Some(&alt_overflow))
-            .unwrap_err();
+        let err =
+            predict_reconstruct_hdr_format(&native_info, &tmap_meta, Some(&primaries_overflow))
+                .unwrap_err();
         assert!(
             matches!(err.error(), Error::Unsupported(_)),
             "expected Unsupported for out-of-range u16 alternate primaries, got {err}"
+        );
+
+        let transfer_overflow = zenavif_parse::ColorInformation::Nclx {
+            color_primaries: 9,
+            transfer_characteristics: 0x0110,
+            matrix_coefficients: 9,
+            full_range: false,
+        };
+        let err =
+            predict_reconstruct_hdr_format(&native_info, &tmap_meta, Some(&transfer_overflow))
+                .unwrap_err();
+        assert!(
+            matches!(err.error(), Error::Unsupported(_)),
+            "expected Unsupported for out-of-range u16 alternate transfer, got {err}"
         );
     }
 }
