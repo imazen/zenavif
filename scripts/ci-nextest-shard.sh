@@ -10,8 +10,8 @@ if [[ -n $features ]]; then
     cargo_args+=(--features "$features")
 fi
 
-# Cargo's explicit --test selection also matches feature-disabled targets.
-# Use the resolved feature set to select the same targets as an unsharded run.
+# Cargo's named selectors can include test-disabled or feature-disabled targets.
+# Check both conditions before splitting the test harnesses by target name.
 targets=$(cargo metadata --locked --format-version 1 "${cargo_args[@]}" |
     jq -r --arg scope "$scope" --arg shard "$shard" '
         . as $graph
@@ -22,18 +22,23 @@ targets=$(cargo metadata --locked --format-version 1 "${cargo_args[@]}" |
         | ($graph.resolve.nodes[] | select(.id == $id) | .features) as $enabled
         | .targets[]
         | select(.test and (((.["required-features"] // []) - $enabled) | length == 0))
-        | select(.kind == ["test"] and ((.name | test("^[a-m]")) == ($shard == "1")))
-        | .name')
+        | .kind[0] as $kind
+        | if $kind == "bin" or $kind == "example" or $kind == "test" or $kind == "bench" then
+            select((.name | test("^[a-m]")) == ($shard == "1"))
+            | ["--" + $kind, .name] | @tsv
+          else
+            select($shard == "1") | "--lib"
+          end')
 [[ -n $targets ]]
 
 if [[ $scope == workspace ]]; then
     cargo_args+=(--workspace)
 fi
-if [[ $shard == 1 ]]; then
-    cargo_args+=(--lib)
-fi
-while IFS= read -r target; do
-    cargo_args+=(--test "$target")
+while IFS=$'\t' read -r selector target; do
+    cargo_args+=("$selector")
+    if [[ -n $target ]]; then
+        cargo_args+=("$target")
+    fi
 done <<< "$(sort -u <<< "$targets")"
 
 cargo nextest run --locked --profile "$profile" "${cargo_args[@]}"
