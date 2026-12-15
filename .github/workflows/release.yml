@@ -19,6 +19,9 @@ on:
         required: true
         type: string
 
+env:
+  ZENAVIF_NO_CODEC_CORPUS: "1"
+
 jobs:
   publish:
     name: Publish to crates.io
@@ -64,6 +67,38 @@ jobs:
           exit 1
         fi
 
+    - name: Verify tag target consistency
+      env:
+        TAG: ${{ steps.route.outputs.tag }}
+      run: |
+        REMOTE_DEREF=$(git ls-remote origin "refs/tags/${TAG}^{}" | awk '{print $1}')
+        REMOTE_DIRECT=$(git ls-remote origin "refs/tags/${TAG}" | awk '{print $1}')
+        EXISTING="${REMOTE_DEREF:-$REMOTE_DIRECT}"
+        if [ -n "$EXISTING" ] && [ "$EXISTING" != "$GITHUB_SHA" ]; then
+          echo "Tag $TAG already points to $EXISTING, expected tested commit $GITHUB_SHA"
+          exit 1
+        fi
+
+    - name: Cache test vectors
+      if: steps.route.outputs.crate == 'zenavif'
+      id: vectors-cache
+      uses: actions/cache@v5
+      with:
+        path: tests/vectors
+        key: avif-test-vectors-v2-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh', 'tests/vectors/zenavif/*.avif', 'tests/vectors/libavif/*.avif') }}
+
+    - name: Restore committed fixtures over the vector cache
+      if: steps.route.outputs.crate == 'zenavif'
+      shell: bash
+      run: git checkout -- tests/vectors/zenavif tests/vectors/libavif
+
+    - name: Download test vectors
+      if: steps.route.outputs.crate == 'zenavif' && steps.vectors-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        bash scripts/download-avif-test-vectors.sh
+        bash scripts/download-linku-samples.sh
+
     - name: Run tests
       env:
         CRATE: ${{ steps.route.outputs.crate }}
@@ -79,6 +114,7 @@ jobs:
       uses: softprops/action-gh-release@v2
       with:
         tag_name: ${{ steps.route.outputs.tag }}
+        target_commitish: ${{ github.sha }}
         generate_release_notes: true
         draft: false
         prerelease: false

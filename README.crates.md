@@ -314,7 +314,7 @@ let image = decode_with(&avif_data, &config, &Unstoppable).unwrap();
 
 | Feature | Description |
 |---|---|
-| *(default)* | Pure Rust decode via rav1d-safe. No unsafe code. |
+| *(default)* | Pure-Rust decode via rav1d-safe (`#![forbid(unsafe_code)]` in `zenavif` and `zenavif-parse`; transitive `rav1d-disjoint-mut` uses `unsafe` for disjoint slice tracking). |
 | `encode` | AVIF encoding: zenav1-svt (preferred automatically) and zenravif, pure Rust |
 | `encode-asm` | Encoding with hand-written assembly (fastest, uses unsafe) |
 | `encode-threading` | Multi-threaded encoding |

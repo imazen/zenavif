@@ -224,8 +224,14 @@ impl ResolvedRoute {
             request.svt_enhancements = enhancements_from_bits(record.requested_enhancements)?;
         }
         #[cfg(not(all(feature = "zenav1-svt", feature = "__expert")))]
-        if record.requested_enhancements != 0 {
-            return Err(error("SVT enhancements unavailable"));
+        {
+            if record.requested_enhancements != 0 {
+                return Err(error("SVT enhancements unavailable"));
+            }
+            #[cfg(feature = "zenav1-svt")]
+            if enhancement_bits(config.svt_route_enhancements) != 0 {
+                return Err(error("SVT enhancements unavailable"));
+            }
         }
         if matches!(record.selection, BackendSelection::Explicit(b) if b != config.backend) {
             return Err(error("stored route contradicts explicit backend selection"));

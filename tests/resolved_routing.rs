@@ -504,6 +504,24 @@ fn portable_replay_preserves_signed_preset_reference_and_enhancements() {
 }
 
 #[cfg(all(
+    feature = "routing-replay",
+    feature = "zenav1-svt",
+    not(feature = "__expert")
+))]
+#[test]
+fn portable_replay_without_expert_rejects_nonzero_config_enhancements() {
+    use zenavif::backend_router::ResolvedRoute;
+    let route = config(Av1Backend::Zenav1Svt)
+        .resolve_route(RoutingRequest::default(), PlanInput::rgb8(32, 32))
+        .unwrap();
+    let json = route.to_replay_json("test-svt-build").unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(record["requested_enhancements"], serde_json::json!(0));
+    record["config"]["svt_enhancements"] = serde_json::json!(2);
+    assert!(ResolvedRoute::from_replay_json(&record.to_string(), "test-svt-build").is_err());
+}
+
+#[cfg(all(
     feature = "zenav1-svt",
     feature = "zenav1-aom-encode",
     feature = "encode-imazen"
