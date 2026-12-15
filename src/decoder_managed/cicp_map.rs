@@ -58,8 +58,9 @@ pub(crate) fn color_fields_from_container(
             transfer_characteristics,
             ..
         }) => (
-            ColorPrimaries(*color_primaries as u8),
-            TransferCharacteristics(*transfer_characteristics as u8),
+            u8::try_from(*color_primaries).map_or(ColorPrimaries::UNKNOWN, ColorPrimaries),
+            u8::try_from(*transfer_characteristics)
+                .map_or(TransferCharacteristics::UNKNOWN, TransferCharacteristics),
         ),
         _ => (fallback_primaries, fallback_transfer),
     };
@@ -81,10 +82,57 @@ pub(crate) fn resolved_matrix_from_nclx(
         Some(zenavif_parse::ColorInformation::Nclx {
             matrix_coefficients,
             ..
-        }) if cicp_resolve::is_resolvable_hint(*matrix_coefficients as u8) => {
-            Some(*matrix_coefficients as u8)
-        }
+        }) => u8::try_from(*matrix_coefficients)
+            .ok()
+            .filter(|&mc| cicp_resolve::is_resolvable_hint(mc))
+            .or(Some(cicp_resolve::AVIF_DEFAULT_MC)),
         _ => Some(cicp_resolve::AVIF_DEFAULT_MC),
     };
     cicp_resolve::resolve(matrix_coefficients.0, color_primaries.0, hint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nclx_u16_overflow_does_not_truncate_to_identity_or_known_codes() {
+        let nclx_identity_wrap = zenavif_parse::ColorInformation::Nclx {
+            color_primaries: 0x0101,
+            transfer_characteristics: 0x010D,
+            matrix_coefficients: 0x0100,
+            full_range: false,
+        };
+        let resolved = resolved_matrix_from_nclx(
+            MatrixCoefficients::UNKNOWN,
+            ColorPrimaries::BT709,
+            Some(&nclx_identity_wrap),
+        )
+        .unwrap();
+        assert_eq!(resolved, ResolvedMatrix::Bt601);
+
+        let nclx_bt709_wrap = zenavif_parse::ColorInformation::Nclx {
+            color_primaries: 0x0101,
+            transfer_characteristics: 0x010D,
+            matrix_coefficients: 0x0101,
+            full_range: false,
+        };
+        let resolved_709 = resolved_matrix_from_nclx(
+            MatrixCoefficients::UNKNOWN,
+            ColorPrimaries::BT709,
+            Some(&nclx_bt709_wrap),
+        )
+        .unwrap();
+        assert_eq!(resolved_709, ResolvedMatrix::Bt601);
+
+        let (cp, tc, icc) = color_fields_from_container(
+            Some(&nclx_identity_wrap),
+            None,
+            ColorPrimaries::BT709,
+            TransferCharacteristics::SRGB,
+        );
+        assert_eq!(cp, ColorPrimaries::UNKNOWN);
+        assert_eq!(tc, TransferCharacteristics::UNKNOWN);
+        assert!(icc.is_none());
+    }
 }

@@ -203,5 +203,6 @@ fn main() {
 
 #[cfg(not(zenavif_dev))]
 fn main() {
-    eprintln!("run with RUSTFLAGS='--cfg zenavif_dev'");
+    eprintln!("run with RUSTFLAGS='--cfg zenavif_dev' cargo run --example accuracy_check");
+    std::process::exit(1);
 }

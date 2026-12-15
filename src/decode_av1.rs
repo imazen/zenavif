@@ -797,8 +797,11 @@ fn decode_av1_obu_aom_8bit(
         return Ok((out, w as u32, h as u32, 1));
     }
     let hint = Some(crate::cicp_resolve::AVIF_DEFAULT_MC);
-    let resolved =
-        crate::cicp_resolve::resolve(fd.matrix_coefficients as u8, fd.color_primaries as u8, hint)?;
+    let resolved = crate::cicp_resolve::resolve(
+        u8::try_from(fd.matrix_coefficients).unwrap_or(2),
+        u8::try_from(fd.color_primaries).unwrap_or(2),
+        hint,
+    )?;
     if matches!(resolved, crate::cicp_resolve::ResolvedMatrix::Identity) {
         if (fd.subsampling_x, fd.subsampling_y) != (0, 0) {
             return Err(at!(Error::Unsupported(

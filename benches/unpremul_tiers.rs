@@ -5,7 +5,7 @@
 //! by the pixel's own alpha, so no integer-SIMD form exists and the scalar loop
 //! cannot vectorize. That made it invisible to an end-to-end decode number.
 //!
-//! Run: `cargo bench RUSTFLAGS='--cfg zenavif_dev' --bench unpremul_tiers`
+//! Run: `RUSTFLAGS='--cfg zenavif_dev' cargo bench --bench unpremul_tiers`
 
 #[cfg(zenavif_dev)]
 mod dev {
@@ -89,5 +89,6 @@ zenbench::main!(bench);
 
 #[cfg(not(zenavif_dev))]
 fn main() {
-    eprintln!("run with RUSTFLAGS='--cfg zenavif_dev'");
+    eprintln!("run with RUSTFLAGS='--cfg zenavif_dev' cargo bench --bench unpremul_tiers");
+    std::process::exit(1);
 }

@@ -84,5 +84,6 @@ zenbench::criterion_main!(benches);
 
 #[cfg(not(zenavif_dev))]
 fn main() {
-    eprintln!("run with RUSTFLAGS='--cfg zenavif_dev'");
+    eprintln!("run with RUSTFLAGS='--cfg zenavif_dev' cargo bench --bench yuv_crate_comparison");
+    std::process::exit(1);
 }

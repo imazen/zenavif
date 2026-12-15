@@ -277,12 +277,15 @@ mod tests {
     }
 
     #[cfg(feature = "media-encode")]
-    fn encode_rav1e_avif_no_nclx(mc: zenrav1e::color::MatrixCoefficients) -> Vec<u8> {
+    fn encode_rav1e_avif_no_nclx(
+        chroma: zenrav1e::color::ChromaSampling,
+        mc: zenrav1e::color::MatrixCoefficients,
+    ) -> Vec<u8> {
         let mut cfg = zenrav1e::EncoderConfig::with_speed_preset(10);
         cfg.width = 16;
         cfg.height = 16;
         cfg.bit_depth = 8;
-        cfg.chroma_sampling = zenrav1e::color::ChromaSampling::Cs444;
+        cfg.chroma_sampling = chroma;
         cfg.pixel_range = zenrav1e::color::PixelRange::Full;
         cfg.still_picture = true;
         cfg.quantizer = 20;
@@ -297,7 +300,12 @@ mod tests {
             .new_context()
             .unwrap();
         let mut frame = ctx.new_frame();
-        for (plane_idx, val) in [(0usize, 128u8), (1, 200), (2, 40)] {
+        let plane_fills: &[(usize, u8)] = if chroma == zenrav1e::color::ChromaSampling::Cs400 {
+            &[(0, 180)]
+        } else {
+            &[(0, 128), (1, 200), (2, 40)]
+        };
+        for &(plane_idx, val) in plane_fills {
             let mut slice = frame.planes[plane_idx].mut_slice(Default::default());
             for row in slice.rows_iter_mut().take(16) {
                 row[..16].fill(val);
@@ -318,7 +326,10 @@ mod tests {
     #[cfg(feature = "media-encode")]
     #[test]
     fn raw_bitstream_cicp_ycgco_refused_and_smpte240_preserved() {
-        let ycgco_avif = encode_rav1e_avif_no_nclx(zenrav1e::color::MatrixCoefficients::YCgCo);
+        let ycgco_avif = encode_rav1e_avif_no_nclx(
+            zenrav1e::color::ChromaSampling::Cs444,
+            zenrav1e::color::MatrixCoefficients::YCgCo,
+        );
         let err = crate::decode(&ycgco_avif).unwrap_err();
         let msg = err.to_string();
         assert!(
@@ -327,8 +338,10 @@ mod tests {
             "expected Unsupported YCgCo refusal, got: {err:?} ({msg})"
         );
 
-        let smpte240_avif =
-            encode_rav1e_avif_no_nclx(zenrav1e::color::MatrixCoefficients::SMPTE240);
+        let smpte240_avif = encode_rav1e_avif_no_nclx(
+            zenrav1e::color::ChromaSampling::Cs444,
+            zenrav1e::color::MatrixCoefficients::SMPTE240,
+        );
         let (decoded_240, info_240) =
             crate::ManagedAvifDecoder::new(&smpte240_avif, &crate::DecoderConfig::default())
                 .unwrap()
@@ -344,7 +357,10 @@ mod tests {
             decoded_240_via_decode.as_view().row(0)
         );
 
-        let bt601_avif = encode_rav1e_avif_no_nclx(zenrav1e::color::MatrixCoefficients::BT601);
+        let bt601_avif = encode_rav1e_avif_no_nclx(
+            zenrav1e::color::ChromaSampling::Cs444,
+            zenrav1e::color::MatrixCoefficients::BT601,
+        );
         let decoded_601 = crate::decode(&bt601_avif).unwrap();
 
         let view_240 = decoded_240.as_view();
@@ -353,6 +369,82 @@ mod tests {
             (0..decoded_240.height()).any(|r| view_240.row(r) != view_601.row(r)),
             "SMPTE 240M pixels must remain distinct from BT.601 on saturated chroma"
         );
+    }
+
+    #[cfg(feature = "media-encode")]
+    #[test]
+    fn monochrome_bitstream_ycgco_decodes_cleanly() {
+        let mono_ycgco = encode_rav1e_avif_no_nclx(
+            zenrav1e::color::ChromaSampling::Cs400,
+            zenrav1e::color::MatrixCoefficients::YCgCo,
+        );
+
+        let (full_px, full_info) =
+            crate::ManagedAvifDecoder::new(&mono_ycgco, &crate::DecoderConfig::default())
+                .unwrap()
+                .decode_full(&enough::Unstoppable)
+                .unwrap();
+        assert!(full_info.monochrome);
+        assert_eq!(
+            full_info.matrix_coefficients,
+            crate::image::MatrixCoefficients::YCGCO
+        );
+        assert_eq!((full_px.width(), full_px.height()), (16, 16));
+
+        let (mut conv, sink_info) =
+            crate::ManagedAvifDecoder::new(&mono_ycgco, &crate::DecoderConfig::default())
+                .unwrap()
+                .decode_to_strip_converter(&enough::Unstoppable)
+                .unwrap();
+        assert!(sink_info.monochrome);
+        let strip_h = conv.optimal_strip_height().min(conv.display_height());
+        let mut strip = zenpixels::PixelBuf::new(
+            conv.display_width() as u32,
+            strip_h as u32,
+            conv.descriptor(),
+        )
+        .unwrap();
+        conv.convert_strip(0, strip_h, &mut strip).unwrap();
+
+        use zencodec::decode::{DecodeJob as _, DecoderConfig as _, StreamingDecode as _};
+        let mut stream = crate::AvifDecoderConfig::new()
+            .job()
+            .streaming_decoder(std::borrow::Cow::Borrowed(&mono_ycgco), &[])
+            .unwrap();
+        let mut streamed_rows = 0u32;
+        while let Some((_y, batch)) = stream.next_batch().unwrap() {
+            streamed_rows += batch.height();
+        }
+        assert_eq!(streamed_rows, 16);
+
+        #[cfg(feature = "zenav1-aom")]
+        {
+            let aom_cfg =
+                crate::DecoderConfig::default().decode_backend(crate::DecodeBackend::Zenav1Aom);
+            let (aom_px, aom_info) = crate::ManagedAvifDecoder::new(&mono_ycgco, &aom_cfg)
+                .unwrap()
+                .decode_full(&enough::Unstoppable)
+                .unwrap();
+            assert!(aom_info.monochrome);
+            assert_eq!((aom_px.width(), aom_px.height()), (16, 16));
+
+            let (mut aom_conv, _) = crate::ManagedAvifDecoder::new(&mono_ycgco, &aom_cfg)
+                .unwrap()
+                .decode_to_strip_converter(&enough::Unstoppable)
+                .unwrap();
+            let aom_strip_h = aom_conv
+                .optimal_strip_height()
+                .min(aom_conv.display_height());
+            let mut aom_strip = zenpixels::PixelBuf::new(
+                aom_conv.display_width() as u32,
+                aom_strip_h as u32,
+                aom_conv.descriptor(),
+            )
+            .unwrap();
+            aom_conv
+                .convert_strip(0, aom_strip_h, &mut aom_strip)
+                .unwrap();
+        }
     }
 
     #[test]

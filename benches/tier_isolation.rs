@@ -10,7 +10,7 @@
 //!
 //! This bench actually disables the token and measures both arms.
 //!
-//! Run: `cargo bench --bench tier_isolation RUSTFLAGS='--cfg zenavif_dev'`
+//! Run: `RUSTFLAGS='--cfg zenavif_dev' cargo bench --bench tier_isolation`
 //! Do NOT build with `-C target-cpu=native`: that pins the tier at compile
 //! time, after which it cannot be disabled and this benchmark fails explicitly.
 
@@ -114,5 +114,6 @@ zenbench::main!(bench_tiers);
 
 #[cfg(not(zenavif_dev))]
 fn main() {
-    eprintln!("run with RUSTFLAGS='--cfg zenavif_dev'");
+    eprintln!("run with RUSTFLAGS='--cfg zenavif_dev' cargo bench --bench tier_isolation");
+    std::process::exit(1);
 }

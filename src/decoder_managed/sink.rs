@@ -78,13 +78,20 @@ pub(crate) fn rav1d_frame_to_strip_converter(
         opts.apply_clean_aperture,
     )?;
 
-    let resolved =
-        resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
-    let is_identity = matches!(resolved, ResolvedMatrix::Identity)
+    let resolved = if chroma_sampling == ChromaSampling::Monochrome {
+        None
+    } else {
+        Some(resolved_matrix_from_nclx(
+            info.matrix_coefficients,
+            info.color_primaries,
+            props.nclx,
+        )?)
+    };
+    let is_identity = matches!(resolved, Some(ResolvedMatrix::Identity))
         && chroma_sampling != ChromaSampling::Monochrome;
     let can_strip = matches!(bit_depth, 8 | 10 | 12)
         && (chroma_sampling == ChromaSampling::Monochrome
-            || resolved.to_our().is_some()
+            || resolved.and_then(|r| r.to_our()).is_some()
             || (is_identity && chroma_sampling == ChromaSampling::Cs444));
 
     let mut strip = None;
@@ -116,7 +123,7 @@ pub(crate) fn rav1d_frame_to_strip_converter(
             bit_depth,
             yuv_range: to_our_yuv_range(info.color_range),
             yuv_matrix: resolved
-                .to_our()
+                .and_then(|r| r.to_our())
                 .unwrap_or(crate::yuv_convert::YuvMatrix::Bt709),
             is_identity,
             alpha_range,
@@ -212,13 +219,20 @@ pub(crate) fn aom_frame_to_strip_converter(
         opts.apply_clean_aperture,
     )?;
 
-    let resolved =
-        resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
-    let is_identity = matches!(resolved, ResolvedMatrix::Identity)
+    let resolved = if chroma_sampling == ChromaSampling::Monochrome {
+        None
+    } else {
+        Some(resolved_matrix_from_nclx(
+            info.matrix_coefficients,
+            info.color_primaries,
+            props.nclx,
+        )?)
+    };
+    let is_identity = matches!(resolved, Some(ResolvedMatrix::Identity))
         && chroma_sampling != ChromaSampling::Monochrome;
     let can_strip = matches!(bit_depth, 8 | 10 | 12)
         && (chroma_sampling == ChromaSampling::Monochrome
-            || resolved.to_our().is_some()
+            || resolved.and_then(|r| r.to_our()).is_some()
             || (is_identity && chroma_sampling == ChromaSampling::Cs444));
 
     if can_strip {
@@ -251,7 +265,7 @@ pub(crate) fn aom_frame_to_strip_converter(
             bit_depth,
             yuv_range: to_our_yuv_range(info.color_range),
             yuv_matrix: resolved
-                .to_our()
+                .and_then(|r| r.to_our())
                 .unwrap_or(crate::yuv_convert::YuvMatrix::Bt709),
             is_identity,
             alpha_range,
