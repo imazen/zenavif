@@ -115,5 +115,7 @@ zenbench::main!(bench_tiers);
 #[cfg(not(zenavif_dev))]
 fn main() {
     eprintln!("run with RUSTFLAGS='--cfg zenavif_dev' cargo bench --bench tier_isolation");
-    std::process::exit(1);
+    if std::env::args_os().any(|arg| arg == "--bench") {
+        std::process::exit(1);
+    }
 }

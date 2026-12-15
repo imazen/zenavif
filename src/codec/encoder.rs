@@ -140,9 +140,9 @@ impl AvifEncoder {
                     matrix_coefficients,
                     full_range,
                 } => Some(zencodec::Cicp::new(
-                    *color_primaries as u8,
-                    *transfer_characteristics as u8,
-                    *matrix_coefficients as u8,
+                    u8::try_from(*color_primaries).ok()?,
+                    u8::try_from(*transfer_characteristics).ok()?,
+                    u8::try_from(*matrix_coefficients).ok()?,
                     *full_range,
                 )),
                 _ => None,

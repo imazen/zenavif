@@ -70,5 +70,7 @@ fn main() {
     eprintln!(
         "run with RUSTFLAGS='--cfg zenavif_dev' cargo bench --bench yuv_conversion_benchmark"
     );
-    std::process::exit(1);
+    if std::env::args_os().any(|arg| arg == "--bench") {
+        std::process::exit(1);
+    }
 }

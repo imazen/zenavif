@@ -431,6 +431,7 @@ zenavif-serialize = { path = "zenavif-serialize", version = "0.2.1" }
 [[bench]]
 name = "tier_isolation"
 harness = false
+test = false
 
 [[bench]]
 name = "decode_benchmark"
@@ -439,10 +440,12 @@ harness = false
 [[bench]]
 name = "yuv_conversion_benchmark"
 harness = false
+test = false
 
 [[bench]]
 name = "yuv_crate_comparison"
 harness = false
+test = false
 
 [[example]]
 name = "avif_probe"
@@ -733,6 +736,7 @@ zenavif-serialize = { path = "zenavif-serialize" }
 [[bench]]
 name = "unpremul_tiers"
 harness = false
+test = false
 
 [[example]]
 name = "cancel_latency"

@@ -110,11 +110,15 @@ impl AvifDecoder<'_> {
             .color()
             .clone()
             .with_primaries(
-                zenpixels::Primaries::from_cicp(*color_primaries as u8)
+                u8::try_from(*color_primaries)
+                    .ok()
+                    .and_then(zenpixels::Primaries::from_cicp)
                     .unwrap_or(zenpixels::Primaries::Unknown),
             )
             .with_transfer(
-                zenpixels::Transfer::from_cicp(*transfer_characteristics as u8)
+                u8::try_from(*transfer_characteristics)
+                    .ok()
+                    .and_then(zenpixels::Transfer::from_cicp)
                     .unwrap_or(zenpixels::Transfer::Unknown),
             );
         stop.check().map_err(|e| at!(Error::Cancelled(e)))?;

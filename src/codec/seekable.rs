@@ -787,7 +787,9 @@ pub(super) fn build_probe_native_info(
                 full_range,
                 ..
             }) => (
-                MatrixCoefficients(*matrix_coefficients as u8),
+                MatrixCoefficients(
+                    u8::try_from(*matrix_coefficients).unwrap_or(MatrixCoefficients::UNKNOWN.0),
+                ),
                 if *full_range {
                     ColorRange::Full
                 } else {
@@ -925,7 +927,9 @@ fn predict_reconstruct_hdr_format(
                 }
                 Some(zenavif_parse::ColorInformation::Nclx {
                     color_primaries, ..
-                }) => Primaries::from_cicp(*color_primaries as u8),
+                }) => u8::try_from(*color_primaries)
+                    .ok()
+                    .and_then(Primaries::from_cicp),
                 None => None,
             };
             alt.ok_or_else(|| {
@@ -1230,7 +1234,12 @@ pub(super) fn build_avif_probe(
                 transfer_characteristics: tc,
                 matrix_coefficients: mc,
                 full_range: fr,
-            }) => (Some(*cp as u8), Some(*tc as u8), Some(*mc as u8), Some(*fr)),
+            }) => (
+                u8::try_from(*cp).ok(),
+                u8::try_from(*tc).ok(),
+                u8::try_from(*mc).ok(),
+                Some(*fr),
+            ),
             _ => (None, None, None, None),
         };
 
@@ -3024,5 +3033,51 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err.error(), Error::Parse(_)));
+    }
+
+    #[test]
+    fn predict_reconstruct_hdr_format_does_not_truncate_u16_alt_primaries() {
+        let native_info = NativeImageInfo {
+            width: 16,
+            height: 16,
+            bit_depth: 8,
+            color_primaries: ColorPrimaries::BT709,
+            transfer_characteristics: TransferCharacteristics::SRGB,
+            ..Default::default()
+        };
+        let channel = zenavif_parse::GainMapChannel {
+            gain_map_min_n: 0,
+            gain_map_min_d: 1,
+            gain_map_max_n: 1,
+            gain_map_max_d: 1,
+            gamma_n: 1,
+            gamma_d: 1,
+            base_offset_n: 1,
+            base_offset_d: 64,
+            alternate_offset_n: 1,
+            alternate_offset_d: 64,
+        };
+        let tmap_meta = zenavif_parse::GainMapMetadata {
+            is_multichannel: false,
+            use_base_colour_space: false,
+            backward_direction: false,
+            base_hdr_headroom_n: 0,
+            base_hdr_headroom_d: 1,
+            alternate_hdr_headroom_n: 1,
+            alternate_hdr_headroom_d: 1,
+            channels: [channel; 3],
+        };
+        let alt_overflow = zenavif_parse::ColorInformation::Nclx {
+            color_primaries: 0x0109,
+            transfer_characteristics: 16,
+            matrix_coefficients: 9,
+            full_range: false,
+        };
+        let err = predict_reconstruct_hdr_format(&native_info, &tmap_meta, Some(&alt_overflow))
+            .unwrap_err();
+        assert!(
+            matches!(err.error(), Error::Unsupported(_)),
+            "expected Unsupported for out-of-range u16 alternate primaries, got {err}"
+        );
     }
 }

@@ -201,8 +201,8 @@ fn encoded_payload(
                 ..
             }) = parsed.nclx_color_info()
             && !matches!(
-                *matrix_coefficients as u8,
-                2 | crate::cicp_resolve::AVIF_DEFAULT_MC
+                u8::try_from(*matrix_coefficients),
+                Ok(2 | crate::cicp_resolve::AVIF_DEFAULT_MC)
             )
         {
             return Err(at!(Error::InvalidParameters(
