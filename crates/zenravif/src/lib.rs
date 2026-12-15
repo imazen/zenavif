@@ -124,6 +124,7 @@ pub type ColorSpace = ColorModel;
 pub use animated::{
     AnimFrame, AnimFrame16, AnimFrameRgba, AnimFrameRgba16, EncodedAnimation, TimedAnimFrame,
 };
+#[doc(hidden)]
 #[cfg(feature = "imazen")]
 pub use av1encoder::FRAME_HINTS_LIVE;
 pub use av1encoder::{

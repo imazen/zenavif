@@ -9,13 +9,13 @@
 
 ## summary
 #
-#   inherent methods                           26
+#   inherent methods                           27
 #   trait roster entries (type × trait)        22
 #
 # per-module pub lines:
-#   (root)                           26
+#   (root)                           27
 
-## items (26 lines)
+## items (27 lines)
 
 pub fn AV1Config::assert_fields_are_eq(&self)
 pub fn AV1LayeredImageIndexing::assert_fields_are_eq(&self)
@@ -38,6 +38,7 @@ pub fn ImageOverlay::assert_fields_are_eq(&self)
 pub fn ImageRotation::assert_fields_are_eq(&self)
 pub fn ImageSpatialExtents::assert_fields_are_eq(&self)
 pub fn ItemLocation::assert_fields_are_eq(&self)
+pub fn ItemLocation::to_end_anchor_bounds(&self) -> &[(u64, u64)]
 pub fn ItemTransform::assert_fields_are_eq(&self)
 pub fn LayerSelector::assert_fields_are_eq(&self)
 pub fn MasteringDisplayColourVolume::assert_fields_are_eq(&self)

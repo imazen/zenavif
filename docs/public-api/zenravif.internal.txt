@@ -11,6 +11,7 @@
 #
 #   pub modules                                 1
 #   pub types (struct/enum/trait/alias)         3
+#   pub consts/statics                          1
 #   inherent methods                           13
 #   struct fields                               5
 #   enum variants                               1
@@ -18,12 +19,13 @@
 #   auto-trait-complete types                   1
 #
 # per-module pub lines:
-#   (root)                           14
+#   (root)                           15
 #   expert                            9
 
-## items (23 lines)
+## items (24 lines)
 
 #[non_exhaustive] pub struct expert::InternalParams
+pub const FRAME_HINTS_LIVE: bool
 pub fn Encoder<'_>::encode_gray_codes(&self, usize, usize, impl core::iter::traits::iterator::Iterator<Item = u16> + core::marker::Send) -> Result<EncodedImage>
 pub fn Encoder<'exif_slice>::with_depth(self, core::option::Option<u8>) -> Self
 pub fn Encoder<'exif_slice>::with_internal_color_space(self, ColorModel) -> Self

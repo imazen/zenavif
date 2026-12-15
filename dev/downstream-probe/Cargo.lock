@@ -699,7 +699,8 @@ dependencies = [
 [[package]]
 name = "rav1d-disjoint-mut"
 version = "0.4.1"
-source = "git+https://github.com/imazen/rav1d-safe?rev=95f219b9619691d5c18c3cb8c969c349753922ae#95f219b9619691d5c18c3cb8c969c349753922ae"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32d2a86864d04e74e0ac7b27e12cf3ebeaac67d3bd3222a59a62ddd7caa5c8eb"
 dependencies = [
  "aligned",
  "loom",
@@ -709,8 +710,9 @@ dependencies = [
 
 [[package]]
 name = "rav1d-safe"
-version = "0.8.0"
-source = "git+https://github.com/imazen/rav1d-safe?rev=95f219b9619691d5c18c3cb8c969c349753922ae#95f219b9619691d5c18c3cb8c969c349753922ae"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9463198dd61af31f187053fcfa398a6b064fa60113abe9063c054546f24b88"
 dependencies = [
  "aligned",
  "archmage",
@@ -936,9 +938,9 @@ checksum = "c7c4ceeeca15c8384bbc3e011dbd8fccb7f068a440b752b7d9b32ceb0ca0e2e8"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-core",
@@ -966,9 +968,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -1099,8 +1101,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "zenav1-svt"
-version = "0.1.1"
-source = "git+https://github.com/imazen/zenav1-svt?rev=9fd4828241509c50cb749ded42c65800a4b6c08a#9fd4828241509c50cb749ded42c65800a4b6c08a"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0f8c7c009676445495f0369b772bfc36b933736b55fd5670ad8375c315e5186"
 dependencies = [
  "almost-enough",
  "enough",
@@ -1114,8 +1117,9 @@ dependencies = [
 
 [[package]]
 name = "zenav1-svt-dsp"
-version = "0.1.0"
-source = "git+https://github.com/imazen/zenav1-svt?rev=9fd4828241509c50cb749ded42c65800a4b6c08a#9fd4828241509c50cb749ded42c65800a4b6c08a"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29783b03ce03a38844bed7f753999f7d831fe8d25498f771ef86fb5437e66e1b"
 dependencies = [
  "archmage",
  "magetypes",
@@ -1124,8 +1128,9 @@ dependencies = [
 
 [[package]]
 name = "zenav1-svt-encoder"
-version = "0.1.1"
-source = "git+https://github.com/imazen/zenav1-svt?rev=9fd4828241509c50cb749ded42c65800a4b6c08a#9fd4828241509c50cb749ded42c65800a4b6c08a"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59117d110c98e13ef85df1007672ed777037204a85da0a88441ffde2bbdca40d"
 dependencies = [
  "almost-enough",
  "archmage",
@@ -1142,7 +1147,8 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-types"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zenav1-svt?rev=9fd4828241509c50cb749ded42c65800a4b6c08a#9fd4828241509c50cb749ded42c65800a4b6c08a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf3284bc8037ebaa3b968bca7eda9155e0653911b071878a5bcb7d49d5c89c23"
 dependencies = [
  "enough",
  "whereat",
@@ -1198,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "zenavif-parse"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "arrayvec",
  "bitreader",
@@ -1213,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "zenavif-serialize"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arrayvec",
  "whereat",
@@ -1326,8 +1332,9 @@ dependencies = [
 
 [[package]]
 name = "zenrav1e"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zenrav1e?rev=7302935a9ca83f9ccdd82419008f2174a792bd83#7302935a9ca83f9ccdd82419008f2174a792bd83"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2977a551736a7593a4e27f4066207338fa9d6c338a0e584a3b059215b442d09"
 dependencies = [
  "aligned-vec",
  "arbitrary",

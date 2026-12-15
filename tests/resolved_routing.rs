@@ -218,7 +218,7 @@ fn fingerprints_distinguish_native_effort_and_pinned_reference() {
     );
 }
 
-#[cfg(feature = "zenav1-svt")]
+#[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
 #[test]
 fn explicit_zen_enhancement_is_encoded_and_cannot_be_dropped_by_routing() {
     use zenavif::backend_router::SvtEnhancement;
@@ -455,7 +455,9 @@ fn portable_replay_preserves_bytes_metadata_and_complete_cache_identity() {
 #[cfg(all(feature = "routing-replay", feature = "zenav1-svt"))]
 #[test]
 fn portable_replay_preserves_signed_preset_reference_and_enhancements() {
-    use zenavif::backend_router::{ResolvedRoute, SvtEnhancement};
+    use zenavif::backend_router::ResolvedRoute;
+    #[cfg(feature = "__expert")]
+    use zenavif::backend_router::SvtEnhancement;
     let image = Img::new(
         (0..32 * 32)
             .map(|i| Rgb::new(i as u8, (i * 13) as u8, (i * 17) as u8))
@@ -463,11 +465,13 @@ fn portable_replay_preserves_signed_preset_reference_and_enhancements() {
         32,
         32,
     );
-    for request in [
+    let requests = [
         RoutingRequest::default().with_policy(StillPolicy::SvtParity(ParityReference::Mainline431)),
         RoutingRequest::default().with_policy(StillPolicy::SvtParity(ParityReference::Ratchet)),
+        #[cfg(feature = "__expert")]
         RoutingRequest::default().with_svt_enhancement(SvtEnhancement::DeepSearch),
-    ] {
+    ];
+    for request in requests {
         let route = config(Av1Backend::Zenav1Svt)
             .resolve_route(
                 request.with_effort(Effort::new(1.0).unwrap()),
@@ -480,6 +484,7 @@ fn portable_replay_preserves_signed_preset_reference_and_enhancements() {
             restored.primary_native_settings(),
             route.primary_native_settings()
         );
+        #[cfg(feature = "__expert")]
         assert_eq!(restored.svt_enhancements(), route.svt_enhancements());
         assert_eq!(
             restored
@@ -496,6 +501,32 @@ fn portable_replay_preserves_signed_preset_reference_and_enhancements() {
         record["config"]["svt_route_preset"] = serde_json::json!(-2);
         assert!(ResolvedRoute::from_replay_json(&record.to_string(), "test-svt-build").is_err());
     }
+}
+
+#[cfg(all(
+    feature = "routing-replay",
+    feature = "zenav1-svt",
+    not(feature = "__expert")
+))]
+#[test]
+fn portable_replay_without_expert_rejects_nonzero_config_enhancements() {
+    use zenavif::backend_router::ResolvedRoute;
+    let route = config(Av1Backend::Zenav1Svt)
+        .resolve_route(RoutingRequest::default(), PlanInput::rgb8(32, 32))
+        .unwrap();
+    let json = route.to_replay_json("test-svt-build").unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(record["requested_enhancements"], serde_json::json!(0));
+    assert_eq!(
+        record["config"]["svt_route_enhancements"],
+        serde_json::json!(0)
+    );
+    record["config"]["svt_route_enhancements"] = serde_json::json!(2);
+    let err = ResolvedRoute::from_replay_json(&record.to_string(), "test-svt-build").unwrap_err();
+    assert!(
+        err.to_string().contains("SVT enhancements unavailable"),
+        "unexpected error: {err}"
+    );
 }
 
 #[cfg(all(

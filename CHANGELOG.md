@@ -2,11 +2,31 @@
 
 ## [Unreleased]
 
-### QUEUED BREAKING CHANGES
+## [0.2.0] - 2026-12-14
 
-- **zenavif-parse:** `Error` is `#[non_exhaustive]`; add a wildcard arm to exhaustive matches.
+### Breaking and behavior changes
 
-### zenavif
+- **Version baseline bumped `0.1.7` -> `0.2.0`** with `zenpixels` / `zenpixels-convert` `0.6`, `zencodec` `0.2`, `zencodec-media` `0.1`, `zenavif-parse` `0.7.1`, `zenavif-serialize` `0.2.1`, and `zenravif` `0.2.0`.
+- **Automatic encoder backend selection until `.backend(..)` is called:** `zenav1-svt` is preferred automatically when eligible, falling back to `zenav1-aom` (with `zenav1-aom-encode`) and `zenravif`; `.backend(..)` remains strict (`Av1Backend::Svtav1` deprecated in favor of `Av1Backend::Zenav1Svt`).
+- **Exact lossless enforcement:** lossless requests are coded losslessly or refused explicitly on every backend/feature combination (`zenravif` refuses lossless without `encode-imazen`; `zenav1-aom` codes lossless 4:4:4 RGB identity and narrows 16-bit identity/alpha to the nearest code).
+- **Removed unused `Error::ColorConversion(yuv::YuvError)`** and `From<yuv::YuvError>` (`yuv` is dev-only).
+- **`SvtTuning::sharpness`** now uses `i8` (`-7..=7`) matching SVT's native range; `zenravif` and `zenav1-svt` animation reject unsupported foreign controls explicitly instead of ignoring them; experimental SVT routing enhancements (`backend_router::SvtEnhancement`, `RoutingRequest::with_svt_enhancement`, and `ResolvedRoute::svt_enhancements`) are gated behind `__expert`.
+
+### Added
+
+- Cooperative `how-far` `Pulse` / `SharedPulse` progress reporting and cancellation across all four AV1 backends (`rav1d-safe`, `zenrav1e`, `zenav1-svt`, and `zenav1-aom`), including `Av1VideoDecoder::with_pulse`, `Av1VideoEncoder::with_pulse`, still/grid/sink/seekable/coroutine/streaming decode, and buffered animation playback.
+- `rav1d-safe` `0.8.0` (`Error::Cancelled(StopReason)`) integration preserving `enough::StopReason` (`Cancelled`, `TimedOut`, etc.) across single- and multi-threaded `rav1d` decodes, enforcing `Av1VideoDecoder::reset()` after native failures, and restoring unaccepted packets/`av1C` prefixes on `send` cancellation.
+- `zencodec` `EncodeParams` `DecodeComplexity` fast-decode operating-point tiers on `zenav1-svt` (`FastDecode::Fast` / `Fastest`), collapsing to `Normal` only when all targeted filters are already disabled by dimensions (`< 64` px), lossless mode, fast still presets, or opaque `SvtTune::FilmGrain`.
+- `SvtTuning` / `SvtTune` (`EncoderConfig::with_svt_tuning`, `AvifCustomParams::with_svt_tune` / `with_svt_tuning`) and Ratchet tuning parity.
+- Optional `media` (`Av1VideoDecoder`) and `media-encode` (`Av1VideoEncoder` + `Av1EncodeSettings`) `zencodec-media` sessions, experimental `zenav1-aom` decode/encode backends, `zenmp4` workspace crate, and incremental/coroutine/seekable decoding.
+
+### Changed and fixed
+
+- Resolve published crates.io codec backends (`rav1d-safe 0.8.1`, `zenrav1e 0.2.1`, `zenav1-svt 0.2.0`, `zenav1-aom-decode 0.2.0`, `zenav1-aom-encode 0.2.0`), `zenpredict 0.2.0`, and workspace crates; trim `/tests/**`, `/benches/**`, `/examples/**` from published `.crate` `include` lists, and hide internal `_dev` (`cfg(zenavif_dev)`) / `_media-corpus` (`#[ignore]`) gates from published manifests.
+- Preserve raw AV1 bitstream CICP code points via `raw_color_info()`, add explicit H.273 v4 matrix refusals (`15..=17`: `IPT-C2`, `YCgCo-Re`, `YCgCo-Ro`), and refuse unimplemented `nclx` matrix hints (such as `YCgCo`) instead of falling back to BT.601.
+- Harden container, overlay, grid, `clap`, `idat`, and memory budgets across Wave 3B/3C, decode bit-depth `ExactDepth` tagging, and native `StopToken` re-export under `encode`.
+
+### Details (pre-0.2.0 development notes)
 
 - Wire cooperative `how-far` `Pulse` / `SharedPulse` progress reporting and cancellation across all four AV1 backends (`rav1d-safe`, `zenrav1e`, `zenav1-svt`, and `zenav1-aom`), including `Av1VideoDecoder::with_pulse`, `Av1VideoEncoder::with_pulse`, still/grid/sink/seekable/coroutine/streaming decode, and buffered animation playback.
 - Adopt `rav1d-safe` `0.8.0` (`Error::Cancelled(StopReason)`), preserving the triggered `enough::StopReason` (`Cancelled`, `TimedOut`, etc.) natively across single- and multi-threaded `rav1d` decodes, and enforce `Av1VideoDecoder::reset()` after native submission/receive failures while restoring unaccepted packets and `av1C` prefixes on `send` cancellation.

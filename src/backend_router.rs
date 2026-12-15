@@ -11,7 +11,7 @@ mod replay;
 #[cfg(feature = "zenav1-svt")]
 use crate::EncodeChromaSubsampling;
 use crate::{Av1Backend, EncoderConfig, PlanInput};
-#[cfg(feature = "zenav1-svt")]
+#[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
 pub use svtav1::avif::ZenEnhancement as SvtEnhancement;
 
 #[cfg(feature = "zenav1-svt")]
@@ -330,6 +330,7 @@ fn query_one(
             if let Some(policy) = candidate.svt_route_policy {
                 encoder = encoder.with_policy(policy);
             }
+            #[cfg(feature = "__expert")]
             for enhancement in [SvtEnhancement::AomScreenTools, SvtEnhancement::DeepSearch] {
                 if candidate.svt_route_enhancements.contains(enhancement) {
                     encoder = encoder.with_enhancement(enhancement);
@@ -590,13 +591,13 @@ pub struct RoutingRequest {
     pub policy: StillPolicy,
     pub backend: BackendSelection,
     pub effort: Option<Effort>,
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
     svt_enhancements: svtav1::avif::ZenEnhancements,
 }
 impl RoutingRequest {
     /// Select an explicit beyond-native SVT experiment. It requires the native
     /// research tip and Zen policy; no other backend may ignore this request.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
     pub fn with_svt_enhancement(mut self, enhancement: SvtEnhancement) -> Self {
         self.svt_enhancements = self.svt_enhancements.with(enhancement);
         self
@@ -621,7 +622,7 @@ impl Default for RoutingRequest {
             policy: StillPolicy::Zen,
             backend: BackendSelection::Automatic,
             effort: None,
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
             svt_enhancements: Default::default(),
         }
     }
@@ -694,7 +695,7 @@ impl ResolvedRoute {
     pub fn reason(&self) -> RouteReason {
         self.reason
     }
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
     pub fn svt_enhancements(&self) -> svtav1::avif::ZenEnhancements {
         self.config.svt_route_enhancements
     }
@@ -817,6 +818,7 @@ impl EncoderConfig {
         };
         #[cfg(feature = "zenav1-svt")]
         {
+            #[cfg(feature = "__expert")]
             for enhancement in [SvtEnhancement::AomScreenTools, SvtEnhancement::DeepSearch] {
                 if request.svt_enhancements.contains(enhancement) {
                     base.svt_route_enhancements = base.svt_route_enhancements.with(enhancement);

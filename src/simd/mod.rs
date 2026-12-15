@@ -10,7 +10,7 @@ mod avg;
 pub use avg::*;
 
 mod unpremul;
-#[cfg(feature = "_dev")]
+#[cfg(zenavif_dev)]
 pub use unpremul::unpremultiply8_dispatch;
-#[cfg(not(feature = "_dev"))]
+#[cfg(not(zenavif_dev))]
 pub(crate) use unpremul::unpremultiply8_dispatch;

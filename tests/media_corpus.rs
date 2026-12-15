@@ -4,7 +4,6 @@
 
 use zenavif::media::Av1VideoDecoder;
 use zencodec::NoPulse;
-use zencodec::image::ComponentCodePlane as CodePlane;
 use zencodec::time::{TimeBase, Timestamp};
 use zencodec_media::frame::{Frame, PlaneRole};
 use zencodec_media::packet::Packet;
@@ -12,7 +11,20 @@ use zencodec_media::session::{CodecConfig, Receive, SendStatus, VideoDecoder};
 use zencodec_media::track::CodecId;
 use zencodec_media_testkit::check_video_decoder_contract;
 use zenpixels::sample::ChromaSubsampling as Subsampling;
-use zenpixels::{Cicp, SampleType};
+use zenpixels::{Cicp, PlaneView, SampleType};
+
+fn plane_sample_u16(p: &PlaneView<'_>, x: u32, y: u32) -> Option<u16> {
+    match p.format().sample() {
+        SampleType::U8 => p
+            .row_as::<u8>(y)
+            .ok()?
+            .get(x as usize)
+            .copied()
+            .map(u16::from),
+        SampleType::U16 => p.row_as::<u16>(y).ok()?.get(x as usize).copied(),
+        _ => None,
+    }
+}
 
 /// IVF: 32-byte header (time base at 16..24), then 12-byte packet headers.
 fn ivf(bytes: &[u8]) -> (TimeBase, Vec<Packet>) {
@@ -129,6 +141,7 @@ fn decode(dec: &mut Av1VideoDecoder, config: &CodecConfig, packets: &[Packet]) -
 }
 
 #[test]
+#[ignore = "requires ZENAVIF_AV1_MEDIA_CORPUS"]
 fn every_corpus_sample_matches_the_source_signal() {
     for case in cases() {
         let (tb, packets) = ivf(&case.bytes);
@@ -163,9 +176,9 @@ fn every_corpus_sample_matches_the_source_signal() {
                 }
             );
             let roles = if planes == 1 {
-                vec![PlaneRole::Luma]
+                vec![PlaneRole::Y]
             } else {
-                vec![PlaneRole::Luma, PlaneRole::Cb, PlaneRole::Cr]
+                vec![PlaneRole::Y, PlaneRole::Cb, PlaneRole::Cr]
             };
             assert_eq!(
                 it.layout
@@ -195,11 +208,8 @@ fn every_corpus_sample_matches_the_source_signal() {
             let mapped = frame.map().unwrap();
             assert_eq!(mapped.plane_count(), planes);
             for c in 0..planes {
-                let p = CodePlane::new(
-                    mapped.plane(c).unwrap(),
-                    it.uniform_code_encoding().unwrap(),
-                )
-                .unwrap();
+                let p = mapped.plane(c).unwrap();
+                assert_eq!(p.format().sample_encoding(), it.uniform_code_encoding());
                 let (pw, ph) = if c == 0 {
                     (case.width as usize, case.height as usize)
                 } else {
@@ -208,11 +218,16 @@ fn every_corpus_sample_matches_the_source_signal() {
                         (case.height as usize).div_ceil(sy),
                     )
                 };
-                assert_eq!((p.width(), p.height()), (pw, ph), "{} plane {c}", case.name);
+                assert_eq!(
+                    (p.width() as usize, p.height() as usize),
+                    (pw, ph),
+                    "{} plane {c}",
+                    case.name
+                );
                 for y in 0..ph {
                     for x in 0..pw {
                         assert_eq!(
-                            p.code(x, y),
+                            plane_sample_u16(&p, x as u32, y as u32),
                             Some(code(i, c, x, y, case.bits, case.full)),
                             "{} frame {i} plane {c} ({x},{y})",
                             case.name
@@ -225,6 +240,7 @@ fn every_corpus_sample_matches_the_source_signal() {
 }
 
 #[test]
+#[ignore = "requires ZENAVIF_AV1_MEDIA_CORPUS"]
 fn the_session_meets_the_decoder_contract() {
     for case in cases().into_iter().step_by(7) {
         let (tb, packets) = ivf(&case.bytes);

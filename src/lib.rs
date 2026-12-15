@@ -43,11 +43,8 @@
 //! let image = decode_with(&avif_data, &config, &Unstoppable).unwrap();
 //! ```
 
-#![cfg_attr(
-    not(any(feature = "unsafe-asm", feature = "_dev")),
-    forbid(unsafe_code)
-)]
-#![cfg_attr(feature = "_dev", deny(unsafe_code))]
+#![cfg_attr(not(any(feature = "unsafe-asm", zenavif_dev)), forbid(unsafe_code))]
+#![cfg_attr(zenavif_dev, deny(unsafe_code))]
 
 // Crate info for whereat error tracing (enables at!() macro with GitHub links)
 whereat::define_at_crate_info!();
@@ -130,9 +127,9 @@ mod overlay;
 #[doc(hidden)]
 #[cfg(feature = "auto-tune")]
 pub mod q0_head;
-#[cfg(feature = "_dev")]
+#[cfg(zenavif_dev)]
 pub mod simd;
-#[cfg(not(feature = "_dev"))]
+#[cfg(not(zenavif_dev))]
 pub(crate) mod simd;
 mod strip_convert;
 /// SVT-AV1 still-image knobs. Private module; its `SvtParams` is
@@ -182,27 +179,24 @@ pub use two_pass_zensim::{
     anchor_zensim_for_quantizer,
 };
 mod validation;
-#[cfg(feature = "_dev")]
+#[cfg(zenavif_dev)]
 pub mod yuv_convert;
-#[cfg(not(feature = "_dev"))]
+#[cfg(not(zenavif_dev))]
 pub(crate) mod yuv_convert;
-#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "_dev"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), zenavif_dev))]
 #[allow(unsafe_code)]
 pub mod yuv_convert_fast;
-#[cfg(feature = "_dev")]
+#[cfg(zenavif_dev)]
 pub mod yuv_convert_libyuv;
-#[cfg(not(feature = "_dev"))]
+#[cfg(not(zenavif_dev))]
 pub(crate) mod yuv_convert_libyuv;
-#[cfg(feature = "_dev")]
+#[cfg(zenavif_dev)]
 pub mod yuv_convert_libyuv_autovec;
-#[cfg(not(feature = "_dev"))]
+#[cfg(not(zenavif_dev))]
 pub(crate) mod yuv_convert_libyuv_autovec;
-#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), feature = "_dev"))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), zenavif_dev))]
 pub mod yuv_convert_libyuv_simd;
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(feature = "_dev")
-))]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(zenavif_dev)))]
 pub(crate) mod yuv_convert_libyuv_simd;
 // #[cfg(feature = "zennode")]
 // pub mod zennode_defs;

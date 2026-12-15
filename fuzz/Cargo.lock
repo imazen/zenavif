@@ -459,7 +459,8 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 [[package]]
 name = "rav1d-disjoint-mut"
 version = "0.4.1"
-source = "git+https://github.com/imazen/rav1d-safe?rev=95f219b9619691d5c18c3cb8c969c349753922ae#95f219b9619691d5c18c3cb8c969c349753922ae"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32d2a86864d04e74e0ac7b27e12cf3ebeaac67d3bd3222a59a62ddd7caa5c8eb"
 dependencies = [
  "aligned",
  "loom",
@@ -469,8 +470,9 @@ dependencies = [
 
 [[package]]
 name = "rav1d-safe"
-version = "0.8.0"
-source = "git+https://github.com/imazen/rav1d-safe?rev=95f219b9619691d5c18c3cb8c969c349753922ae#95f219b9619691d5c18c3cb8c969c349753922ae"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9463198dd61af31f187053fcfa398a6b064fa60113abe9063c054546f24b88"
 dependencies = [
  "aligned",
  "archmage",
@@ -872,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "zenavif-parse"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "arrayvec",
  "bitreader",

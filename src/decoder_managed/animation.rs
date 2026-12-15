@@ -693,7 +693,10 @@ impl AnimationDecoder {
                         }),
                         _,
                     ) => (
-                        MatrixCoefficients(*matrix_coefficients as u8),
+                        MatrixCoefficients(
+                            u8::try_from(*matrix_coefficients)
+                                .unwrap_or(MatrixCoefficients::UNKNOWN.0),
+                        ),
                         if *full_range {
                             ColorRange::Full
                         } else {

@@ -892,10 +892,22 @@ pub(crate) fn convert_ffi_to_image(
         opts.apply_clean_aperture,
     )?;
 
-    let resolved =
-        resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
-    let is_identity = matches!(resolved, crate::cicp_resolve::ResolvedMatrix::Identity);
-    let matrix = resolved.to_our().unwrap_or(YuvMatrix::Bt601);
+    let resolved = if info.chroma_sampling == ChromaSampling::Monochrome {
+        None
+    } else {
+        Some(resolved_matrix_from_nclx(
+            info.matrix_coefficients,
+            info.color_primaries,
+            props.nclx,
+        )?)
+    };
+    let is_identity = matches!(
+        resolved,
+        Some(crate::cicp_resolve::ResolvedMatrix::Identity)
+    );
+    let matrix = resolved
+        .and_then(|r| r.to_our())
+        .unwrap_or(YuvMatrix::Bt601);
 
     let mut image = if bit_depth == 8 {
         let planes = color_picture.yuv_planes_u8().ok_or_else(|| {

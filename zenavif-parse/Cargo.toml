@@ -1,6 +1,6 @@
 [package]
 name = "zenavif-parse"
-version = "0.7.0"
+version = "0.7.1"
 authors = [
   "Lilith River <lilith@imazen.io>",
   "Kornel Lesiński <kornel@geekhood.net>",
@@ -15,7 +15,7 @@ license = "MPL-2.0"
 categories = ["multimedia::images"]
 repository = "https://github.com/imazen/zenavif"
 readme = "README.crates.md"
-include = ["/README.crates.md", "/CHANGELOG.md", "/Cargo.toml", "/LICENSE", "/src/*.rs", "/examples/*.rs"]
+include = ["/README.crates.md", "/CHANGELOG.md", "/Cargo.toml", "/LICENSE", "/src/*.rs"]
 keywords = ["avif", "image", "parser", "demuxer", "heif"]
 rust-version = "1.93"
 

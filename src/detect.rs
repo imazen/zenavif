@@ -176,7 +176,12 @@ pub fn probe(data: &[u8]) -> Result<AvifProbe, ProbeError> {
                 transfer_characteristics: tc,
                 matrix_coefficients: mc,
                 full_range: fr,
-            }) => (Some(*cp as u8), Some(*tc as u8), Some(*mc as u8), Some(*fr)),
+            }) => (
+                u8::try_from(*cp).ok(),
+                u8::try_from(*tc).ok(),
+                u8::try_from(*mc).ok(),
+                Some(*fr),
+            ),
             _ => (None, None, None, None),
         };
 

@@ -37,7 +37,7 @@ COMBOS=(
   "twopass:two-pass-butteraugli,encode-imazen"
   "zloop:two-pass-zensim"
   # Everything that is pure Rust: the real "all features" gate for this crate.
-  "allsafe:zenav1-aom,encode,encode-imazen,encode-mono,encode-threading,zenav1-svt,target-quality,two-pass-butteraugli,two-pass-zensim,__expert,auto-tune,_dev"
+  "allsafe:zenav1-aom,encode,encode-imazen,encode-mono,encode-threading,zenav1-svt,target-quality,two-pass-butteraugli,two-pass-zensim,__expert,auto-tune"
   # Literal --all-features. This additionally pulls `unsafe-asm`, i.e. the
   # legacy rav1d C-FFI decoder, whose aarch64 `.S` sources Apple `cc` refuses
   # to assemble (`-march=armv8.6-a`) — so this combo is EXPECTED to fail on

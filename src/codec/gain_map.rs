@@ -620,9 +620,9 @@ pub(super) fn convert_gain_map_info(gm: &crate::image::AvifGainMap) -> Option<Ga
             full_range,
         }) => {
             gm_info = gm_info.with_alternate_cicp(zencodec::Cicp::new(
-                *color_primaries as u8,
-                *transfer_characteristics as u8,
-                *matrix_coefficients as u8,
+                u8::try_from(*color_primaries).unwrap_or(2),
+                u8::try_from(*transfer_characteristics).unwrap_or(2),
+                u8::try_from(*matrix_coefficients).unwrap_or(2),
                 *full_range,
             ));
         }
@@ -835,4 +835,52 @@ fn decode_gain_map_pixels_enforces_yuv_plus_raster_conversion_peak() {
         matches!(err.error(), Error::ResourceLimit(_)),
         "expected ResourceLimit, got {err}"
     );
+}
+
+#[test]
+fn convert_gain_map_info_does_not_truncate_u16_nclx_codes() {
+    let path = format!(
+        "{}/tests/vectors/zenavif/mono_gradient_8b_full.avif",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let file = std::fs::read(&path).unwrap();
+    let parser = zenavif_parse::AvifParser::from_bytes(&file).unwrap();
+    let payload = parser.primary_data().unwrap().into_owned();
+    let channel = zenavif_parse::GainMapChannel {
+        gain_map_min_n: 0,
+        gain_map_min_d: 1,
+        gain_map_max_n: 1,
+        gain_map_max_d: 1,
+        gamma_n: 1,
+        gamma_d: 1,
+        base_offset_n: 1,
+        base_offset_d: 64,
+        alternate_offset_n: 1,
+        alternate_offset_d: 64,
+    };
+    let gm = crate::image::AvifGainMap {
+        metadata: zenavif_parse::GainMapMetadata {
+            is_multichannel: false,
+            use_base_colour_space: false,
+            backward_direction: false,
+            base_hdr_headroom_n: 0,
+            base_hdr_headroom_d: 1,
+            alternate_hdr_headroom_n: 1,
+            alternate_hdr_headroom_d: 1,
+            channels: [channel; 3],
+        },
+        gain_map_data: payload,
+        alt_color_info: Some(zenavif_parse::ColorInformation::Nclx {
+            color_primaries: 0x0109,
+            transfer_characteristics: 0x0101,
+            matrix_coefficients: 0x0100,
+            full_range: true,
+        }),
+    };
+    let info = convert_gain_map_info(&gm).unwrap();
+    let cicp = info.alternate_cicp.expect("alternate CICP preserved");
+    assert_eq!(cicp.color_primaries, 2);
+    assert_eq!(cicp.transfer_characteristics, 2);
+    assert_eq!(cicp.matrix_coefficients, 2);
+    assert!(cicp.full_range);
 }

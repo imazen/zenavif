@@ -286,6 +286,7 @@ impl ItemLocation {
     /// Minimum required end file offsets `(anchor_offset, required_end)` for
     /// open-ended `ToEnd` slices (including any narrowed or skipped intermediate
     /// method-2 slices).
+    #[doc(hidden)]
     #[inline]
     pub fn to_end_anchor_bounds(&self) -> &[(u64, u64)] {
         &self.to_end_bounds

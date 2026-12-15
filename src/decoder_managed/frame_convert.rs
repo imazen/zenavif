@@ -8,9 +8,8 @@
 
 use super::ManagedAvifDecoder;
 use super::cicp_map::{
-    color_fields_from_container, convert_chroma_sampling, convert_color_primaries,
-    convert_color_range, convert_matrix, convert_transfer, resolved_matrix_from_nclx,
-    to_our_yuv_range,
+    color_fields_from_container, convert_chroma_sampling, convert_color_range,
+    resolved_matrix_from_nclx, to_our_yuv_range,
 };
 use super::metadata::MetadataSource;
 use super::plane_convert::{
@@ -236,14 +235,18 @@ pub(crate) fn build_rav1d_frame_info(
     props: ContainerProps<'_>,
     sup: FrameSupplements,
 ) -> ImageInfo {
-    let av1_color = primary.color_info();
-    let matrix_coefficients = convert_matrix(av1_color.matrix_coefficients);
-    let color_range = convert_color_range(av1_color.color_range);
+    let raw = primary.raw_color_info();
+    let matrix_coefficients = crate::image::MatrixCoefficients(raw.matrix_coefficients);
+    let color_range = if raw.full_range {
+        crate::image::ColorRange::Full
+    } else {
+        crate::image::ColorRange::Limited
+    };
     let (color_primaries, transfer_characteristics, icc_profile) = color_fields_from_container(
         props.nclx,
         props.color,
-        convert_color_primaries(av1_color.primaries),
-        convert_transfer(av1_color.transfer_characteristics),
+        crate::image::ColorPrimaries(raw.primaries),
+        crate::image::TransferCharacteristics(raw.transfer_characteristics),
     );
     let layout = primary.pixel_layout();
     ImageInfo {
@@ -293,8 +296,15 @@ pub(crate) fn convert_rav1d_to_image(
 
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
 
-    let resolved =
-        resolved_matrix_from_nclx(info.matrix_coefficients, info.color_primaries, props.nclx)?;
+    let resolved = if info.chroma_sampling == ChromaSampling::Monochrome {
+        None
+    } else {
+        Some(resolved_matrix_from_nclx(
+            info.matrix_coefficients,
+            info.color_primaries,
+            props.nclx,
+        )?)
+    };
     let mut pixels = match bit_depth {
         8 => convert_8bit(primary, alpha, &info, resolved, opts, stop),
         10 | 12 => convert_16bit(primary, alpha, &info, resolved, opts, stop),
@@ -324,7 +334,7 @@ fn convert_8bit(
     primary: Frame,
     alpha: Option<Frame>,
     info: &ImageInfo,
-    resolved: ResolvedMatrix,
+    resolved: Option<ResolvedMatrix>,
     opts: FrameConvertOpts,
     stop: &(impl Stop + ?Sized),
 ) -> Result<PixelBuf> {
@@ -362,14 +372,17 @@ fn convert_8bit(
             convert_8bit_monochrome_gray(&planes, ctx)?
         }
         (ChromaSampling::Monochrome, _) => convert_8bit_monochrome(&planes, ctx)?,
-        (ChromaSampling::Cs444, ResolvedMatrix::Identity) => convert_8bit_identity(&planes, ctx)?,
-        (_, ResolvedMatrix::Identity) => {
+        (ChromaSampling::Cs444, Some(ResolvedMatrix::Identity)) => {
+            convert_8bit_identity(&planes, ctx)?
+        }
+        (_, Some(ResolvedMatrix::Identity)) => {
             return Err(at!(Error::Unsupported(
                 "matrix_coefficients=0 (identity/GBR) requires 4:4:4 chroma; \
                  subsampled identity has no defined reconstruction"
             )));
         }
-        (sampling, _) => convert_8bit_planar(&planes, sampling, info, resolved, ctx)?,
+        (sampling, Some(resolved)) => convert_8bit_planar(&planes, sampling, info, resolved, ctx)?,
+        (_, None) => unreachable!("resolved matrix checked for non-monochrome frames"),
     };
 
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;
@@ -409,7 +422,7 @@ fn convert_16bit(
     primary: Frame,
     alpha: Option<Frame>,
     info: &ImageInfo,
-    resolved: ResolvedMatrix,
+    resolved: Option<ResolvedMatrix>,
     opts: FrameConvertOpts,
     stop: &(impl Stop + ?Sized),
 ) -> Result<PixelBuf> {
@@ -446,16 +459,19 @@ fn convert_16bit(
             convert_16bit_monochrome_gray(&planes, info.bit_depth, ctx)?
         }
         (ChromaSampling::Monochrome, _) => convert_16bit_monochrome(&planes, info.bit_depth, ctx)?,
-        (ChromaSampling::Cs444, ResolvedMatrix::Identity) => {
+        (ChromaSampling::Cs444, Some(ResolvedMatrix::Identity)) => {
             convert_16bit_identity(&planes, info.bit_depth, ctx)?
         }
-        (_, ResolvedMatrix::Identity) => {
+        (_, Some(ResolvedMatrix::Identity)) => {
             return Err(at!(Error::Unsupported(
                 "matrix_coefficients=0 (identity/GBR) requires 4:4:4 chroma; \
                  subsampled identity has no defined reconstruction"
             )));
         }
-        (sampling, _) => convert_16bit_planar(&planes, sampling, info.bit_depth, resolved, ctx)?,
+        (sampling, Some(resolved)) => {
+            convert_16bit_planar(&planes, sampling, info.bit_depth, resolved, ctx)?
+        }
+        (_, None) => unreachable!("resolved matrix checked for non-monochrome frames"),
     };
 
     stop.check().map_err(|e| at!(Error::Cancelled(e)))?;

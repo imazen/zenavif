@@ -9,44 +9,7 @@ use crate::image::{
     ChromaSampling, ColorPrimaries, ColorRange, MatrixCoefficients, TransferCharacteristics,
 };
 use crate::yuv_convert::YuvRange;
-use rav1d_safe::{
-    ColorPrimaries as Rav1dColorPrimaries, ColorRange as Rav1dColorRange,
-    MatrixCoefficients as Rav1dMatrixCoefficients, PixelLayout,
-    TransferCharacteristics as Rav1dTransferCharacteristics,
-};
-
-/// Convert rav1d-safe ColorPrimaries to zenavif ColorPrimaries
-pub(crate) fn convert_color_primaries(pri: Rav1dColorPrimaries) -> ColorPrimaries {
-    match pri {
-        Rav1dColorPrimaries::BT709 => ColorPrimaries::BT709,
-        Rav1dColorPrimaries::BT2020 => ColorPrimaries::BT2020,
-        Rav1dColorPrimaries::BT601 => ColorPrimaries::BT601,
-        Rav1dColorPrimaries::SMPTE240 => ColorPrimaries::SMPTE240,
-        _ => ColorPrimaries::UNKNOWN,
-    }
-}
-
-/// Convert rav1d-safe TransferCharacteristics to zenavif
-pub(crate) fn convert_transfer(trc: Rav1dTransferCharacteristics) -> TransferCharacteristics {
-    match trc {
-        Rav1dTransferCharacteristics::BT709 => TransferCharacteristics::BT709,
-        Rav1dTransferCharacteristics::SMPTE2084 => TransferCharacteristics::SMPTE2084,
-        Rav1dTransferCharacteristics::HLG => TransferCharacteristics::HLG,
-        Rav1dTransferCharacteristics::SRGB => TransferCharacteristics::SRGB,
-        _ => TransferCharacteristics::UNKNOWN,
-    }
-}
-
-/// Convert rav1d-safe MatrixCoefficients to zenavif
-pub(crate) fn convert_matrix(mtrx: Rav1dMatrixCoefficients) -> MatrixCoefficients {
-    match mtrx {
-        Rav1dMatrixCoefficients::Identity => MatrixCoefficients::IDENTITY,
-        Rav1dMatrixCoefficients::BT709 => MatrixCoefficients::BT709,
-        Rav1dMatrixCoefficients::BT2020NCL => MatrixCoefficients::BT2020_NCL,
-        Rav1dMatrixCoefficients::BT601 => MatrixCoefficients::BT601,
-        _ => MatrixCoefficients::UNKNOWN,
-    }
-}
+use rav1d_safe::{ColorRange as Rav1dColorRange, PixelLayout};
 
 /// Convert rav1d-safe ColorRange to zenavif
 pub(crate) fn convert_color_range(range: Rav1dColorRange) -> ColorRange {
@@ -95,8 +58,9 @@ pub(crate) fn color_fields_from_container(
             transfer_characteristics,
             ..
         }) => (
-            ColorPrimaries(*color_primaries as u8),
-            TransferCharacteristics(*transfer_characteristics as u8),
+            u8::try_from(*color_primaries).map_or(ColorPrimaries::UNKNOWN, ColorPrimaries),
+            u8::try_from(*transfer_characteristics)
+                .map_or(TransferCharacteristics::UNKNOWN, TransferCharacteristics),
         ),
         _ => (fallback_primaries, fallback_transfer),
     };
@@ -118,10 +82,57 @@ pub(crate) fn resolved_matrix_from_nclx(
         Some(zenavif_parse::ColorInformation::Nclx {
             matrix_coefficients,
             ..
-        }) if cicp_resolve::is_resolvable_hint(*matrix_coefficients as u8) => {
-            Some(*matrix_coefficients as u8)
-        }
+        }) => u8::try_from(*matrix_coefficients)
+            .ok()
+            .filter(|&mc| cicp_resolve::is_resolvable_hint(mc))
+            .or(Some(cicp_resolve::AVIF_DEFAULT_MC)),
         _ => Some(cicp_resolve::AVIF_DEFAULT_MC),
     };
     cicp_resolve::resolve(matrix_coefficients.0, color_primaries.0, hint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nclx_u16_overflow_does_not_truncate_to_identity_or_known_codes() {
+        let nclx_identity_wrap = zenavif_parse::ColorInformation::Nclx {
+            color_primaries: 0x0101,
+            transfer_characteristics: 0x010D,
+            matrix_coefficients: 0x0100,
+            full_range: false,
+        };
+        let resolved = resolved_matrix_from_nclx(
+            MatrixCoefficients::UNKNOWN,
+            ColorPrimaries::BT709,
+            Some(&nclx_identity_wrap),
+        )
+        .unwrap();
+        assert_eq!(resolved, ResolvedMatrix::Bt601);
+
+        let nclx_bt709_wrap = zenavif_parse::ColorInformation::Nclx {
+            color_primaries: 0x0101,
+            transfer_characteristics: 0x010D,
+            matrix_coefficients: 0x0101,
+            full_range: false,
+        };
+        let resolved_709 = resolved_matrix_from_nclx(
+            MatrixCoefficients::UNKNOWN,
+            ColorPrimaries::BT709,
+            Some(&nclx_bt709_wrap),
+        )
+        .unwrap();
+        assert_eq!(resolved_709, ResolvedMatrix::Bt601);
+
+        let (cp, tc, icc) = color_fields_from_container(
+            Some(&nclx_identity_wrap),
+            None,
+            ColorPrimaries::BT709,
+            TransferCharacteristics::SRGB,
+        );
+        assert_eq!(cp, ColorPrimaries::UNKNOWN);
+        assert_eq!(tc, TransferCharacteristics::UNKNOWN);
+        assert!(icc.is_none());
+    }
 }

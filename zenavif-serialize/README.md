@@ -12,7 +12,7 @@ Since 2026-07-16 the crate is developed in the [imazen/zenavif](https://github.c
 
 ```toml
 [dependencies]
-zenavif-serialize = "0.2.0"
+zenavif-serialize = "0.2.1"
 ```
 
 Compress your pixels with an AV1 encoder first, then wrap the single-keyframe bitstream in one call:
@@ -76,21 +76,19 @@ assumed:
 
 - **Pass the raw AV1 OBU bitstream for a single keyframe, with the sequence
   header OBU in-band.** The serializer copies the bytes verbatim into the image
-  data extent with no parsing or validation (`IlocExtent { data: color_av1_data }`,
-  `src/lib.rs:598`), and the still path stores no separate sequence header — the
-  `av1C` box it writes is the 4-byte config record only, no `configOBUs`
-  (`src/boxes.rs`, length `BASIC_BOX_SIZE + 4`). Decoders read the sequence
-  header from the payload, so it must be present there.
+  data extent (`IlocExtent`), and the still path stores only the 4-byte `av1C`
+  config record without `configOBUs`. Decoders read the sequence header from the
+  payload, so it must be present there.
 - **No external framing** — no length prefix, no Annex-B start codes. Bytes go in
   exactly as the AV1 encoder emitted them for one frame.
-- **Dimensions and `depth_bits` are passed as arguments, not parsed** (→ `ispe`
-  and `pixi`), and must match how the bitstream was encoded. `depth_bits` must be
-  `8`, `10`, or `12` (`src/lib.rs:536`).
-- **The `av1C` config record is built from the builder settings, not extracted
-  from the bitstream** — `set_monochrome` / `set_chroma_subsampling` /
-  `set_seq_profile` plus the depth determine its fields. Strict decoders (Chrome)
-  validate `av1C` against the in-band sequence header, so those settings must
-  agree with how the frame was encoded.
+- **Dimensions (`ispe`) always come from the passed `width` / `height`
+  arguments, while `av1C` and `pixi` derive from the in-band Sequence Header
+  OBU when readable.** `depth_bits` must still be `8`, `10`, or `12`. When
+  `color_av1_data` contains a readable `OBU_SEQUENCE_HEADER`, the serializer
+  derives `av1C` (profile, level, tier, bit depth, monochrome, chroma
+  subsampling, sample position) and `pixi` channel count/depth from it;
+  `depth_bits` and builder settings (`set_monochrome`, `set_chroma_subsampling`,
+  `set_seq_profile`) serve as fallbacks when no sequence header can be parsed.
 - **Optional `alpha_av1_data`** is a separately-encoded **monochrome** AV1
   bitstream for the alpha plane (`rav1e`'s `Cs400` / "YUV400"), under the same
   raw-OBU contract.

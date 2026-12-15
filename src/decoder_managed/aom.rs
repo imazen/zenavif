@@ -76,7 +76,7 @@ pub(crate) fn build_aom_frame_info(
             _ => ChromaSampling::Cs420,
         }
     };
-    let matrix_coefficients = MatrixCoefficients(fd.matrix_coefficients as u8);
+    let matrix_coefficients = MatrixCoefficients(u8::try_from(fd.matrix_coefficients).unwrap_or(2));
     let color_range = if fd.full_range {
         ColorRange::Full
     } else {
@@ -85,8 +85,8 @@ pub(crate) fn build_aom_frame_info(
     let (color_primaries, transfer_characteristics, icc_profile) = color_fields_from_container(
         props.nclx,
         props.color,
-        ColorPrimaries(fd.color_primaries as u8),
-        TransferCharacteristics(fd.transfer_characteristics as u8),
+        ColorPrimaries(u8::try_from(fd.color_primaries).unwrap_or(2)),
+        TransferCharacteristics(u8::try_from(fd.transfer_characteristics).unwrap_or(2)),
     );
 
     Ok(ImageInfo {

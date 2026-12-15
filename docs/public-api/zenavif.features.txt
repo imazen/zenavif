@@ -13,29 +13,28 @@
 #   pub types (struct/enum/trait/alias)        94
 #   pub consts/statics                         40
 #   free functions                             32
-#   inherent methods                          252
+#   inherent methods                          250
 #   struct fields                             238
 #   enum variants                              83
-#   re-exports                                  4
+#   re-exports                                  3
 #   trait roster entries (type × trait)       296
 #   auto-trait-complete types                  66
 #   auto-trait exceptions                       8
 #
 # per-module pub lines:
 #   (root)                          414
-#   backend_router                   79
+#   backend_router                   76
 #   backend_tuner                   132
 #   heuristics                        1
 #   media                            50
 #   two_pass                         22
 #   two_pass_zensim                  52
 
-## items (723 lines)
+## items (720 lines)
 
 pub use StopToken
 pub use zenpsy_api
 pub mod backend_router
-pub use backend_router::SvtEnhancement
 pub use backend_router::SvtFilmGrainConfig
 pub enum backend_router::BackendSelection
 pub backend_router::BackendSelection::Automatic
@@ -100,7 +99,6 @@ pub fn backend_router::ResolvedRoute::input_kind(&self) -> backend_router::Still
 pub fn backend_router::ResolvedRoute::reason(&self) -> backend_router::RouteReason
 pub fn backend_router::ResolvedRoute::reports(&self) -> &[backend_router::BackendSupportReport]
 pub fn backend_router::ResolvedRoute::request(&self) -> backend_router::RoutingRequest
-pub fn backend_router::ResolvedRoute::svt_enhancements(&self) -> svtav1_encoder::enhancements::ZenEnhancements
 pub const fn backend_router::ResolvedRoute::version(&self) -> u32
 pub fn backend_router::ResolvedRoute::cache_key(&self, &str, [u8; 32]) -> core::result::Result<[u8; 32], backend_router::RouteError>
 pub fn backend_router::ResolvedRoute::from_replay_json(&str, &str) -> core::result::Result<Self, backend_router::RouteError>
@@ -114,7 +112,6 @@ pub backend_router::RoutingRequest::policy: backend_router::StillPolicy
 pub fn backend_router::RoutingRequest::with_backend(self, backend_router::BackendSelection) -> Self
 pub fn backend_router::RoutingRequest::with_effort(self, backend_router::Effort) -> Self
 pub fn backend_router::RoutingRequest::with_policy(self, backend_router::StillPolicy) -> Self
-pub fn backend_router::RoutingRequest::with_svt_enhancement(self, svtav1_encoder::enhancements::ZenEnhancement) -> Self
 pub fn backend_router::query_still_backends(&EncoderConfig, impl core::convert::Into<backend_router::StillInput>) -> alloc::vec::Vec<backend_router::BackendSupportReport>
 pub mod backend_tuner
 pub mod backend_tuner::contract

@@ -169,6 +169,8 @@ jobs:
       # (up from 448) with no new failures.
       - name: Test (AV1 backend seams — aom decode + svt-rs encode + aom encode)
         run: cargo nextest run --profile ci --features inventory,zenav1-aom,zenav1-aom-encode,encode,encode-imazen,zenav1-svt,target-quality,encode-mono --no-fail-fast
+      - name: Test resolved_routing without __expert
+        run: cargo test --locked --features zenav1-svt,routing-replay,encode-mono --test resolved_routing
       - name: Assert the aom encode gate actually ran
         shell: bash
         run: |

@@ -1,12 +1,20 @@
 # Changelog
 
-## Unreleased
+## [Unreleased]
 
-**Next release from main is 0.7.0** — the breaking error-API migrations below
-(`feat(error)!` `At<Error>` returns + the CategorizedError taxonomy) are already
-on main; the manifest is pre-bumped so a publish from head cannot ship them as
-a 0.6.x patch. **0.6.3 (the size=0-box fix, imazen/zenavif#16) must be published
-from commit `c36b822`**, the pre-break release-prep point (CI green there).
+## [0.7.1] - 2026-12-14
+
+### Added
+- Sparse sans-I/O box header (`BoxHeader`) and metadata parser API (`sparse`), unified `meta_graph` item-graph parsing, and `SeekableAnimationParser`.
+
+### Changed
+- Encapsulate `BoxHeader` and eliminate unbudgeted `idat` copies; binary-search `mdat` extents and release dead track `idat` storage earlier.
+- Exclude `examples/*.rs` from the published `.crate` package `include` list.
+
+### Fixed
+- Harden eager parser memory budgets (`moov`+`idat` constructor peak, exact-size `idat` accounting, `stts`/EXIF/layer/`iloc` DAG bounds), strict `clap` validation, 2D overlay mono coverage bounds, and `EINTR` retries on box reads.
+
+## [0.7.0] - 2026-12-10
 
 ### Fixed
 - Derive finite animation play counts from track and edit-list durations instead of treating every repeating edit list as infinite (`ca4befd3`).
