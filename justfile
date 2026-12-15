@@ -94,7 +94,7 @@ test-media:
 # The 48-file lossless AV1 corpus (not committed; see
 # docs/av1-media-corpus.pointer.md) through Av1VideoDecoder.
 media-corpus dir="/mnt/v/input/zenavif/av1-media-corpus-2026-10-15":
-    ZENAVIF_AV1_MEDIA_CORPUS={{dir}} cargo test --features _media-corpus --test media_corpus
+    ZENAVIF_AV1_MEDIA_CORPUS={{dir}} cargo test --features media --test media_corpus -- --ignored
 
 # Compile the MP4 byte-window fuzzer without running a fuzz campaign.
 check-mp4-fuzz:
@@ -348,7 +348,7 @@ verify-linku: generate-linku-references test-linku
 # Native runtime-SIMD comparisons; full output retained under ~/tmp.
 arm-tiers-macos bench="tier_isolation":
     mkdir -p "$HOME/tmp"
-    CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4 TMPDIR="$HOME/tmp" nice -n 19 cargo bench -p zenavif --features _dev --bench '{{bench}}' -- --cpu-policy=unrestricted --format=llm > "$HOME/tmp/zenavif-{{bench}}.log" 2>&1
+    RUSTFLAGS="--cfg zenavif_dev" CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4 TMPDIR="$HOME/tmp" nice -n 19 cargo bench -p zenavif --bench '{{bench}}' -- --cpu-policy=unrestricted --format=llm > "$HOME/tmp/zenavif-{{bench}}.log" 2>&1
 
 arm-encode-integration-macos:
     mkdir -p "$HOME/tmp"

@@ -9,44 +9,7 @@ use crate::image::{
     ChromaSampling, ColorPrimaries, ColorRange, MatrixCoefficients, TransferCharacteristics,
 };
 use crate::yuv_convert::YuvRange;
-use rav1d_safe::{
-    ColorPrimaries as Rav1dColorPrimaries, ColorRange as Rav1dColorRange,
-    MatrixCoefficients as Rav1dMatrixCoefficients, PixelLayout,
-    TransferCharacteristics as Rav1dTransferCharacteristics,
-};
-
-/// Convert rav1d-safe ColorPrimaries to zenavif ColorPrimaries
-pub(crate) fn convert_color_primaries(pri: Rav1dColorPrimaries) -> ColorPrimaries {
-    match pri {
-        Rav1dColorPrimaries::BT709 => ColorPrimaries::BT709,
-        Rav1dColorPrimaries::BT2020 => ColorPrimaries::BT2020,
-        Rav1dColorPrimaries::BT601 => ColorPrimaries::BT601,
-        Rav1dColorPrimaries::SMPTE240 => ColorPrimaries::SMPTE240,
-        _ => ColorPrimaries::UNKNOWN,
-    }
-}
-
-/// Convert rav1d-safe TransferCharacteristics to zenavif
-pub(crate) fn convert_transfer(trc: Rav1dTransferCharacteristics) -> TransferCharacteristics {
-    match trc {
-        Rav1dTransferCharacteristics::BT709 => TransferCharacteristics::BT709,
-        Rav1dTransferCharacteristics::SMPTE2084 => TransferCharacteristics::SMPTE2084,
-        Rav1dTransferCharacteristics::HLG => TransferCharacteristics::HLG,
-        Rav1dTransferCharacteristics::SRGB => TransferCharacteristics::SRGB,
-        _ => TransferCharacteristics::UNKNOWN,
-    }
-}
-
-/// Convert rav1d-safe MatrixCoefficients to zenavif
-pub(crate) fn convert_matrix(mtrx: Rav1dMatrixCoefficients) -> MatrixCoefficients {
-    match mtrx {
-        Rav1dMatrixCoefficients::Identity => MatrixCoefficients::IDENTITY,
-        Rav1dMatrixCoefficients::BT709 => MatrixCoefficients::BT709,
-        Rav1dMatrixCoefficients::BT2020NCL => MatrixCoefficients::BT2020_NCL,
-        Rav1dMatrixCoefficients::BT601 => MatrixCoefficients::BT601,
-        _ => MatrixCoefficients::UNKNOWN,
-    }
-}
+use rav1d_safe::{ColorRange as Rav1dColorRange, PixelLayout};
 
 /// Convert rav1d-safe ColorRange to zenavif
 pub(crate) fn convert_color_range(range: Rav1dColorRange) -> ColorRange {

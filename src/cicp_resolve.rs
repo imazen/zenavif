@@ -39,7 +39,7 @@ pub(crate) const AVIF_DEFAULT_MC: u8 = 6;
 /// Whether `mc` can serve as a resolution hint (it must itself be a
 /// non-unspecified, non-reserved code point).
 pub(crate) fn is_resolvable_hint(mc: u8) -> bool {
-    !matches!(mc, 2 | 3 | 15..)
+    !matches!(mc, 2 | 3 | 18..)
 }
 
 /// A resolved, implementable conversion recipe.
@@ -119,6 +119,15 @@ pub(crate) fn resolve(mc: u8, cp: u8, hint_mc: Option<u8>) -> Result<ResolvedMat
         14 => Err(at!(Error::Unsupported(
             "matrix_coefficients=14 (ICtCp) is not implemented; refusing to mis-decode as YCbCr"
         ))),
+        15 => Err(at!(Error::Unsupported(
+            "matrix_coefficients=15 (IPT-C2) is not implemented; refusing to mis-decode as YCbCr"
+        ))),
+        16 => Err(at!(Error::Unsupported(
+            "matrix_coefficients=16 (YCgCo-Re) is not implemented; refusing to mis-decode as YCbCr"
+        ))),
+        17 => Err(at!(Error::Unsupported(
+            "matrix_coefficients=17 (YCgCo-Ro) is not implemented; refusing to mis-decode as YCbCr"
+        ))),
         12 | 13 => {
             if mc == 13 {
                 // Derivation may succeed, but constant-luminance math
@@ -134,11 +143,11 @@ pub(crate) fn resolve(mc: u8, cp: u8, hint_mc: Option<u8>) -> Result<ResolvedMat
                 kb: kb as f32,
             }))
         }
-        // 2 = unspecified; 3 and 15.. are reserved. A valid hint (the
+        // 2 = unspecified; 3 and 18.. are reserved. A valid hint (the
         // container nclx matrix) resolves them; otherwise this is an
         // honest error, never a silent BT.601 guess.
-        2 | 3 | 15.. => match hint_mc {
-            Some(h) if h != 2 && h != 3 && h < 15 => resolve(h, cp, None),
+        2 | 3 | 18.. => match hint_mc {
+            Some(h) if is_resolvable_hint(h) => resolve(h, cp, None),
             _ => Err(at!(Error::Unsupported(
                 "matrix_coefficients is unspecified/reserved and no container nclx hint is \
                  available; cannot pick a YUV matrix without silent chroma corruption"
@@ -233,11 +242,17 @@ mod tests {
 
     #[test]
     fn unimplemented_math_errors_loudly() {
-        for mc in [8u8, 10, 11, 14] {
-            let err = resolve(mc, 1, None).unwrap_err().to_string();
+        for mc in [8u8, 10, 11, 13, 14, 15, 16, 17] {
+            assert!(is_resolvable_hint(mc), "MC={mc} must be a resolvable hint");
+            let err_direct = resolve(mc, 1, Some(1)).unwrap_err().to_string();
             assert!(
-                err.contains(&format!("matrix_coefficients={mc}")),
-                "error must name the code point: {err}"
+                err_direct.contains(&format!("matrix_coefficients={mc}")),
+                "direct MC={mc} error must name the code point: {err_direct}"
+            );
+            let err_hint = resolve(2, 1, Some(mc)).unwrap_err().to_string();
+            assert!(
+                err_hint.contains(&format!("matrix_coefficients={mc}")),
+                "hint MC={mc} error must name the code point rather than falling back: {err_hint}"
             );
         }
     }
@@ -248,15 +263,96 @@ mod tests {
         assert_eq!(resolve(2, 1, Some(1)).unwrap(), ResolvedMatrix::Bt709);
         assert_eq!(resolve(2, 1, Some(0)).unwrap(), ResolvedMatrix::Identity);
         // Hint that is itself unspecified/reserved does not count.
-        assert!(resolve(2, 1, Some(2)).is_err());
-        assert!(resolve(2, 1, Some(3)).is_err());
+        for bad_hint in [2u8, 3, 18, 255] {
+            assert!(!is_resolvable_hint(bad_hint));
+            assert!(resolve(2, 1, Some(bad_hint)).is_err());
+        }
         // No hint: loud error naming the situation.
         let err = resolve(2, 1, None).unwrap_err().to_string();
         assert!(err.contains("unspecified"), "got {err}");
         // Reserved codes behave like unspecified.
         assert_eq!(resolve(3, 1, Some(9)).unwrap(), ResolvedMatrix::Bt2020Ncl);
-        assert!(resolve(15, 1, None).is_err());
+        assert!(resolve(18, 1, None).is_err());
         assert!(resolve(255, 1, None).is_err());
+    }
+
+    #[cfg(feature = "media-encode")]
+    fn encode_rav1e_avif_no_nclx(mc: zenrav1e::color::MatrixCoefficients) -> Vec<u8> {
+        let mut cfg = zenrav1e::EncoderConfig::with_speed_preset(10);
+        cfg.width = 16;
+        cfg.height = 16;
+        cfg.bit_depth = 8;
+        cfg.chroma_sampling = zenrav1e::color::ChromaSampling::Cs444;
+        cfg.pixel_range = zenrav1e::color::PixelRange::Full;
+        cfg.still_picture = true;
+        cfg.quantizer = 20;
+        cfg.min_quantizer = 20;
+        cfg.color_description = Some(zenrav1e::color::ColorDescription {
+            color_primaries: zenrav1e::color::ColorPrimaries::BT709,
+            transfer_characteristics: zenrav1e::color::TransferCharacteristics::SRGB,
+            matrix_coefficients: mc,
+        });
+        let mut ctx: zenrav1e::Context<u8> = zenrav1e::Config::new()
+            .with_encoder_config(cfg)
+            .new_context()
+            .unwrap();
+        let mut frame = ctx.new_frame();
+        for (plane_idx, val) in [(0usize, 128u8), (1, 200), (2, 40)] {
+            let mut slice = frame.planes[plane_idx].mut_slice(Default::default());
+            for row in slice.rows_iter_mut().take(16) {
+                row[..16].fill(val);
+            }
+        }
+        ctx.send_frame(frame).unwrap();
+        ctx.flush();
+        let pkt = loop {
+            match ctx.receive_packet() {
+                Ok(p) => break p,
+                Err(zenrav1e::EncoderStatus::Encoded) => {}
+                Err(e) => panic!("unexpected zenrav1e status: {e:?}"),
+            }
+        };
+        zenavif_serialize::serialize_to_vec(&pkt.data, None, 16, 16, 8)
+    }
+
+    #[cfg(feature = "media-encode")]
+    #[test]
+    fn raw_bitstream_cicp_ycgco_refused_and_smpte240_preserved() {
+        let ycgco_avif = encode_rav1e_avif_no_nclx(zenrav1e::color::MatrixCoefficients::YCgCo);
+        let err = crate::decode(&ycgco_avif).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err.error(), Error::Unsupported(_))
+                && (msg.contains("matrix_coefficients=8") || msg.contains("YCgCo")),
+            "expected Unsupported YCgCo refusal, got: {err:?} ({msg})"
+        );
+
+        let smpte240_avif =
+            encode_rav1e_avif_no_nclx(zenrav1e::color::MatrixCoefficients::SMPTE240);
+        let (decoded_240, info_240) =
+            crate::ManagedAvifDecoder::new(&smpte240_avif, &crate::DecoderConfig::default())
+                .unwrap()
+                .decode_full(&enough::Unstoppable)
+                .unwrap();
+        assert_eq!(
+            info_240.matrix_coefficients,
+            crate::image::MatrixCoefficients::SMPTE240
+        );
+        let decoded_240_via_decode = crate::decode(&smpte240_avif).unwrap();
+        assert_eq!(
+            decoded_240.as_view().row(0),
+            decoded_240_via_decode.as_view().row(0)
+        );
+
+        let bt601_avif = encode_rav1e_avif_no_nclx(zenrav1e::color::MatrixCoefficients::BT601);
+        let decoded_601 = crate::decode(&bt601_avif).unwrap();
+
+        let view_240 = decoded_240.as_view();
+        let view_601 = decoded_601.as_view();
+        assert!(
+            (0..decoded_240.height()).any(|r| view_240.row(r) != view_601.row(r)),
+            "SMPTE 240M pixels must remain distinct from BT.601 on saturated chroma"
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 # zenavif public API — doc(hidden) items and excluded-feature surface
-# excluded features: __expert,_dev,_media-corpus
+# excluded features: __expert
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,19 +9,19 @@
 
 ## summary
 #
-#   pub modules                                11
-#   pub types (struct/enum/trait/alias)        20
+#   pub modules                                 5
+#   pub types (struct/enum/trait/alias)        17
 #   pub consts/statics                         19
-#   free functions                             45
-#   inherent methods                          119
-#   struct fields                              50
-#   enum variants                              45
+#   free functions                             20
+#   inherent methods                          110
+#   struct fields                              48
+#   enum variants                              36
 #   re-exports                                  6
-#   trait roster entries (type × trait)       127
-#   auto-trait-complete types                  16
+#   trait roster entries (type × trait)       110
+#   auto-trait-complete types                  13
 #
 # per-module pub lines:
-#   (root)                           49
+#   (root)                           43
 #   backend_router                    9
 #   backend_tuner                     1
 #   expert                           34
@@ -29,17 +29,11 @@
 #   media                             1
 #   palette_gate                     16
 #   q0_head                           3
-#   simd                              4
 #   sweep                           101
 #   two_pass                          1
 #   two_pass_zensim                   4
-#   yuv_convert                      38
-#   yuv_convert_fast                  1
-#   yuv_convert_libyuv                3
-#   yuv_convert_libyuv_autovec        1
-#   yuv_convert_libyuv_simd           1
 
-## items (308 lines)
+## items (254 lines)
 
 #[non_exhaustive] pub enum sweep::KnobProbe
 #[non_exhaustive] pub struct expert::InternalParams
@@ -67,9 +61,6 @@ pub enum PalettePreference [also: palette_gate]
 pub enum PartitionBudget [also: fast_heads]
 pub enum TxBudget [also: fast_heads]
 pub enum sweep::QualityGrid
-pub enum yuv_convert::ChromaSubsampling
-pub enum yuv_convert::YuvMatrix
-pub enum yuv_convert::YuvRange
 pub fn AvifCustomParams::assert_fields_are_eq(&self)
 pub fn ColorPrimaries::assert_fields_are_eq(&self)
 pub fn DecoderConfig::cpu_flags_mask(self, u32) -> Self
@@ -148,10 +139,6 @@ pub fn palette_gate::palette_gate_for_rgb8(&[u8], u32, u32, core::option::Option
 pub fn palette_gate::palette_gate_threshold(u8) -> f32
 pub fn q0_head::predict_q0_for_rgb8(&[u8], u32, u32, f64, u8, core::option::Option<&zenanalyze_api::Offer<'_>>) -> core::option::Option<f32>
 pub fn q0_head::predict_q0_from_features(&[f32; 8], f32, u8, u64) -> core::option::Option<f32>
-pub fn simd::avg_8bpc(&mut [u8], usize, &[i16], &[i16], usize, usize)
-pub fn simd::avg_8bpc_avx2(archmage::tokens::generated::x86::Desktop64, &mut [u8], usize, &[i16], &[i16], usize, usize)
-pub fn simd::avg_8bpc_scalar(&mut [u8], usize, &[i16], &[i16], usize, usize)
-pub fn simd::unpremultiply8_dispatch(&mut [rgb::formats::rgba::Rgba<u8>])
 pub fn sweep::DroppedAxis::clone(&self) -> Self
 pub fn sweep::DroppedAxis::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn sweep::KnobProbe::apply(self, EncoderConfig) -> EncoderConfig
@@ -201,47 +188,11 @@ pub fn sweep::compute_tier(&EncoderConfig) -> u8
 pub fn sweep::config_from_cell_id(&str, f32) -> core::result::Result<EncoderConfig, alloc::string::String>
 pub fn sweep::feature_columns() -> &'static [&'static str]
 pub fn sweep::fingerprint(&EncoderConfig) -> u64
-pub fn yuv_convert::ChromaSubsampling::clone(&self) -> Self
-pub fn yuv_convert::ChromaSubsampling::eq(&self, &Self) -> bool
-pub fn yuv_convert::ChromaSubsampling::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub fn yuv_convert::YuvMatrix::clone(&self) -> Self
-pub fn yuv_convert::YuvMatrix::eq(&self, &Self) -> bool
-pub fn yuv_convert::YuvMatrix::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub fn yuv_convert::YuvRange::clone(&self) -> Self
-pub fn yuv_convert::YuvRange::eq(&self, &Self) -> bool
-pub fn yuv_convert::YuvRange::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub fn yuv_convert::yuv420_to_rgb16_strip(&[u16], usize, &[u16], usize, &[u16], usize, usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, u8, &mut [rgb::formats::rgb::Rgb<u16>])
-pub fn yuv_convert::yuv420_to_rgb8(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> imgref::ImgVec<rgb::RGB8>
-pub fn yuv_convert::yuv420_to_rgb8_strip(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, &mut [rgb::RGB8])
-pub fn yuv_convert::yuv420_to_rgba16_strip(&[u16], usize, &[u16], usize, &[u16], usize, usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, u8, &mut [rgb::formats::rgba::Rgba<u16>])
-pub fn yuv_convert::yuv420_to_rgba8_strip(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, &mut [rgb::formats::rgba::Rgba<u8>])
-pub fn yuv_convert::yuv422_to_rgb16_strip(&[u16], usize, &[u16], usize, &[u16], usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, u8, &mut [rgb::formats::rgb::Rgb<u16>])
-pub fn yuv_convert::yuv422_to_rgb8(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> imgref::ImgVec<rgb::RGB8>
-pub fn yuv_convert::yuv422_to_rgb8_strip(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, &mut [rgb::RGB8])
-pub fn yuv_convert::yuv422_to_rgba16_strip(&[u16], usize, &[u16], usize, &[u16], usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, u8, &mut [rgb::formats::rgba::Rgba<u16>])
-pub fn yuv_convert::yuv422_to_rgba8_strip(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, &mut [rgb::formats::rgba::Rgba<u8>])
-pub fn yuv_convert::yuv444_to_rgb16_strip(&[u16], usize, &[u16], usize, &[u16], usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, u8, &mut [rgb::formats::rgb::Rgb<u16>])
-pub fn yuv_convert::yuv444_to_rgb8(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> imgref::ImgVec<rgb::RGB8>
-pub fn yuv_convert::yuv444_to_rgb8_strip(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, &mut [rgb::RGB8])
-pub fn yuv_convert::yuv444_to_rgba16_strip(&[u16], usize, &[u16], usize, &[u16], usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, u8, &mut [rgb::formats::rgba::Rgba<u16>])
-pub fn yuv_convert::yuv444_to_rgba8_strip(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix, &mut [rgb::formats::rgba::Rgba<u8>])
-pub fn yuv_convert_fast::yuv420_to_rgb8_fast(archmage::tokens::generated::x86::Desktop64, &[u8], usize, &[u8], usize, &[u8], usize, usize, usize) -> imgref::ImgVec<rgb::RGB8>
-pub fn yuv_convert_libyuv::yuv420_to_rgb8(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> core::option::Option<imgref::ImgVec<rgb::RGB8>>
-pub fn yuv_convert_libyuv::yuv422_to_rgb8(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> core::option::Option<imgref::ImgVec<rgb::RGB8>>
-pub fn yuv_convert_libyuv::yuv444_to_rgb8(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> core::option::Option<imgref::ImgVec<rgb::RGB8>>
-pub fn yuv_convert_libyuv_autovec::yuv420_to_rgb8_autovec(&[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> core::option::Option<imgref::ImgVec<rgb::RGB8>>
-pub fn yuv_convert_libyuv_simd::yuv420_to_rgb8_simd(archmage::tokens::generated::x86::Desktop64, &[u8], usize, &[u8], usize, &[u8], usize, usize, usize, yuv_convert::YuvRange, yuv_convert::YuvMatrix) -> core::option::Option<imgref::ImgVec<rgb::RGB8>>
 pub mod expert
 pub mod fast_heads
 pub mod palette_gate
 pub mod q0_head
-pub mod simd
 pub mod sweep
-pub mod yuv_convert
-pub mod yuv_convert_fast
-pub mod yuv_convert_libyuv
-pub mod yuv_convert_libyuv_autovec
-pub mod yuv_convert_libyuv_simd
 pub struct FastTierBudgets [also: fast_heads]
 pub struct sweep::DroppedAxis
 pub struct sweep::SweepAxes
@@ -338,19 +289,8 @@ pub sweep::SweepPlan::duplicates_merged: usize
 pub sweep::SweepPlan::invalid_skipped: alloc::vec::Vec<alloc::string::String>
 pub sweep::SweepPlan::over_budget: bool
 pub sweep::SweepPlan::q_coarsenings: u32
-pub yuv_convert::ChromaSubsampling::Cs420
-pub yuv_convert::ChromaSubsampling::Cs422
-pub yuv_convert::ChromaSubsampling::Cs444
-pub yuv_convert::YuvMatrix::Bt2020
-pub yuv_convert::YuvMatrix::Bt601
-pub yuv_convert::YuvMatrix::Bt709
-pub yuv_convert::YuvMatrix::Custom
-pub yuv_convert::YuvMatrix::Custom::kb: f32
-pub yuv_convert::YuvMatrix::Custom::kr: f32
-pub yuv_convert::YuvRange::Full
-pub yuv_convert::YuvRange::Limited
 
-## trait impls (62 types)
+## trait impls (59 types)
 
 Av1Backend: TrivialClone
 ChromaSampling: TrivialClone
@@ -411,10 +351,7 @@ sweep::SweepCell: Clone, Debug
 sweep::SweepPlan: Clone, Debug
 two_pass::TwoPassMetric: TrivialClone
 two_pass_zensim::LatticePolicy: TrivialClone
-yuv_convert::ChromaSubsampling: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
-yuv_convert::YuvMatrix: Clone, Copy, Debug, PartialEq, TrivialClone
-yuv_convert::YuvRange: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 
 ## auto traits
 
-16 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+13 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

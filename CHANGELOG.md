@@ -22,7 +22,8 @@
 
 ### Changed and fixed
 
-- Resolve published crates.io codec backends (`rav1d-safe 0.8.1`, `zenrav1e 0.2.1`, `zenav1-svt 0.2.0`, `zenav1-aom-decode 0.2.0`, `zenav1-aom-encode 0.2.0`) and workspace crates; trim `/tests/**`, `/benches/**`, `/examples/**` from published `.crate` `include` lists.
+- Resolve published crates.io codec backends (`rav1d-safe 0.8.1`, `zenrav1e 0.2.1`, `zenav1-svt 0.2.0`, `zenav1-aom-decode 0.2.0`, `zenav1-aom-encode 0.2.0`), `zenpredict 0.2.0`, and workspace crates; trim `/tests/**`, `/benches/**`, `/examples/**` from published `.crate` `include` lists, and hide internal `_dev` (`cfg(zenavif_dev)`) / `_media-corpus` (`#[ignore]`) gates from published manifests.
+- Preserve raw AV1 bitstream CICP code points via `raw_color_info()`, add explicit H.273 v4 matrix refusals (`15..=17`: `IPT-C2`, `YCgCo-Re`, `YCgCo-Ro`), and refuse unimplemented `nclx` matrix hints (such as `YCgCo`) instead of falling back to BT.601.
 - Harden container, overlay, grid, `clap`, `idat`, and memory budgets across Wave 3B/3C, decode bit-depth `ExactDepth` tagging, and native `StopToken` re-export under `encode`.
 
 ### Details (pre-0.2.0 development notes)

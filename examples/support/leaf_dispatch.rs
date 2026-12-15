@@ -118,7 +118,7 @@ pub fn stream(data: &[u8]) -> Vec<u8> {
     bytes
 }
 
-#[cfg(feature = "_dev")]
+#[cfg(zenavif_dev)]
 #[allow(dead_code)] // Shared with the parity probe; parser benches do not emit witnesses.
 pub fn yuv_witnesses() -> Vec<(String, Vec<u8>)> {
     use rgb::Rgba;

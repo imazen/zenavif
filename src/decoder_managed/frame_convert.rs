@@ -8,9 +8,8 @@
 
 use super::ManagedAvifDecoder;
 use super::cicp_map::{
-    color_fields_from_container, convert_chroma_sampling, convert_color_primaries,
-    convert_color_range, convert_matrix, convert_transfer, resolved_matrix_from_nclx,
-    to_our_yuv_range,
+    color_fields_from_container, convert_chroma_sampling, convert_color_range,
+    resolved_matrix_from_nclx, to_our_yuv_range,
 };
 use super::metadata::MetadataSource;
 use super::plane_convert::{
@@ -236,14 +235,18 @@ pub(crate) fn build_rav1d_frame_info(
     props: ContainerProps<'_>,
     sup: FrameSupplements,
 ) -> ImageInfo {
-    let av1_color = primary.color_info();
-    let matrix_coefficients = convert_matrix(av1_color.matrix_coefficients);
-    let color_range = convert_color_range(av1_color.color_range);
+    let raw = primary.raw_color_info();
+    let matrix_coefficients = crate::image::MatrixCoefficients(raw.matrix_coefficients);
+    let color_range = if raw.full_range {
+        crate::image::ColorRange::Full
+    } else {
+        crate::image::ColorRange::Limited
+    };
     let (color_primaries, transfer_characteristics, icc_profile) = color_fields_from_container(
         props.nclx,
         props.color,
-        convert_color_primaries(av1_color.primaries),
-        convert_transfer(av1_color.transfer_characteristics),
+        crate::image::ColorPrimaries(raw.primaries),
+        crate::image::TransferCharacteristics(raw.transfer_characteristics),
     );
     let layout = primary.pixel_layout();
     ImageInfo {

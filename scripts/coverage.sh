@@ -36,7 +36,7 @@ COMBOS=(
   "autotune:auto-tune"
   "twopass:two-pass-butteraugli,encode-imazen"
   "zloop:two-pass-zensim"
-  "allsafe:zenav1-aom,encode,encode-imazen,encode-mono,encode-threading,zenav1-svt,target-quality,two-pass-butteraugli,two-pass-zensim,__expert,auto-tune,_dev"
+  "allsafe:zenav1-aom,encode,encode-imazen,encode-mono,encode-threading,zenav1-svt,target-quality,two-pass-butteraugli,two-pass-zensim,__expert,auto-tune"
   "all:ALLFEATURES"
 )
 

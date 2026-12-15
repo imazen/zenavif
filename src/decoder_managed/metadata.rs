@@ -6,10 +6,7 @@
 //! extraction, and the small container-query accessors.
 
 use super::ManagedAvifDecoder;
-use super::cicp_map::{
-    color_fields_from_container, convert_chroma_sampling, convert_color_primaries,
-    convert_color_range, convert_matrix, convert_transfer,
-};
+use super::cicp_map::{color_fields_from_container, convert_chroma_sampling};
 use crate::error::{Error, Result};
 use crate::image::{
     ChromaSampling, ColorPrimaries, ColorRange, ImageInfo, MatrixCoefficients,
@@ -102,14 +99,18 @@ impl ManagedAvifDecoder {
         let bit_depth = primary.bit_depth();
         let layout = primary.pixel_layout();
 
-        let av1_color = primary.color_info();
-        let matrix_coefficients = convert_matrix(av1_color.matrix_coefficients);
-        let color_range = convert_color_range(av1_color.color_range);
+        let raw = primary.raw_color_info();
+        let matrix_coefficients = MatrixCoefficients(raw.matrix_coefficients);
+        let color_range = if raw.full_range {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        };
 
         let (color_primaries, transfer_characteristics, icc_profile) = self.color_fields_for(
             MetadataSource::Primary,
-            convert_color_primaries(av1_color.primaries),
-            convert_transfer(av1_color.transfer_characteristics),
+            ColorPrimaries(raw.primaries),
+            TransferCharacteristics(raw.transfer_characteristics),
         );
 
         Ok(ImageInfo {

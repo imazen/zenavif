@@ -107,14 +107,14 @@ pub(crate) fn decode_av1_obu_with_config(
     let bit_depth = frame.bit_depth();
     let layout = frame.pixel_layout();
 
-    let color_info = frame.color_info();
-    let yuv_range = if matches!(color_info.color_range, rav1d_safe::ColorRange::Full) {
+    let raw = frame.raw_color_info();
+    let yuv_range = if raw.full_range {
         crate::yuv_convert::YuvRange::Full
     } else {
         crate::yuv_convert::YuvRange::Limited
     };
-    let mc = color_info.matrix_coefficients as u8;
-    let cp = color_info.primaries as u8;
+    let mc = raw.matrix_coefficients;
+    let cp = raw.primaries;
     // Raw OBUs have no container; these streams come out of AVIF files
     // (gain maps, auxiliaries), so the AVIF default disambiguates an
     // unspecified MC exactly as it would for the embedding file.

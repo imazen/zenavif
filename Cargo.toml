@@ -12,6 +12,9 @@ documentation = "https://docs.rs/zenavif"
 readme = "README.crates.md"
 include = ["/src/**", "/README.crates.md", "/CHANGELOG.md", "/LICENSE*"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zenavif_dev)'] }
+
 # Workspace: zenavif (this root package) + the absorbed container crates.
 # The fuzz packages and apidoc snapshot runners stay out via their own
 # [workspace] tables (self-exclusion is REQUIRED for zenavif-parse/fuzz:
@@ -428,7 +431,6 @@ zenavif-serialize = { path = "zenavif-serialize", version = "0.2.1" }
 [[bench]]
 name = "tier_isolation"
 harness = false
-required-features = ["_dev"]
 
 [[bench]]
 name = "decode_benchmark"
@@ -437,12 +439,10 @@ harness = false
 [[bench]]
 name = "yuv_conversion_benchmark"
 harness = false
-required-features = ["_dev"]
 
 [[bench]]
 name = "yuv_crate_comparison"
 harness = false
-required-features = ["_dev"]
 
 [[example]]
 name = "avif_probe"
@@ -462,43 +462,33 @@ required-features = ["encode-imazen"]
 
 [[example]]
 name = "accuracy_check"
-required-features = ["_dev"]
 
 [[example]]
 name = "benchmark_autovec"
-required-features = ["_dev"]
 
 [[example]]
 name = "benchmark_simd"
-required-features = ["_dev"]
 
 [[example]]
 name = "debug_accuracy"
-required-features = ["_dev"]
 
 [[example]]
 name = "debug_yuv_bilinear"
-required-features = ["_dev"]
 
 [[example]]
 name = "libyuv_benchmark"
-required-features = ["_dev"]
 
 [[example]]
 name = "test_yuv_bilinear"
-required-features = ["_dev"]
 
 [[example]]
 name = "verify_yuv_formula"
-required-features = ["_dev"]
 
 [[example]]
 name = "yuv_benchmark"
-required-features = ["_dev"]
 
 [[example]]
 name = "yuv_profile"
-required-features = ["_dev"]
 
 [[example]]
 name = "encode_sweep"
@@ -582,9 +572,6 @@ inventory = []
 media = ["dep:zencodec-media"]
 # `media::Av1VideoEncoder` over zenrav1e.
 media-encode = ["media", "dep:zenrav1e", "dep:svtav1", "svtav1/__expert", "dep:num-traits"]
-# Runs tests/media_corpus.rs against the 48-file lossless AV1 corpus, which is
-# not committed: `just media-corpus` points ZENAVIF_AV1_MEDIA_CORPUS at it.
-_media-corpus = ["media"]
 default = ["avx512"]
 # AVX-512 kernel tiers (v4x/v4) for the in-house YUV converters — safe,
 # runtime-dispatched (used only when the CPU reports support). Default-on;
@@ -693,8 +680,6 @@ __expert = ["encode-imazen", "ravif/__expert", "svtav1/__expert"]
 auto-tune = ["encode-imazen", "dep:zenpredict", "dep:zenanalyze", "dep:zenanalyze-api", "dep:serde_json"]
 # Enable zennode pipeline node definitions
 # zennode = ["dep:zennode"]
-# Expose internal YUV conversion modules for profiling/debugging. Not public API.
-_dev = ["archmage/testable_dispatch"]
 
 [profile.test]
 opt-level = 2
@@ -721,7 +706,6 @@ required-features = ["two-pass-butteraugli"]
 
 [[example]]
 name = "yuv_kernel_bench"
-required-features = ["_dev"]
 
 [[example]]
 name = "encode_backend_sweep"
@@ -733,12 +717,7 @@ required-features = ["encode", "zenav1-aom"]
 
 [patch.crates-io]
 # zencodec 0.2 / zencodec-io / zencodec-media / zenmeta / zenpng / zenanalyze /
-# zenanalyze-api are published and resolve from crates.io. What remains here
-# is unpublished:
-#
-# Optional research predictor: zenpredict 0.3.0 changed `Predictor::new` to
-# return `Result`; auto-tune (publish-blocked) still targets the 0.2 API.
-zenpredict = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2" }
+# zenanalyze-api / zenpredict 0.2.0 are published and resolve from crates.io.
 # Workspace member supplies zenavif-serialize 0.2.1 during in-repo development.
 zenavif-serialize = { path = "zenavif-serialize" }
 
@@ -754,7 +733,6 @@ zenavif-serialize = { path = "zenavif-serialize" }
 [[bench]]
 name = "unpremul_tiers"
 harness = false
-required-features = ["_dev"]
 
 [[example]]
 name = "cancel_latency"
@@ -783,7 +761,7 @@ required-features = ["media-encode"]
 
 [[test]]
 name = "media_corpus"
-required-features = ["_media-corpus"]
+required-features = ["media"]
 
 [[example]]
 name = "media_ivf"

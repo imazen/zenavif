@@ -26,7 +26,7 @@ fn main() {
             std::fs::write(out.join(format!("stream-{name}.raw")), streamed).unwrap();
         }
     }
-    #[cfg(feature = "_dev")]
+    #[cfg(zenavif_dev)]
     for (name, pixels) in workload::yuv_witnesses() {
         std::fs::write(out.join(format!("{name}.rgba")), pixels).unwrap();
     }

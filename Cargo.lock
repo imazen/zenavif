@@ -2695,7 +2695,7 @@ dependencies = [
  "zenpixels",
  "zenpixels-convert",
  "zenpng",
- "zenpredict",
+ "zenpredict 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "zenpredict-bake",
  "zenpsy-api",
  "zenrav1e",
@@ -2946,6 +2946,18 @@ dependencies = [
 [[package]]
 name = "zenpredict"
 version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6470acef02352e08e68f05cf80e5d66588844a366ad2038ad97beb8eb2bf652"
+dependencies = [
+ "archmage",
+ "bytemuck",
+ "libm",
+ "lz4_flex 0.14.2",
+]
+
+[[package]]
+name = "zenpredict"
+version = "0.2.0"
 source = "git+https://github.com/imazen/zenanalyze?rev=9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2#9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2"
 dependencies = [
  "archmage",
@@ -2963,7 +2975,7 @@ dependencies = [
  "lz4_flex 0.11.7",
  "serde",
  "serde_json",
- "zenpredict",
+ "zenpredict 0.2.0 (git+https://github.com/imazen/zenanalyze?rev=9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2)",
 ]
 
 [[package]]
@@ -3071,7 +3083,7 @@ dependencies = [
  "rgb",
  "thiserror 2.0.21",
  "zenpixels",
- "zenpredict",
+ "zenpredict 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "zenpsy-api",
 ]
 
