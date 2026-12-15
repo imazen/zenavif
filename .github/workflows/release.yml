@@ -127,7 +127,23 @@ jobs:
         bash scripts/download-avif-test-vectors.sh
         bash scripts/download-linku-samples.sh
 
+    - name: Run tests (zenavif, supported + expert features without _media-corpus or unsafe-asm)
+      if: steps.route.outputs.crate == 'zenavif'
+      run: |
+        set -euo pipefail
+        cargo test --locked -p zenavif --lib --tests --features inventory,media,media-encode,avx512,zenav1-aom,zenav1-aom-encode,encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,zenav1-svt,encode-asm,encode-threading,encode-imazen,encode-mono,auto-tune
+        cargo test --locked -p zenavif --features zenav1-svt,routing-replay,encode-mono --test resolved_routing
+        cargo test --locked -p zenavif --features __expert,encode,encode-imazen,zenav1-svt,zenav1-aom,zenav1-aom-encode,routing-replay,encode-mono --lib --test resolved_routing --test operating_points --test expert_internal_params
+
+    - name: Run tests (zenravif)
+      if: steps.route.outputs.crate == 'zenravif'
+      run: |
+        set -euo pipefail
+        cargo test --locked -p zenravif --features threading,stop,imazen,__expert
+        cargo check --locked -p zenravif --all-features --tests
+
     - name: Run tests
+      if: steps.route.outputs.crate != 'zenavif' && steps.route.outputs.crate != 'zenravif'
       env:
         CRATE: ${{ steps.route.outputs.crate }}
       run: cargo test --locked -p "$CRATE" --all-features
