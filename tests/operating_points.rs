@@ -1097,3 +1097,29 @@ fn svt_vmaf_and_film_grain_profiles_replay_as_typed_tunes() {
         witness(name, &bytes);
     }
 }
+
+#[cfg(all(feature = "encode-imazen", feature = "zenav1-aom-encode"))]
+#[test]
+fn aom_lossless_receipt_keeps_the_selected_cpu_used() {
+    let template = config();
+    let input = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
+    let rgb = sample(3);
+    let pixels = PixelView::from_bytes(&rgb, W, H, &formats::RGB8_SRGB).unwrap();
+    let params = EncodeParams::new()
+        .with_custom(
+            AvifCustomParams::new()
+                .with_backend(zenavif::Av1Backend::Zenav1Aom)
+                .with_chroma_subsampling(EncodeChromaSubsampling::Yuv444)
+                .with_color_model(zenavif::EncodeColorModel::Rgb),
+        )
+        .with_fidelity(Fidelity::Lossless)
+        .with_effort(Effort::codec_specific(0));
+    let point = template
+        .try_resolve_operating_point_with(&params, &input)
+        .unwrap();
+    assert_eq!(point.effective_native_effort(), Some(0));
+    let bytes = encode(&template, &params, pixels.clone());
+    let replay = point.apply_to_params(&EncodeParams::new());
+    assert!(encode(&template, &replay, pixels) == bytes);
+    witness("aom-lossless-cpu0", &bytes);
+}
