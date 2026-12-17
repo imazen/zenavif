@@ -39,6 +39,8 @@ pub struct AvifCustomParams {
     cdef: Option<bool>,
     #[cfg(feature = "encode-imazen")]
     loop_restoration: Option<bool>,
+    #[cfg(feature = "encode-imazen")]
+    palette: Option<crate::palette_gate::PalettePreference>,
     // Freeze values that otherwise depend on calibration, snapping, and the
     // template. Float bits keep dynamic parameter equality reflexive.
     #[cfg(feature = "zenav1-svt")]
@@ -56,6 +58,8 @@ struct ReplayQuality {
     reported_quality: u32,
     alpha: Option<u32>,
     lossless: bool,
+    #[cfg(feature = "zenav1-svt")]
+    svt_preset: Option<i8>,
 }
 
 macro_rules! native_field {
@@ -145,6 +149,13 @@ impl AvifCustomParams {
         with_loop_restoration,
         bool,
         "Pin Zenravif's loop restoration filter."
+    );
+    #[cfg(feature = "encode-imazen")]
+    native_field!(
+        palette,
+        with_palette,
+        crate::palette_gate::PalettePreference,
+        "Choose the Zenravif screen-content palette mode."
     );
     #[cfg(feature = "zenav1-svt")]
     native_field!(
@@ -294,13 +305,27 @@ fn native_speed(config: &EncoderConfig, speed: u8) -> i32 {
     }
 }
 
-/// An SVT native preset named by [`Effort::CodecSpecific`]: M0..=M9, the
-/// still-image range, including presets with no wrapper-speed spelling
-/// (M2, M5, M8). Returns the nearest wrapper speed (used by the auxiliary
-/// alpha stream, slower on ties) and the preset.
-fn svt_native_effort(config: &EncoderConfig, native: i32) -> Option<(u8, NativePresetValue)> {
-    #[cfg(feature = "zenav1-svt")]
-    if config.backend == Av1Backend::Zenav1Svt && (0..=9).contains(&native) {
+#[cfg(feature = "zenav1-svt")]
+fn svt_native_range(config: &EncoderConfig) -> [i32; 2] {
+    use svtav1::avif::{EncodingPolicy, SvtReference};
+    let slow = match config.svt_route_policy {
+        Some(EncodingPolicy::SvtParity(SvtReference::Mainline431)) => -1,
+        _ => -3,
+    };
+    [9, slow]
+}
+
+/// Resolve the signed native preset and its nearest wrapper speed for alpha.
+#[cfg(feature = "zenav1-svt")]
+fn svt_native_effort(
+    config: &EncoderConfig,
+    native: i32,
+) -> Option<(u8, svtav1::avif::NativePreset)> {
+    if config.backend == Av1Backend::Zenav1Svt {
+        let [fast, slow] = svt_native_range(config);
+        if !(slow..=fast).contains(&native) {
+            return None;
+        }
         let preset = svtav1::avif::NativePreset::new(native as i8)?;
         let speed = (1u8..=10)
             .min_by_key(|&speed| {
@@ -310,29 +335,23 @@ fn svt_native_effort(config: &EncoderConfig, native: i32) -> Option<(u8, NativeP
             .unwrap_or(1);
         return Some((speed, preset));
     }
-    let _ = (config, native);
     None
 }
 
-#[cfg(feature = "zenav1-svt")]
-type NativePresetValue = svtav1::avif::NativePreset;
-#[cfg(not(feature = "zenav1-svt"))]
-type NativePresetValue = ();
-
-/// Apply a resolved effort to `config`: the wrapper speed, plus the SVT
-/// native preset when the request names one the wrapper speeds cannot spell.
-pub(super) fn apply_effort_to(
+/// Apply the wrapper and native controls together. Replay can retain a
+/// separate wrapper speed for an SVT auxiliary stream.
+pub(crate) fn apply_effort_to(
     config: &mut EncoderConfig,
     request: Effort,
     pixels: Option<u64>,
 ) -> Result<(), EffortError> {
     let speed = effort_speed(config, request, pixels)?;
     #[cfg(feature = "zenav1-svt")]
-    if let Effort::CodecSpecific(native) = request
-        && native_speed(config, speed) != native
-        && let Some((_, preset)) = svt_native_effort(config, native)
-    {
-        config.svt_route_preset = Some(preset);
+    if config.backend == Av1Backend::Zenav1Svt {
+        config.svt_route_preset = match request {
+            Effort::CodecSpecific(native) => svt_native_effort(config, native).map(|p| p.1),
+            _ => None,
+        };
     }
     config.speed = speed;
     Ok(())
@@ -412,10 +431,21 @@ pub(super) fn effort_speed(
             };
             Ok(Effort::map_level_to_range(level, [fast, slow]) as u8)
         }
-        Effort::CodecSpecific(native) => (slow as u8..=fast as u8)
-            .find(|&speed| native_speed(config, speed) == native)
-            .or_else(|| svt_native_effort(config, native).map(|(speed, _)| speed))
-            .ok_or(EffortError::Unsupported),
+        Effort::CodecSpecific(native) => {
+            #[cfg(feature = "zenav1-svt")]
+            if config.backend == Av1Backend::Zenav1Svt {
+                let (speed, preset) =
+                    svt_native_effort(config, native).ok_or(EffortError::Unsupported)?;
+                return Ok(if config.svt_route_preset == Some(preset) {
+                    config.speed_effective()
+                } else {
+                    speed
+                });
+            }
+            (slow as u8..=fast as u8)
+                .find(|&speed| native_speed(config, speed) == native)
+                .ok_or(EffortError::Unsupported)
+        }
         _ => Err(EffortError::Unsupported),
     }
 }
@@ -427,6 +457,15 @@ pub(super) fn effort_options(config: &EncoderConfig) -> EffortSupport {
     let range @ [fast, slow] = speed_range(config);
     let mut steps = Vec::new();
     for speed in (slow as u8..=fast as u8).rev() {
+        // Derive the practical ladder independently of any preset already
+        // stored on this template.
+        #[cfg(feature = "zenav1-svt")]
+        let native = if config.backend == Av1Backend::Zenav1Svt {
+            i32::from(crate::encoder_svt_rs::speed_to_svt_preset(speed))
+        } else {
+            native_speed(config, speed)
+        };
+        #[cfg(not(feature = "zenav1-svt"))]
         let native = native_speed(config, speed);
         if steps
             .last()
@@ -443,6 +482,32 @@ pub(super) fn effort_options(config: &EncoderConfig) -> EffortSupport {
             _ => "Fastest",
         };
         steps.push(EffortStep::new(Effort::fixed(level), label).with_native_effort(native));
+    }
+    #[cfg(feature = "zenav1-svt")]
+    if config.backend == Av1Backend::Zenav1Svt {
+        let range @ [fast, slow] = svt_native_range(config);
+        for native in (slow..=fast).rev() {
+            if steps
+                .iter()
+                .all(|step| step.native_effort() != Some(native))
+            {
+                let label = if native < 0 {
+                    "SVT research"
+                } else {
+                    "SVT native"
+                };
+                steps.push(
+                    EffortStep::new(Effort::codec_specific(native), label)
+                        .with_native_effort(native)
+                        .with_archival(native < 0),
+                );
+            }
+        }
+        steps.sort_unstable_by_key(|step| std::cmp::Reverse(step.native_effort()));
+        return EffortSupport::new(steps)
+            .with_max_fixed(Some(1.0))
+            .with_adaptive(true)
+            .with_native_range(range);
     }
     EffortSupport::new(steps)
         .with_max_fixed(Some(1.0))
@@ -818,15 +883,17 @@ impl AvifEncoderConfig {
             inner.tune_still_image = custom.still_image_tuning.unwrap_or(inner.tune_still_image);
             inner.override_cdef = custom.cdef.or(inner.override_cdef);
             inner.override_lrf = custom.loop_restoration.or(inner.override_lrf);
+            inner.palette_preference = custom.palette.or(inner.palette_preference);
             if inner.backend_explicit
                 && inner.backend != Av1Backend::Zenravif
                 && (custom.still_image_tuning.is_some()
                     || custom.cdef.is_some()
-                    || custom.loop_restoration.is_some())
+                    || custom.loop_restoration.is_some()
+                    || custom.palette.is_some())
             {
                 return Err(EncodeParamsError::UnsupportedKnob {
                     axis: ResolutionAxis::Custom,
-                    detail: "still-image tune and filter overrides require Zenravif",
+                    detail: "Zenravif tune, filter and palette controls require Zenravif",
                 });
             }
         }
@@ -963,6 +1030,14 @@ impl AvifEncoderConfig {
             self.speed_pinned = true;
             if custom_speed.is_some() {
                 self.controls.effort = None;
+                #[cfg(feature = "zenav1-svt")]
+                {
+                    self.inner.svt_route_preset = params
+                        .custom_as::<AvifCustomParams>()
+                        .and_then(|custom| custom.replay.as_ref())
+                        .and_then(|replay| replay.svt_preset)
+                        .and_then(svtav1::avif::NativePreset::new);
+                }
             }
         }
         let requested_effort = params.effort();
@@ -1013,11 +1088,15 @@ impl AvifEncoderConfig {
             })
         };
         if let Some(effort) = effort {
-            let speed = effort_speed(&self.inner, effort, None)?;
-            let differs = self.speed_pinned
-                && (matches!(effort, Effort::Adaptive(_))
+            let differs = if self.speed_pinned {
+                let mut resolved = self.inner.clone();
+                apply_effort_to(&mut resolved, effort, None)?;
+                matches!(effort, Effort::Adaptive(_))
                     || native_speed(&self.inner, self.inner.speed_effective())
-                        != native_speed(&self.inner, speed));
+                        != native_speed(&resolved, resolved.speed_effective())
+            } else {
+                false
+            };
             if !differs
                 || !custom_wins(
                     policy,
@@ -1233,12 +1312,12 @@ impl AvifEncoderConfig {
             cdef: config.override_cdef,
             #[cfg(feature = "encode-imazen")]
             loop_restoration: config.override_lrf,
+            #[cfg(feature = "encode-imazen")]
+            palette: config.palette_preference,
             #[cfg(feature = "zenav1-svt")]
-            svt_sharpness: (config.backend == Av1Backend::Zenav1Svt)
-                .then_some(config.svt.sharpness),
+            svt_sharpness: None,
             #[cfg(feature = "zenav1-svt")]
-            svt_tune: (config.backend == Av1Backend::Zenav1Svt)
-                .then(|| config.svt_tuning().tune_value()),
+            svt_tune: None,
             #[cfg(feature = "zenav1-svt")]
             svt_tuning: (config.backend == Av1Backend::Zenav1Svt).then(|| config.svt_tuning()),
             replay: Some(ReplayQuality {
@@ -1246,6 +1325,8 @@ impl AvifEncoderConfig {
                 reported_quality: config.quality.to_bits(),
                 alpha: config.alpha_quality.map(f32::to_bits),
                 lossless: config.lossless,
+                #[cfg(feature = "zenav1-svt")]
+                svt_preset: config.svt_route_preset.map(|preset| preset.value()),
             }),
         };
         let speed = config.speed_effective();
@@ -1344,7 +1425,15 @@ impl AvifEncoderConfig {
         let mut point = OperatingPoint::new(effective_tier)
             .with_effective_effort(effective_effort)
             .with_effective_native_effort(native)
-            .with_resolved_fingerprint(crate::encode_fingerprint::fingerprint(&config))
+            .with_resolved_fingerprint(crate::encode_fingerprint::fingerprint_for_input(
+                &config,
+                crate::PlanInput {
+                    width: image.width(),
+                    height: image.height(),
+                    input_is_16bit: deep,
+                    input_has_alpha: has_alpha,
+                },
+            ))
             .with_resolved_custom(replay)
             .with_adjustments(adjustments);
         if let Some(request) = requested_tier {

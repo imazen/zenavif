@@ -35,25 +35,44 @@ let route = EncoderConfig::new()
 # Ok::<(), zenavif::backend_router::RouteError>(())
 ```
 
-Effort is checked and currently maps to native buckets, including SVT -1. It is
-not fractional adaptive search or a portable time budget. Explicit SVT tools
-and grain cannot move to another backend. Primary grayscale honors its selected
-native preset; auxiliary alpha retains the documented wrapper speed mapping.
+Normalized route effort selects a preset bucket. To name an exact preset,
+apply `zencodec::encode::Effort::codec_specific(preset)` through
+`AvifEncoderConfig` or `EncodeParams`. The exact SVT dial is -3 through 9.
+Mainline parity starts at -1. Discover both wrapper and exact native efforts
+through `supported_efforts()`. SVT -3 and -2 select Ratchet under Zen policy.
+Primary grayscale honors the signed native preset. Auxiliary alpha uses
+the wrapper speed. Exact requests choose the nearest wrapper preset with
+ties toward slower effort.
 
-`EncoderConfig::with_svt_film_grain(SvtFilmGrainConfig)` exposes the translated
-C model/denoiser or supplied `SvtFilmGrainTable`. Grain applies to the primary
-4:2:0 color stream, including 10-bit color, while alpha remains ungrained.
-Validation checks parameter bounds before allocating or encoding. Monochrome
-refuses grain. Mainline parity permits C grain on its supported color path. The legacy
-`SvtParams::tune` slot 5 means FilmGrain in this adapter, while C slot 5 means
-VMAF and rejects all-intra. `SvtParity` refuses that collision; it does not
-silently reinterpret the tune number.
+Resolve an operating point for the actual pixel layout and dimensions before
+ranking or encoding. `AvifCustomParams` carries the backend, coded format,
+SVT tuning and Zenravif palette choice. A receipt can reapply its parameters
+to its encoder template and retain both SVT speed controls.
+`ResolvedRoute::resolved_fingerprint` and the shared operating point use
+the same input-specific alias rules. Compare them within one build and image.
+Use the portable replay key below for persisted cache identity.
+
+The `auto-tune` bake consumer accepts `native=-3` or other exact native
+efforts in cell labels. Use `palette=off`, `palette=auto` or `palette=always`
+on Zenravif still cells. The consumer checks the actual input against the
+resolved settings and collapses equivalent candidates. Native cells with
+a time budget need a time prediction. The existing bake contract uses
+Zensim targets. SSIMULACRA2 alignment and a wall-time deadline require
+training and live verification for that metric and machine.
+
+`EncoderConfig::with_svt_film_grain(SvtFilmGrainConfig)` exposes the C
+model and denoiser or a supplied `SvtFilmGrainTable` on supported 8/10-bit
+4:2:0 primary color. The auxiliary alpha image retains independent coding.
+`SvtTune` exposes VQ, PSNR, SSIM, StillImage (IQ), MS-SSIM, VMAF and Ratchet
+FilmGrain. VMAF is tune 5, which C parity refuses for all-intra stills.
+Tune 6 selects Ratchet's FilmGrain rate-distortion mode. Grain signaling
+uses the separate film-grain configuration.
 
 ## Portable replay and cache keys
 
 Enable `routing-replay`. A route provides:
 
-- `to_replay_json(implementation_id)` — complete version-1 record of config,
+- `to_replay_json(implementation_id)` — complete schema-2 record of config,
   metadata/gain-map bytes, input kind/dimensions, policy, selection, effort,
   reference, native preset, enhancements and grain parameters.
 - `ResolvedRoute::from_replay_json(json, implementation_id)` — restores the
@@ -100,29 +119,30 @@ configuration whose `colr` box it fills with it.
 
 | Requirement | zenravif | zenav1-svt | zenav1-aom |
 |---|---|---|---|
-| RGB8 / RGB16 | Yes; deep input uses identity RGB/4:4:4 | Yes, 4:2:0 | Yes, 4:4:4 or 4:2:0 |
+| RGB8 / RGB16 | Yes, according to input and coded format | Yes, 4:2:0 or 4:4:4 | Yes, 4:4:4 or 4:2:0 |
 | RGBA8 / RGBA16 | Yes | Yes | Yes; auxiliary Cs400 full-range alpha item referenced by `auxl` |
-| Gray8 | Yes | Yes, including selected native -1 | Yes; full-range input now converted to the coded studio range |
-| Coded depth | 8/10 through this adapter | 8/10 | 8/10/12 color; 8 mono |
-| Color subsampling | 4:4:4 / 4:2:0 where input/model permit | 4:2:0 | 4:4:4 / 4:2:0; raw codec also has 4:2:2 |
+| Gray8 | Yes | Yes, including native -3 and -2 with default monochrome tools | Yes, with luma mapped to coded range |
+| Coded depth | 8/10/12 where input/model permit | 8/10, with a preset limit on lossy 10-bit 4:4:4 | 8/10/12 color, 8 mono |
+| Color subsampling | 4:4:4 / 4:2:0 where input/model permit | 4:4:4 / 4:2:0, with policy and preset constraints | 4:4:4 / 4:2:0, plus 4:2:2 in the raw codec |
 | Pixel range | Existing zenravif model/range validation | Full | Full or limited; identity and lossless force full |
 | Explicit conversion matrix | Existing zenravif path | BT.601 color; unspecified mono | BT.601 color; identity (CICP 0) under the RGB model at 4:4:4; unspecified mono |
 | ICC + explicit nclx | Owner muxer behavior | Both retained independently | Both retained independently |
 | Transfer codes represented by shared muxer | Owner mapping | Full represented set 1/2/4–18 | Full represented set 1/2/4–18 |
 | Exif/XMP, rotation/mirror, CLLI/mastering display | Existing paths | Existing paths, replayed | Existing paths, replayed |
-| Source-lossless / gain map | Existing supported formats | Source-lossless refused by RGB adapter; gain-map still-image byte carry supported | Lossless: yes, at 4:4:4 + RGB/identity + full range (measured bit-exact round trip); gain map: still-image byte carry |
+| Source-lossless / gain map | Existing supported formats | Exact RGB8 in full-range 4:4:4 identity with default tools, Gray8, and still gain-map byte carry supported | Lossless: yes, at 4:4:4 + RGB/identity + full range (measured bit-exact round trip); gain map: still-image byte carry |
 | C film-grain model or table | No exposed route requirement | Wired for primary color | No exposed wrapper control |
 | SvtParity / named C reference | Refused | Supported policy, subject to tracked parity divergences | Refused |
-| Explicit Zen SVT enhancements | Refused | Opt-in, research tip only | Refused |
-| Palette / fast-tier recommendation overrides | Not forwarded by pinned owner; explicitly refused | Refused | Refused |
+| Explicit Zen SVT enhancements | Refused | Opt-in, validated for policy, depth and subsampling | Refused |
+| Zenravif palette override | Off, Auto or Always for stills | Refused | Refused |
+| Zenravif fast-tier budgets | Refused pending owner passthrough | Refused | Refused |
 | Portable replay/cache identity | Yes with pinned build/threads | Yes, including native/reference/grain | Yes with pinned build/threads |
 | Measured optimality report | Not exposed | Uncalibrated | Not exposed |
 
-Unsupported matrices/primaries and foreign backend controls now fail explicitly,
-rather than being accepted and ignored. The existing automatic picker now
-attaches only its live quality/speed controls. Palette/fast-tier recommendation
-helpers, models and research remain available; enabling their output requires
-owner passthrough and measured wiring, not merely storing the enum values.
+Unsupported matrices, primaries and foreign backend controls fail explicitly.
+The existing automatic picker attaches its live quality and speed controls.
+Palette recommendations can be applied explicitly to Zenravif stills.
+Qualify each recommendation against the intended metric and time budget
+before enabling it in a deployment bake.
 
 ## Corrections and verification
 

@@ -48,19 +48,12 @@
 //!   encoder-side detection (which sees only post-resample AA'd edges) fires
 //!   on 5/16 of the ≤512 wedge cells the gate catches.
 //!
-//! # Release gating
-//!
-//! Registry `zenrav1e` 0.1.4 has NO palette tool (it landed on master
-//! 2026-07-03, `zenrav1e@68a8d81f..df27117c`), so today this module only
-//! *recommends*. The [EncoderConfig::palette_preference](https://github.com/imazen/zenavif/blob/3be52e05d7bba4ca615bee0a065985d609766be3/src/encoder.rs) plumbing applies
-//! the recommendation to the actual encoder once the zenravif → zenrav1e dep
-//! chain bumps past 0.1.4 (see the dep-bump checklist in CLAUDE.md "Known
-//! Bugs" → palette mode).
+//! Pass the recommendation to `EncoderConfig::with_palette_preference`
+//! or `AvifCustomParams::with_palette` to use it on the Zenravif backend.
 
 /// Palette-mode preference for the AV1 encoder's screen-content palette tool.
 ///
-/// Mirrors zenrav1e's `PaletteMode` (which registry builds don't expose yet —
-/// see the module docs). `Auto` defers to the encoder's own
+/// `Auto` defers to the encoder's own
 /// antialiasing-aware per-keyframe detection; `Always` arms the palette
 /// search unconditionally (RDO still decides per block); `Off` disables it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

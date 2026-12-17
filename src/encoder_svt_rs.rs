@@ -637,6 +637,9 @@ fn encode_mono_plane_svt(
         1,
     )
     .with_fast_decode(fast_decode);
+    if preset < -1 {
+        pipeline = pipeline.with_reference(svtav1::avif::SvtReference::Ratchet);
+    }
     pipeline.bit_depth = match plane {
         MonoPlane::Eight(_) => 8,
         MonoPlane::Ten(_) => 10,

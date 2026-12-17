@@ -355,6 +355,14 @@ pub(crate) fn config_for_cell(
     if let Some(depth) = cell.bit_depth() {
         config = config.bit_depth(depth);
     }
+    if let Some(native) = cell.native_effort() {
+        crate::codec::apply_effort_to(
+            &mut config,
+            zencodec::encode::Effort::codec_specific(native),
+            None,
+        )
+        .map_err(|e| AutoTuneError::LutMalformed(format!("cell {:?}: {e}", cell.label())))?;
+    }
 
     // zenravif's own knobs (rav1e's `Tune`, its window-less QM switch).
     #[cfg(feature = "encode-imazen")]
@@ -364,6 +372,9 @@ pub(crate) fn config_for_cell(
         }
         if let Some(still) = cell.tune_still_image() {
             config = config.with_still_image_tuning(still);
+        }
+        if let Some(palette) = cell.palette() {
+            config = config.with_palette_preference(Some(palette));
         }
     }
 
@@ -400,21 +411,12 @@ pub(crate) fn config_for_cell(
     Ok(config)
 }
 
-/// Whether a cell can serve this request at all, before any scoring.
-///
-/// Masks, in order: the caller's backend mask (already intersected with
-/// the build's), then alpha support. A cell that fails either is not a
-/// candidate — it is never merely penalized.
-pub(crate) fn cell_is_viable(cell: &TuneCell, allowed: AllowedBackends, has_alpha: bool) -> bool {
-    if !allowed.contains(cell.backend()) {
-        return false;
+fn tune_input(request: &TuneRequest) -> crate::PlanInput {
+    if request.has_alpha {
+        crate::PlanInput::rgba8(request.width, request.height)
+    } else {
+        crate::PlanInput::rgb8(request.width, request.height)
     }
-    // zenav1-aom's still seam refuses alpha by name (src/encoder_aom.rs);
-    // asking for it would be a runtime error, so mask it here instead.
-    if has_alpha && cell.backend() == Av1Backend::Zenav1Aom {
-        return false;
-    }
-    true
 }
 
 /// A bake-driven backend + knob tuner.
@@ -506,6 +508,8 @@ impl AvifTuning for AvifTuner {
 
         let n_cells = self.contract.cells().len();
         let mpx = request.megapixels();
+        let input = tune_input(request);
+        let mut resolved = std::collections::HashSet::new();
 
         // Score each viable cell. bytes_log is the objective (smaller is
         // better); the time budget is a hard mask, never a penalty term.
@@ -514,7 +518,19 @@ impl AvifTuning for AvifTuner {
         let mut per_cell_ms = vec![None; n_cells];
 
         for (idx, cell) in self.contract.cells().iter().enumerate() {
-            if !cell_is_viable(cell, allowed, request.has_alpha) {
+            if !allowed.contains(cell.backend()) {
+                continue;
+            }
+            let quality = self
+                .contract
+                .head_value(&scores, idx, TuneHead::Quality)
+                .unwrap_or_else(|| request.target_value());
+            let config = config_for_cell(cell, quality)?;
+            if config.validate_still_input(input).is_err()
+                || !resolved.insert(crate::encode_fingerprint::fingerprint_for_input(
+                    &config, input,
+                ))
+            {
                 continue;
             }
             // Wall time: the bake's own head when it has one, else the
@@ -524,6 +540,9 @@ impl AvifTuning for AvifTuner {
                 .head_value(&scores, idx, TuneHead::EncodeMsLog)
                 .map(|log_ms| log_ms.exp())
                 .or_else(|| stub::estimated_wall_ms(cell, mpx));
+            if cell.native_effort().is_some() && request.time_budget_ms.is_some() && ms.is_none() {
+                continue;
+            }
             per_cell_ms[idx] = ms;
             if let (Some(budget), Some(est)) = (request.time_budget_ms, ms)
                 && est > budget
@@ -734,15 +753,51 @@ mod tests {
     }
 
     #[test]
-    fn alpha_masks_out_the_aom_still_seam() {
+    #[cfg(feature = "zenav1-aom-encode")]
+    fn aom_cells_admit_alpha_through_the_live_support_query() {
         let cell = TuneCell::parse("aom,chroma=420,speed=6").expect("parses");
-        let all = AllowedBackends::none().with(Av1Backend::Zenav1Aom);
-        assert!(cell_is_viable(&cell, all, false));
-        assert!(
-            !cell_is_viable(&cell, all, true),
-            "zenav1-aom's still seam refuses alpha by name; the tuner must \
-             mask it rather than hand back a config that errors at encode"
-        );
+        let config = config_for_cell(&cell, 60.0).unwrap();
+        let request = TuneRequest::new(QualityTarget::Zensim(60.0), 64, 64).with_alpha(true);
+        assert!(config.validate_still_input(tune_input(&request)).is_ok());
+    }
+
+    #[cfg(feature = "zenav1-svt")]
+    #[test]
+    fn model_selects_a_reachable_native_cell_and_counts_each_alias_once() {
+        let model = zenpredict_bake::bake_from_json_str(
+            r#"{
+                "schema_hash": 0, "scaler_mean": [0.0], "scaler_scale": [1.0],
+                "layers": [{
+                    "in_dim": 1, "out_dim": 4, "activation": "identity", "dtype": "f32",
+                    "weights": [0.0, 0.0, 0.0, 0.0], "biases": [3.0, 1.0, 0.0, 2.0]
+                }],
+                "metadata": [
+                    {"key":"zenavif.tune.cells","type":"utf8",
+                     "text":"svt,speed=10,chroma=420\nsvt,native=9,chroma=420\nsvt,native=9,chroma=444,depth=10\nsvt,native=-3,chroma=420"},
+                    {"key":"zenavif.tune.heads","type":"utf8","text":"bytes_log"},
+                    {"key":"zenavif.tune.input_order","type":"utf8","text":"zq_norm"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let tuner = AvifTuner::from_bytes(&model).unwrap();
+        let request = TuneRequest::new(QualityTarget::Zensim(60.0), 32, 32);
+        let result = tuner.tune(&vec![127; 32 * 32 * 3], None, &request).unwrap();
+        assert_eq!(result.cell_label(), "svt,native=-3,chroma=420");
+        let route = result
+            .config()
+            .resolve_route(Default::default(), tune_input(&request))
+            .unwrap();
+        assert_eq!(route.primary_native_settings().value, -3);
+        let pixels = imgref::Img::new(vec![rgb::Rgb::new(127, 127, 127); 32 * 32], 32, 32);
+        let bytes = route
+            .encode_rgb8(
+                pixels.as_ref(),
+                almost_enough::StopToken::new(almost_enough::Unstoppable),
+            )
+            .unwrap()
+            .avif_file;
+        crate::decode(&bytes).unwrap();
     }
 
     #[test]

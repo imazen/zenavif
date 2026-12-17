@@ -192,10 +192,28 @@ pub(crate) fn query_animation(
         Av1Backend::Zenravif => {
             let candidate = resolved_to(config, backend);
             reject_foreign_svt_controls(&candidate)?;
+            check_zenravif_animation_controls(&candidate)?;
             candidate.validate().map_err(|e| e.to_string())
         }
         _ => Err("this backend has no animation encoder".into()),
     }
+}
+
+pub(crate) fn check_zenravif_animation_controls(
+    config: &EncoderConfig,
+) -> Result<(), &'static str> {
+    reject_foreign_zenravif_controls(config)?;
+    #[cfg(feature = "encode-imazen")]
+    if matches!(
+        config.palette_preference,
+        Some(
+            crate::palette_gate::PalettePreference::Auto
+                | crate::palette_gate::PalettePreference::Always
+        )
+    ) {
+        return Err("Zenravif palette search requires a still picture");
+    }
+    Ok(())
 }
 
 /// [`resolve_still_backend`] for animation: SVT, then zenravif.
@@ -413,12 +431,8 @@ pub(crate) fn reject_foreign_svt_controls(config: &EncoderConfig) -> Result<(), 
 pub(crate) fn reject_foreign_zenravif_controls(config: &EncoderConfig) -> Result<(), &'static str> {
     #[cfg(feature = "encode-imazen")]
     {
-        // These preferences are stored but have no consumer in the pinned
-        // zenravif adapter. Do not present them as enabled encoding tools.
-        if config.palette_preference.is_some() || config.fast_tier_budgets.is_some() {
-            return Err(
-                "palette preferences and fast-tier budgets are not wired in the pinned adapter",
-            );
+        if config.fast_tier_budgets.is_some() {
+            return Err("fast-tier budgets are not wired in the Zenravif adapter");
         }
         if config.backend != Av1Backend::Zenravif
             && (!config.enable_qm
@@ -436,7 +450,8 @@ pub(crate) fn reject_foreign_zenravif_controls(config: &EncoderConfig) -> Result
                 || config.override_complex_prediction_modes.is_some()
                 || config.override_lrf.is_some()
                 || config.override_fast_deblock.is_some()
-                || config.trellis.is_some())
+                || config.trellis.is_some()
+                || config.palette_preference.is_some())
         {
             return Err("explicit zenravif coding controls cannot migrate to another backend");
         }
@@ -595,8 +610,8 @@ pub struct RoutingRequest {
     svt_enhancements: svtav1::avif::ZenEnhancements,
 }
 impl RoutingRequest {
-    /// Select an explicit beyond-native SVT experiment. It requires the native
-    /// research tip and Zen policy; no other backend may ignore this request.
+    /// Select an explicit SVT experiment under Zen policy. The backend checks
+    /// the preset and coded format against the enhancement's support.
     #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
     pub fn with_svt_enhancement(mut self, enhancement: SvtEnhancement) -> Self {
         self.svt_enhancements = self.svt_enhancements.with(enhancement);
@@ -685,6 +700,11 @@ impl ResolvedRoute {
     }
     pub fn input_kind(&self) -> StillInput {
         self.source
+    }
+    /// Encoder-state fingerprint for alias reduction on the same input and
+    /// build, using the same rules as the shared AVIF operating point.
+    pub fn resolved_fingerprint(&self) -> u64 {
+        crate::encode_fingerprint::fingerprint_for_input(&self.config, self.input)
     }
     pub fn request(&self) -> RoutingRequest {
         self.request

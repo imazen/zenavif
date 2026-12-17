@@ -1694,11 +1694,16 @@ mod chroma_q {
     fn chroma_q_is_refused_where_it_cannot_land() {
         let mut p = SvtParams::default();
         p.chroma_q = Some((20, 20));
-        // Off the svt backend (the default backend is zenravif).
+        // An explicit foreign backend must refuse the control. Automatic
+        // routing can select the SVT owner for it.
         assert!(matches!(
-            EncoderConfig::new().with_svt_params(p).validate(),
+            EncoderConfig::new()
+                .backend(Av1Backend::Zenravif)
+                .with_svt_params(p)
+                .validate(),
             Err(ValidationError::BackendUnsupportedParam { .. })
         ));
+        assert!(EncoderConfig::new().with_svt_params(p).validate().is_ok());
         // Outside the FH su(1+6) range.
         let mut wide = SvtParams::default();
         wide.chroma_q = Some((100, 0));

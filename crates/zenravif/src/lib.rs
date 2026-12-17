@@ -131,6 +131,8 @@ pub use av1encoder::{
     AlphaColorMode, BitDepth, ChromaSubsampling, DEFAULT_MAX_PIXELS, EncodedImage, Encoder,
     GainMapData,
 };
+#[cfg(feature = "imazen")]
+pub use zenrav1e::prelude::PaletteMode;
 #[doc(inline)]
 pub use zenrav1e::prelude::{
     ChromaticityPoint, ColorPrimaries, ContentLight, MasteringDisplay, MatrixCoefficients,

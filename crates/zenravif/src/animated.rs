@@ -620,8 +620,7 @@ fn encoder_time_base(timescale: u32, durations: &[u32]) -> Rational {
 
 // ---- Encoding helpers ----
 
-// Only the stop tests call it.
-#[cfg(all(test, feature = "stop"))]
+#[cfg(all(test, any(feature = "stop", feature = "imazen")))]
 fn encode_sequence_av1<P: Pixel + Default>(
     enc: &crate::Encoder<'_>,
     control: &AnimationControl<'_>,
@@ -656,6 +655,7 @@ fn encode_sequence_av1_timed<P: Pixel + Default>(
     // This is the shared chokepoint for every animation encode entry point.
     control.check().map_err(|e| at!(e))?;
     enc.check_pixel_limit(width, height).at()?;
+    enc.check_animation_palette()?;
 
     let (color_sampling, matrix, range) = animation_color(enc, is_alpha).map_err(|e| at!(e))?;
     let (quantizer, chroma_sampling) = if is_alpha {

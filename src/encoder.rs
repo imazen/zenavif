@@ -477,17 +477,12 @@ pub struct EncoderConfig {
     /// Override trellis quantization (Viterbi DP)
     #[cfg(feature = "encode-imazen")]
     pub(crate) trellis: Option<bool>,
-    /// Palette-mode preference for the AV1 screen-content palette tool
-    /// (imazen/zenrav1e fork). `None` = encoder default. RELEASE-GATED:
-    /// stored + introspectable today, applied at the zenrav1e-past-0.1.4
-    /// dep bump — see `src/palette_gate.rs` module docs.
+    /// Palette-mode preference for the Zenravif primary still image.
     #[cfg(feature = "encode-imazen")]
     pub(crate) palette_preference: Option<crate::palette_gate::PalettePreference>,
     /// Per-image fast-tier search budgets (tx + partition heads,
     /// FAST_TIER_PARITY P2). `None` = the speed table's globals.
-    /// RELEASE-GATED like `palette_preference`: stored + introspectable
-    /// today, applied at the zenrav1e-past-0.1.4 dep bump (needs the
-    /// zenravif expert tx/prune passthroughs — see `src/fast_heads.rs`).
+    /// Stored for tooling until the Zenravif tx/prune overrides are wired.
     #[cfg(feature = "encode-imazen")]
     pub(crate) fast_tier_budgets: Option<crate::fast_heads::FastTierBudgets>,
     /// Per-64×64-superblock AC quantizer scale map for the color encode
@@ -760,6 +755,10 @@ impl EncoderConfig {
     /// Lossy encodes always run the configured speed.
     pub fn speed(mut self, speed: u8) -> Self {
         self.speed = speed;
+        #[cfg(feature = "zenav1-svt")]
+        {
+            self.svt_route_preset = None;
+        }
         self
     }
 
@@ -1185,17 +1184,9 @@ impl EncoderConfig {
         self
     }
 
-    /// Palette-mode preference for the AV1 screen-content palette tool.
-    /// `None` = encoder default. Set automatically by
-    /// [`Self::auto_tune`] via the deterministic
-    /// [`crate::palette_gate::palette_gate`] descriptor rule, or manually.
-    ///
-    /// **RELEASE-GATED**: registry `zenrav1e` 0.1.4 has no palette tool, so
-    /// the stored preference is not yet forwarded to the encoder — the
-    /// forwarding line in `build_ravif_encoder` is commented until the
-    /// zenravif → zenrav1e dep chain bumps past 0.1.4 (see
-    /// `src/palette_gate.rs` docs + the CLAUDE.md dep-bump checklist).
-    #[doc(hidden)]
+    /// Chooses Zenravif's AV1 palette search for the primary still image.
+    /// `None` uses the encoder preset. The auxiliary alpha image retains
+    /// its separate preset.
     #[cfg(feature = "encode-imazen")]
     pub fn with_palette_preference(
         mut self,
@@ -1553,19 +1544,14 @@ fn build_ravif_encoder<'a>(
         if let Some(t) = config.trellis {
             enc = enc.with_trellis(t);
         }
-        // UNCOMMENT at the zenrav1e dep bump (the palette tool lands
-        // post-0.1.4, zenrav1e@68a8d81f..df27117c; ravif gains the
-        // pass-through builder then — see src/palette_gate.rs + CLAUDE.md
-        // "Known Bugs" dep-bump checklist). Until then the preference is
-        // stored/introspectable but not forwarded:
-        // if let Some(pref) = config.palette_preference {
-        //     enc = enc.with_palette(match pref {
-        //         crate::palette_gate::PalettePreference::Auto => ravif::PaletteMode::Auto,
-        //         crate::palette_gate::PalettePreference::Always => ravif::PaletteMode::Always,
-        //         crate::palette_gate::PalettePreference::Off => ravif::PaletteMode::Off,
-        //     });
-        // }
-        let _ = &config.palette_preference; // release-gated; silence unused-field until the bump
+        if let Some(pref) = config.palette_preference {
+            use crate::palette_gate::PalettePreference;
+            enc = enc.with_palette(match pref {
+                PalettePreference::Auto => ravif::PaletteMode::Auto,
+                PalettePreference::Always => ravif::PaletteMode::Always,
+                PalettePreference::Off => ravif::PaletteMode::Off,
+            });
+        }
     }
     // Forward pulse (preferred, carries superblock progress + cancellation)
     // or stop token for per-superblock cooperative cancellation.
@@ -2395,7 +2381,7 @@ fn encode_animation_rgb8_inner<F: AnimationInput<RGB8>>(
     }
     reject_svt_rs_backend(config, "animation encoding")?;
     crate::backend_router::reject_foreign_svt_controls(config)
-        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
+        .and_then(|()| crate::backend_router::check_zenravif_animation_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(false) > 8 {
         let converted = map_animation_frames(frames, |f| {
@@ -2527,7 +2513,7 @@ fn encode_animation_rgba8_inner<F: AnimationInput<RGBA8>>(
     }
     reject_svt_rs_backend(config, "animation encoding")?;
     crate::backend_router::reject_foreign_svt_controls(config)
-        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
+        .and_then(|()| crate::backend_router::check_zenravif_animation_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(false) > 8 {
         let converted = map_animation_frames(frames, |f| {
@@ -2683,7 +2669,7 @@ fn encode_animation_rgb16_inner<F: AnimationInput<RGB16>>(
     }
     reject_svt_rs_backend(config, "animation encoding")?;
     crate::backend_router::reject_foreign_svt_controls(config)
-        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
+        .and_then(|()| crate::backend_router::check_zenravif_animation_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(true) == 8 {
         let converted = map_animation_frames(frames, |f| {
@@ -2829,7 +2815,7 @@ fn encode_animation_rgba16_inner<F: AnimationInput<RGBA16>>(
     }
     reject_svt_rs_backend(config, "animation encoding")?;
     crate::backend_router::reject_foreign_svt_controls(config)
-        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
+        .and_then(|()| crate::backend_router::check_zenravif_animation_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(true) == 8 {
         let converted = map_animation_frames(frames, |f| {
