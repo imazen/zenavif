@@ -372,6 +372,36 @@ fn monochrome_query_encode_and_strided_input_agree() {
     );
 }
 
+#[cfg(all(feature = "encode-mono", feature = "zenav1-svt"))]
+#[test]
+fn svt_research_presets_encode_primary_grayscale() {
+    use zencodec::encode::{Effort as SharedEffort, EncoderConfig as _};
+
+    let image = (0..64 * 48)
+        .map(|i| ((i * 29 + i / 64) % 256) as u8)
+        .collect::<Vec<_>>();
+    let format = &zenpixels::formats::GRAY8_SRGB;
+    let pixels = zenpixels::PixelView::from_bytes(&image, 64, 48, format).unwrap();
+    let input = zencodec::estimate::ImageCharacteristics::new(64, 48, format.clone());
+    let mut template = zenavif::AvifEncoderConfig::new();
+    *template.inner_mut() = config(Av1Backend::Zenav1Svt);
+    for preset in [-3, -2] {
+        let config = template
+            .clone()
+            .try_with_effort(SharedEffort::codec_specific(preset))
+            .unwrap();
+        let point = config.try_resolve_operating_point(&input).unwrap();
+        assert_eq!(point.effective_native_effort(), Some(preset));
+        let encoded = config.encode(pixels.clone()).unwrap();
+        zenavif::decode(encoded.data()).unwrap();
+        if let Some(dir) = std::env::var_os("ZENAVIF_OPERATING_POINT_WITNESSES") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("svt-gray-{preset}.avif")), encoded.data()).unwrap();
+        }
+    }
+}
+
 #[cfg(not(feature = "encode-mono"))]
 #[test]
 fn missing_monochrome_feature_is_reported_before_selection() {
@@ -835,9 +865,9 @@ fn support_matrix_matches_all_five_pixel_entry_points() {
 
 #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
 #[test]
-fn strict_still_policy_refuses_the_legacy_tune_number_collision() {
+fn strict_still_policy_refuses_vmaf_for_all_intra_coding() {
     let mut params = zenavif::expert::SvtParams::default();
-    params.tune = 5; // Adapter FilmGrain versus C's all-intra-refused VMAF.
+    params.tune = 5; // C refuses VMAF for all-intra coding.
     let cfg = config(Av1Backend::Zenav1Svt).with_svt_params(params);
     assert!(
         cfg.resolve_route(
@@ -862,4 +892,86 @@ fn strict_still_policy_refuses_the_legacy_tune_number_collision() {
             .validate_still_input(PlanInput::rgb8(16, 16))
             .is_err()
     );
+}
+
+#[cfg(feature = "zenav1-svt")]
+#[test]
+fn svt_aliases_collapse_for_the_actual_input() {
+    let image = Img::new(
+        (0..64 * 48)
+            .map(|i| Rgb::new(i as u8, (i / 3) as u8, 101))
+            .collect::<Vec<_>>(),
+        64,
+        48,
+    );
+    let opaque = PlanInput::rgb8(64, 48);
+    let alpha = PlanInput::rgba8(64, 48);
+    let config = config(Av1Backend::Zenav1Svt);
+    let wrapper = config
+        .resolve_route(RoutingRequest::default(), opaque)
+        .unwrap();
+    let native_req = RoutingRequest::default().with_effort(Effort::new(0.0).unwrap());
+    let native = config
+        .clone()
+        .alpha_quality(12.0)
+        .resolve_route(native_req, opaque)
+        .unwrap();
+    assert_eq!(
+        wrapper.primary_native_settings(),
+        native.primary_native_settings()
+    );
+    assert_eq!(
+        wrapper.resolved_fingerprint(),
+        native.resolved_fingerprint()
+    );
+    assert_eq!(
+        wrapper
+            .encode_rgb8(image.as_ref(), stop())
+            .unwrap()
+            .avif_file,
+        native
+            .encode_rgb8(image.as_ref(), stop())
+            .unwrap()
+            .avif_file
+    );
+    assert_ne!(
+        config
+            .resolve_route(native_req, alpha)
+            .unwrap()
+            .resolved_fingerprint(),
+        config
+            .clone()
+            .alpha_quality(12.0)
+            .resolve_route(native_req, alpha)
+            .unwrap()
+            .resolved_fingerprint(),
+    );
+    let parity = config
+        .resolve_route(
+            RoutingRequest::default()
+                .with_policy(StillPolicy::SvtParity(ParityReference::Mainline431)),
+            opaque,
+        )
+        .unwrap();
+    assert_eq!(
+        parity.resolved_fingerprint(),
+        wrapper.resolved_fingerprint()
+    );
+    #[cfg(feature = "__expert")]
+    {
+        use zenavif::backend_router::SvtEnhancement;
+        let research = RoutingRequest::default().with_effort(Effort::new(1.0).unwrap());
+        let plain = config.resolve_route(research, opaque).unwrap();
+        let deep = config
+            .resolve_route(
+                research.with_svt_enhancement(SvtEnhancement::DeepSearch),
+                opaque,
+            )
+            .unwrap();
+        assert_eq!(plain.resolved_fingerprint(), deep.resolved_fingerprint());
+        assert_eq!(
+            plain.encode_rgb8(image.as_ref(), stop()).unwrap().avif_file,
+            deep.encode_rgb8(image.as_ref(), stop()).unwrap().avif_file
+        );
+    }
 }

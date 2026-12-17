@@ -338,6 +338,8 @@ pub struct Encoder<'exif_slice> {
     /// better; on (fast) reduces blocking artifacts faster.
     #[cfg(feature = "imazen")]
     override_fast_deblock: Option<bool>,
+    #[cfg(feature = "imazen")]
+    palette: Option<PaletteMode>,
     /// Per-superblock AC quantizer scale map for the color encode
     /// (closed-loop second pass; see `expert::InternalParams::sb_q_scale`).
     #[cfg(feature = "imazen")]
@@ -419,6 +421,8 @@ impl<'exif_slice> Default for Encoder<'exif_slice> {
             override_lrf: None,
             #[cfg(feature = "imazen")]
             override_fast_deblock: None,
+            #[cfg(feature = "imazen")]
+            palette: None,
             #[cfg(feature = "imazen")]
             override_sb_q_scale: None,
             #[cfg(feature = "imazen")]
@@ -629,6 +633,23 @@ impl<'exif_slice> Encoder<'exif_slice> {
     /// The data can be `Vec<u8>`, or `&[u8]` if the encoder instance doesn't leave its scope.
     pub fn set_exif(&mut self, exif_data: impl Into<Cow<'exif_slice, [u8]>>) {
         self.exif = Some(exif_data.into());
+    }
+
+    /// Sets the AV1 palette search mode for the primary still image.
+    #[cfg(feature = "imazen")]
+    pub fn with_palette(mut self, mode: PaletteMode) -> Self {
+        self.palette = Some(mode);
+        self
+    }
+
+    pub(crate) fn check_animation_palette(&self) -> Result<()> {
+        #[cfg(feature = "imazen")]
+        if matches!(self.palette, Some(PaletteMode::Auto | PaletteMode::Always)) {
+            return Err(at!(Error::Unsupported(
+                "palette search requires a still picture"
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn animation_speed(
@@ -1625,6 +1646,7 @@ impl Encoder<'_> {
         let mut speed = SpeedTweaks::from_my_preset(self.speed, self.quantizer, width.max(height));
         #[cfg(feature = "imazen")]
         {
+            speed.palette = self.palette;
             if let Some(v) = self.override_cdef {
                 speed.cdef = Some(v);
             }
@@ -1971,6 +1993,7 @@ impl Encoder<'_> {
                 SpeedTweaks::from_my_preset(self.speed, self.quantizer, width.max(height));
             #[cfg(feature = "imazen")]
             {
+                speed.palette = self.palette;
                 if let Some(v) = override_cdef {
                     speed.cdef = Some(v);
                 }
@@ -2365,6 +2388,8 @@ pub(crate) fn quality_to_quantizer(quality: f32) -> u8 {
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct SpeedTweaks {
     pub speed_preset: u8,
+    #[cfg(feature = "imazen")]
+    pub palette: Option<PaletteMode>,
 
     pub fast_deblock: Option<bool>,
     pub reduced_tx_set: Option<bool>,
@@ -2822,6 +2847,8 @@ impl SpeedTweaks {
             // independently live. The backend's explicit mode-budget knob and
             // its application below are retained.
             num_modes_rdo_override: None,
+            #[cfg(feature = "imazen")]
+            palette: None,
             min_tile_size: match speed {
                 0 => 4096,
                 1 => 2048,
@@ -2835,6 +2862,10 @@ impl SpeedTweaks {
 
     pub(crate) fn speed_settings(&self) -> SpeedSettings {
         let mut speed_settings = SpeedSettings::from_preset(self.speed_preset);
+        #[cfg(feature = "imazen")]
+        if let Some(mode) = self.palette {
+            speed_settings.prediction.palette = mode;
+        }
 
         speed_settings.multiref = false;
         speed_settings.rdo_lookahead_frames = 1;

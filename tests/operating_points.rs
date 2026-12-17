@@ -453,8 +453,17 @@ fn svt_exposes_fast_decode_tiers_and_collapses_aliased_speeds_and_lossless() {
         .clone()
         .with_effort(Effort::codec_specific(5));
     let current = base.apply(config.clone()).unwrap();
-    assert_eq!(current.supported_efforts().steps().len(), 7);
-    assert_eq!(current.supported_efforts().native_range(), Some([9, 0]));
+    let support = current.supported_efforts();
+    assert_eq!(support.steps().len(), 13);
+    assert_eq!(
+        support
+            .steps()
+            .iter()
+            .filter(|step| matches!(step.effort(), Effort::Fixed(_)))
+            .count(),
+        7
+    );
+    assert_eq!(support.native_range(), Some([9, -3]));
     assert_eq!(current.supported_decode_complexities().len(), 3);
     assert!(
         current
@@ -992,5 +1001,99 @@ fn expert_speed_overrides_are_distinct_from_the_shared_base_digest() {
                 .resolved_fingerprint(),
             Some(native),
         );
+    }
+}
+
+#[cfg(feature = "zenav1-svt")]
+#[test]
+fn svt_native_research_points_are_discoverable_executable_and_replayable() {
+    let config = config();
+    let input = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
+    let rgb = sample(3);
+    let pixels = PixelView::from_bytes(&rgb, W, H, &formats::RGB8_SRGB).unwrap();
+    let base = EncodeParams::new().with_custom(
+        AvifCustomParams::new()
+            .with_backend(zenavif::Av1Backend::Zenav1Svt)
+            .with_chroma_subsampling(EncodeChromaSubsampling::Yuv420),
+    );
+    let support = base.apply(config.clone()).unwrap().supported_efforts();
+    let native: Vec<_> = support
+        .steps()
+        .iter()
+        .filter_map(|step| step.native_effort())
+        .collect();
+    assert_eq!(native, (-3..=9).rev().collect::<Vec<_>>());
+    for (preset, expected_archival) in [(-3, true), (-2, true), (-1, true), (5, false)] {
+        let step = support
+            .steps()
+            .iter()
+            .find(|step| step.native_effort() == Some(preset))
+            .unwrap();
+        assert_eq!(step.is_archival(), expected_archival);
+        let params = base.clone().with_effort(step.effort());
+        let resolved = config
+            .try_resolve_operating_point_with(&params, &input)
+            .unwrap();
+        assert_eq!(resolved.effective_native_effort(), Some(preset));
+        let bytes = encode(&config, &params, pixels.clone());
+        let replay = resolved.apply_to_params(&EncodeParams::new());
+        assert!(
+            encode(&config, &replay, pixels.clone()) == bytes,
+            "native preset {preset} must replay byte-for-byte"
+        );
+        let replay_point = config
+            .try_resolve_operating_point_with(&replay, &input)
+            .unwrap();
+        assert!(resolved.collapses_with(&replay_point));
+        witness(&format!("svt-native-{preset}"), &bytes);
+    }
+
+    // Wrapper speed 4 lowers to M4. Using it as a proxy for native M5 used
+    // to make Strict accept two conflicting controls.
+    let custom = base
+        .custom_as::<AvifCustomParams>()
+        .unwrap()
+        .clone()
+        .with_speed(4);
+    let conflicting = base
+        .with_custom(custom)
+        .with_effort(Effort::codec_specific(5));
+    assert!(matches!(
+        conflicting.apply(config),
+        Err(EncodeParamsError::Custom(_))
+    ));
+}
+
+#[cfg(feature = "zenav1-svt")]
+#[test]
+fn svt_vmaf_and_film_grain_profiles_replay_as_typed_tunes() {
+    let template = config();
+    let input = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
+    let rgb = sample(3);
+    let pixels = PixelView::from_bytes(&rgb, W, H, &formats::RGB8_SRGB).unwrap();
+    for (name, tune) in [
+        ("vmaf", zenavif::SvtTune::Vmaf),
+        ("film-grain-tune", zenavif::SvtTune::FilmGrain),
+    ] {
+        let params = EncodeParams::new()
+            .with_custom(
+                AvifCustomParams::new()
+                    .with_backend(zenavif::Av1Backend::Zenav1Svt)
+                    .with_chroma_subsampling(EncodeChromaSubsampling::Yuv420)
+                    .with_svt_tune(tune),
+            )
+            .with_effort(Effort::codec_specific(0));
+        let selected = params.apply(template.clone()).unwrap();
+        assert_eq!(selected.inner().svt_tuning().tune_value(), tune);
+        let point = template
+            .try_resolve_operating_point_with(&params, &input)
+            .unwrap();
+        let bytes = encode(&template, &params, pixels.clone());
+        let replay = point.apply_to_params(&EncodeParams::new());
+        assert!(
+            encode(&template, &replay, pixels.clone()) == bytes,
+            "{name}"
+        );
+        witness(name, &bytes);
     }
 }

@@ -51,7 +51,22 @@ impl Fnv {
     }
 }
 
+#[cfg(feature = "__expert")]
 pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
+    fingerprint_inner(config, true, config.bit_depth)
+}
+
+pub(crate) fn fingerprint_for_input(config: &EncoderConfig, input: crate::PlanInput) -> u64 {
+    let depth = match config.coded_bit_depth_bits(input.input_is_16bit) {
+        8 => EncodeBitDepth::Eight,
+        10 => EncodeBitDepth::Ten,
+        12 => EncodeBitDepth::Twelve,
+        _ => config.bit_depth,
+    };
+    fingerprint_inner(config, input.input_has_alpha, depth)
+}
+
+fn fingerprint_inner(config: &EncoderConfig, has_alpha: bool, depth: EncodeBitDepth) -> u64 {
     use crate::Av1Backend;
 
     let mut h = Fnv::new();
@@ -68,7 +83,11 @@ pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
     );
     let lossless = config.lossless_effective();
     let quantizer = quality_to_quantizer(config.quality);
-    let alpha_quantizer = quality_to_quantizer(crate::encoder::effective_alpha_quality(config));
+    let alpha_quantizer = if has_alpha {
+        quality_to_quantizer(crate::encoder::effective_alpha_quality(config))
+    } else {
+        quantizer
+    };
     if zenravif {
         h.u8(if lossless { 0 } else { quantizer });
         h.u8(if lossless { 0 } else { alpha_quantizer });
@@ -77,14 +96,14 @@ pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
 
     #[cfg(feature = "zenav1-svt")]
     if config.backend == Av1Backend::Zenav1Svt {
-        hash_svt(&mut h, config);
+        hash_svt(&mut h, config, has_alpha, depth);
     }
     #[cfg(feature = "zenav1-aom-encode")]
     if config.backend == Av1Backend::Zenav1Aom {
-        hash_aom(&mut h, config);
+        hash_aom(&mut h, config, has_alpha);
     }
 
-    h.u8(match config.bit_depth {
+    h.u8(match depth {
         EncodeBitDepth::Eight => 0,
         EncodeBitDepth::Ten => 1,
         // Auto still depends on the input. A caller with concrete input
@@ -110,10 +129,10 @@ pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
     #[cfg(not(feature = "zenav1-aom-encode"))]
     hash_pixel_range(&mut h, config);
 
-    h.u8(match config.alpha_color_mode {
-        crate::EncodeAlphaMode::UnassociatedClean => 0,
-        crate::EncodeAlphaMode::UnassociatedDirty => 1,
-        crate::EncodeAlphaMode::Premultiplied => 2,
+    h.u8(match has_alpha.then_some(config.alpha_color_mode) {
+        Some(crate::EncodeAlphaMode::UnassociatedDirty) => 1,
+        Some(crate::EncodeAlphaMode::Premultiplied) => 2,
+        _ => 0,
     });
 
     h.u8(u8::from(config.qm_effective()));
@@ -159,6 +178,13 @@ fn hash_zenravif_speed(h: &mut Fnv, config: &EncoderConfig, quantizer: u8, alpha
 
     #[cfg(feature = "encode-imazen")]
     {
+        use crate::palette_gate::PalettePreference;
+        if let Some(mode @ (PalettePreference::Auto | PalettePreference::Always)) =
+            config.palette_preference
+        {
+            h.bytes_opt(Some(b"zenravif-palette-v1"));
+            h.u8(u8::from(mode == PalettePreference::Always));
+        }
         let preset = color;
         crate::encode_plan::apply_overrides(&mut color, config);
         // The original table bytes are the archived spelling of the base
@@ -303,11 +329,11 @@ fn hash_metadata(h: &mut Fnv, config: &EncoderConfig) {
 }
 
 #[cfg(feature = "zenav1-aom-encode")]
-fn hash_aom(h: &mut Fnv, config: &EncoderConfig) {
+fn hash_aom(h: &mut Fnv, config: &EncoderConfig, has_alpha: bool) {
     let (cpu_used, cq) = crate::encoder_aom::aom_resolved_identity(config);
     h.u8(cpu_used);
     h.u8(cq);
-    if !config.lossless_effective() {
+    if has_alpha && !config.lossless_effective() {
         let alpha_cq = crate::encoder_aom::quality_to_cq_level(
             crate::encoder::effective_alpha_quality(config),
         );
@@ -322,23 +348,31 @@ fn hash_aom(h: &mut Fnv, config: &EncoderConfig) {
 }
 
 #[cfg(feature = "zenav1-svt")]
-fn hash_svt(h: &mut Fnv, config: &EncoderConfig) {
+fn hash_svt(h: &mut Fnv, config: &EncoderConfig, has_alpha: bool, depth: EncodeBitDepth) {
     let (preset, qp, alpha_qp) = crate::encoder_svt_rs::svt_resolved_identity(config);
+    let reference = crate::encoder_svt_rs::effective_svt_reference(
+        config,
+        if depth == EncodeBitDepth::Ten { 10 } else { 8 },
+    );
     h.u8(preset as u8); // signed research -1 has the stable 0xff identity
-    if config.svt_route_preset.is_some() {
+    let auxiliary_preset = crate::encoder_svt_rs::speed_to_svt_preset(config.speed);
+    if has_alpha && preset != auxiliary_preset as i8 {
         h.bytes_opt(Some(b"svt-route-native-v1"));
         // Auxiliary monochrome streams still follow the wrapper speed.
-        h.u8(crate::encoder_svt_rs::speed_to_svt_preset(config.speed));
+        h.u8(auxiliary_preset);
     }
-    if let Some(svtav1::avif::EncodingPolicy::SvtParity(reference)) = config.svt_route_policy {
-        h.bytes_opt(Some(b"svt-parity-v1"));
+    if reference != svtav1::avif::SvtReference::Mainline431 {
+        h.bytes_opt(Some(b"svt-reference-v1"));
         h.bytes_opt(Some(reference.id().as_bytes()));
     }
     for enhancement in [
         svtav1::avif::ZenEnhancement::AomScreenTools,
         svtav1::avif::ZenEnhancement::DeepSearch,
     ] {
-        if config.svt_route_enhancements.contains(enhancement) {
+        // The native MR already runs the search ladders selected by DeepSearch.
+        if config.svt_route_enhancements.contains(enhancement)
+            && !(preset == -1 && enhancement == svtav1::avif::ZenEnhancement::DeepSearch)
+        {
             h.bytes_opt(Some(enhancement.id().as_bytes()));
         }
     }
@@ -362,12 +396,10 @@ fn hash_svt(h: &mut Fnv, config: &EncoderConfig) {
         }
     }
     h.u8(qp);
-    h.u8(alpha_qp);
+    h.u8(if has_alpha { alpha_qp } else { qp });
     // Hash what the encoder runs: the selected reference's defaults with the
     // caller's explicit overrides, then the tune rewrite. For Mainline this is
     // exactly the clamped params, so Mainline identities are unchanged.
-    let reference =
-        crate::encoder_svt_rs::effective_svt_reference(config, config.coded_bit_depth_bits(false));
     let hdr = crate::encoder_svt_rs::resolved_svt_hdr(config, reference);
     let mut actual = config.svt_params_resolved();
     actual.tune = hdr.tune;
