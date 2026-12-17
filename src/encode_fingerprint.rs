@@ -51,7 +51,7 @@ impl Fnv {
     }
 }
 
-#[cfg(feature = "__expert")]
+#[cfg(any(feature = "__expert", all(test, feature = "zenav1-svt")))]
 pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
     fingerprint_inner(config, true, config.bit_depth)
 }
