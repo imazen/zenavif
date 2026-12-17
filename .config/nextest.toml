@@ -14,6 +14,15 @@ fail-fast = false
 filter = 'test(cancel::native::tests)'
 threads-required = "num-cpus"
 
+[[profile.default.overrides]]
+filter = 'package(=zenravif) & (test(=test_cancellation_token_during_encoding) | test(=test_timeout_and_cancellation_token_together))'
+slow-timeout = { period = "2s", terminate-after = 1, grace-period = "0s" }
+
+# This case also crosses the million-pixel conversion checkpoint.
+[[profile.default.overrides]]
+filter = 'package(=zenravif) & test(=test_timeout_expires)'
+slow-timeout = { period = "5s", terminate-after = 1, grace-period = "0s" }
+
 [profile.ci]
 fail-fast = false
 status-level = "fail"

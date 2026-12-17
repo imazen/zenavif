@@ -325,39 +325,44 @@ fn test_cancellation_token_precancelled() {
     ));
 }
 
+#[cfg(test)]
+fn cancellation_test_image() -> imgref::ImgVec<RGBA8> {
+    const SIDE: usize = 192;
+    imgref::ImgVec::new(
+        (0..SIDE)
+            .flat_map(|y| {
+                (0..SIDE).map(move |x| {
+                    RGBA8::new((x ^ y) as u8, (x + y) as u8, ((x * y) >> 8) as u8, 255)
+                })
+            })
+            .collect(),
+        SIDE,
+        SIDE,
+    )
+}
+
 #[test]
 fn test_cancellation_token_during_encoding() {
     use std::thread;
     use std::time::Duration;
 
-    // Large image to ensure encoding takes some time
-    let img = imgref::ImgVec::new(
-        (0..512)
-            .flat_map(|y| {
-                (0..512).map(move |x| {
-                    RGBA8::new((x ^ y) as u8, (x + y) as u8, ((x * y) >> 8) as u8, 255)
-                })
-            })
-            .collect(),
-        512,
-        512,
-    );
-
+    let img = cancellation_test_image();
     let token = CancellationToken::new();
     let token_clone = token.clone();
 
-    // Spawn a thread to cancel after a short delay
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(10));
-        token_clone.cancel();
-    });
-
     let enc = Encoder::new()
         .with_quality(70.0)
-        .with_speed(1) // Slow speed to ensure encoding takes time
+        .with_speed(6)
+        .with_num_threads(Some(1))
         .with_cancellation_token(token);
 
-    let result = enc.encode_rgba(img.as_ref());
+    let result = thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            token_clone.cancel();
+        });
+        enc.encode_rgba(img.as_ref())
+    });
     // Should be cancelled (though timing is not guaranteed)
     // If it completes before cancellation, that's also valid behavior
     match result.as_ref().map_err(At::error) {
@@ -391,24 +396,15 @@ fn test_no_cancellation_token_works_normally() {
 fn test_timeout_expires() {
     use std::time::Duration;
 
-    // Large image that takes a while to encode
-    let img = imgref::ImgVec::new(
-        (0..1024)
-            .flat_map(|y| {
-                (0..1024).map(move |x| {
-                    RGBA8::new((x ^ y) as u8, (x + y) as u8, ((x * y) >> 8) as u8, 255)
-                })
-            })
-            .collect(),
-        1024,
-        1024,
-    );
+    // Cross the million-pixel cancellation check during color conversion.
+    // A solid color keeps the first AV1 packet cheap to encode.
+    const SIDE: usize = 1024;
+    let img = imgref::ImgVec::new(vec![RGBA8::new(64, 128, 192, 255); SIDE * SIDE], SIDE, SIDE);
 
-    // Use speed=4 for reasonable packet frequency
-    // Speed=1 generates packets too slowly for responsive timeout
     let enc = Encoder::new()
         .with_quality(70.0)
         .with_speed(4)
+        .with_num_threads(Some(1))
         .with_timeout(Duration::from_millis(100));
 
     let start = std::time::Instant::now();
@@ -418,16 +414,13 @@ fn test_timeout_expires() {
     // This test is timing-dependent, so we accept either outcome:
     match result.as_ref().map_err(At::error) {
         Err(Error::Cancelled) => {
-            // Cancelled — the timeout mechanism works.
-            // First packet in pure Rust mode can take 90+ seconds on CI,
-            // so we only assert a very generous upper bound.
             assert!(
                 elapsed >= Duration::from_millis(50),
                 "Cancelled too early: {:?}",
                 elapsed
             );
             assert!(
-                elapsed < Duration::from_secs(180),
+                elapsed < Duration::from_secs(5),
                 "Timeout took too long: {:?}",
                 elapsed
             );
@@ -463,46 +456,38 @@ fn test_timeout_does_not_expire() {
 
 #[test]
 fn test_timeout_and_cancellation_token_together() {
+    use std::thread;
     use std::time::Duration;
 
-    let img = imgref::ImgVec::new(
-        (0..256)
-            .flat_map(|y| (0..256).map(move |x| RGBA8::new(x as u8, y as u8, 255, 255)))
-            .collect(),
-        256,
-        256,
-    );
-
+    let img = cancellation_test_image();
     let token = CancellationToken::new();
     let token_clone = token.clone();
 
-    // Cancel via token after 20ms
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        token_clone.cancel();
-    });
-
-    // But timeout is set to 1 second
     let enc = Encoder::new()
         .with_quality(70.0)
-        .with_speed(6) // Fast enough to generate packets quickly
+        .with_speed(6)
+        .with_num_threads(Some(1))
         .with_cancellation_token(token)
         .with_timeout(Duration::from_secs(1));
 
     let start = std::time::Instant::now();
-    let result = enc.encode_rgba(img.as_ref());
+    let result = thread::scope(|scope| {
+        scope.spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            token_clone.cancel();
+        });
+        enc.encode_rgba(img.as_ref())
+    });
     let elapsed = start.elapsed();
 
-    // Should be cancelled (either by token or timeout)
-    if let Err(Error::Cancelled) = result.as_ref().map_err(At::error) {
-        // Token fires at ~20ms, but cancellation only happens at packet boundaries.
-        // Pure Rust encoding of 256x256 at speed 6 can take 90+ seconds for the
-        // first packet on slow CI runners, so we use a generous bound.
-        assert!(
-            elapsed < Duration::from_secs(180),
+    match result.as_ref().map_err(At::error) {
+        Err(Error::Cancelled) => assert!(
+            elapsed < Duration::from_secs(2),
             "Should cancel sooner: {:?}",
             elapsed
-        );
+        ),
+        Ok(_) => {} // The encode can complete before the token fires.
+        Err(e) => panic!("Unexpected error: {:?}", e),
     }
 }
 
