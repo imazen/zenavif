@@ -372,6 +372,17 @@ just download-vectors
 just test-integration
 ```
 
+Development pushes and pull requests run formatting and Clippy. To run the test
+suite and link-u corpus checks, select **Actions → CI → Run workflow** and choose
+the branch or tag. The default manual run uses Linux. Enable **Include Linux
+ARM64, macOS, and Windows** for the full platform matrix. Release tags use the
+full matrix.
+
+```bash
+gh workflow run ci.yml --repo imazen/zenavif --ref <branch>
+gh workflow run ci.yml --repo imazen/zenavif --ref <branch> -f all_platforms=true
+```
+
 ## Backend + knob auto-tuning (`auto-tune`, off by default)
 
 Given one image, a quality target and an optional time budget, choose the

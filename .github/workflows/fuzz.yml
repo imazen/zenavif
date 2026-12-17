@@ -1,8 +1,6 @@
 name: Fuzz
 
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
@@ -12,6 +10,9 @@ on:
         required: false
         default: '300'
 
+permissions:
+  contents: read
+
 concurrency:
   group: fuzz-${{ github.ref }}
   cancel-in-progress: true
@@ -19,6 +20,7 @@ concurrency:
 jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -36,7 +38,9 @@ jobs:
           - { target: fuzz_parse_limited,    dir: zenavif-parse/fuzz, dict: zenavif-parse/fuzz/isobmff.dict }
           - { target: fuzz_mp4,              dir: zenmp4/fuzz,        dict: zenavif-parse/fuzz/isobmff.dict }
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:
@@ -48,17 +52,6 @@ jobs:
         with:
           tool: cargo-fuzz
 
-      - name: Determine duration
-        id: duration
-        run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            echo "seconds=300" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "seconds=${{ github.event.inputs.duration || '300' }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "seconds=60" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Seed corpus
         run: |
           mkdir -p ${{ matrix.dir }}/corpus/${{ matrix.target }}
@@ -66,15 +59,17 @@ jobs:
           cp ${{ matrix.dir }}/seed_corpus/${{ matrix.target }}/* ${{ matrix.dir }}/corpus/${{ matrix.target }}/ 2>/dev/null || true
 
       - name: Fuzz ${{ matrix.target }}
+        env:
+          FUZZ_SECONDS: ${{ inputs.duration || '300' }}
         run: |
           cargo +nightly fuzz run --fuzz-dir ${{ matrix.dir }} --target x86_64-unknown-linux-gnu ${{ matrix.target }} \
-            -- -max_total_time=${{ steps.duration.outputs.seconds }} \
+            -- -max_total_time="$FUZZ_SECONDS" \
                -dict=${{ matrix.dict }} \
                -rss_limit_mb=2048
 
       - name: Upload crashes
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-crashes-${{ matrix.target }}
           path: ${{ matrix.dir }}/artifacts/
@@ -82,9 +77,12 @@ jobs:
 
   regression:
     name: Fuzz regression
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build

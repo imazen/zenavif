@@ -1,0 +1,50 @@
+name: Lint
+
+on:
+  push:
+    branches: [main, review/zenmeta-integration]
+  pull_request:
+    branches: [main, feat/zenpixels-0.5]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+
+jobs:
+  clippy:
+    name: Format and Clippy
+    if: github.repository_owner == 'imazen'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Format check
+        run: |
+          cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 -p zenravif -- --check
+          cargo fmt --manifest-path zenmp4/fuzz/Cargo.toml -- --check
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/prepare-test-vectors
+      - name: Clippy (default)
+        run: cargo clippy --lib --tests --examples -- -D warnings
+      - name: Clippy (media sessions)
+        run: |
+          cargo clippy --features media-encode --lib --tests --examples -- -D warnings
+          cargo clippy --features media-encode,zenav1-svt --lib --tests --examples -- -D warnings
+      - name: Clippy (members)
+        run: |
+          cargo clippy -p zenavif-parse --all-features --all-targets -- -D warnings
+          cargo clippy -p zenavif-serialize --all-targets -- -D warnings
+          cargo clippy -p zenmp4 --all-targets -- -D warnings
+          cargo clippy -p zenravif --no-default-features --features threading,stop,imazen,__expert --all-targets -- -D warnings

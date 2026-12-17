@@ -500,7 +500,7 @@ fn matrix_axes_are_actually_covered() {
 // ── #36: the three paths must agree on what `preferred` means ───────────────
 
 /// Buffered, streaming and row-sink decode of the same bytes with the same
-/// `preferred` must report the SAME pixel format.
+/// `preferred` must report the same pixel format and produce identical pixels.
 ///
 /// zenavif#36: `streaming_decoder_inner` and `push_decoder_inner` ran only the
 /// native-gray gate, never `negotiate_format`, so every non-gray reduction
@@ -509,10 +509,12 @@ fn matrix_axes_are_actually_covered() {
 /// accordingly got `Rgb16` or `Rgba8` — 2x or 1.33x the bytes per pixel, in a
 /// different layout, with no error.
 #[test]
-fn all_paths_agree_on_the_negotiated_pixel_format() {
+fn all_paths_agree_on_the_negotiated_format_and_pixels() {
     let prefs = preferences();
     let mut mismatches: Vec<String> = Vec::new();
-    let mut compared = 0usize;
+    let mut diffs: Vec<String> = Vec::new();
+    let mut formats_compared = 0usize;
+    let mut pixels_compared = 0usize;
 
     for (fixture, label) in FIXTURES {
         let bytes = read(fixture);
@@ -524,7 +526,7 @@ fn all_paths_agree_on_the_negotiated_pixel_format() {
                 let Outcome::Ok(cell) = probe(path, &bytes, pref) else {
                     continue;
                 };
-                compared += 1;
+                formats_compared += 1;
                 if cell.desc.layout() != reference.desc.layout() {
                     mismatches.push(format!(
                         "  {label:<14} {pref_label:<15} {:<10} {:?} != buffered {:?}",
@@ -532,44 +534,9 @@ fn all_paths_agree_on_the_negotiated_pixel_format() {
                         cell.desc.layout(),
                         reference.desc.layout()
                     ));
-                }
-            }
-        }
-    }
-
-    assert!(compared > 300, "only {compared} comparisons ran");
-    assert!(
-        mismatches.is_empty(),
-        "{} of {compared} (path, preferred) cells disagree with the buffered decode on \
-         pixel format — `preferred` must mean the same thing on every entry point:\n{}",
-        mismatches.len(),
-        mismatches.join("\n")
-    );
-}
-
-/// Format agreement is worthless if the pixels differ. Same sweep, byte
-/// identity — with the buffered decode as the reference on every path that
-/// produced the same format.
-#[test]
-fn all_paths_agree_on_pixels_byte_for_byte() {
-    let prefs = preferences();
-    let mut diffs: Vec<String> = Vec::new();
-    let mut compared = 0usize;
-
-    for (fixture, label) in FIXTURES {
-        let bytes = read(fixture);
-        for (pref_label, pref) in &prefs {
-            let Outcome::Ok(reference) = probe(Path::Buffered, &bytes, pref) else {
-                continue;
-            };
-            for &path in &[Path::Streaming, Path::RowSink] {
-                let Outcome::Ok(cell) = probe(path, &bytes, pref) else {
                     continue;
-                };
-                if cell.desc.layout() != reference.desc.layout() {
-                    continue; // reported by the format test
                 }
-                compared += 1;
+                pixels_compared += 1;
                 if cell.dims != reference.dims {
                     diffs.push(format!(
                         "  {label:<14} {pref_label:<15} {:<10} dims {:?} != {:?}",
@@ -593,10 +560,24 @@ fn all_paths_agree_on_pixels_byte_for_byte() {
         }
     }
 
-    assert!(compared > 300, "only {compared} comparisons ran");
+    assert!(
+        formats_compared > 300,
+        "only {formats_compared} format comparisons ran"
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} of {formats_compared} (path, preferred) cells disagree with the buffered decode on \
+         pixel format — `preferred` must mean the same thing on every entry point:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+    assert!(
+        pixels_compared > 300,
+        "only {pixels_compared} pixel comparisons ran"
+    );
     assert!(
         diffs.is_empty(),
-        "{} of {compared} cells produced different pixels than the buffered decode:\n{}",
+        "{} of {pixels_compared} cells produced different pixels than the buffered decode:\n{}",
         diffs.len(),
         diffs.join("\n")
     );

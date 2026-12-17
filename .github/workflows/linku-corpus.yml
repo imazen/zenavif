@@ -1,24 +1,21 @@
 name: link-u corpus
 
 on:
-  push:
-    branches: [main]
-    tags: ['v*', '*-v*']
-  pull_request:
-    branches: [main, feat/zenpixels-0.5]
-  schedule:
-    - cron: '17 5 * * 1'
   workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Include Linux ARM64, macOS, and Windows
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      all_platforms:
+        description: Include Linux ARM64, macOS, and Windows
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-
-concurrency:
-  # The `linku-` prefix is deliberate: it keeps this corpus run in its own
-  # group, separate from `ci.yml`, so the two never cancel each other. Never
-  # cancel pushes to `main` so post-merge corpus runs always complete.
-  group: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && format('linku-main-{0}', github.run_id) || format('linku-{0}', github.ref) }}
-  cancel-in-progress: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,17 +24,16 @@ env:
   CI: true
 
 jobs:
-  # Decode-only test: catches panics (rav1d-safe#1) without needing libavif.
-  # Runs on ARM64 to reproduce the reported issue.
   decode:
-    name: Decode (${{ matrix.os }})
+    name: Corpus (${{ matrix.os }})
+    if: github.repository_owner == 'imazen'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]') }}
+        os: ${{ fromJSON(inputs.all_platforms && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]' || '["ubuntu-latest"]') }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -54,7 +50,7 @@ jobs:
 
       - name: Cache link-u samples
         id: linku-vectors-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: tests/vectors/link-u
           key: linku-vectors-v3-${{ steps.linku-rev.outputs.sha }}-${{ hashFiles('scripts/download-linku-samples.sh') }}
@@ -73,58 +69,18 @@ jobs:
       - name: Decode all link-u samples
         run: cargo test --test linku_corpus -- --ignored --nocapture linku_decode_all
 
-  # Pixel parity test: compares zenavif output against libavif avifdec.
-  # Only on Ubuntu where we can easily install libavif.
-  pixel-parity:
-    name: Pixel parity (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","ubuntu-24.04-arm"]') }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
       - name: Install libavif tools
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libavif-bin
 
       - name: Show avifdec version
+        if: runner.os == 'Linux'
         run: avifdec --version || true
 
-      - name: Resolve link-u corpus revision
-        id: linku-rev
-        shell: bash
-        run: |
-          set -euo pipefail
-          sha=$(git ls-remote https://github.com/link-u/avif-sample-images.git HEAD | awk '{print $1}')
-          test -n "$sha"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
-      - name: Cache link-u samples
-        id: linku-vectors-cache
-        uses: actions/cache@v5
-        with:
-          path: tests/vectors/link-u
-          key: linku-vectors-v3-${{ steps.linku-rev.outputs.sha }}-${{ hashFiles('scripts/download-linku-samples.sh') }}
-
-      - name: Download link-u samples
-        shell: bash
-        env:
-          LINKU_SHA: ${{ steps.linku-rev.outputs.sha }}
-        run: |
-          set -euo pipefail
-          if [ "${{ steps.linku-vectors-cache.outputs.cache-hit }}" != "true" ] || [ ! -f tests/vectors/link-u/.complete ] || ! bash scripts/download-linku-samples.sh --verify-only; then
-            rm -rf tests/vectors/link-u
-          fi
-          bash scripts/download-linku-samples.sh
-
       - name: Generate libavif reference PNGs
+        if: runner.os == 'Linux'
         run: |
           rm -rf tests/linku-references
           mkdir -p tests/linku-references
@@ -132,14 +88,16 @@ jobs:
             bash scripts/generate-linku-references.sh
 
       - name: Compare zenavif vs libavif
+        if: runner.os == 'Linux'
         run: cargo test --test linku_corpus -- --ignored --nocapture linku_pixel_parity
 
   # 32-bit decode test: catches pointer-width bugs
   decode-i686:
     name: Decode (i686 cross)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -161,7 +119,7 @@ jobs:
 
       - name: Cache link-u samples
         id: linku-vectors-cache
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: tests/vectors/link-u
           key: linku-vectors-v3-${{ steps.linku-rev.outputs.sha }}-${{ hashFiles('scripts/download-linku-samples.sh') }}

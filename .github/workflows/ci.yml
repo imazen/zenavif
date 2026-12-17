@@ -1,21 +1,17 @@
 name: CI
 
 on:
-  push:
-    branches: [main, review/zenmeta-integration]
-    tags: ['v*', '*-v*']
-  pull_request:
-    branches: [main, feat/zenpixels-0.5]
-  schedule:
-    - cron: '17 5 * * 1'
   workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Include Linux ARM64, macOS, and Windows
+        type: boolean
+        default: false
+  push:
+    tags: ['v*', '*-v*']
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || format('{0}-{1}', github.workflow, github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Tests that explicitly require the external codec corpus are gated by the caller.
@@ -27,100 +23,68 @@ env:
 
 jobs:
   test:
-    name: Test Core (${{ matrix.os }}, ${{ matrix.suite }})
+    name: Test Core (${{ matrix.os }})
+    if: github.repository_owner == 'imazen'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]') }}
-        suite: [full]
-        exclude:
-          - os: ubuntu-latest
-        include:
-          - { os: ubuntu-latest, suite: default-1 }
-          - { os: ubuntu-latest, suite: default-2 }
-          - { os: ubuntu-latest, suite: no-default }
-          - { os: ubuntu-latest, suite: parser }
-          - { os: ubuntu-latest, suite: media }
+        os: ${{ fromJSON((github.ref_type == 'tag' || inputs.all_platforms) && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]' || '["ubuntu-latest"]') }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           submodules: recursive
       - uses: ./.github/actions/setup-ffmpeg
-        # zenmp4's FFmpeg oracle is in vp_elst_factories (default-2).
-        if: matrix.suite == 'full' || matrix.suite == 'default-2'
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
           key: core-${{ matrix.os }}
-          save-if: ${{ matrix.suite == 'full' || matrix.suite == 'default-1' }}
       - uses: ./.github/actions/prepare-test-vectors
       - name: Test (workspace, default features)
-        if: matrix.suite == 'full' || startsWith(matrix.suite, 'default-')
-        shell: bash
-        run: |
-          case "${{ matrix.suite }}" in
-            default-1) bash scripts/ci-nextest-shard.sh workspace 1 ci ;;
-            default-2) bash scripts/ci-nextest-shard.sh workspace 2 ci ;;
-            full) cargo nextest run --locked --profile ci --workspace ;;
-          esac
+        run: cargo nextest run --locked --profile ci --workspace
       - name: Doctests (workspace, default features)
-        if: matrix.suite == 'full' || matrix.suite == 'default-1'
         run: cargo test --locked --doc --workspace
-      - name: Check examples (workspace, default features)
-        if: matrix.suite == 'default-2'
-        run: cargo check --locked --workspace --examples
       - name: Test and doctest (no default features)
-        if: matrix.suite == 'full' || matrix.suite == 'no-default'
         shell: bash
         run: |
           cargo nextest run --locked --profile ci --no-default-features
           cargo test --locked --doc --no-default-features
       - name: Test zenavif-parse (eager and all features)
-        if: matrix.suite == 'full' || matrix.suite == 'parser'
         shell: bash
         run: |
           cargo nextest run --locked --profile ci -p zenavif-parse --features eager
           cargo nextest run --locked --profile ci -p zenavif-parse --all-features
       - name: Doctests (zenavif-parse, eager and all features)
-        if: matrix.suite == 'parser'
+        if: matrix.os == 'ubuntu-latest'
         run: |
           cargo test --locked --doc -p zenavif-parse --features eager
           cargo test --locked --doc -p zenavif-parse --all-features
       - name: Test media sessions (zenrav1e and SVT)
-        if: matrix.suite == 'full' || matrix.suite == 'media'
         shell: bash
         run: |
           cargo nextest run --locked --profile ci --features media-encode --test media_session --lib -E 'binary(media_session) | test(media::)'
           cargo nextest run --locked --profile ci --features media-encode,zenav1-svt --test media_session
       - name: Downstream consumer compiles and runs (semver-checks substitute)
-        if: matrix.suite == 'parser'
+        if: matrix.os == 'ubuntu-latest'
         working-directory: dev/downstream-probe
         run: cargo run --locked
 
   test-backends:
-    name: Test Backends (${{ matrix.os }}, ${{ matrix.suite }})
+    name: Test Backends (${{ matrix.os }})
+    if: github.repository_owner == 'imazen'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]') }}
-        suite: [full]
-        exclude:
-          - os: ubuntu-latest
-        include:
-          - { os: ubuntu-latest, suite: seams-1 }
-          - { os: ubuntu-latest, suite: seams-2 }
-          - { os: ubuntu-latest, suite: diffmap }
-          - { os: ubuntu-latest, suite: routing-expert }
+        os: ${{ fromJSON((github.ref_type == 'tag' || inputs.all_platforms) && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]' || '["ubuntu-latest"]') }}
     env:
       SEAM_FEATURES: inventory,zenav1-aom,zenav1-aom-encode,encode,encode-imazen,zenav1-svt,target-quality,encode-mono
       DIFFMAP_FEATURES: two-pass-butteraugli,two-pass-zensim,auto-tune,encode-mono
       EXPERT_FEATURES: __expert,encode,encode-imazen,zenav1-svt,zenav1-aom,zenav1-aom-encode
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           submodules: recursive
@@ -129,19 +93,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: backends-${{ matrix.os }}
-          save-if: ${{ matrix.suite == 'full' || matrix.suite == 'seams-1' }}
       - uses: ./.github/actions/prepare-test-vectors
       - name: Test AV1 backend seams
-        if: matrix.suite == 'full' || startsWith(matrix.suite, 'seams-')
         shell: bash
-        run: |
-          case "${{ matrix.suite }}" in
-            seams-1) bash scripts/ci-nextest-shard.sh root 1 ci-seams "$SEAM_FEATURES" ;;
-            seams-2) bash scripts/ci-nextest-shard.sh root 2 ci-seams "$SEAM_FEATURES" ;;
-            full) cargo nextest run --locked --profile ci-seams --features "$SEAM_FEATURES" ;;
-          esac
+        run: cargo nextest run --locked --profile ci-seams --features "$SEAM_FEATURES"
       - name: Assert the AOM encode gate actually ran
-        if: matrix.suite == 'full' || matrix.suite == 'seams-1'
         shell: bash
         run: |
           python_cmd=$(command -v python || command -v python3)
@@ -160,41 +116,35 @@ jobs:
           print(f"aom_encode_backend ran: {len(passed)} tests passed")
           PYTHON
       - name: Doctests (AV1 backend seams)
-        if: matrix.suite == 'seams-2'
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: cargo test --locked --doc --features "$SEAM_FEATURES"
-      - name: Check examples (AV1 backend seams)
-        if: matrix.suite == 'seams-2'
-        shell: bash
-        run: cargo check --locked --features "$SEAM_FEATURES" --examples
       - name: Test resolved_routing without __expert
-        if: matrix.suite == 'full' || matrix.suite == 'routing-expert'
         run: cargo test --locked --features zenav1-svt,routing-replay,encode-mono --test resolved_routing
       # This configuration also tests the Gray8 feature-off refusal for AOM encode.
       - name: Test diffmap closed loops and auto-tune
-        if: matrix.suite == 'full' || matrix.suite == 'diffmap'
         shell: bash
         run: cargo nextest run --locked --profile ci --features "$DIFFMAP_FEATURES" --lib --test two_pass --test zensim_loop --test sb_q_scale_hint --test target_quality --test tiny_bake --test backend_tuner_integration --test backend_auto --test deprecated_backend_aliases --test animation_encode_hints --test control_ownership --test mono_encode_roundtrip --test stack_headroom
       - name: Check examples and doctests (diffmap and auto-tune)
-        if: matrix.suite == 'diffmap'
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           cargo check --locked --features "$DIFFMAP_FEATURES" --examples
           cargo test --locked --doc --features "$DIFFMAP_FEATURES"
       - name: Test __expert (sweep fingerprints and downloaded vectors)
-        if: matrix.suite == 'full' || matrix.suite == 'routing-expert'
         shell: bash
         run: cargo nextest run --locked --profile ci --features "$EXPERT_FEATURES" --lib --run-ignored all
       - name: Doctests (__expert)
-        if: matrix.suite == 'routing-expert'
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: cargo test --locked --doc --features "$EXPERT_FEATURES"
 
   resolve-standalone:
     name: Resolve standalone workspace
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -207,9 +157,10 @@ jobs:
 
   feature-check:
     name: Feature permutations
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -248,9 +199,10 @@ jobs:
 
   wasm:
     name: WASM (wasm32-wasip1, members)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -270,9 +222,10 @@ jobs:
 
   i686:
     name: Test (i686 cross)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           submodules: recursive
@@ -305,51 +258,12 @@ jobs:
           CROSS_CONTAINER_OPTS: "--security-opt seccomp=unconfined"
         run: cross test --target i686-unknown-linux-gnu --manifest-path zenavif-serialize/Cargo.toml
 
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - uses: ./.github/actions/prepare-test-vectors
-      - name: Clippy (default)
-        run: cargo clippy --lib --tests --examples -- -D warnings
-      - name: Clippy (media sessions)
-        run: |
-          cargo clippy --features media-encode --lib --tests --examples -- -D warnings
-          cargo clippy --features media-encode,zenav1-svt --lib --tests --examples -- -D warnings
-      - name: Clippy (members)
-        run: |
-          cargo clippy -p zenavif-parse --all-features --all-targets -- -D warnings
-          cargo clippy -p zenavif-serialize --all-targets -- -D warnings
-          cargo clippy -p zenmp4 --all-targets -- -D warnings
-          cargo clippy -p zenravif --no-default-features --features threading,stop,imazen,__expert --all-targets -- -D warnings
-
-  fmt:
-    name: Format
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - name: Format check
-        run: |
-          cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 -p zenravif -- --check
-          cargo fmt --manifest-path zenmp4/fuzz/Cargo.toml -- --check
-
   msrv:
     name: MSRV
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -360,9 +274,10 @@ jobs:
 
   coverage:
     name: Coverage
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
           submodules: recursive
@@ -375,7 +290,7 @@ jobs:
       - name: Generate coverage
         run: cargo llvm-cov nextest --profile ci --workspace --lcov --output-path lcov.info
       - name: Upload coverage
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: lcov.info
           fail_ci_if_error: false
@@ -385,9 +300,10 @@ jobs:
 
   gate-determinism:
     name: Gate A3 (thread-count byte determinism)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -397,3 +313,9 @@ jobs:
       # + the other gates are `just gates` (docs/ENGINEERING_BASELINE.md A).
       - name: gate-determinism (--ci subset)
         run: cargo run --release --features encode-imazen,encode-threading --example gate_kit -- determinism --ci
+
+  link-u:
+    if: github.repository_owner == 'imazen'
+    uses: ./.github/workflows/linku-corpus.yml
+    with:
+      all_platforms: ${{ github.ref_type == 'tag' || inputs.all_platforms || false }}
