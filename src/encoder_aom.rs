@@ -491,6 +491,7 @@ pub(crate) fn validate_still_controls(
     bit_depth: u8,
     monochrome: bool,
 ) -> core::result::Result<(), String> {
+    reject_unsupported_config(config).map_err(|e| e.to_string())?;
     let cfg = key_frame_config(config, width, height, bit_depth, monochrome);
     cfg.validate_configuration().map_err(|e| e.to_string())?;
     if let Some(grain) = cfg.film_grain {
