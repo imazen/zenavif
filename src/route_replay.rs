@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 macro_rules! stored_config {
-    ($( $(#[$cfg:meta])* $name:ident: $ty:ty $(=> $adapter:literal)?, )*) => {
+    ($( $(#[$cfg:meta])* $name:ident: $ty:ty $(=> $adapter:literal)? $(; $default:ident)?, )*) => {
         #[derive(Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct StoredConfig { $( $(#[$cfg])* $(#[serde(with = $adapter)])? $name: $ty, )* }
+        struct StoredConfig { $( $(#[$cfg])* $(#[serde(with = $adapter)])? $(#[serde($default)])? $name: $ty, )* }
         impl From<EncoderConfig> for StoredConfig {
             fn from(value: EncoderConfig) -> Self {
                 // A stored route has a resolved backend; replay keeps it strict.
@@ -41,6 +41,12 @@ stored_config! {
     speed: u8,
     #[cfg(feature = "zenav1-aom-encode")]
     aom_disable_restoration: Option<bool>,
+    #[cfg(feature = "zenav1-aom-encode")]
+    aom_tuning: crate::AomStillTuning; default,
+    #[cfg(feature = "zenav1-aom-encode")]
+    aom_disable_cdef: bool; default,
+    #[cfg(feature = "zenav1-aom-encode")]
+    aom_film_grain: Option<Box<SvtFilmGrainTable>> => "aom_grain"; default,
     alpha_quality: Option<f32>,
     bit_depth: EncodeBitDepth,
     color_model: EncodeColorModel,
@@ -458,7 +464,7 @@ mod svt_grain {
         ($( $field:ident: $ty:ty, )*) => {
             #[derive(Serialize, Deserialize)]
             #[serde(deny_unknown_fields)]
-            struct Table { $( $field: $ty, )* }
+            pub(super) struct Table { $( $field: $ty, )* }
             impl From<SvtFilmGrainTable> for Table {
                 fn from(value: SvtFilmGrainTable) -> Self {
                     let SvtFilmGrainTable { $( $field, )* } = value;
@@ -544,5 +550,25 @@ mod svt_grain {
             .validate_configuration()
             .map_err(serde::de::Error::custom)?;
         Ok(config)
+    }
+}
+
+#[cfg(feature = "zenav1-aom-encode")]
+mod aom_grain {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        value: &Option<Box<SvtFilmGrainTable>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .as_deref()
+            .cloned()
+            .map(svt_grain::Table::from)
+            .serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Box<SvtFilmGrainTable>>, D::Error> {
+        Ok(Option::<svt_grain::Table>::deserialize(d)?.map(|table| Box::new(table.into())))
     }
 }

@@ -258,6 +258,7 @@ impl TuneCell {
                 "chroma" => {
                     cell.chroma = match value {
                         "420" => EncodeChromaSubsampling::Yuv420,
+                        "422" => EncodeChromaSubsampling::Yuv422,
                         "444" => EncodeChromaSubsampling::Yuv444,
                         _ => return Err(bad("expected 420 or 444")),
                     };

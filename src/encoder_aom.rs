@@ -279,6 +279,20 @@ pub(crate) fn aom_resolved_identity(config: &EncoderConfig) -> (u8, u8) {
 /// The configuration slice this seam implements. Everything else is refused by
 /// name rather than silently served by zenravif or silently mis-encoded.
 pub(crate) fn reject_unsupported_config(config: &EncoderConfig) -> Result<()> {
+    if config.lossless && config.aom_film_grain.is_some() {
+        return Err(at!(Error::Unsupported(
+            "source-lossless AOM cannot apply film-grain synthesis"
+        )));
+    }
+    if config.aom_tuning.superres.is_some()
+        && (config.lossless
+            || quality_to_cq_level(config.quality) == 0
+            || config.aom_tuning.tune != crate::AomTune::Psnr)
+    {
+        return Err(at!(Error::Unsupported(
+            "AOM superres requires lossy PSNR tuning"
+        )));
+    }
     if config.color_model != EncodeColorModel::YCbCr {
         // Identity (GBR) is now SUPPORTED — at 4:4:4, which is where AV1
         // allows it. `matrix_coefficients = MC_IDENTITY` means the three
@@ -427,6 +441,94 @@ pub(crate) fn key_frame_config(
     bit_depth: u8,
     monochrome: bool,
 ) -> aom_encode::key_frame::KeyFrameConfig {
+    let mut cfg = key_frame_config_with_tuning(
+        config,
+        width,
+        height,
+        bit_depth,
+        monochrome,
+        config.aom_tuning,
+    );
+    if let Some(table) = config
+        .aom_film_grain
+        .as_deref()
+        .filter(|table| table.apply_grain)
+    {
+        let grain = cfg.film_grain.get_or_insert_with(Default::default);
+        grain.apply_grain = true;
+        grain.update_parameters = true;
+        grain.random_seed = i32::from(table.random_seed);
+        grain.num_y_points = i32::try_from(table.num_y_points).unwrap_or(i32::MAX);
+        grain.num_cb_points = i32::try_from(table.num_cb_points).unwrap_or(i32::MAX);
+        grain.num_cr_points = i32::try_from(table.num_cr_points).unwrap_or(i32::MAX);
+        grain.scaling_points_y = table.scaling_points_y.map(|pt| pt.map(i32::from));
+        grain.scaling_points_cb = table.scaling_points_cb.map(|pt| pt.map(i32::from));
+        grain.scaling_points_cr = table.scaling_points_cr.map(|pt| pt.map(i32::from));
+        grain.chroma_scaling_from_luma = table.chroma_scaling_from_luma;
+        grain.scaling_shift = i32::from(table.scaling_shift);
+        grain.ar_coeff_lag = i32::from(table.ar_coeff_lag);
+        grain.ar_coeffs_y = table.ar_coeffs_y.map(i32::from);
+        grain.ar_coeffs_cb = table.ar_coeffs_cb.map(i32::from);
+        grain.ar_coeffs_cr = table.ar_coeffs_cr.map(i32::from);
+        grain.ar_coeff_shift = i32::from(table.ar_coeff_shift);
+        grain.grain_scale_shift = i32::from(table.grain_scale_shift);
+        grain.cb_mult = i32::from(table.cb_mult);
+        grain.cb_luma_mult = i32::from(table.cb_luma_mult);
+        grain.cb_offset = i32::from(table.cb_offset);
+        grain.cr_mult = i32::from(table.cr_mult);
+        grain.cr_luma_mult = i32::from(table.cr_luma_mult);
+        grain.cr_offset = i32::from(table.cr_offset);
+        grain.overlap_flag = table.overlap_flag;
+        grain.clip_to_restricted_range = table.clip_to_restricted_range;
+    }
+    cfg
+}
+
+pub(crate) fn validate_still_controls(
+    config: &EncoderConfig,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    monochrome: bool,
+) -> core::result::Result<(), String> {
+    let cfg = key_frame_config(config, width, height, bit_depth, monochrome);
+    cfg.validate_configuration().map_err(|e| e.to_string())?;
+    if let Some(grain) = cfg.film_grain {
+        let has_chroma_points = grain.num_cb_points != 0 || grain.num_cr_points != 0;
+        if (monochrome && (has_chroma_points || grain.chroma_scaling_from_luma))
+            || (has_chroma_points
+                && (grain.chroma_scaling_from_luma
+                    || (cfg.ss_x == 1 && cfg.ss_y == 1 && grain.num_y_points == 0)))
+            || (cfg.ss_x == 1
+                && cfg.ss_y == 1
+                && ((grain.num_cb_points == 0) != (grain.num_cr_points == 0)))
+        {
+            return Err("film grain chroma scaling does not match the coded chroma format".into());
+        }
+        for points in [
+            &grain.scaling_points_y[..grain.num_y_points as usize],
+            &grain.scaling_points_cb[..grain.num_cb_points as usize],
+            &grain.scaling_points_cr[..grain.num_cr_points as usize],
+        ] {
+            if points.windows(2).any(|w| w[0][0] >= w[1][0]) {
+                return Err("film grain scaling-point intensities must strictly increase".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn key_frame_config_with_tuning(
+    config: &EncoderConfig,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    monochrome: bool,
+    tuning: crate::AomStillTuning,
+) -> aom_encode::key_frame::KeyFrameConfig {
+    use crate::{AomScreenTrial, AomTune};
+    use aom_encode::key_frame::{KeyFrameMode, Tune};
+
     // Monochrome carries (1, 1) — the AOM_IMG_FMT_I420 a mono image allocates;
     // `encode_key_frame` rejects any other ss for mono. Colour honours the
     // caller's request, whose DEFAULT is 4:4:4.
@@ -436,6 +538,7 @@ pub(crate) fn key_frame_config(
         match config.chroma_subsampling {
             EncodeChromaSubsampling::Yuv444 => (0, 0),
             EncodeChromaSubsampling::Yuv420 => (1, 1),
+            EncodeChromaSubsampling::Yuv422 => (1, 0),
         }
     };
     // The upstream constructor is non-exhaustive; preserve this seam's
@@ -464,10 +567,28 @@ pub(crate) fn key_frame_config(
     // are byte-gated upstream at every speed in this combination.
     cfg.enable_cdef = false;
     cfg.enable_restoration = !config.aom_disable_restoration.unwrap_or(false);
-    // The previous dependency revision did not search either screen tool.
-    // Cancellation plumbing must not silently enable additional RD searches.
-    cfg.enable_palette = false;
-    cfg.enable_intrabc = false;
+    cfg.enable_palette = tuning.palette;
+    cfg.enable_intrabc = tuning.intrabc;
+    cfg.apply_tune(match tuning.tune {
+        AomTune::Psnr => Tune::Psnr,
+        AomTune::Iq => Tune::Iq,
+        AomTune::Ssimulacra2 => Tune::Ssimulacra2,
+    });
+    cfg.enable_cdef &= !config.aom_disable_cdef;
+    cfg.quality.cdef_adaptive &= cfg.enable_cdef;
+    if tuning.effective_screen_trial() != AomScreenTrial::Off {
+        cfg.mode = KeyFrameMode::Zenaom;
+        if tuning.screen_trial == AomScreenTrial::Nominated {
+            cfg.screen_likelihood = Some(1.0);
+        }
+    }
+    if let Some(px) = tuning.max_partition {
+        cfg.tools.max_partition_size_px = u32::from(px);
+    }
+    if let Some(denom) = tuning.superres {
+        cfg.superres_denom = denom;
+        cfg.enable_restoration = false;
+    }
     // The CICP description + range. `full_range` is now CONFIGURATION
     // upstream (`ColorDescription`), so a full-range still is codable
     // instead of refused; the CICP triple stays "unspecified" because the
@@ -661,6 +782,9 @@ fn mux_aom(
     if config.square_pixels {
         aviffy.set_pixel_aspect_ratio(1, 1);
     }
+    aviffy.set_premultiplied_alpha(
+        alpha.is_some() && config.alpha_color_mode == crate::EncodeAlphaMode::Premultiplied,
+    );
     crate::encoder::mux_gain_map(config, &mut aviffy)?;
     let color_byte_size = payload.len();
     // `bit_depth`, not a literal 8: `zenavif-serialize` derives the `av1C`
@@ -732,11 +856,10 @@ fn color_planes(
 ) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
     use crate::yuv_convert::YuvMatrix;
     let sub = subsampling == (1, 1);
-    let (cw, ch) = if sub {
-        (width.div_ceil(2), height.div_ceil(2))
-    } else {
-        (width, height)
-    };
+    let (cw, ch) = (
+        width.div_ceil(1 << subsampling.0),
+        height.div_ceil(1 << subsampling.1),
+    );
     let mut y = vec![0u16; width * height];
     let mut u = vec![0u16; cw * ch];
     let mut v = vec![0u16; cw * ch];
@@ -851,125 +974,89 @@ fn color_planes(
                 *d = u16::from(*s);
             }
         }
-        ColorSource::Rgb8(buf, stride) => {
-            if sub {
-                crate::yuv_convert::rgbx_to_yuv420_u16(
-                    buf,
-                    stride,
-                    width,
-                    height,
-                    bit_depth,
-                    range,
-                    YuvMatrix::Bt601,
-                    &mut y,
-                    &mut u,
-                    &mut v,
-                );
-            } else {
-                crate::yuv_convert::rgbx_to_yuv444_u16(
-                    buf,
-                    stride,
-                    width,
-                    height,
-                    bit_depth,
-                    range,
-                    YuvMatrix::Bt601,
-                    &mut y,
-                    &mut u,
-                    &mut v,
-                );
-            }
-        }
-        ColorSource::Rgb16(buf, stride) => {
-            if sub {
-                crate::yuv_convert::rgbx_to_yuv420_u16(
-                    buf,
-                    stride,
-                    width,
-                    height,
-                    bit_depth,
-                    range,
-                    YuvMatrix::Bt601,
-                    &mut y,
-                    &mut u,
-                    &mut v,
-                );
-            } else {
-                crate::yuv_convert::rgbx_to_yuv444_u16(
-                    buf,
-                    stride,
-                    width,
-                    height,
-                    bit_depth,
-                    range,
-                    YuvMatrix::Bt601,
-                    &mut y,
-                    &mut u,
-                    &mut v,
-                );
-            }
-        }
-        // Alpha rides its own Cs400 item; the colour conversion drops it.
-        ColorSource::Rgba8(buf, stride) => {
-            if sub {
-                crate::yuv_convert::rgbx_to_yuv420_u16(
-                    buf,
-                    stride,
-                    width,
-                    height,
-                    bit_depth,
-                    range,
-                    YuvMatrix::Bt601,
-                    &mut y,
-                    &mut u,
-                    &mut v,
-                );
-            } else {
-                crate::yuv_convert::rgbx_to_yuv444_u16(
-                    buf,
-                    stride,
-                    width,
-                    height,
-                    bit_depth,
-                    range,
-                    YuvMatrix::Bt601,
-                    &mut y,
-                    &mut u,
-                    &mut v,
-                );
-            }
-        }
-        ColorSource::Rgba16(buf, stride) => {
-            if sub {
-                crate::yuv_convert::rgbx_to_yuv420_u16(
-                    buf,
-                    stride,
-                    width,
-                    height,
-                    bit_depth,
-                    range,
-                    YuvMatrix::Bt601,
-                    &mut y,
-                    &mut u,
-                    &mut v,
-                );
-            } else {
-                crate::yuv_convert::rgbx_to_yuv444_u16(
-                    buf,
-                    stride,
-                    width,
-                    height,
-                    bit_depth,
-                    range,
-                    YuvMatrix::Bt601,
-                    &mut y,
-                    &mut u,
-                    &mut v,
-                );
-            }
-        }
+        ColorSource::Rgb8(buf, stride) => convert_aom_color(
+            buf,
+            stride,
+            width,
+            height,
+            bit_depth,
+            subsampling,
+            range,
+            &mut y,
+            &mut u,
+            &mut v,
+        ),
+        ColorSource::Rgb16(buf, stride) => convert_aom_color(
+            buf,
+            stride,
+            width,
+            height,
+            bit_depth,
+            subsampling,
+            range,
+            &mut y,
+            &mut u,
+            &mut v,
+        ),
+        ColorSource::Rgba8(buf, stride) => convert_aom_color(
+            buf,
+            stride,
+            width,
+            height,
+            bit_depth,
+            subsampling,
+            range,
+            &mut y,
+            &mut u,
+            &mut v,
+        ),
+        ColorSource::Rgba16(buf, stride) => convert_aom_color(
+            buf,
+            stride,
+            width,
+            height,
+            bit_depth,
+            subsampling,
+            range,
+            &mut y,
+            &mut u,
+            &mut v,
+        ),
     }
     (y, u, v)
+}
+
+#[expect(clippy::too_many_arguments, reason = "plane-conversion entry point")]
+fn convert_aom_color<P: crate::yuv_convert::ForwardPixel>(
+    pixels: &[P],
+    stride: usize,
+    width: usize,
+    height: usize,
+    depth: u8,
+    subsampling: (usize, usize),
+    range: crate::yuv_convert::YuvRange,
+    y: &mut [u16],
+    u: &mut [u16],
+    v: &mut [u16],
+) {
+    use crate::yuv_convert::*;
+    let convert = match subsampling {
+        (1, 1) => rgbx_to_yuv420_u16,
+        (1, 0) => rgbx_to_yuv422_u16,
+        _ => rgbx_to_yuv444_u16,
+    };
+    convert(
+        pixels,
+        stride,
+        width,
+        height,
+        depth,
+        range,
+        YuvMatrix::Bt601,
+        y,
+        u,
+        v,
+    );
 }
 
 /// Shared tail of the colour entry points: encode the planes and mux.
@@ -1012,17 +1099,12 @@ fn finish_color(
     )
 }
 
-/// This seam codes straight alpha only: it neither premultiplies nor signals
-/// premultiplied alpha, so a premultiplied request is refused rather than
-/// silently coded as straight. Shared with the support query.
 pub(crate) fn premultiplied_alpha_error(config: &EncoderConfig) -> Option<&'static str> {
-    (config.alpha_color_mode == crate::EncodeAlphaMode::Premultiplied).then_some(
-        "Av1Backend::Zenav1Aom codes straight alpha only; premultiplied alpha is not \
-         implemented (use Av1Backend::Zenravif or Av1Backend::Zenav1Svt)",
-    )
+    (config.lossless && config.alpha_color_mode == crate::EncodeAlphaMode::Premultiplied)
+        .then_some("source-lossless AOM RGBA requires unassociated alpha")
 }
 
-/// Encode a straight (non-premultiplied) alpha plane as the Cs400 monochrome
+/// Encode the alpha plane as the Cs400 monochrome
 /// auxiliary item an AVIF `auxl` alpha reference points at.
 ///
 /// # Why this is a separate encode
@@ -1046,7 +1128,14 @@ fn encode_alpha_plane(
     config: &EncoderConfig,
     stop: &almost_enough::StopToken,
 ) -> Result<Vec<u8>> {
-    let mut cfg = key_frame_config(config, width, height, bit_depth, true);
+    let mut cfg = key_frame_config_with_tuning(
+        config,
+        width,
+        height,
+        bit_depth,
+        true,
+        crate::AomStillTuning::default(),
+    );
     cfg.cq_level = if wants_lossless(config) {
         0
     } else {
@@ -1153,8 +1242,17 @@ pub(crate) fn encode_rgba8_aom_with_pulse(
             }
         }));
     }
+    let associated = crate::encoder::associated_color(
+        img,
+        config.alpha_color_mode,
+        &stop,
+        crate::encoder::associate_u8,
+    )?;
+    let (color, stride) = associated
+        .as_deref()
+        .map_or((*img.buf(), img.stride()), |pixels| (pixels, width));
     finish_color_with_alpha(
-        ColorSource::Rgba8(img.buf(), img.stride()),
+        ColorSource::Rgba8(color, stride),
         alpha,
         config,
         width,
@@ -1191,8 +1289,17 @@ pub(crate) fn encode_rgba16_aom_with_pulse(
                 .map(|px| crate::convert::scale_from_u16(px.a, bit_depth)),
         );
     }
+    let associated = crate::encoder::associated_color(
+        img,
+        config.alpha_color_mode,
+        &stop,
+        crate::encoder::associate_u16,
+    )?;
+    let (color, stride) = associated
+        .as_deref()
+        .map_or((*img.buf(), img.stride()), |pixels| (pixels, width));
     finish_color_with_alpha(
-        ColorSource::Rgba16(img.buf(), img.stride()),
+        ColorSource::Rgba16(color, stride),
         alpha,
         config,
         width,

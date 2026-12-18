@@ -328,6 +328,9 @@ pub(crate) fn validate_still_controls(
     monochrome: bool,
     input_is_16bit: bool,
 ) -> core::result::Result<(), String> {
+    if !monochrome && config.chroma_subsampling == EncodeChromaSubsampling::Yuv422 {
+        return Err("AVIF 4:2:2 requires the AOM still encoder".into());
+    }
     let bit_depth = effective_bit_depth(config, input_is_16bit);
     let preset = config
         .svt_route_preset

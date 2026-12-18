@@ -975,3 +975,142 @@ fn svt_aliases_collapse_for_the_actual_input() {
         );
     }
 }
+
+#[cfg(all(feature = "zenav1-aom-encode", feature = "routing-replay"))]
+#[test]
+fn aom_primary_tuning_changes_the_point_and_survives_replay() {
+    use zenavif::backend_router::{ResolvedRoute, StillInput};
+    use zenavif::{AomStillTuning, AomTune};
+    let (w, h) = (65, 49);
+    let pixels: Vec<_> = (0..w * h)
+        .map(|i| rgb::Rgb::new((i * 29) as u8, (i * 11) as u8, (i * 71) as u8))
+        .collect();
+    let pixels = imgref::Img::new(pixels.as_slice(), w, h);
+    let input = StillInput::Rgb8 {
+        width: w as u32,
+        height: h as u32,
+    };
+    let base = EncoderConfig::new()
+        .backend(Av1Backend::Zenav1Aom)
+        .threads(Some(1))
+        .quality(40.0)
+        .speed(7);
+    let baseline = base
+        .resolve_route(RoutingRequest::default(), input)
+        .unwrap();
+    let tuned = base
+        .with_aom_tuning(
+            AomStillTuning::new()
+                .with_tune(AomTune::Ssimulacra2)
+                .with_palette(true),
+        )
+        .resolve_route(RoutingRequest::default(), input)
+        .unwrap();
+    assert_ne!(
+        baseline.resolved_fingerprint(),
+        tuned.resolved_fingerprint()
+    );
+    let replay =
+        ResolvedRoute::from_replay_json(&tuned.to_replay_json("aom-tuning").unwrap(), "aom-tuning")
+            .unwrap();
+    assert_eq!(replay.resolved_fingerprint(), tuned.resolved_fingerprint());
+    let encode = |route: &ResolvedRoute| route.encode_rgb8(pixels, stop()).unwrap().avif_file;
+    let bytes = encode(&tuned);
+    assert_ne!(bytes, encode(&baseline));
+    assert_eq!(bytes, encode(&replay));
+    if let Some(dir) = std::env::var_os("AVIF_WRAPPER_ORACLE_OUT") {
+        std::fs::write(std::path::Path::new(&dir).join("aom-tuned.avif"), &bytes).unwrap();
+    }
+}
+
+#[cfg(all(feature = "zenav1-aom-encode", feature = "routing-replay"))]
+#[test]
+fn aom_422_depths_and_primary_grain_survive_replay() {
+    use zenavif::backend_router::{ResolvedRoute, StillInput, SvtFilmGrainTable};
+    let (w, h) = (35, 27);
+    let rgb: Vec<_> = (0..w * h)
+        .map(|i| Rgb::new((i * 571) as u16, (i * 349) as u16, (i * 913) as u16))
+        .collect();
+    let input = StillInput::Rgb16 {
+        width: w as u32,
+        height: h as u32,
+    };
+    let img = Img::new(rgb.as_slice(), w, h);
+    let mut grain = SvtFilmGrainTable {
+        apply_grain: true,
+        random_seed: 7391,
+        num_y_points: 2,
+        scaling_shift: 8,
+        ar_coeff_shift: 6,
+        overlap_flag: true,
+        ..Default::default()
+    };
+    grain.scaling_points_y[..2].copy_from_slice(&[[0, 20], [255, 40]]);
+    for depth in [
+        EncodeBitDepth::Eight,
+        EncodeBitDepth::Ten,
+        EncodeBitDepth::Twelve,
+    ] {
+        let base = config(Av1Backend::Zenav1Aom)
+            .speed(8)
+            .chroma_subsampling(EncodeChromaSubsampling::Yuv422)
+            .bit_depth(depth);
+        let plain = base
+            .resolve_route(RoutingRequest::default(), input)
+            .unwrap();
+        let with_grain = base
+            .with_aom_film_grain(Some(grain.clone()))
+            .resolve_route(RoutingRequest::default(), input)
+            .unwrap();
+        assert_ne!(
+            plain.resolved_fingerprint(),
+            with_grain.resolved_fingerprint()
+        );
+        let json = with_grain.to_replay_json("aom-422-grain").unwrap();
+        let replay = ResolvedRoute::from_replay_json(&json, "aom-422-grain").unwrap();
+        assert_eq!(
+            replay.resolved_fingerprint(),
+            with_grain.resolved_fingerprint()
+        );
+        let encode = |r: &ResolvedRoute| r.encode_rgb16(img, stop()).unwrap().avif_file;
+        let data = encode(&with_grain);
+        assert_eq!(data, encode(&replay));
+        assert_ne!(data, encode(&plain));
+        let decoded = zenavif::decode(&data).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (w as u32, h as u32));
+        if let Some(dir) = std::env::var_os("AVIF_WRAPPER_ORACLE_OUT") {
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("aom-422-{depth:?}.avif")),
+                &data,
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[cfg(all(feature = "zenav1-aom-encode", feature = "routing-replay"))]
+#[test]
+fn aom_superres_preserves_canvas_and_refuses_incompatible_controls() {
+    use zenavif::backend_router::StillInput;
+    use zenavif::{AomStillTuning, AomTune};
+    let img = Img::new(vec![Rgb::new(20u8, 90, 170); 65 * 49], 65, 49);
+    let input = StillInput::Rgb8 {
+        width: 65,
+        height: 49,
+    };
+    let base = config(Av1Backend::Zenav1Aom).quality(40.0).speed(4);
+    let tuning = AomStillTuning::new().with_superres(Some(12));
+    let encode = |tuning| {
+        base.clone()
+            .with_aom_tuning(tuning)
+            .resolve_route(RoutingRequest::default(), input)
+    };
+    assert!(encode(tuning.with_tune(AomTune::Iq)).is_err());
+    let route = encode(tuning).unwrap();
+    let bytes = route.encode_rgb8(img.as_ref(), stop()).unwrap().avif_file;
+    let rendered = zenavif::decode(&bytes).unwrap();
+    assert_eq!((rendered.width(), rendered.height()), (65, 49));
+    if let Some(dir) = std::env::var_os("AVIF_WRAPPER_ORACLE_OUT") {
+        std::fs::write(std::path::Path::new(&dir).join("aom-superres.avif"), &bytes).unwrap();
+    }
+}

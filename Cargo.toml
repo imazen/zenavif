@@ -611,7 +611,7 @@ zenav1-aom-decode = ["zenav1-aom"]
 # default. Pulls in `zenavif-serialize` because, unlike the zenravif backend
 # (where zenravif muxes), this backend gets raw AV1 OBUs back and must mux the
 # AVIF container itself -- the same shape as `zenav1-svt`.
-zenav1-aom-encode = ["encode", "dep:aom-encode", "dep:zenavif-serialize"]
+zenav1-aom-encode = ["encode", "dep:aom-encode", "aom-encode/__internals", "dep:zenavif-serialize"]
 # Decode with hand-written assembly via C FFI (fastest, uses unsafe)
 unsafe-asm = ["dep:rav1d", "rav1d/asm"]
 # AVIF encoding: zenravif over zenrav1e (the default `Av1Backend::Zenravif`)

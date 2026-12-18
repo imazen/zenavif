@@ -105,6 +105,22 @@ same bytes; the existing sweep fingerprint remains a separate alias reducer.
 
 This table describes wrapper support, not everything the raw codecs can do.
 
+### AOM still controls
+
+`EncoderConfig::with_aom_tuning` and `AvifCustomParams::with_aom_tuning`
+accept an `AomStillTuning` bundle. The PSNR default, IQ and SSIMULACRA2
+are selectable. Palette and intra-block copy are independent switches.
+The optional screen trial can use AOM's detector margin or a nomination
+from the caller. It adds search work. Candidate selection should charge
+that work to the same encode budget.
+
+The AOM still path accepts 4:2:2 YCbCr at 8, 10 and 12 bits. RGB identity
+uses 4:4:4. Fixed-denominator superres requires lossy PSNR tuning and
+disables restoration on the color item. A supplied `AomFilmGrainTable`
+applies to the primary item. Auxiliary alpha keeps its own settings.
+Premultiplied output associates color before coding and signals that
+association. Source-exact RGBA uses unassociated alpha.
+
 **The zenav1-aom column is asserted, not maintained by hand.** Its rows are the
 capabilities `tests/aom_roundtrip_loss.rs` sweeps: `the_support_query_agrees
 _with_the_encode_path` (72 config x input pairs) and `the_router_query_agrees
@@ -119,18 +135,18 @@ configuration whose `colr` box it fills with it.
 
 | Requirement | zenravif | zenav1-svt | zenav1-aom |
 |---|---|---|---|
-| RGB8 / RGB16 | Yes, according to input and coded format | Yes, 4:2:0 or 4:4:4 | Yes, 4:4:4 or 4:2:0 |
+| RGB8 / RGB16 | Yes, according to input and coded format | Yes, 4:2:0 or 4:4:4 | Yes, 4:4:4, 4:2:2 or 4:2:0 |
 | RGBA8 / RGBA16 | Yes | Yes | Yes; auxiliary Cs400 full-range alpha item referenced by `auxl` |
 | Gray8 | Yes | Yes, including native -3 and -2 with default monochrome tools | Yes, with luma mapped to coded range |
-| Coded depth | 8/10/12 where input/model permit | 8/10, with a preset limit on lossy 10-bit 4:4:4 | 8/10/12 color, 8 mono |
-| Color subsampling | 4:4:4 / 4:2:0 where input/model permit | 4:4:4 / 4:2:0, with policy and preset constraints | 4:4:4 / 4:2:0, plus 4:2:2 in the raw codec |
+| Coded depth | 8/10/12 where input/model permit | 8/10, with a preset limit on lossy 10-bit 4:4:4 | 8/10/12 color and mono |
+| Color subsampling | 4:4:4 / 4:2:0 where input/model permit | 4:4:4 / 4:2:0, with policy and preset constraints | 4:4:4 / 4:2:2 / 4:2:0 |
 | Pixel range | Existing zenravif model/range validation | Full | Full or limited; identity and lossless force full |
 | Explicit conversion matrix | Existing zenravif path | BT.601 color; unspecified mono | BT.601 color; identity (CICP 0) under the RGB model at 4:4:4; unspecified mono |
 | ICC + explicit nclx | Owner muxer behavior | Both retained independently | Both retained independently |
 | Transfer codes represented by shared muxer | Owner mapping | Full represented set 1/2/4–18 | Full represented set 1/2/4–18 |
 | Exif/XMP, rotation/mirror, CLLI/mastering display | Existing paths | Existing paths, replayed | Existing paths, replayed |
 | Source-lossless / gain map | Existing supported formats | Exact RGB8 in full-range 4:4:4 identity with default tools, Gray8, and still gain-map byte carry supported | Lossless: yes, at 4:4:4 + RGB/identity + full range (measured bit-exact round trip); gain map: still-image byte carry |
-| C film-grain model or table | No exposed route requirement | Wired for primary color | No exposed wrapper control |
+| C film-grain model or table | No exposed route requirement | Wired for primary color | Supplied primary table |
 | SvtParity / named C reference | Refused | Supported policy, subject to tracked parity divergences | Refused |
 | Explicit Zen SVT enhancements | Refused | Opt-in, validated for policy, depth and subsampling | Refused |
 | Zenravif palette override | Off, Auto or Always for stills | Refused | Refused |

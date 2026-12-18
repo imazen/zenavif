@@ -118,6 +118,7 @@ fn fingerprint_inner(config: &EncoderConfig, has_alpha: bool, depth: EncodeBitDe
     h.u8(match config.chroma_subsampling {
         EncodeChromaSubsampling::Yuv444 => 0,
         EncodeChromaSubsampling::Yuv420 => 1,
+        EncodeChromaSubsampling::Yuv422 => 2,
     });
     #[cfg(feature = "zenav1-aom-encode")]
     if config.backend == Av1Backend::Zenav1Aom {
@@ -342,8 +343,33 @@ fn hash_aom(h: &mut Fnv, config: &EncoderConfig, has_alpha: bool) {
             h.u8(alpha_cq as u8);
         }
     }
-    if cpu_used < 5 && config.aom_disable_restoration == Some(true) {
+    let tuning = config.aom_tuning;
+    if cpu_used < 5
+        && (config.aom_disable_restoration == Some(true)
+            || (tuning.superres.is_some() && !has_alpha))
+    {
         h.bytes_opt(Some(b"aom-restoration-off-v1"));
+    }
+    let controls = [
+        tuning.tune as u8,
+        u8::from(tuning.palette),
+        u8::from(tuning.intrabc),
+        tuning.effective_screen_trial() as u8,
+        tuning.max_partition.filter(|&p| p != 128).unwrap_or(0),
+        tuning.superres.unwrap_or(0),
+        u8::from(config.aom_disable_cdef && tuning.tune != crate::AomTune::Psnr),
+    ];
+    if controls != [0; 7] {
+        h.bytes_opt(Some(b"aom-still-tuning-v1"));
+        h.write(&controls);
+    }
+    if let Some(table) = config
+        .aom_film_grain
+        .as_deref()
+        .filter(|table| table.apply_grain)
+    {
+        h.bytes_opt(Some(b"aom-film-grain-v1"));
+        hash_grain_table(h, table);
     }
 }
 
@@ -470,75 +496,80 @@ fn hash_svt_grain(h: &mut Fnv, grain: &crate::backend_router::SvtFilmGrainConfig
     let table = grain.table();
     h.u8(u8::from(table.is_some()));
     if let Some(table) = table {
-        let crate::backend_router::SvtFilmGrainTable {
-            apply_grain,
-            random_seed,
-            num_y_points,
-            scaling_points_y,
-            chroma_scaling_from_luma,
-            num_cb_points,
-            scaling_points_cb,
-            num_cr_points,
-            scaling_points_cr,
-            scaling_shift,
-            ar_coeff_lag,
-            ar_coeffs_y,
-            ar_coeffs_cb,
-            ar_coeffs_cr,
-            ar_coeff_shift,
-            grain_scale_shift,
-            cb_mult,
-            cb_luma_mult,
-            cb_offset,
-            cr_mult,
-            cr_luma_mult,
-            cr_offset,
-            overlap_flag,
-            clip_to_restricted_range,
-        } = table;
-        h.u8(u8::from(*apply_grain));
-        h.u16(*random_seed);
-        h.u64(*num_y_points as u64);
-        for point in scaling_points_y {
-            for value in point {
-                h.u8(*value);
-            }
-        }
-        h.u8(u8::from(*chroma_scaling_from_luma));
-        h.u64(*num_cb_points as u64);
-        for point in scaling_points_cb {
-            for value in point {
-                h.u8(*value);
-            }
-        }
-        h.u64(*num_cr_points as u64);
-        for point in scaling_points_cr {
-            for value in point {
-                h.u8(*value);
-            }
-        }
-        h.u8(*scaling_shift);
-        h.u8(*ar_coeff_lag);
-        for value in ar_coeffs_y {
-            h.u16(*value as u16);
-        }
-        for value in ar_coeffs_cb {
-            h.u16(*value as u16);
-        }
-        for value in ar_coeffs_cr {
-            h.u16(*value as u16);
-        }
-        h.u8(*ar_coeff_shift);
-        h.u8(*grain_scale_shift);
-        h.u8(*cb_mult);
-        h.u8(*cb_luma_mult);
-        h.u16(*cb_offset);
-        h.u8(*cr_mult);
-        h.u8(*cr_luma_mult);
-        h.u16(*cr_offset);
-        h.u8(u8::from(*overlap_flag));
-        h.u8(u8::from(*clip_to_restricted_range));
+        hash_grain_table(h, table);
     }
+}
+
+#[cfg(feature = "zenav1-svt")]
+fn hash_grain_table(h: &mut Fnv, table: &crate::backend_router::SvtFilmGrainTable) {
+    let crate::backend_router::SvtFilmGrainTable {
+        apply_grain,
+        random_seed,
+        num_y_points,
+        scaling_points_y,
+        chroma_scaling_from_luma,
+        num_cb_points,
+        scaling_points_cb,
+        num_cr_points,
+        scaling_points_cr,
+        scaling_shift,
+        ar_coeff_lag,
+        ar_coeffs_y,
+        ar_coeffs_cb,
+        ar_coeffs_cr,
+        ar_coeff_shift,
+        grain_scale_shift,
+        cb_mult,
+        cb_luma_mult,
+        cb_offset,
+        cr_mult,
+        cr_luma_mult,
+        cr_offset,
+        overlap_flag,
+        clip_to_restricted_range,
+    } = table;
+    h.u8(u8::from(*apply_grain));
+    h.u16(*random_seed);
+    h.u64(*num_y_points as u64);
+    for point in scaling_points_y {
+        for value in point {
+            h.u8(*value);
+        }
+    }
+    h.u8(u8::from(*chroma_scaling_from_luma));
+    h.u64(*num_cb_points as u64);
+    for point in scaling_points_cb {
+        for value in point {
+            h.u8(*value);
+        }
+    }
+    h.u64(*num_cr_points as u64);
+    for point in scaling_points_cr {
+        for value in point {
+            h.u8(*value);
+        }
+    }
+    h.u8(*scaling_shift);
+    h.u8(*ar_coeff_lag);
+    for value in ar_coeffs_y {
+        h.u16(*value as u16);
+    }
+    for value in ar_coeffs_cb {
+        h.u16(*value as u16);
+    }
+    for value in ar_coeffs_cr {
+        h.u16(*value as u16);
+    }
+    h.u8(*ar_coeff_shift);
+    h.u8(*grain_scale_shift);
+    h.u8(*cb_mult);
+    h.u8(*cb_luma_mult);
+    h.u16(*cb_offset);
+    h.u8(*cr_mult);
+    h.u8(*cr_luma_mult);
+    h.u16(*cr_offset);
+    h.u8(u8::from(*overlap_flag));
+    h.u8(u8::from(*clip_to_restricted_range));
 }
 
 #[cfg(all(test, feature = "zenav1-aom-encode"))]

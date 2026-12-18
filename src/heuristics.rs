@@ -165,7 +165,9 @@ impl EstimateArm {
             return EstimateArm::Zenav1Svt420;
         }
         match config.chroma_subsampling {
-            crate::EncodeChromaSubsampling::Yuv444 => EstimateArm::Zenravif444,
+            crate::EncodeChromaSubsampling::Yuv444 | crate::EncodeChromaSubsampling::Yuv422 => {
+                EstimateArm::Zenravif444
+            }
             crate::EncodeChromaSubsampling::Yuv420 => EstimateArm::Zenravif420,
         }
     }

@@ -488,11 +488,15 @@ impl crate::EncoderConfig {
         // zenravif rejects the pair at encode time
         // (encode_raw_planes_internal: Error::Unsupported). Mirror of
         // zenravif 0.1.3 Encoder::validate.
-        if self.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv420
+        if self.chroma_subsampling != crate::EncodeChromaSubsampling::Yuv444
             && self.color_model == crate::EncodeColorModel::Rgb
         {
             return Err(ValidationError::MutuallyExclusive {
-                a: "chroma_subsampling=Yuv420",
+                a: if self.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv420 {
+                    "chroma_subsampling=Yuv420"
+                } else {
+                    "chroma_subsampling=Yuv422"
+                },
                 b: "color_model=Rgb",
             });
         }
