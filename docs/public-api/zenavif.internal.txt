@@ -11,20 +11,20 @@
 #
 #   pub modules                                 5
 #   pub types (struct/enum/trait/alias)        17
-#   pub consts/statics                         19
+#   pub consts/statics                         21
 #   free functions                             20
-#   inherent methods                          110
-#   struct fields                              48
+#   inherent methods                          113
+#   struct fields                              49
 #   enum variants                              36
-#   re-exports                                  6
-#   trait roster entries (type × trait)       110
+#   re-exports                                  7
+#   trait roster entries (type × trait)       113
 #   auto-trait-complete types                  13
 #
 # per-module pub lines:
-#   (root)                           43
+#   (root)                           49
 #   backend_router                    9
 #   backend_tuner                     1
-#   expert                           34
+#   expert                           35
 #   fast_heads                       48
 #   media                             1
 #   palette_gate                     16
@@ -33,11 +33,13 @@
 #   two_pass                          1
 #   two_pass_zensim                   4
 
-## items (254 lines)
+## items (261 lines)
 
 #[non_exhaustive] pub enum sweep::KnobProbe
 #[non_exhaustive] pub struct expert::InternalParams
 #[non_exhaustive] pub struct expert::SvtParams
+pub const fn AvifCustomParams::fast_tier_budgets(&self) -> core::option::Option<fast_heads::FastTierBudgets>
+pub const fn AvifCustomParams::palette(&self) -> core::option::Option<palette_gate::PalettePreference>
 pub const Av1Backend::SvtRs: Self
 pub const fast_heads::MONOTONE_GATE_GRADIENT_SMOOTH_MAX: f32
 pub const fast_heads::MONOTONE_GATE_LIVE: bool
@@ -61,7 +63,10 @@ pub enum PalettePreference [also: palette_gate]
 pub enum PartitionBudget [also: fast_heads]
 pub enum TxBudget [also: fast_heads]
 pub enum sweep::QualityGrid
+pub fn AomStillTuning::assert_fields_are_eq(&self)
 pub fn AvifCustomParams::assert_fields_are_eq(&self)
+pub fn AvifCustomParams::with_fast_tier_budgets(self, fast_heads::FastTierBudgets) -> Self
+pub fn AvifCustomParams::with_palette(self, palette_gate::PalettePreference) -> Self
 pub fn ColorPrimaries::assert_fields_are_eq(&self)
 pub fn DecoderConfig::cpu_flags_mask(self, u32) -> Self
 pub fn EncoderConfig::fast_tier_budgets_value(&self) -> core::option::Option<fast_heads::FastTierBudgets>
@@ -199,6 +204,7 @@ pub struct sweep::SweepAxes
 pub struct sweep::SweepBuilder
 pub struct sweep::SweepCell
 pub struct sweep::SweepPlan
+pub use AomFilmGrainTable
 pub use FRAME_HINTS_LIVE
 pub use SPATIAL_HINTS_LIVE
 pub use backend_router::SvtEnhancement
@@ -229,6 +235,7 @@ pub expert::SvtParams::max_qm_level: u8
 pub expert::SvtParams::max_tx_size: u8
 pub expert::SvtParams::min_qm_level: u8
 pub expert::SvtParams::sharpness: i8
+pub expert::SvtParams::superres: core::option::Option<u8>
 pub expert::SvtParams::tile_cols_log2: u8
 pub expert::SvtParams::tile_rows_log2: u8
 pub expert::SvtParams::tune: u8
@@ -290,8 +297,11 @@ pub sweep::SweepPlan::invalid_skipped: alloc::vec::Vec<alloc::string::String>
 pub sweep::SweepPlan::over_budget: bool
 pub sweep::SweepPlan::q_coarsenings: u32
 
-## trait impls (59 types)
+## trait impls (62 types)
 
+AomScreenTrial: TrivialClone
+AomStillTuning: TrivialClone
+AomTune: TrivialClone
 Av1Backend: TrivialClone
 ChromaSampling: TrivialClone
 ColorPrimaries: TrivialClone
