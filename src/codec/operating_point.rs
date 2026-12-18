@@ -41,6 +41,8 @@ pub struct AvifCustomParams {
     loop_restoration: Option<bool>,
     #[cfg(feature = "encode-imazen")]
     palette: Option<crate::palette_gate::PalettePreference>,
+    #[cfg(feature = "encode-imazen")]
+    fast_tier_budgets: Option<crate::fast_heads::FastTierBudgets>,
     // Freeze values that otherwise depend on calibration, snapping, and the
     // template. Float bits keep dynamic parameter equality reflexive.
     #[cfg(feature = "zenav1-svt")]
@@ -175,6 +177,13 @@ impl AvifCustomParams {
         with_palette,
         crate::palette_gate::PalettePreference,
         "Choose the Zenravif screen-content palette mode."
+    );
+    #[cfg(feature = "encode-imazen")]
+    native_field!(
+        fast_tier_budgets,
+        with_fast_tier_budgets,
+        crate::fast_heads::FastTierBudgets,
+        "Set Zenravif's primary lossy still search budgets."
     );
     #[cfg(feature = "zenav1-svt")]
     native_field!(
@@ -935,12 +944,14 @@ impl AvifEncoderConfig {
             inner.override_cdef = custom.cdef.or(inner.override_cdef);
             inner.override_lrf = custom.loop_restoration.or(inner.override_lrf);
             inner.palette_preference = custom.palette.or(inner.palette_preference);
+            inner.fast_tier_budgets = custom.fast_tier_budgets.or(inner.fast_tier_budgets);
             if inner.backend_explicit
                 && inner.backend != Av1Backend::Zenravif
                 && (custom.still_image_tuning.is_some()
                     || custom.cdef.is_some()
                     || custom.loop_restoration.is_some()
-                    || custom.palette.is_some())
+                    || custom.palette.is_some()
+                    || custom.fast_tier_budgets.is_some())
             {
                 return Err(EncodeParamsError::UnsupportedKnob {
                     axis: ResolutionAxis::Custom,
@@ -1365,6 +1376,8 @@ impl AvifEncoderConfig {
             loop_restoration: config.override_lrf,
             #[cfg(feature = "encode-imazen")]
             palette: config.palette_preference,
+            #[cfg(feature = "encode-imazen")]
+            fast_tier_budgets: config.fast_tier_budgets,
             #[cfg(feature = "zenav1-svt")]
             svt_sharpness: None,
             #[cfg(feature = "zenav1-svt")]

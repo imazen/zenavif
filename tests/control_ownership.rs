@@ -162,21 +162,19 @@ fn every_foreign_backend_refuses_owned_controls_on_every_entry_point() {
 }
 
 #[test]
-fn unwired_fast_tier_budgets_are_refused_by_every_backend() {
+fn fast_tier_budgets_are_owned_by_zenravif_stills() {
     let pref = |c: EncoderConfig| {
         c.with_fast_tier_budgets(Some(zenavif::fast_heads::FastTierBudgets::default()))
     };
-    for backend in foreign_backends(Av1Backend::Zenav1Aom)
-        .into_iter()
-        .chain(cfg!(feature = "zenav1-aom-encode").then_some(Av1Backend::Zenav1Aom))
-    {
+    for backend in foreign_backends(Av1Backend::Zenravif) {
         let config = pref(base().backend(backend));
         assert!(!still(&config), "{backend:?} still");
-        if backend != Av1Backend::Zenav1Aom {
-            assert!(!animation(&config), "{backend:?} animation");
-        }
     }
-    assert!(!still(&pref(base())), "automatic still");
+    assert!(
+        still(&pref(base().backend(Av1Backend::Zenravif))),
+        "explicit still"
+    );
+    assert!(still(&pref(base())), "automatic still");
     assert!(!animation(&pref(base())), "automatic animation");
 }
 

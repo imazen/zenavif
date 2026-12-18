@@ -1243,10 +1243,7 @@ impl EncoderConfig {
     /// [`Self::auto_tune`] via the [`crate::fast_heads`] descriptor rules,
     /// or manually.
     ///
-    /// **RELEASE-GATED**: registry `zenrav1e` 0.1.4 has none of the
-    /// underlying knobs; the stored budgets are not yet forwarded to the
-    /// encoder (see `src/fast_heads.rs` module docs + the CLAUDE.md
-    /// dep-bump checklist).
+    /// Non-default budgets apply to the primary lossy Zenravif still.
     #[doc(hidden)]
     #[cfg(feature = "encode-imazen")]
     pub fn with_fast_tier_budgets(
@@ -1568,6 +1565,16 @@ fn build_ravif_encoder<'a>(
             // outside the defining crate.
             let mut params = ravif::expert::InternalParams::default();
             params.lrf = config.override_lrf;
+            if let Some(budgets) = config.fast_tier_budgets {
+                use crate::fast_heads::{PartitionBudget, TxBudget};
+                use ravif::expert::FastTierTx;
+                params.fast_tier_tx = match budgets.tx {
+                    TxBudget::Largest => Some(FastTierTx::Largest),
+                    TxBudget::Size1 => None,
+                    TxBudget::Min => Some(FastTierTx::Min),
+                };
+                params.fast_tier_max32 = budgets.partition == PartitionBudget::Max32;
+            }
             #[cfg(feature = "__expert")]
             {
                 params.partition_range = config.override_partition_range;

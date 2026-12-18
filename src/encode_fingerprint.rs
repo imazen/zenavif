@@ -186,6 +186,14 @@ fn hash_zenravif_speed(h: &mut Fnv, config: &EncoderConfig, quantizer: u8, alpha
             h.bytes_opt(Some(b"zenravif-palette-v1"));
             h.u8(u8::from(mode == PalettePreference::Always));
         }
+        if let Some(budgets) = config
+            .fast_tier_budgets
+            .filter(|v| *v != crate::fast_heads::FastTierBudgets::default())
+        {
+            h.bytes_opt(Some(b"zenravif-fast-tier-v1"));
+            h.u8(budgets.tx as u8);
+            h.u8(budgets.partition as u8);
+        }
         let preset = color;
         crate::encode_plan::apply_overrides(&mut color, config);
         // The original table bytes are the archived spelling of the base
