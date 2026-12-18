@@ -326,21 +326,16 @@ impl AvifEncoder {
         let raw = pixels
             .to_contiguous_bytes()
             .map_err(|_| at!(Error::OutOfMemory))?;
-        let rgb: Vec<Rgb<u16>> = raw
-            .as_chunks::<12>()
-            .0
-            .iter()
-            .map(|c| {
-                let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-                let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
-                Rgb {
-                    r: (r.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
-                    g: (g.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
-                    b: (b.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
-                }
-            })
-            .collect();
+        let rgb = try_collect_vec(raw.as_chunks::<12>().0.iter().map(|c| {
+            let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+            Rgb {
+                r: (r.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                g: (g.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                b: (b.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+            }
+        }))?;
         let img = imgref::ImgVec::new(rgb, w, h);
         let result =
             crate::encoder::encode_rgb16_with_pulse(img.as_ref(), &cfg, stop, self.pulse.as_ref())?;
@@ -357,23 +352,18 @@ impl AvifEncoder {
         let raw = pixels
             .to_contiguous_bytes()
             .map_err(|_| at!(Error::OutOfMemory))?;
-        let rgba: Vec<Rgba<u16>> = raw
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|c| {
-                let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-                let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
-                let a = f32::from_le_bytes([c[12], c[13], c[14], c[15]]);
-                Rgba {
-                    r: (r.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
-                    g: (g.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
-                    b: (b.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
-                    a: (a.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
-                }
-            })
-            .collect();
+        let rgba = try_collect_vec(raw.as_chunks::<16>().0.iter().map(|c| {
+            let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+            let a = f32::from_le_bytes([c[12], c[13], c[14], c[15]]);
+            Rgba {
+                r: (r.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                g: (g.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                b: (b.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+                a: (a.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16,
+            }
+        }))?;
         let img = imgref::ImgVec::new(rgba, w, h);
         let result = crate::encoder::encode_rgba16_with_pulse(
             img.as_ref(),
@@ -438,7 +428,7 @@ impl AvifEncoder {
             // neutral chroma, so this is pixel-safe — just slower (chroma
             // RDO still runs). The `encode-mono` feature routes through
             // zenravif's Cs400 path instead.
-            let rgb: Vec<Rgb<u8>> = raw.iter().map(|&g| Rgb { r: g, g, b: g }).collect();
+            let rgb = try_collect_vec(raw.iter().map(|&g| Rgb { r: g, g, b: g }))?;
             let img = imgref::ImgVec::new(rgb, w, h);
             let result = crate::encoder::encode_rgb8_with_pulse(
                 img.as_ref(),
@@ -458,13 +448,13 @@ impl AvifEncoder {
         let raw = pixels
             .to_contiguous_bytes()
             .map_err(|_| at!(Error::OutOfMemory))?;
-        let samples: Vec<_> = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_ne_bytes)
-            .collect();
+        let samples = try_collect_vec(
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_ne_bytes),
+        )?;
         let img = imgref::ImgRef::new(samples.as_slice(), w, h);
         let result =
             crate::encoder::encode_gray16_with_pulse(img, &cfg, stop, self.pulse.as_ref())?;
@@ -480,21 +470,16 @@ impl AvifEncoder {
         let raw = pixels
             .to_contiguous_bytes()
             .map_err(|_| at!(Error::OutOfMemory))?;
-        let rgb: Vec<Rgb<u8>> = raw
-            .as_chunks::<12>()
-            .0
-            .iter()
-            .map(|c| {
-                let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-                let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
-                Rgb {
-                    r: linear_to_srgb_u8(r.clamp(0.0, 1.0)),
-                    g: linear_to_srgb_u8(g.clamp(0.0, 1.0)),
-                    b: linear_to_srgb_u8(b.clamp(0.0, 1.0)),
-                }
-            })
-            .collect();
+        let rgb = try_collect_vec(raw.as_chunks::<12>().0.iter().map(|c| {
+            let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+            Rgb {
+                r: linear_to_srgb_u8(r.clamp(0.0, 1.0)),
+                g: linear_to_srgb_u8(g.clamp(0.0, 1.0)),
+                b: linear_to_srgb_u8(b.clamp(0.0, 1.0)),
+            }
+        }))?;
         let img = imgref::ImgVec::new(rgb, w, h);
         let result =
             crate::encoder::encode_rgb8_with_pulse(img.as_ref(), &cfg, stop, self.pulse.as_ref())?;
@@ -510,23 +495,18 @@ impl AvifEncoder {
         let raw = pixels
             .to_contiguous_bytes()
             .map_err(|_| at!(Error::OutOfMemory))?;
-        let rgba: Vec<Rgba<u8>> = raw
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|c| {
-                let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-                let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
-                let a = f32::from_le_bytes([c[12], c[13], c[14], c[15]]);
-                Rgba {
-                    r: linear_to_srgb_u8(r.clamp(0.0, 1.0)),
-                    g: linear_to_srgb_u8(g.clamp(0.0, 1.0)),
-                    b: linear_to_srgb_u8(b.clamp(0.0, 1.0)),
-                    a: (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                }
-            })
-            .collect();
+        let rgba = try_collect_vec(raw.as_chunks::<16>().0.iter().map(|c| {
+            let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+            let a = f32::from_le_bytes([c[12], c[13], c[14], c[15]]);
+            Rgba {
+                r: linear_to_srgb_u8(r.clamp(0.0, 1.0)),
+                g: linear_to_srgb_u8(g.clamp(0.0, 1.0)),
+                b: linear_to_srgb_u8(b.clamp(0.0, 1.0)),
+                a: (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            }
+        }))?;
         let img = imgref::ImgVec::new(rgba, w, h);
         let result =
             crate::encoder::encode_rgba8_with_pulse(img.as_ref(), &cfg, stop, self.pulse.as_ref())?;
@@ -542,16 +522,11 @@ impl AvifEncoder {
         let raw = pixels
             .to_contiguous_bytes()
             .map_err(|_| at!(Error::OutOfMemory))?;
-        let rgb: Vec<Rgb<u8>> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| {
-                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                let s = linear_to_srgb_u8(v.clamp(0.0, 1.0));
-                Rgb { r: s, g: s, b: s }
-            })
-            .collect();
+        let rgb = try_collect_vec(raw.as_chunks::<4>().0.iter().map(|c| {
+            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let s = linear_to_srgb_u8(v.clamp(0.0, 1.0));
+            Rgb { r: s, g: s, b: s }
+        }))?;
         let img = imgref::ImgVec::new(rgb, w, h);
         let result =
             crate::encoder::encode_rgb8_with_pulse(img.as_ref(), &cfg, stop, self.pulse.as_ref())?;
@@ -773,15 +748,16 @@ impl AvifEncoder {
         // Color first: it is backend-independent and the backend query reads it.
         self.apply_descriptor_color(desc)?;
         if self.config.backend_is_automatic() {
-            // Resolve the backend for this exact input before the effort and
-            // decode controls, whose meaning depends on it.
+            // Probe effort on a scratch clone before resolving the backend so
+            // pre-resolution speed/preset mutations do not leak into `self.config`.
             let hdr = matches!(
                 desc.transfer().unwrap_or(zenpixels::Transfer::Unknown),
                 zenpixels::Transfer::Pq | zenpixels::Transfer::Hlg(_)
             );
+            let mut probe = self.config.clone();
             if let Some(effort) = self.controls.effort {
                 let _ = super::operating_point::apply_effort_to(
-                    &mut self.config,
+                    &mut probe,
                     effort,
                     Some(u64::from(pixels.width()) * u64::from(pixels.height())),
                 );
@@ -792,9 +768,13 @@ impl AvifEncoder {
                 pixels.width(),
                 pixels.height(),
             );
-            let backend = crate::backend_router::resolve_still_backend(&self.config, input).backend;
-            self.config.backend = backend;
+            let resolved = crate::backend_router::resolve_still_backend(&probe, input);
+            self.config.backend = resolved.backend;
             self.config.backend_explicit = true;
+            if input.is_monochrome() {
+                self.config.chroma_subsampling = resolved.chroma_subsampling;
+                self.config.color_model = resolved.color_model;
+            }
         }
         self.controls.apply(
             &mut self.config,
@@ -842,17 +822,12 @@ impl AvifEncoder {
                 let h = pixels.height() as usize;
                 let cfg = self.checked_config(w, h, 4)?;
                 let stop = self.stop_token();
-                let rgba: Vec<Rgba<u8>> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| Rgba {
-                        r: c[2],
-                        g: c[1],
-                        b: c[0],
-                        a: c[3],
-                    })
-                    .collect();
+                let rgba = try_collect_vec(raw.as_chunks::<4>().0.iter().map(|c| Rgba {
+                    r: c[2],
+                    g: c[1],
+                    b: c[0],
+                    a: c[3],
+                }))?;
                 let img = imgref::ImgVec::new(rgba, w, h);
                 let result = crate::encoder::encode_rgba8_with_pulse(
                     img.as_ref(),
@@ -871,16 +846,11 @@ impl AvifEncoder {
                 let h = pixels.height() as usize;
                 let cfg = self.checked_config(w, h, 3)?;
                 let stop = self.stop_token();
-                let rgb: Vec<Rgb<u8>> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| Rgb {
-                        r: c[0],
-                        g: c[1],
-                        b: c[2],
-                    })
-                    .collect();
+                let rgb = try_collect_vec(raw.as_chunks::<4>().0.iter().map(|c| Rgb {
+                    r: c[0],
+                    g: c[1],
+                    b: c[2],
+                }))?;
                 let img = imgref::ImgVec::new(rgb, w, h);
                 let result = crate::encoder::encode_rgb8_with_pulse(
                     img.as_ref(),
@@ -899,16 +869,11 @@ impl AvifEncoder {
                 let h = pixels.height() as usize;
                 let cfg = self.checked_config(w, h, 3)?;
                 let stop = self.stop_token();
-                let rgb: Vec<Rgb<u8>> = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| Rgb {
-                        r: c[2],
-                        g: c[1],
-                        b: c[0],
-                    })
-                    .collect();
+                let rgb = try_collect_vec(raw.as_chunks::<4>().0.iter().map(|c| Rgb {
+                    r: c[2],
+                    g: c[1],
+                    b: c[0],
+                }))?;
                 let img = imgref::ImgVec::new(rgb, w, h);
                 let result = crate::encoder::encode_rgb8_with_pulse(
                     img.as_ref(),
@@ -923,4 +888,13 @@ impl AvifEncoder {
             ))),
         }
     }
+}
+
+#[cfg(feature = "encode")]
+fn try_collect_vec<T>(iter: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>, At<Error>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(iter.len())
+        .map_err(|_| at!(Error::OutOfMemory))?;
+    out.extend(iter);
+    Ok(out)
 }

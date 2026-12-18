@@ -61,11 +61,12 @@ pub(super) fn fit_encode_threads_to_memory(
     let requested = config.threads;
     let explicit = limits.max_memory_bytes;
     let budget = explicit.or_else(hx::implicit_memory_budget);
-    let (pin, note) = hx::fit_threads_to_budget(w, h, bpp, speed, requested, budget);
+    let arm = hx::EstimateArm::for_config(config);
+    let (pin, note) = hx::fit_threads_to_budget_for(w, h, bpp, speed, requested, budget, arm);
     let chosen = pin.unwrap_or_else(|| hx::requested_or_default_threads(requested));
     if let (Some(budget_bytes), Some(est)) = (
         budget,
-        hx::estimate_encode_threaded(w, h, bpp, speed, chosen),
+        hx::estimate_encode_threaded_for(w, h, bpp, speed, chosen, arm),
     ) && est.peak_memory_bytes_max > budget_bytes
     {
         // The fit already walked to the floor: `chosen` is 1 (or the

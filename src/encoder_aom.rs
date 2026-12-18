@@ -612,7 +612,11 @@ fn key_frame_config_with_tuning(
         // primaries/transfer stay unspecified either way: the `colr` box
         // carries the colorimetry for this seam, and signalling it in two
         // places invites the two to disagree.
-        c.matrix_coefficients = if wants_identity(config) { 0 } else { 2 };
+        c.matrix_coefficients = if !monochrome && wants_identity(config) {
+            0
+        } else {
+            2
+        };
         c
     };
     cfg

@@ -94,22 +94,22 @@ pub(crate) fn effective_svt_reference(
 /// refusal instead of a possibly-corrupt bitstream or a panic).
 fn map_svt_encode_error(e: whereat::At<svtav1::pipeline::EncodeError>) -> whereat::At<Error> {
     use svtav1::pipeline::EncodeError as SvtError;
-    let (err, _trace) = e.decompose();
-    match err {
-        SvtError::Cancelled(reason) => at!(Error::Cancelled(reason)),
-        SvtError::AllocFailed { .. } => at!(Error::OutOfMemory),
+    e.map_error(|err| match err {
+        SvtError::Cancelled(reason) => Error::Cancelled(reason),
+        SvtError::AllocFailed { .. } => Error::OutOfMemory,
         SvtError::InvalidDimensions {
             width,
             height,
             reason,
-        } => at!(Error::Encode(format!(
+        } => Error::Encode(format!(
             "zenav1-svt rejected dimensions {width}x{height}: {reason}"
-        ))),
-        SvtError::UnsupportedConfig(what) => at!(Error::Unsupported(what)),
+        )),
+        SvtError::UnsupportedConfig(what) => Error::Unsupported(what),
         // `EncodeError` is #[non_exhaustive]; future variants degrade to the
         // generic encode bucket rather than failing the build.
-        other => at!(Error::Encode(format!("zenav1-svt encode failed: {other}"))),
-    }
+        other => Error::Encode(format!("zenav1-svt encode failed: {other}")),
+    })
+    .at_crate(crate::at_crate_info())
 }
 
 /// Map the lossy quality ladder to SVT QP >= 1.
@@ -979,6 +979,7 @@ fn build_aviffy(
     let mut aviffy = zenavif_serialize::Aviffy::new();
     let full_chroma = !monochrome && config.chroma_subsampling == EncodeChromaSubsampling::Yuv444;
     aviffy
+        .set_strict_payload_agreement(true)
         .set_seq_profile(u8::from(full_chroma))
         .set_chroma_subsampling((!full_chroma, !full_chroma))
         .set_monochrome(monochrome)
@@ -1309,8 +1310,20 @@ fn encode_rgba8_frame(
     // as its own Cs400 stream below), so RGB and RGBA encodes of the same
     // pixels produce byte-identical color payloads by construction.
     stop.check().map_err(|e| at!(Error::from(e)))?;
+    // Associate color samples before color conversion whenever the container
+    // signals premultiplied alpha (`prem`), matching AOM and Zenravif.
+    let associated = crate::encoder::associated_color(
+        img,
+        config.alpha_color_mode,
+        &stop,
+        crate::encoder::associate_u8,
+    )?;
+    let (buf, stride) = match associated.as_deref() {
+        Some(buf) => (buf, width),
+        None => (*img.buf(), img.stride()),
+    };
     let planes = if config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 {
-        ColorPlanes::convert_444(img.buf(), img.stride(), width, height, bit_depth, config)
+        ColorPlanes::convert_444(buf, stride, width, height, bit_depth, config)
     } else if bit_depth == 8 {
         let cw = width.div_ceil(2);
         let ch = height.div_ceil(2);
@@ -1318,8 +1331,8 @@ fn encode_rgba8_frame(
         let mut u = vec![0u8; cw * ch];
         let mut v = vec![0u8; cw * ch];
         crate::yuv_convert::rgba8_to_yuv420(
-            img.buf(),
-            img.stride(),
+            buf,
+            stride,
             width,
             height,
             svt_yuv_range(config),
@@ -1330,7 +1343,7 @@ fn encode_rgba8_frame(
         );
         ColorPlanes::Eight { y, u, v }
     } else {
-        ColorPlanes::convert(img.buf(), img.stride(), width, height, bit_depth, config)
+        ColorPlanes::convert(buf, stride, width, height, bit_depth, config)
     };
     if bit_depth == 8 {
         let mut alpha = Vec::with_capacity(width * height);
@@ -1446,15 +1459,25 @@ fn encode_rgba16_frame(
     reject_out_of_envelope_depth(bit_depth, config, true)?;
 
     stop.check().map_err(|e| at!(Error::from(e)))?;
+    let associated = crate::encoder::associated_color(
+        img,
+        config.alpha_color_mode,
+        &stop,
+        crate::encoder::associate_u16,
+    )?;
+    let (buf, stride) = match associated.as_deref() {
+        Some(buf) => (buf, width),
+        None => (*img.buf(), img.stride()),
+    };
     let planes = if config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 {
-        ColorPlanes::convert_444(img.buf(), img.stride(), width, height, bit_depth, config)
+        ColorPlanes::convert_444(buf, stride, width, height, bit_depth, config)
     } else {
-        ColorPlanes::convert(img.buf(), img.stride(), width, height, bit_depth, config)
+        ColorPlanes::convert(buf, stride, width, height, bit_depth, config)
     };
     if bit_depth == 8 {
         let mut alpha = Vec::with_capacity(width * height);
         for row in img.rows() {
-            alpha.extend(row.iter().map(|px| (px.a >> 8) as u8));
+            alpha.extend(row.iter().map(|px| crate::convert::narrow_to_u8(px.a)));
         }
         encode_rgba_planes_svt(
             &planes,

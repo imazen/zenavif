@@ -294,6 +294,13 @@ pub fn query_still_backends(
 
 fn normalize_monochrome_chroma(config: &mut EncoderConfig, source: StillInput) {
     if source.is_monochrome() {
+        if config.lossless && config.pixel_range != Some(crate::EncodePixelRange::Limited) {
+            // Monochrome codes a single luma plane directly (no YCbCr matrix or chroma);
+            // normalize to the lossless-valid state so callers need not set RGB on grayscale.
+            config.color_model = crate::EncodeColorModel::Rgb;
+            config.chroma_subsampling = EncodeChromaSubsampling::Yuv444;
+            return;
+        }
         config.chroma_subsampling = if config.backend == Av1Backend::Zenav1Svt
             && config.color_model != crate::EncodeColorModel::Rgb
         {
@@ -754,7 +761,7 @@ impl ResolvedRoute {
     /// Encoder-state fingerprint for alias reduction on the same input and
     /// build, using the same rules as the shared AVIF operating point.
     pub fn resolved_fingerprint(&self) -> u64 {
-        crate::encode_fingerprint::fingerprint_for_input(&self.config, self.input)
+        crate::encode_fingerprint::fingerprint_for_still(&self.config, self.source)
     }
     pub fn request(&self) -> RoutingRequest {
         self.request

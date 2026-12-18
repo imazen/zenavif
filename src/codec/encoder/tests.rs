@@ -1052,8 +1052,19 @@ fn encode_thread_reduction_is_recorded() {
     use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
 
     let (w, h) = (512usize, 512usize);
+    let mut config = AvifEncoderConfig::new().with_effort_u32(10);
+    let inner = config.inner().clone().threads(Some(8));
+    *config.inner_mut() = inner;
+    let resolved = crate::backend_router::resolve_still_backend(
+        config.inner(),
+        crate::backend_router::StillInput::Rgb8 {
+            width: w as u32,
+            height: h as u32,
+        },
+    );
+    let arm = crate::heuristics::EstimateArm::for_config(&resolved);
     let est = |threads: usize| {
-        crate::heuristics::estimate_encode_threaded(w as u32, h as u32, 3, 10, threads)
+        crate::heuristics::estimate_encode_threaded_for(w as u32, h as u32, 3, 10, threads, arm)
             .unwrap()
             .peak_memory_bytes_max
     };
@@ -1064,10 +1075,6 @@ fn encode_thread_reduction_is_recorded() {
         est(3) > cap && est(1) < cap,
         "precondition: cap isolates 2 threads"
     );
-
-    let mut config = AvifEncoderConfig::new().with_effort_u32(10);
-    let inner = config.inner().clone().threads(Some(8));
-    *config.inner_mut() = inner;
 
     let pixels: Vec<Rgb<u8>> = vec![
         Rgb {

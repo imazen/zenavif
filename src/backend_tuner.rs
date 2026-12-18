@@ -379,31 +379,40 @@ pub(crate) fn config_for_cell(
     }
 
     if cell.declares_svt_knobs() {
-        #[cfg(feature = "__expert")]
+        #[cfg(feature = "zenav1-svt")]
         {
-            let mut svt = crate::expert::SvtParams::default();
+            use crate::svt_params::{
+                EXPLICIT_QM, EXPLICIT_QM_LEVELS, EXPLICIT_SCREEN, EXPLICIT_SHARPNESS,
+                EXPLICIT_TUNE, SvtParams,
+            };
+            let mut svt = SvtParams::default();
             if let Some(t) = cell.svt_tune() {
                 svt.tune = t;
+                svt.explicit |= EXPLICIT_TUNE;
             }
             if let Some(on) = cell.enable_qm() {
                 svt.enable_qm = on;
+                svt.explicit |= EXPLICIT_QM;
             }
             if let Some((lo, hi)) = cell.svt_qm_window() {
                 svt.min_qm_level = lo;
                 svt.max_qm_level = hi;
+                svt.explicit |= EXPLICIT_QM_LEVELS;
             }
             if let Some(scm) = cell.svt_screen_content_mode() {
                 svt.force_screen_content_mode = Some(scm);
+                svt.explicit |= EXPLICIT_SCREEN;
             }
             if let Some(s) = cell.svt_sharpness() {
                 svt.sharpness = s;
+                svt.explicit |= EXPLICIT_SHARPNESS;
             }
-            config = config.with_svt_params(svt);
+            config.svt = svt;
         }
-        #[cfg(not(feature = "__expert"))]
+        #[cfg(not(feature = "zenav1-svt"))]
         return Err(AutoTuneError::LutMalformed(format!(
             "cell {:?} declares zenav1-svt knobs, which this build cannot apply \
-             (they need the `__expert` feature). Refusing rather than encoding \
+             (the `zenav1-svt` feature is disabled). Refusing rather than encoding \
              with the knobs dropped.",
             cell.label()
         )));
@@ -493,7 +502,14 @@ impl AvifTuning for AvifTuner {
         }
 
         let zq_norm = request.target_value() / 100.0;
-        let resolver = features::Resolver::new(rgb, request.width, request.height, offer);
+        let resolver = features::Resolver::new(
+            rgb,
+            request.width,
+            request.height,
+            offer,
+            self.model.analyzer_version(),
+            self.model.feature_config_hash(),
+        );
         let values = resolver.resolve(self.contract.image_features())?;
         let input = self.contract.build_input(zq_norm, &values)?;
 
@@ -610,6 +626,8 @@ pub(crate) mod features {
         width: u32,
         height: u32,
         offer: Option<&'a zenanalyze_api::Offer<'a>>,
+        analyzer_version: Option<&'a str>,
+        feature_config_hash: Option<u64>,
     }
 
     impl<'a> Resolver<'a> {
@@ -618,12 +636,16 @@ pub(crate) mod features {
             width: u32,
             height: u32,
             offer: Option<&'a zenanalyze_api::Offer<'a>>,
+            analyzer_version: Option<&'a str>,
+            feature_config_hash: Option<u64>,
         ) -> Self {
             Self {
                 rgb,
                 width,
                 height,
                 offer,
+                analyzer_version,
+                feature_config_hash,
             }
         }
 
@@ -643,6 +665,17 @@ pub(crate) mod features {
         /// does not cover these columns" — the caller then runs its own.
         fn reuse_from_offer(&self, columns: &[String]) -> Option<Vec<f32>> {
             let offer = self.offer?;
+            let provenance = offer.provenance();
+            if let Some(expected) = self.analyzer_version
+                && provenance.analyzer_version() != expected
+            {
+                return None;
+            }
+            if let Some(expected) = self.feature_config_hash
+                && provenance.config_hash() != expected
+            {
+                return None;
+            }
             let qualified: Vec<Option<String>> = columns
                 .iter()
                 .map(|c| {
@@ -798,6 +831,21 @@ mod tests {
             .unwrap()
             .avif_file;
         crate::decode(&bytes).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "zenav1-svt")]
+    fn svt_knobs_apply_without_expert_feature() {
+        let cell =
+            TuneCell::parse("svt,speed=8,chroma=420,svttune=2,qm=1,qmmin=4,qmmax=12,scm=3,sharp=5")
+                .expect("SVT cell parses");
+        let cfg = config_for_cell(&cell, 75.0)
+            .expect("SVT knobs must apply under zenav1-svt without __expert");
+        assert_eq!(cfg.svt.tune, 2);
+        assert!(cfg.svt.enable_qm);
+        assert_eq!((cfg.svt.min_qm_level, cfg.svt.max_qm_level), (4, 12));
+        assert_eq!(cfg.svt.force_screen_content_mode, Some(3));
+        assert_eq!(cfg.svt.sharpness, 5);
     }
 
     #[test]

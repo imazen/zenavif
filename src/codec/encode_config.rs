@@ -94,9 +94,12 @@ impl AvifEncoderConfig {
     }
 
     /// Set encode effort/speed (0 = slowest/best, 10 = fastest).
+    ///
+    /// AV1 speed presets run 1..=10, so `0` clamps to `1` (slowest/best)
+    /// rather than producing a speed rejected by [`crate::EncoderConfig::validate`].
     #[must_use]
     pub fn with_effort_u32(mut self, effort: u32) -> Self {
-        self.inner = self.inner.speed(effort.min(10) as u8);
+        self.inner = self.inner.speed(effort.clamp(1, 10) as u8);
         self.speed_pinned = true;
         self.controls.effort = None;
         self
@@ -116,6 +119,15 @@ impl AvifEncoderConfig {
         self.lossless = lossless;
         self.inner.lossless = lossless;
         if lossless {
+            if self.inner.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv444
+                && self.inner.pixel_range != Some(crate::EncodePixelRange::Limited)
+                && self.inner.alpha_color_mode != crate::EncodeAlphaMode::Premultiplied
+            {
+                self.fidelity_color
+                    .get_or_insert((self.inner.color_model, self.inner.alpha_color_mode));
+                self.inner.color_model = crate::EncodeColorModel::Rgb;
+                self.inner.alpha_color_mode = crate::EncodeAlphaMode::UnassociatedDirty;
+            }
             self.inner = self.inner.quality(100.0);
         }
         #[cfg(feature = "encode-imazen")]
@@ -662,6 +674,11 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
+        let resolved = super::operating_point::resolve_backend_for_image_with_effort(
+            &self.inner,
+            self.controls.effort,
+            image,
+        );
         let speed = self
             .controls
             .effort
@@ -669,16 +686,16 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
                 let pixels = image
                     .pixels()
                     .saturating_mul(u64::from(image.frame_count()));
-                effort_speed(&self.inner, effort, Some(pixels)).ok()
+                effort_speed(&resolved, effort, Some(pixels)).ok()
             })
-            .unwrap_or_else(|| self.inner.speed_effective());
+            .unwrap_or_else(|| resolved.speed_effective());
         let bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
         // Estimate for the arm THIS config will actually encode on. The model
         // used to serve one number for every backend, which under-predicted
         // Av1Backend::Zenav1Svt by 1.34x at 4K — a cap sized from that is the
         // unsafe direction. Measured arm ratios:
         // benchmarks/avif_backend_calib_2026-08-13.tsv.
-        let arm = crate::heuristics::EstimateArm::for_config(&self.inner);
+        let arm = crate::heuristics::EstimateArm::for_config(&resolved);
         let lti = crate::heuristics::encode_threading_info(image.pixels());
         let ti = if lti.parallel {
             // The AV1 encode saturates at `max_useful_threads` (the tile count,
