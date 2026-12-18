@@ -1114,3 +1114,89 @@ fn aom_superres_preserves_canvas_and_refuses_incompatible_controls() {
         std::fs::write(std::path::Path::new(&dir).join("aom-superres.avif"), &bytes).unwrap();
     }
 }
+
+#[cfg(all(feature = "encode-imazen", feature = "routing-replay"))]
+#[test]
+fn zenravif_fast_tier_budgets_change_search_and_replay() {
+    use zenavif::backend_router::{ResolvedRoute, StillInput};
+    use zenavif::fast_heads::{FastTierBudgets, PartitionBudget, TxBudget};
+    let (w, h) = (96, 81);
+    let pixels: Vec<_> = (0..w * h)
+        .map(|i| {
+            let x = i % w;
+            let y = i / w;
+            Rgb::new(
+                (x * 11 + y * 3) as u8,
+                (x * x + y * 7) as u8,
+                (x ^ (y * 5)) as u8,
+            )
+        })
+        .collect();
+    let image = Img::new(pixels.as_slice(), w, h);
+    let base = config(Av1Backend::Zenravif).quality(55.0).speed(6);
+    let input = StillInput::Rgb8 {
+        width: w as u32,
+        height: h as u32,
+    };
+    let resolve = |budgets| {
+        base.clone()
+            .with_fast_tier_budgets(budgets)
+            .resolve_route(RoutingRequest::default(), input)
+            .unwrap()
+    };
+    let encode = |r: &ResolvedRoute| r.encode_rgb8(image, stop()).unwrap().avif_file;
+    let baseline = resolve(None);
+    let neutral = resolve(Some(FastTierBudgets::default()));
+    let original = encode(&baseline);
+    assert_eq!(original, encode(&neutral));
+    assert_eq!(
+        baseline.resolved_fingerprint(),
+        neutral.resolved_fingerprint()
+    );
+    for (name, budgets) in [
+        (
+            "largest",
+            FastTierBudgets {
+                tx: TxBudget::Largest,
+                partition: PartitionBudget::Ship,
+            },
+        ),
+        (
+            "min",
+            FastTierBudgets {
+                tx: TxBudget::Min,
+                partition: PartitionBudget::Ship,
+            },
+        ),
+        (
+            "max32",
+            FastTierBudgets {
+                tx: TxBudget::Size1,
+                partition: PartitionBudget::Max32,
+            },
+        ),
+    ] {
+        let route = resolve(Some(budgets));
+        let bytes = encode(&route);
+        assert_ne!(bytes, original, "{name}");
+        assert_ne!(
+            route.resolved_fingerprint(),
+            baseline.resolved_fingerprint()
+        );
+        let replay = ResolvedRoute::from_replay_json(
+            &route.to_replay_json("zenravif-fast-tier").unwrap(),
+            "zenravif-fast-tier",
+        )
+        .unwrap();
+        assert_eq!(bytes, encode(&replay));
+        let decoded = zenavif::decode(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (w as u32, h as u32));
+        if let Some(dir) = std::env::var_os("AVIF_WRAPPER_ORACLE_OUT") {
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("ravif-{name}.avif")),
+                &bytes,
+            )
+            .unwrap();
+        }
+    }
+}

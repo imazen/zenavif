@@ -204,6 +204,10 @@ pub(crate) fn check_zenravif_animation_controls(
 ) -> Result<(), &'static str> {
     reject_foreign_zenravif_controls(config)?;
     #[cfg(feature = "encode-imazen")]
+    if config.fast_tier_budgets.is_some() {
+        return Err("Zenravif fast-tier search budgets require a still picture");
+    }
+    #[cfg(feature = "encode-imazen")]
     if matches!(
         config.palette_preference,
         Some(
@@ -421,8 +425,18 @@ pub(crate) fn reject_foreign_native_controls(config: &EncoderConfig) -> Result<(
 pub(crate) fn reject_foreign_zenravif_controls(config: &EncoderConfig) -> Result<(), &'static str> {
     #[cfg(feature = "encode-imazen")]
     {
-        if config.fast_tier_budgets.is_some() {
-            return Err("fast-tier budgets are not wired in the Zenravif adapter");
+        if let Some(budgets) = config.fast_tier_budgets {
+            if config.backend != Av1Backend::Zenravif {
+                return Err("fast-tier budgets require Zenravif");
+            }
+            if budgets != crate::fast_heads::FastTierBudgets::default() && config.lossless {
+                return Err("fast-tier search budgets require a lossy Zenravif still");
+            }
+            if budgets.partition == crate::fast_heads::PartitionBudget::Max32
+                && config.override_partition_range.is_some()
+            {
+                return Err("Max32 and an explicit partition range control the same setting");
+            }
         }
         if config.backend != Av1Backend::Zenravif
             && (!config.enable_qm

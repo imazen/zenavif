@@ -150,7 +150,7 @@ configuration whose `colr` box it fills with it.
 | SvtParity / named C reference | Refused | Supported policy, subject to tracked parity divergences | Refused |
 | Explicit Zen SVT enhancements | Refused | Opt-in, validated for policy, depth and subsampling | Refused |
 | Zenravif palette override | Off, Auto or Always for stills | Refused | Refused |
-| Zenravif fast-tier budgets | Refused pending owner passthrough | Refused | Refused |
+| Zenravif fast-tier budgets | Primary lossy stills | Refused | Refused |
 | Portable replay/cache identity | Yes with pinned build/threads | Yes, including native/reference/grain | Yes with pinned build/threads |
 | Measured optimality report | Not exposed | Uncalibrated | Not exposed |
 
@@ -194,7 +194,7 @@ cargo test -p zenavif-serialize --lib
 
 Remaining backend functionality is explicit: Gray16, wider AOM wrapper formats,
 AOM alpha/gain-map/lossless controls, the full SVT HDR-fork/superres/video wrapper
-surface, palette/fast-tier owner passthrough, and corpus-calibrated adaptive
+surface and corpus-calibrated adaptive
 search/routing. The SVT source audit and native10 deferred-cell manifest live in
 `zenav1-svt/rust/docs/API-SUPPORT-AUDIT-2026-09-08.md` and
 `deferred-native10-parity.json`. AOM implementation work remains coordinated in

@@ -325,6 +325,10 @@ pub struct Encoder<'exif_slice> {
     /// larger maxes help smooth photo content.
     #[cfg(feature = "imazen")]
     override_partition_range: Option<(u8, u8)>,
+    #[cfg(feature = "__expert")]
+    fast_tier_tx: Option<crate::expert::FastTierTx>,
+    #[cfg(feature = "__expert")]
+    fast_tier_max32: bool,
     /// Override prediction-modes setting. `Some(true)` = ComplexAll (slowest,
     /// all intra modes). `Some(false)` = Simple (fastest). `None` = preset.
     /// Note: ComplexAll currently disabled by default for stills (zenrav1e#5).
@@ -415,6 +419,10 @@ impl<'exif_slice> Default for Encoder<'exif_slice> {
             override_encode_bottomup: None,
             #[cfg(feature = "imazen")]
             override_partition_range: None,
+            #[cfg(feature = "__expert")]
+            fast_tier_tx: None,
+            #[cfg(feature = "__expert")]
+            fast_tier_max32: false,
             #[cfg(feature = "imazen")]
             override_complex_prediction_modes: None,
             #[cfg(feature = "imazen")]
@@ -1116,6 +1124,8 @@ impl<'exif_slice> Encoder<'exif_slice> {
     #[must_use]
     pub fn with_internal_params(mut self, params: crate::expert::InternalParams) -> Self {
         self.override_partition_range = params.partition_range;
+        self.fast_tier_tx = params.fast_tier_tx;
+        self.fast_tier_max32 = params.fast_tier_max32;
         self.override_complex_prediction_modes = params.complex_prediction_modes;
         self.override_lrf = params.lrf;
         self.override_fast_deblock = params.fast_deblock;
@@ -1647,6 +1657,8 @@ impl Encoder<'_> {
         #[cfg(feature = "imazen")]
         {
             speed.palette = self.palette;
+            #[cfg(feature = "__expert")]
+            speed.apply_fast_tier(self.fast_tier_tx, self.fast_tier_max32);
             if let Some(v) = self.override_cdef {
                 speed.cdef = Some(v);
             }
@@ -1994,6 +2006,8 @@ impl Encoder<'_> {
             #[cfg(feature = "imazen")]
             {
                 speed.palette = self.palette;
+                #[cfg(feature = "__expert")]
+                speed.apply_fast_tier(self.fast_tier_tx, self.fast_tier_max32);
                 if let Some(v) = override_cdef {
                     speed.cdef = Some(v);
                 }
@@ -2426,6 +2440,8 @@ pub(crate) struct SpeedTweaks {
     /// without re-enabling the tx-TYPE search (DCT-only). The s6-s8 arm of
     /// the FASTWINS P0 decomposition — see `S6_TX_SIZE_RDO_LIVE`.
     pub rdo_tx_size_override: Option<bool>,
+    #[cfg(feature = "__expert")]
+    rdo_tx_type_override: Option<bool>,
     /// Depth cap for the intra tx-size RDO walk (zenrav1e
     /// `rdo_tx_size_depth`): 1 = largest + one split level, the measured
     /// sweet spot of the P0 decomposition (depth 2 adds ~-0.7% median BD
@@ -2808,6 +2824,8 @@ impl SpeedTweaks {
             } else {
                 None
             },
+            #[cfg(feature = "__expert")]
+            rdo_tx_type_override: None,
             rdo_tx_size_depth: if (Self::S6_TX_SIZE_RDO_LIVE && (6..=8).contains(&speed))
                 || (Self::S10_RETIER_LIVE && speed == 9)
             {
@@ -2857,6 +2875,27 @@ impl SpeedTweaks {
                 4 => 256,
                 _ => 128,
             } * if high_quality { 2 } else { 1 },
+        }
+    }
+
+    #[cfg(feature = "__expert")]
+    fn apply_fast_tier(&mut self, tx: Option<crate::expert::FastTierTx>, max32: bool) {
+        use crate::expert::FastTierTx;
+        match tx {
+            Some(FastTierTx::Largest) => self.rdo_tx_size_override = Some(false),
+            Some(FastTierTx::Min) => {
+                self.rdo_tx_size_override = Some(true);
+                self.rdo_tx_size_depth = Some(1);
+                self.rdo_tx_type_override = Some(true);
+                self.reduced_tx_set = Some(true);
+            }
+            None => {}
+        }
+        if max32 {
+            let min = self.partition_range.map_or(8, |(min, _)| min);
+            self.partition_range = Some((min, 32));
+            self.non_square_partition_max_threshold = Some(BlockSize::BLOCK_16X16);
+            self.prune_four_way_margin = None;
         }
     }
 
@@ -2959,6 +2998,10 @@ impl SpeedTweaks {
         // See S6_TX_SIZE_RDO_LIVE (and the s9 row of S10_RETIER_LIVE):
         if let Some(v) = self.rdo_tx_size_override {
             speed_settings.transform.rdo_tx_size_override = Some(v);
+        }
+        #[cfg(feature = "__expert")]
+        if let Some(v) = self.rdo_tx_type_override {
+            speed_settings.transform.rdo_tx_type_override = Some(v);
         }
         if let Some(v) = self.rdo_tx_size_depth {
             speed_settings.transform.rdo_tx_size_depth = Some(v);
