@@ -42,9 +42,10 @@ fi
 cd "$ROOT"
 cargo build --release --features encode-imazen,encode-threading \
   --example gate_kit --example extract_av1 --example ivf_raw || exit 2
-GATEKIT="$ROOT/target/release/examples/gate_kit"
-EXTRACT_AV1="$ROOT/target/release/examples/extract_av1"
-IVF_RAW="$ROOT/target/release/examples/ivf_raw"
+EXAMPLES="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples"
+GATEKIT="$EXAMPLES/gate_kit"
+EXTRACT_AV1="$EXAMPLES/extract_av1"
+IVF_RAW="$EXAMPLES/ivf_raw"
 
 mkdir -p "$WORK"
 trap 'rm -rf "$WORK"' EXIT

@@ -10,20 +10,21 @@
 ## summary
 #
 #   pub modules                                 1
-#   pub types (struct/enum/trait/alias)         3
+#   pub types (struct/enum/trait/alias)         4
 #   pub consts/statics                          1
-#   inherent methods                           13
-#   struct fields                               5
-#   enum variants                               1
-#   trait roster entries (type × trait)        12
-#   auto-trait-complete types                   1
+#   inherent methods                           16
+#   struct fields                               7
+#   enum variants                               3
+#   trait roster entries (type × trait)        18
+#   auto-trait-complete types                   2
 #
 # per-module pub lines:
 #   (root)                           15
-#   expert                            9
+#   expert                           17
 
-## items (24 lines)
+## items (32 lines)
 
+#[non_exhaustive] pub enum expert::FastTierTx
 #[non_exhaustive] pub struct expert::InternalParams
 pub const FRAME_HINTS_LIVE: bool
 pub fn Encoder<'_>::encode_gray_codes(&self, usize, usize, impl core::iter::traits::iterator::Iterator<Item = u16> + core::marker::Send) -> Result<EncodedImage>
@@ -36,6 +37,9 @@ pub fn EncodingErrorDetail::clone(&self) -> Self
 pub fn EncodingErrorDetail::eq(&self, &Self) -> bool
 pub fn EncodingErrorDetail::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn EncodingErrorDetail::reason(&self) -> &str
+pub fn expert::FastTierTx::clone(&self) -> Self
+pub fn expert::FastTierTx::eq(&self, &Self) -> bool
+pub fn expert::FastTierTx::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn expert::InternalParams::clone(&self) -> Self
 pub fn expert::InternalParams::default() -> Self
 pub fn expert::InternalParams::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -43,21 +47,26 @@ pub mod expert
 pub struct EncodingErrorDetail
 pub type ColorSpace = ColorModel
 pub Error::EncodingError(EncodingErrorDetail)
+pub expert::FastTierTx::Largest
+pub expert::FastTierTx::Min
 pub expert::InternalParams::complex_prediction_modes: core::option::Option<bool>
 pub expert::InternalParams::fast_deblock: core::option::Option<bool>
+pub expert::InternalParams::fast_tier_max32: bool
+pub expert::InternalParams::fast_tier_tx: core::option::Option<expert::FastTierTx>
 pub expert::InternalParams::lrf: core::option::Option<bool>
 pub expert::InternalParams::partition_range: core::option::Option<(u8, u8)>
 pub expert::InternalParams::sb_q_scale: core::option::Option<alloc::boxed::Box<[f32]>>
 
-## trait impls (6 types)
+## trait impls (7 types)
 
 AlphaColorMode: TrivialClone
 BitDepth: TrivialClone
 ChromaSubsampling: TrivialClone
 ColorModel: TrivialClone
 EncodingErrorDetail: Clone, Debug, Display, Eq, PartialEq
+expert::FastTierTx: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 expert::InternalParams: Clone, Debug, Default
 
 ## auto traits
 
-1 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+2 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

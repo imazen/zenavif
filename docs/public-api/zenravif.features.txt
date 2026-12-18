@@ -9,22 +9,24 @@
 
 ## summary
 #
-#   inherent methods                           15
-#   re-exports                                  1
+#   inherent methods                           16
+#   re-exports                                  2
 #   trait roster entries (type × trait)         1
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                           16
+#   (root)                           18
 
-## items (16 lines)
+## items (18 lines)
 
+pub use PaletteMode
 pub use StopToken
 pub fn Encoder<'exif_slice>::with_animation_stop_ref<'call>(self, &'call dyn enough::Stop) -> Encoder<'call> where 'exif_slice: 'call
 pub fn Encoder<'exif_slice>::with_cdef(self, core::option::Option<bool>) -> Self
 pub fn Encoder<'exif_slice>::with_encode_bottomup(self, core::option::Option<bool>) -> Self
 pub fn Encoder<'exif_slice>::with_lossless(self, bool) -> Self
 pub fn Encoder<'exif_slice>::with_lru_on_skip(self, core::option::Option<bool>) -> Self
+pub fn Encoder<'exif_slice>::with_palette(self, zenrav1e::api::config::speedsettings::PaletteMode) -> Self
 pub fn Encoder<'exif_slice>::with_pulse(self, how_far::pulse::SharedPulse) -> Self
 pub fn Encoder<'exif_slice>::with_qm(self, bool) -> Self
 pub fn Encoder<'exif_slice>::with_rdo_tx_decision(self, core::option::Option<bool>) -> Self
