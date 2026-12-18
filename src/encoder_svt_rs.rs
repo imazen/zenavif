@@ -5,21 +5,13 @@
 //!
 //! # Wired scope
 //!
-//! Still RGB/RGBA images use 4:2:0 BT.601 full-range YCbCr; grayscale uses
-//! Cs400. Straight alpha is a separate Cs400 `auxl` item and honors the
-//! configured alpha quality fallback. Color, grayscale and alpha support
-//! odd dimensions and partial superblocks at every public speed, at both
-//! 8 and 10 bits. Sixteen-bit RGB/RGBA input is quantized to native 10-bit
-//! planes; monochrome uses native 10-bit coefficient coding, although its
-//! mode decisions currently use the upper eight source bits upstream.
-//! CICP is signaled in the sequence header and container, with `clli` and
-//! `mdcv` written container-side.
-//!
-//! This adapter still rejects 12-bit, 4:2:2/4:4:4, identity/RGB, limited
-//! range and gain maps. RGB/RGBA animation at 8/10 bits uses full sequence
-//! headers and independent sync samples, sharing the still pixel-coding path.
-//! Explicit lossless is refused: the quality dial retains QP >= 1
-//! (see [`quality_to_qp_gated`]).
+//! Still RGB/RGBA images use full- or studio-range BT.601 YCbCr in 4:2:0
+//! or 4:4:4. RGB identity uses full-range 4:4:4. Grayscale and the separate
+//! alpha item use Cs400. The adapter supports 8- and 10-bit coded output,
+//! including native 10-bit samples from 16-bit input. Lossless stills use
+//! 8-bit RGB identity or grayscale and unassociated alpha. The lossy quality
+//! dial uses QP >= 1. SVT 4:2:0 animation uses full sequence headers and
+//! independent sync samples.
 //!
 //! # Quality and speed
 //!
@@ -83,10 +75,7 @@ pub(crate) fn effective_svt_reference(
     if let Some(svtav1::avif::EncodingPolicy::SvtParity(reference)) = config.svt_route_policy {
         return reference;
     }
-    let preset = config
-        .svt_route_preset
-        .map(|p| p.value())
-        .unwrap_or_else(|| speed_to_svt_preset(config.speed) as i8);
+    let preset = resolved_still_preset(config).value();
     if (config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 && bit_depth == 10)
         || preset < -1
         || config.svt.tune == 6
@@ -165,6 +154,12 @@ pub(crate) fn speed_to_svt_preset(speed: u8) -> u8 {
     ((((clamped - 1) * 13 + 4) / 9) as u8).min(9)
 }
 
+pub(crate) fn resolved_still_preset(config: &EncoderConfig) -> svtav1::avif::NativePreset {
+    config.svt_route_preset.unwrap_or_else(|| {
+        svtav1::avif::NativePreset::new(speed_to_svt_preset(config.speed) as i8).unwrap()
+    })
+}
+
 /// The RESOLVED encoder state an svt-rs cell actually encodes with:
 /// `(preset, qp, alpha_qp)`.
 ///
@@ -178,10 +173,7 @@ pub(crate) fn speed_to_svt_preset(speed: u8) -> u8 {
 /// merging cells that differ, so the fingerprint routes here instead.
 pub(crate) fn svt_resolved_identity(config: &crate::EncoderConfig) -> (i8, u8, u8) {
     (
-        config
-            .svt_route_preset
-            .map(|p| p.value())
-            .unwrap_or_else(|| speed_to_svt_preset(config.speed_effective()) as i8),
+        resolved_still_preset(config).value(),
         if config.lossless {
             0
         } else {
@@ -353,10 +345,7 @@ pub(crate) fn validate_still_controls(
             );
         }
     }
-    let preset = config
-        .svt_route_preset
-        .map(|p| p.value())
-        .unwrap_or_else(|| speed_to_svt_preset(config.speed) as i8);
+    let preset = resolved_still_preset(config).value();
     if config.lossless {
         if input_is_16bit || bit_depth != 8 {
             return Err("source-lossless SVT requires 8-bit input and output".into());
@@ -383,11 +372,6 @@ pub(crate) fn validate_still_controls(
         ) {
             return Err(
                 "SvtParity(Mainline431): Mainline C refuses 4:4:4; select Ratchet or Zen".into(),
-            );
-        }
-        if bit_depth == 10 && preset > 8 && !config.lossless {
-            return Err(
-                "10-bit 4:4:4 stills require Ratchet preset <= 8 (wrapper speed <= 6) or coded-lossless".into(),
             );
         }
     }
@@ -606,23 +590,29 @@ pub(crate) fn svt_rs_depth_error(
     None
 }
 
-/// Ratchet 10-bit 4:4:4 supports SVT presets up to 8 (`speed <= 6`).
+/// Ask the selected port whether it admits native 10-bit 4:4:4 stills
+/// at the requested preset.
 pub(crate) fn svt_rs_444_depth_preset_error(
     config: &EncoderConfig,
     bit_depth: u8,
 ) -> Option<&'static str> {
-    if config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 && bit_depth == 10 {
-        let preset = config
-            .svt_route_preset
-            .map(|p| p.value())
-            .unwrap_or_else(|| speed_to_svt_preset(config.speed) as i8);
-        if preset > 8 {
-            return Some(
-                "Av1Backend::Zenav1Svt 10-bit 4:4:4 (Ratchet) supports SVT preset <= 8 (speed <= 6) only",
-            );
-        }
+    use svtav1::avif::{AvifEncoder, ChromaSubsampling, EncodeError};
+
+    if config.chroma_subsampling != EncodeChromaSubsampling::Yuv444 || bit_depth != 10 {
+        return None;
     }
-    None
+    let encoder = AvifEncoder::new()
+        .with_reference(effective_svt_reference(config, bit_depth))
+        .with_speed(resolved_still_preset(config))
+        .with_bit_depth(10)
+        .with_chroma_subsampling(ChromaSubsampling::Yuv444);
+    encoder
+        .validate_configuration()
+        .err()
+        .map(|error| match error.error() {
+            EncodeError::UnsupportedConfig(reason) => reason,
+            _ => "SVT refused native 10-bit 4:4:4 still configuration",
+        })
 }
 
 /// Encode-time twin of the `validate_for_input` depth check, both driven
@@ -904,7 +894,6 @@ fn encode_color_svt(
     } else {
         quality_to_qp_gated(config.quality)
     };
-    let preset = speed_to_svt_preset(config.speed);
     let rc = svtav1::pipeline::RcConfig {
         mode: svtav1::pipeline::RcMode::Cqp,
         qp,
@@ -912,9 +901,7 @@ fn encode_color_svt(
     };
     // hierarchical_levels 0 + intra_period 1: single still key frame with a
     // reduced still-picture sequence header (the AvifEncoder pattern).
-    let native = config
-        .svt_route_preset
-        .unwrap_or_else(|| svtav1::avif::NativePreset::new(preset as i8).unwrap());
+    let native = resolved_still_preset(config);
     let is_444 = config.chroma_subsampling == EncodeChromaSubsampling::Yuv444;
     let reference = effective_svt_reference(config, planes.bit_depth());
     let mut pipeline = svtav1::pipeline::EncodePipeline::new_with_preset(w, h, native, rc, 0, 1)
@@ -1528,10 +1515,7 @@ fn encode_gray8_frame(
     } else {
         quality_to_qp_gated(config.quality)
     };
-    let preset = config
-        .svt_route_preset
-        .map(|p| p.value())
-        .unwrap_or_else(|| speed_to_svt_preset(config.speed) as i8);
+    let preset = resolved_still_preset(config).value();
     let color_primaries = config.color_primaries.unwrap_or(DEFAULT_COLOR_PRIMARIES);
     let transfer_characteristics = config
         .transfer_characteristics
@@ -1626,10 +1610,7 @@ pub(crate) fn encode_gray_codes(
     } else {
         MonoPlane::Ten(codes)
     };
-    let preset = config.svt_route_preset.map_or_else(
-        || speed_to_svt_preset(config.speed) as i8,
-        |preset| preset.value(),
-    );
+    let preset = resolved_still_preset(config).value();
     let color_primaries = config.color_primaries.unwrap_or(DEFAULT_COLOR_PRIMARIES);
     let transfer_characteristics = config
         .transfer_characteristics
