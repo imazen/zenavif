@@ -175,16 +175,29 @@ pub enum EncodeAlphaMode {
 /// this one mirrors H.273's `video_full_range_flag`, which is a single bit, so
 /// the domain is genuinely closed and forcing a `_` arm on every consumer
 /// would buy nothing.
+/// Coded sample range for the AV1 bitstream and AVIF `colr` box.
+///
+/// The pixel entry points (`encode_rgb8`, `encode_rgba8`, `encode_rgb16`,
+/// `encode_rgba16`, `encode_gray8`, `encode_gray16`) always interpret their
+/// typed input buffers as full-range samples (`0..=255` or `0..=65535`).
+/// This setting selects the **coded output range** written to the AV1 stream
+/// and container signaling (`color_range`):
+/// - [`Self::Full`]: full-range coded samples (`0..=255` / `0..=1023` / `0..=4095`).
+/// - [`Self::Limited`]: converts full-range inputs into ITU-R studio swing
+///   (`16..=235` luma, `16..=240` chroma at 8-bit, scaled by `1 << (depth - 8)`
+///   at 10/12-bit) and signals `color_range = 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     feature = "routing-replay",
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub enum EncodePixelRange {
-    /// Full range (0–255 / 0–1023). Default.
+    /// Full coded range (0–255 / 0–1023 / 0–4095). Default.
     #[default]
     Full,
-    /// Limited/narrow range (16–235 / 64–940). For broadcast/studio content.
+    /// Limited/studio coded range (16–235 luma, 16–240 chroma at 8-bit;
+    /// 64–940 / 64–960 at 10-bit). Converts full-range inputs to studio levels
+    /// and signals `color_range = 0`.
     Limited,
 }
 
@@ -961,10 +974,16 @@ impl EncoderConfig {
         self
     }
 
-    /// Set pixel value range for AV1 encoding.
+    /// Set the coded AV1 pixel range (`color_range` signaling and sample swing).
     ///
-    /// Default is full range. Use limited/narrow range for broadcast content
-    /// that already uses studio levels (16–235 for 8-bit, 64–940 for 10-bit).
+    /// Typed pixel entry points (`encode_rgb8`, `encode_rgba8`, `encode_rgb16`,
+    /// `encode_rgba16`, `encode_gray8`, `encode_gray16`) always take full-range
+    /// input samples (`0..=255` or `0..=65535`). Selecting
+    /// [`EncodePixelRange::Limited`] converts full-range YCbCr/luma samples
+    /// into ITU-R studio swing (16–235 luma / 16–240 chroma at 8-bit, scaled
+    /// by `1 << (depth - 8)` at 10/12-bit) and sets `color_range = 0` in both
+    /// the AV1 sequence header and the AVIF `colr` box. RGB identity encoding
+    /// requires [`EncodePixelRange::Full`].
     pub fn pixel_range(mut self, range: EncodePixelRange) -> Self {
         self.pixel_range = Some(range);
         self
@@ -1621,7 +1640,7 @@ fn build_ravif_encoder<'a>(
     Ok(enc)
 }
 
-#[cfg(feature = "zenav1-aom-encode")]
+#[cfg(any(feature = "zenav1-aom-encode", feature = "zenav1-svt"))]
 pub(crate) fn associated_color<P>(
     image: ImgRef<'_, Rgba<P>>,
     mode: EncodeAlphaMode,
@@ -1652,7 +1671,7 @@ where
     Ok(Some(output))
 }
 
-#[cfg(feature = "zenav1-aom-encode")]
+#[cfg(any(feature = "zenav1-aom-encode", feature = "zenav1-svt"))]
 pub(crate) fn associate_u8(c: u8, a: u8) -> u8 {
     ((u16::from(c) * u16::from(a) + 127) / 255) as u8
 }
@@ -1982,9 +2001,9 @@ pub(crate) fn encode_rgba8_with_pulse(
             height: dim_u32(img.height()),
         },
     );
-    // Skip the probe machinery for the zenav1-svt backend: `encode_rgba8_once`
-    // dispatches it directly (no monotonicity-probe support there).
-    if config.backend == Av1Backend::Zenav1Svt {
+    // Skip the Zenravif monotonicity probe for SVT and AOM: `encode_rgba8_once`
+    // dispatches them directly (matching `encode_rgb8_with_pulse`).
+    if config.backend == Av1Backend::Zenav1Svt || config.backend == Av1Backend::Zenav1Aom {
         return encode_rgba8_once_with_pulse(img, config, stop, pulse);
     }
     #[cfg(all(feature = "target-quality", feature = "auto-tune"))]

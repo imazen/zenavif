@@ -500,6 +500,15 @@ impl crate::EncoderConfig {
                 b: "color_model=Rgb",
             });
         }
+        if self.color_model == crate::EncodeColorModel::Rgb
+            && self.pixel_range == Some(crate::EncodePixelRange::Limited)
+        {
+            return Err(ValidationError::BackendUnsupportedParam {
+                backend: "Av1Backend::Zenravif",
+                param: "pixel_range=Limited",
+                detail: "RGB identity requires full pixel range",
+            });
+        }
         Ok(())
     }
 

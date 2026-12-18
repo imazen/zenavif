@@ -244,7 +244,9 @@ fn svt_animation_preserves_hdr_metadata_and_premultiplied_alpha() {
     for f in &decoded.frames {
         let img = f.pixels.try_as_imgref::<Rgba<u8>>().unwrap();
         for p in img.pixels() {
-            for (actual, expected) in [(p.r, 64u8), (p.g, 128), (p.b, 192), (p.a, 128)] {
+            // Straight input (32, 64, 96, 128) is premultiplied on the wire
+            // and unpremultiplied back to straight RGBA on decode.
+            for (actual, expected) in [(p.r, 32u8), (p.g, 64), (p.b, 96), (p.a, 128)] {
                 assert!(
                     actual.abs_diff(expected) <= 5,
                     "premultiplied channel: {actual} vs {expected}"
@@ -258,6 +260,16 @@ fn svt_animation_preserves_hdr_metadata_and_premultiplied_alpha() {
             .unwrap()
             .premultiplied_alpha()
     );
+    let still_decoded = zenavif::decode(&still.avif_file).unwrap();
+    let still_img = still_decoded.as_view().as_imgref::<Rgba<u8>>().unwrap();
+    for p in still_img.pixels() {
+        for (actual, expected) in [(p.r, 32u8), (p.g, 64), (p.b, 96), (p.a, 128)] {
+            assert!(
+                actual.abs_diff(expected) <= 5,
+                "still premultiplied channel: {actual} vs {expected}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -326,11 +338,28 @@ fn animation_alpha_uses_track_reference_with_or_without_poster() {
             ),
             duration_ms: 25,
         };
+        // Stripping the track `prem` box leaves the decoder interpreting the
+        // wire's associated color samples directly as straight RGBA.
+        let associated_frame = AnimationFrameRgba {
+            pixels: Img::new(
+                vec![
+                    Rgba {
+                        r: ((32u16 * 128 + 127) / 255) as u8,
+                        g: ((64u16 * 128 + 127) / 255) as u8,
+                        b: ((96u16 * 128 + 127) / 255) as u8,
+                        a: 128,
+                    };
+                    65 * 67
+                ],
+                65,
+                67,
+            ),
+            duration_ms: 25,
+        };
         let cfg = config(depth, 6).alpha_color_mode(EncodeAlphaMode::Premultiplied);
-        let encoded =
-            encode_animation_rgba8(&[frame.clone(), frame.clone()], &cfg, stop()).unwrap();
+        let encoded = encode_animation_rgba8(&[frame.clone(), frame], &cfg, stop()).unwrap();
         let straight = encode_animation_rgba8(
-            &[frame.clone(), frame],
+            &[associated_frame.clone(), associated_frame],
             &cfg.clone()
                 .alpha_color_mode(EncodeAlphaMode::UnassociatedDirty),
             stop(),

@@ -411,6 +411,42 @@ pub(super) fn still_input_for(
     }
 }
 
+/// Resolve an automatic backend for one image after probing any requested
+/// effort, since effort/speed gates backend capabilities (such as SVT 10-bit
+/// 4:4:4) without mutating the caller's config before resolution.
+pub(super) fn resolve_backend_for_image_with_effort<'a>(
+    config: &'a EncoderConfig,
+    effort: Option<Effort>,
+    image: &ImageCharacteristics,
+) -> Cow<'a, EncoderConfig> {
+    if !config.backend_is_automatic() {
+        return Cow::Borrowed(config);
+    }
+    let pixels = image
+        .pixels()
+        .saturating_mul(u64::from(image.frame_count()));
+    let mut probe = config.clone();
+    if let Some(effort) = effort {
+        let _ = apply_effort_to(&mut probe, effort, Some(pixels));
+    }
+    let resolved = resolve_backend_for_image(&probe, image);
+    let mut out = config.clone();
+    out.backend = resolved.backend;
+    out.backend_explicit = true;
+    if image.frame_count() <= 1 {
+        let format = image.pixel_format();
+        let hdr = matches!(
+            format.transfer().unwrap_or(zenpixels::Transfer::Unknown),
+            zenpixels::Transfer::Pq | zenpixels::Transfer::Hlg(_)
+        );
+        if still_input_for(format.layout(), hdr, image.width(), image.height()).is_monochrome() {
+            out.chroma_subsampling = resolved.chroma_subsampling;
+            out.color_model = resolved.color_model;
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// Resolve an automatic backend for one image, before anything depends on it.
 pub(super) fn resolve_backend_for_image<'a>(
     config: &'a EncoderConfig,
@@ -840,11 +876,9 @@ pub(super) fn available_fidelity(config: &EncoderConfig) -> bool {
             available_fidelity(&candidate)
         });
     }
-    (cfg!(feature = "encode-imazen")
-        && (config.backend == Av1Backend::Zenravif
-            || (cfg!(feature = "zenav1-aom-encode") && config.backend == Av1Backend::Zenav1Aom)))
-        || (cfg!(feature = "zenav1-svt")
-            && config.backend == Av1Backend::Zenav1Svt
+    (cfg!(feature = "encode-imazen") && config.backend == Av1Backend::Zenravif)
+        || (((cfg!(feature = "zenav1-svt") && config.backend == Av1Backend::Zenav1Svt)
+            || (cfg!(feature = "zenav1-aom-encode") && config.backend == Av1Backend::Zenav1Aom))
             && config.color_model == crate::EncodeColorModel::Rgb
             && config.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv444)
 }
@@ -1342,11 +1376,8 @@ impl AvifEncoderConfig {
             config.pixel_range = Some(EncodePixelRange::Limited);
         }
         if config.backend_is_automatic() {
-            // Speed gates SVT capability (10-bit 4:4:4), so resolve with it.
-            if let Some(effort) = self.controls.effort {
-                let _ = apply_effort_to(&mut config, effort, Some(pixels));
-            }
-            config = resolve_backend_for_image(&config, image).into_owned();
+            config = resolve_backend_for_image_with_effort(&config, self.controls.effort, image)
+                .into_owned();
         }
         let requested_tier = requested
             .and_then(EncodeParams::decode_complexity)
@@ -1486,10 +1517,13 @@ impl AvifEncoderConfig {
         // Keep the resolved wrapper speed and alpha fallback. SVT can use
         // wrapper speed for alpha even when color uses a routed native preset.
         config.speed = speed;
-        let mut point = OperatingPoint::new(effective_tier)
-            .with_effective_effort(effective_effort)
-            .with_effective_native_effort(native)
-            .with_resolved_fingerprint(crate::encode_fingerprint::fingerprint_for_input(
+        let fingerprint = if !animated {
+            crate::encode_fingerprint::fingerprint_for_still(
+                &config,
+                still_input_for(layout, hdr, image.width(), image.height()),
+            )
+        } else {
+            crate::encode_fingerprint::fingerprint_for_input(
                 &config,
                 crate::PlanInput {
                     width: image.width(),
@@ -1497,7 +1531,12 @@ impl AvifEncoderConfig {
                     input_is_16bit: deep,
                     input_has_alpha: has_alpha,
                 },
-            ))
+            )
+        };
+        let mut point = OperatingPoint::new(effective_tier)
+            .with_effective_effort(effective_effort)
+            .with_effective_native_effort(native)
+            .with_resolved_fingerprint(fingerprint)
             .with_resolved_custom(replay)
             .with_adjustments(adjustments);
         if let Some(request) = requested_tier {

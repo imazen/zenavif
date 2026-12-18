@@ -299,7 +299,7 @@ pub fn estimate_encode_for(
     let pixels = (width as u64).checked_mul(height as u64)?;
     let input = pixels.checked_mul(input_bpp as u64)?;
     let has_alpha = input_bpp == 4 || input_bpp == 8;
-    let high_depth = input_bpp >= 6;
+    let high_depth = input_bpp == 2 || input_bpp >= 6;
 
     let mut bpp = ENCODE_BPP * backend_subsampling_mem_factor(arm);
     if high_depth {
@@ -539,7 +539,7 @@ fn detected_available_ram() -> Option<u64> {
 ///   default.
 /// * `note` — human-readable record of any reduction (reductions are never
 ///   silent).
-#[cfg(any(test, feature = "encode"))]
+#[cfg(test)]
 pub(crate) fn fit_threads_to_budget(
     width: u32,
     height: u32,
@@ -547,6 +547,29 @@ pub(crate) fn fit_threads_to_budget(
     speed: u8,
     requested: Option<usize>,
     budget: Option<u64>,
+) -> (Option<usize>, Option<String>) {
+    fit_threads_to_budget_for(
+        width,
+        height,
+        input_bpp,
+        speed,
+        requested,
+        budget,
+        EstimateArm::default(),
+    )
+}
+
+/// Arm-aware [`fit_threads_to_budget`]: sizes the concurrency fit against the
+/// selected backend and subsampling arm (matching `estimate_encode_threaded_for`).
+#[cfg(any(test, feature = "encode"))]
+pub(crate) fn fit_threads_to_budget_for(
+    width: u32,
+    height: u32,
+    input_bpp: u8,
+    speed: u8,
+    requested: Option<usize>,
+    budget: Option<u64>,
+    arm: EstimateArm,
 ) -> (Option<usize>, Option<String>) {
     let Some(budget) = budget else {
         return (None, None);
@@ -557,7 +580,7 @@ pub(crate) fn fit_threads_to_budget(
     // and only begins moving once `n` drops below the tile bound.
     let mut n = start;
     loop {
-        match estimate_encode_threaded(width, height, input_bpp, speed, n) {
+        match estimate_encode_threaded_for(width, height, input_bpp, speed, n, arm) {
             // Dimension overflow: nothing to fit (the caller's own estimate
             // check sees the same `None` and skips; dimension caps handle it).
             None => return (None, None),
@@ -572,7 +595,7 @@ pub(crate) fn fit_threads_to_budget(
     if n == start {
         return (None, None);
     }
-    let over = estimate_encode_threaded(width, height, input_bpp, speed, n)
+    let over = estimate_encode_threaded_for(width, height, input_bpp, speed, n, arm)
         .is_some_and(|e| e.peak_memory_bytes_max > budget);
     let note = if over {
         format!(

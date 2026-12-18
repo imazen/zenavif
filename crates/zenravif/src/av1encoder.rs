@@ -1335,10 +1335,17 @@ impl Encoder<'_> {
             ColorModel::RGB => MatrixCoefficients::Identity,
         };
         let pixel_range = self.pixel_range.unwrap_or(PixelRange::Full);
+        if self.color_model == ColorModel::RGB && pixel_range == PixelRange::Limited {
+            return Err(at!(Error::Unsupported(
+                "RGB identity requires full pixel range"
+            )));
+        }
         match self.output_depth {
             BitDepth::Eight => {
                 let planes = buffer.pixels().map(|px| match self.color_model {
-                    ColorModel::YCbCr => rgb_to_8_bit_ycbcr(px.rgb(), BT601).into(),
+                    ColorModel::YCbCr => {
+                        rgb_to_8_bit_ycbcr_range(px.rgb(), BT601, pixel_range).into()
+                    }
                     ColorModel::RGB => rgb_to_8_bit_gbr(px.rgb()).into(),
                 });
                 let alpha = buffer.pixels().map(|px| px.a);
@@ -1354,7 +1361,9 @@ impl Encoder<'_> {
             }
             BitDepth::Ten | BitDepth::Auto => {
                 let planes = buffer.pixels().map(|px| match self.color_model {
-                    ColorModel::YCbCr => rgb_to_10_bit_ycbcr(px.rgb(), BT601).into(),
+                    ColorModel::YCbCr => {
+                        rgb_to_10_bit_ycbcr_range(px.rgb(), BT601, pixel_range).into()
+                    }
                     ColorModel::RGB => rgb_to_10_bit_gbr(px.rgb()).into(),
                 });
                 let alpha = buffer.pixels().map(|px| to_ten(px.a));
@@ -1370,7 +1379,9 @@ impl Encoder<'_> {
             }
             BitDepth::Twelve => {
                 let planes = buffer.pixels().map(|px| match self.color_model {
-                    ColorModel::YCbCr => rgb_to_12_bit_ycbcr(px.rgb(), BT601).into(),
+                    ColorModel::YCbCr => {
+                        rgb_to_12_bit_ycbcr_range(px.rgb(), BT601, pixel_range).into()
+                    }
                     ColorModel::RGB => rgb_to_12_bit_gbr(px.rgb()).into(),
                 });
                 let alpha = buffer.pixels().map(|px| to_twelve(px.a));
@@ -1504,11 +1515,16 @@ impl Encoder<'_> {
         };
 
         let pixel_range = self.pixel_range.unwrap_or(PixelRange::Full);
+        if self.color_model == ColorModel::RGB && pixel_range == PixelRange::Limited {
+            return Err(at!(Error::Unsupported(
+                "RGB identity requires full pixel range"
+            )));
+        }
         match self.output_depth {
             BitDepth::Eight => {
                 let planes = pixels.map(|px| {
                     let (y, u, v) = match self.color_model {
-                        ColorModel::YCbCr => rgb_to_8_bit_ycbcr(px, BT601),
+                        ColorModel::YCbCr => rgb_to_8_bit_ycbcr_range(px, BT601, pixel_range),
                         ColorModel::RGB => rgb_to_8_bit_gbr(px),
                     };
                     [y, u, v]
@@ -1525,7 +1541,7 @@ impl Encoder<'_> {
             BitDepth::Ten | BitDepth::Auto => {
                 let planes = pixels.map(|px| {
                     let (y, u, v) = match self.color_model {
-                        ColorModel::YCbCr => rgb_to_10_bit_ycbcr(px, BT601),
+                        ColorModel::YCbCr => rgb_to_10_bit_ycbcr_range(px, BT601, pixel_range),
                         ColorModel::RGB => rgb_to_10_bit_gbr(px),
                     };
                     [y, u, v]
@@ -1542,7 +1558,7 @@ impl Encoder<'_> {
             BitDepth::Twelve => {
                 let planes = pixels.map(|px| {
                     let (y, u, v) = match self.color_model {
-                        ColorModel::YCbCr => rgb_to_12_bit_ycbcr(px, BT601),
+                        ColorModel::YCbCr => rgb_to_12_bit_ycbcr_range(px, BT601, pixel_range),
                         ColorModel::RGB => rgb_to_12_bit_gbr(px),
                     };
                     [y, u, v]
@@ -1580,18 +1596,47 @@ impl Encoder<'_> {
         self.check_pixel_limit(buffer.width(), buffer.height())
             .at()?;
         let (width, height) = (buffer.width(), buffer.height());
+        let limited = self.pixel_range == Some(PixelRange::Limited);
         match self.output_depth {
             BitDepth::Eight => self
-                .encode_gray_planes_internal::<u8>(width, height, buffer.pixels(), 8)
+                .encode_gray_planes_internal::<u8>(
+                    width,
+                    height,
+                    buffer.pixels().map(|v| {
+                        if limited {
+                            gray8_to_limited(v, 8) as u8
+                        } else {
+                            v
+                        }
+                    }),
+                    8,
+                )
                 .at(),
             BitDepth::Ten | BitDepth::Auto => self
-                .encode_gray_planes_internal::<u16>(width, height, buffer.pixels().map(to_ten), 10)
+                .encode_gray_planes_internal::<u16>(
+                    width,
+                    height,
+                    buffer.pixels().map(|v| {
+                        if limited {
+                            gray8_to_limited(v, 10)
+                        } else {
+                            to_ten(v)
+                        }
+                    }),
+                    10,
+                )
                 .at(),
             BitDepth::Twelve => self
                 .encode_gray_planes_internal::<u16>(
                     width,
                     height,
-                    buffer.pixels().map(to_twelve),
+                    buffer.pixels().map(|v| {
+                        if limited {
+                            gray8_to_limited(v, 12)
+                        } else {
+                            to_twelve(v)
+                        }
+                    }),
                     12,
                 )
                 .at(),
@@ -1803,13 +1848,15 @@ impl Encoder<'_> {
         }
         self.set_still_properties(&mut serializer_config)?;
 
-        let avif_file = serializer_config.to_vec(
-            &color,
-            None,
-            width as u32,
-            height as u32,
-            input_pixels_bit_depth,
-        );
+        let avif_file = serializer_config
+            .try_to_vec(
+                &color,
+                None,
+                width as u32,
+                height as u32,
+                input_pixels_bit_depth,
+            )
+            .map_err(|e| at!(Error::SerializationError(e.to_string())))?;
         let color_byte_size = color.len();
 
         Ok(EncodedImage {
@@ -2273,13 +2320,15 @@ impl Encoder<'_> {
             serializer_config.set_xmp(xmp.clone());
         }
         self.set_still_properties(&mut serializer_config)?;
-        let avif_file = serializer_config.to_vec(
-            &color,
-            alpha.as_deref(),
-            width as u32,
-            height as u32,
-            input_pixels_bit_depth,
-        );
+        let avif_file = serializer_config
+            .try_to_vec(
+                &color,
+                alpha.as_deref(),
+                width as u32,
+                height as u32,
+                input_pixels_bit_depth,
+            )
+            .map_err(|e| at!(Error::SerializationError(e.to_string())))?;
         let color_byte_size = color.len();
         let alpha_byte_size = alpha.as_ref().map_or(0, |a| a.len());
 
@@ -2370,20 +2419,64 @@ fn rgb_to_ycbcr(px: rgb::RGB<u8>, depth: u8, matrix: [f32; 3]) -> (f32, f32, f32
 }
 
 #[inline(always)]
-fn rgb_to_10_bit_ycbcr(px: rgb::RGB<u8>, matrix: [f32; 3]) -> (u16, u16, u16) {
-    let (y, u, v) = rgb_to_ycbcr(px, 10, matrix);
+fn gray8_to_limited(v: u8, depth: u8) -> u16 {
+    let shift = depth - 8;
+    let scaled = (u32::from(v) * (219u32 << shift) + 127) / 255;
+    (16u16 << shift) + scaled as u16
+}
+
+#[inline(always)]
+fn rgb_to_ycbcr_range(
+    px: rgb::RGB<u8>,
+    depth: u8,
+    matrix: [f32; 3],
+    pixel_range: PixelRange,
+) -> (f32, f32, f32) {
+    if pixel_range == PixelRange::Full {
+        return rgb_to_ycbcr(px, depth, matrix);
+    }
+    let scale = f32::from(1u16 << (depth - 8));
+    let y_scale = 219.0 * scale / 255.0;
+    let c_scale = 224.0 * scale / 255.0;
+    let offset = 16.0 * scale;
+    let mid = f32::from(1u16 << (depth - 1));
+    let rf = f32::from(px.r);
+    let gf = f32::from(px.g);
+    let bf = f32::from(px.b);
+    let luma = matrix[0] * rf + matrix[1] * gf + matrix[2] * bf;
+    let y = offset + y_scale * luma;
+    let cb = mid + c_scale * (bf - luma) * (0.5 / (1.0 - matrix[2]));
+    let cr = mid + c_scale * (rf - luma) * (0.5 / (1.0 - matrix[0]));
+    (y.round(), cb.round(), cr.round())
+}
+
+#[inline(always)]
+fn rgb_to_10_bit_ycbcr_range(
+    px: rgb::RGB<u8>,
+    matrix: [f32; 3],
+    pixel_range: PixelRange,
+) -> (u16, u16, u16) {
+    let (y, u, v) = rgb_to_ycbcr_range(px, 10, matrix, pixel_range);
     (y as u16, u as u16, v as u16)
 }
 
 #[inline(always)]
-fn rgb_to_12_bit_ycbcr(px: rgb::RGB<u8>, matrix: [f32; 3]) -> (u16, u16, u16) {
-    let (y, u, v) = rgb_to_ycbcr(px, 12, matrix);
+fn rgb_to_12_bit_ycbcr_range(
+    px: rgb::RGB<u8>,
+    matrix: [f32; 3],
+    pixel_range: PixelRange,
+) -> (u16, u16, u16) {
+    let (y, u, v) = rgb_to_ycbcr_range(px, 12, matrix, pixel_range);
     (y as u16, u as u16, v as u16)
 }
 
 #[inline(always)]
-fn rgb_to_8_bit_ycbcr(px: rgb::RGB<u8>, matrix: [f32; 3]) -> (u8, u8, u8) {
-    let (y, u, v) = rgb_to_ycbcr(px, 8, matrix);
+fn rgb_to_8_bit_ycbcr_range(
+    px: rgb::RGB<u8>,
+    matrix: [f32; 3],
+    pixel_range: PixelRange,
+) -> (u8, u8, u8) {
+    let (y, u, v) = rgb_to_ycbcr_range(px, 8, matrix, pixel_range);
     (y as u8, u as u8, v as u8)
 }
 

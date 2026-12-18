@@ -53,7 +53,7 @@ impl Fnv {
 
 #[cfg(any(feature = "__expert", all(test, feature = "zenav1-svt")))]
 pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
-    fingerprint_inner(config, true, config.bit_depth)
+    fingerprint_inner(config, true, config.bit_depth, false, false)
 }
 
 pub(crate) fn fingerprint_for_input(config: &EncoderConfig, input: crate::PlanInput) -> u64 {
@@ -63,10 +63,43 @@ pub(crate) fn fingerprint_for_input(config: &EncoderConfig, input: crate::PlanIn
         12 => EncodeBitDepth::Twelve,
         _ => config.bit_depth,
     };
-    fingerprint_inner(config, input.input_has_alpha, depth)
+    fingerprint_inner(config, input.input_has_alpha, depth, false, false)
 }
 
-fn fingerprint_inner(config: &EncoderConfig, has_alpha: bool, depth: EncodeBitDepth) -> u64 {
+pub(crate) fn fingerprint_for_still(
+    config: &EncoderConfig,
+    source: crate::backend_router::StillInput,
+) -> u64 {
+    let input = source.plan_input();
+    let depth = match config.coded_bit_depth_bits(input.input_is_16bit) {
+        8 => EncodeBitDepth::Eight,
+        10 => EncodeBitDepth::Ten,
+        12 => EncodeBitDepth::Twelve,
+        _ => config.bit_depth,
+    };
+    let zenravif_16bit_identity = !source.is_monochrome()
+        && input.input_is_16bit
+        && !matches!(
+            config.backend,
+            crate::Av1Backend::Zenav1Svt | crate::Av1Backend::Zenav1Aom
+        )
+        && config.color_model != EncodeColorModel::Rgb;
+    fingerprint_inner(
+        config,
+        input.input_has_alpha,
+        depth,
+        source.is_monochrome(),
+        zenravif_16bit_identity,
+    )
+}
+
+fn fingerprint_inner(
+    config: &EncoderConfig,
+    has_alpha: bool,
+    depth: EncodeBitDepth,
+    monochrome: bool,
+    zenravif_16bit_identity: bool,
+) -> u64 {
     use crate::Av1Backend;
 
     let mut h = Fnv::new();
@@ -160,6 +193,12 @@ fn fingerprint_inner(config: &EncoderConfig, has_alpha: bool, depth: EncodeBitDe
     h.u64(threads.map_or(u64::MAX, |t| t as u64));
 
     hash_metadata(&mut h, config);
+    if monochrome {
+        h.bytes_opt(Some(b"still-monochrome-v1"));
+    }
+    if zenravif_16bit_identity {
+        h.bytes_opt(Some(b"zenravif-16bit-identity-v1"));
+    }
     h.0
 }
 
@@ -195,25 +234,26 @@ fn hash_zenravif_speed(h: &mut Fnv, config: &EncoderConfig, quantizer: u8, alpha
             h.u8(budgets.partition as u8);
         }
         let preset = color;
+        let coded_q = if lossless { 0 } else { quantizer };
         crate::encode_plan::apply_overrides(&mut color, config);
         // The original table bytes are the archived spelling of the base
         // speed/qindex. Encode a filter change relative to the current
         // preset, since CDEF at s9/s10 changed after the archive was minted.
-        let (cdef, lrf) = crate::encode_plan::zenravif_filter_defaults(speed, quantizer);
+        let (cdef, lrf) = crate::encode_plan::zenravif_filter_defaults(speed, coded_q);
         color.cdef = preset.cdef ^ config.override_cdef.is_some_and(|v| v != cdef);
         color.lrf = preset.lrf ^ config.override_lrf.is_some_and(|v| v != lrf);
 
         // At high quality the s2–s4 RDO default also depends on image size.
         // Preserve explicit requests in a config-only key for those presets.
         let rdo = config.override_rdo_tx_decision;
-        if (2..=4).contains(&speed) && quantizer < 80 {
+        if (2..=4).contains(&speed) && coded_q < 80 {
             color.rdo_tx_decision = preset.rdo_tx_decision;
             if let Some(rdo) = rdo {
                 h.bytes_opt(Some(b"zenravif-size-dependent-rdo-tx-v1"));
                 h.u8(u8::from(rdo));
             }
         } else {
-            let rdo_default = speed <= 1 || speed <= 4 && quantizer >= 80;
+            let rdo_default = speed <= 1 || speed <= 4 && coded_q >= 80;
             color.rdo_tx_decision = preset.rdo_tx_decision ^ rdo.is_some_and(|v| v != rdo_default);
         }
 
