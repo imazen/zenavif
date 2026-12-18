@@ -1173,7 +1173,7 @@ fn svt_rs_validate_scope() {
     // In-scope config validates.
     svt_config().validate().expect("Yuv420 svt-rs validates");
 
-    // Default 4:4:4 validates (8-bit mainline and 10-bit Ratchet at speed <= 8).
+    // Default 8-bit 4:4:4 validates.
     let cfg = EncoderConfig::new().backend(Av1Backend::Zenav1Svt);
     cfg.validate()
         .expect("default 4:4:4 validates over Zenav1Svt");
@@ -1185,7 +1185,6 @@ fn svt_rs_validate_scope() {
         .validate()
         .expect("Ten validates over Zenav1Svt");
 
-    // 10-bit 4:4:4 (Ratchet) validates at speed <= 8, refuses speed > 8.
     EncoderConfig::new()
         .backend(Av1Backend::Zenav1Svt)
         .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
@@ -1193,15 +1192,6 @@ fn svt_rs_validate_scope() {
         .speed(6)
         .validate()
         .expect("10-bit 4:4:4 validates at speed 6");
-    assert!(
-        EncoderConfig::new()
-            .backend(Av1Backend::Zenav1Svt)
-            .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
-            .bit_depth(EncodeBitDepth::Ten)
-            .speed(9)
-            .validate()
-            .is_err()
-    );
 
     // Rgb + Yuv420 is invalid; lossless Yuv420 is refused.
     let cfg = EncoderConfig::new()

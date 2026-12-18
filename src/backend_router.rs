@@ -364,12 +364,7 @@ fn query_one(
                     }
                 }
             };
-            let preset = candidate.svt_route_preset.unwrap_or_else(|| {
-                svtav1::avif::NativePreset::new(crate::encoder_svt_rs::speed_to_svt_preset(
-                    candidate.speed,
-                ) as i8)
-                .unwrap()
-            });
+            let preset = crate::encoder_svt_rs::resolved_still_preset(&candidate);
             let reference = crate::encoder_svt_rs::effective_svt_reference(&candidate, depth);
             let mut encoder = svtav1::avif::AvifEncoder::new()
                 .with_quality(candidate.quality.clamp(1.0, 100.0))
@@ -1009,13 +1004,9 @@ impl ResolvedRoute {
                 let reference = crate::encoder_svt_rs::effective_svt_reference(&self.config, depth);
                 NativeSettings {
                     control: "svt-native-preset",
-                    value: self
-                        .config
-                        .svt_route_preset
-                        .map(|p| p.value() as i16)
-                        .unwrap_or_else(|| {
-                            crate::encoder_svt_rs::speed_to_svt_preset(self.config.speed) as i16
-                        }),
+                    value: i16::from(
+                        crate::encoder_svt_rs::resolved_still_preset(&self.config).value(),
+                    ),
                     reference: Some(reference.id()),
                 }
             }

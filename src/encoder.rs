@@ -308,8 +308,8 @@ pub enum Av1Backend {
     /// independently coded sync samples at both supported depths. Tune it
     /// with [`EncoderConfig::with_svt_tuning`]. It codes no 12-bit color:
     /// select [`Av1Backend::Zenravif`] or [`Av1Backend::Zenav1Aom`] for that.
-    /// 10-bit 4:4:4 needs wrapper speed <= 6, and lossless needs the RGB
-    /// identity model at 4:4:4; 4:4:4 animation is not wired.
+    /// The selected SVT port determines the 10-bit 4:4:4 still presets.
+    /// RGB lossless uses identity at 4:4:4. Animation uses 4:2:0.
     /// [`EncoderConfig::validate`] rejects configs outside this scope.
     Zenav1Svt,
     /// zenav1-aom (pure Rust libaom port) — EXPERIMENTAL, behind the
@@ -683,7 +683,7 @@ impl EncoderConfig {
     /// [`Av1Backend::Zenav1Aom`] (with `zenav1-aom-encode`, stills only) and
     /// then [`Av1Backend::Zenravif`] when the request needs something SVT
     /// cannot code yet: 12-bit color, lossless without the RGB identity
-    /// model at 4:4:4, 10-bit 4:4:4 at speeds above 6, 4:4:4 animation,
+    /// model at 4:4:4, 4:4:4 animation,
     /// zenravif-only controls and similar. SVT-only controls
     /// ([`Self::with_svt_tuning`], film grain) keep an automatic request on
     /// SVT. Target-quality, two-pass and auto-tune encodes, which are
