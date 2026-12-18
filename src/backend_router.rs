@@ -26,12 +26,14 @@ pub use svtav1::pipeline::FilmGrainParams as SvtFilmGrainTable;
     feature = "routing-replay",
     derive(serde::Serialize, serde::Deserialize)
 )]
+#[non_exhaustive]
 pub enum StillInput {
     Rgb8 { width: u32, height: u32 },
     Rgba8 { width: u32, height: u32 },
     Rgb16 { width: u32, height: u32 },
     Rgba16 { width: u32, height: u32 },
     Gray8 { width: u32, height: u32 },
+    Gray16 { width: u32, height: u32 },
 }
 impl StillInput {
     pub fn plan_input(self) -> PlanInput {
@@ -40,7 +42,9 @@ impl StillInput {
                 (width, height, false, false)
             }
             Self::Rgba8 { width, height } => (width, height, false, true),
-            Self::Rgb16 { width, height } => (width, height, true, false),
+            Self::Rgb16 { width, height } | Self::Gray16 { width, height } => {
+                (width, height, true, false)
+            }
             Self::Rgba16 { width, height } => (width, height, true, true),
         };
         PlanInput {
@@ -51,7 +55,7 @@ impl StillInput {
         }
     }
     pub fn is_monochrome(self) -> bool {
-        matches!(self, Self::Gray8 { .. })
+        matches!(self, Self::Gray8 { .. } | Self::Gray16 { .. })
     }
 }
 impl From<PlanInput> for StillInput {
@@ -151,13 +155,19 @@ pub(crate) fn resolve_still_backend(
     config: &EncoderConfig,
     source: StillInput,
 ) -> std::borrow::Cow<'_, EncoderConfig> {
-    if config.backend_explicit {
+    if config.backend_explicit && !source.is_monochrome() {
         return std::borrow::Cow::Borrowed(config);
     }
-    let chosen = automatic_candidates(false)
-        .find(|&b| query_one(config, source, b).is_ok())
-        .unwrap_or_else(|| automatic_owner(config));
-    std::borrow::Cow::Owned(resolved_to(config, chosen))
+    let chosen = if config.backend_explicit {
+        config.backend
+    } else {
+        automatic_candidates(false)
+            .find(|&b| query_one(config, source, b).is_ok())
+            .unwrap_or_else(|| automatic_owner(config))
+    };
+    let mut resolved = resolved_to(config, chosen);
+    normalize_monochrome_chroma(&mut resolved, source);
+    std::borrow::Cow::Owned(resolved)
 }
 
 /// Shape of an animation request, for automatic backend resolution.
@@ -282,6 +292,18 @@ pub fn query_still_backends(
     .collect()
 }
 
+fn normalize_monochrome_chroma(config: &mut EncoderConfig, source: StillInput) {
+    if source.is_monochrome() {
+        config.chroma_subsampling = if config.backend == Av1Backend::Zenav1Svt
+            && config.color_model != crate::EncodeColorModel::Rgb
+        {
+            EncodeChromaSubsampling::Yuv420
+        } else {
+            EncodeChromaSubsampling::Yuv444
+        };
+    }
+}
+
 fn query_one(
     config: &EncoderConfig,
     source: StillInput,
@@ -304,7 +326,8 @@ fn query_one(
     if backend != Av1Backend::Zenav1Svt && !config.svt_route_enhancements.is_empty() {
         return Err("explicit SVT enhancements cannot migrate to another backend".into());
     }
-    let candidate = config.clone().backend(backend);
+    let mut candidate = config.clone().backend(backend);
+    normalize_monochrome_chroma(&mut candidate, source);
     candidate
         .validate_for_input(input)
         .map_err(|e| e.to_string())?;
@@ -324,6 +347,11 @@ fn query_one(
                 &candidate,
                 source.is_monochrome(),
                 source.plan_input().input_is_16bit,
+            )?;
+            crate::encoder_svt_rs::validate_superres_dimensions(
+                &candidate,
+                input.width,
+                input.height,
             )?;
             let chroma = if source.is_monochrome() {
                 svtav1::avif::ChromaSubsampling::Yuv420
@@ -775,7 +803,7 @@ impl ResolvedRoute {
         img: imgref::ImgRef<'_, u8>,
         stop: almost_enough::StopToken,
     ) -> crate::Result<crate::EncodedImage> {
-        if !self.source.is_monochrome()
+        if !matches!(self.source, StillInput::Gray8 { .. })
             || img.width() != self.input.width as usize
             || img.height() != self.input.height as usize
         {
@@ -785,6 +813,24 @@ impl ResolvedRoute {
         }
         crate::encode_gray8(img, &self.config, stop)
     }
+    /// Encode 16-bit luma using this route's resolved depth and range.
+    #[cfg(feature = "encode-mono")]
+    pub fn encode_gray16(
+        &self,
+        img: imgref::ImgRef<'_, u16>,
+        stop: almost_enough::StopToken,
+    ) -> crate::Result<crate::EncodedImage> {
+        if !matches!(self.source, StillInput::Gray16 { .. })
+            || (img.width(), img.height())
+                != (self.input.width as usize, self.input.height as usize)
+        {
+            return Err(whereat::at!(crate::Error::InvalidParameters(
+                "resolved route input kind or dimensions changed".into()
+            )));
+        }
+        crate::encode_gray16(img, &self.config, stop)
+    }
+
     pub fn encode_rgb8(
         &self,
         img: imgref::ImgRef<'_, rgb::Rgb<u8>>,
@@ -923,7 +969,8 @@ impl EncoderConfig {
         } else {
             RouteReason::CapabilityFallback
         };
-        let config = base.backend(chosen);
+        let mut config = base.backend(chosen);
+        normalize_monochrome_chroma(&mut config, source);
         Ok(ResolvedRoute {
             config,
             input,

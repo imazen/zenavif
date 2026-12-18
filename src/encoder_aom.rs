@@ -279,6 +279,16 @@ pub(crate) fn aom_resolved_identity(config: &EncoderConfig) -> (u8, u8) {
 /// The configuration slice this seam implements. Everything else is refused by
 /// name rather than silently served by zenravif or silently mis-encoded.
 pub(crate) fn reject_unsupported_config(config: &EncoderConfig) -> Result<()> {
+    if config
+        .aom_tuning
+        .superres
+        .is_some_and(|n| !(9..=16).contains(&n))
+    {
+        return Err(at!(Error::InvalidParameters(
+            "AOM superres denominator must be in 9..=16".into()
+        )));
+    }
+
     if config.lossless && config.aom_film_grain.is_some() {
         return Err(at!(Error::Unsupported(
             "source-lossless AOM cannot apply film-grain synthesis"
@@ -1481,12 +1491,26 @@ pub(crate) fn encode_gray8_aom_with_pulse(
         }));
     }
 
+    encode_gray_codes(&y, width, height, bit_depth, config, &stop, pulse)
+}
+
+#[cfg(feature = "encode-mono")]
+pub(crate) fn encode_gray_codes(
+    y: &[u16],
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    config: &EncoderConfig,
+    stop: &almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<EncodedImage> {
+    use almost_enough::Stop;
     stop.check().map_err(|e| at!(Error::from(e)))?;
     let cfg = key_frame_config(config, width, height, bit_depth, true);
     let payload = encode_key_frame_checked(
-        aom_encode::key_frame::KeyFramePlanes::new(&y, &[], &[]),
+        aom_encode::key_frame::KeyFramePlanes::new(y, &[], &[]),
         &cfg,
-        &stop,
+        stop,
         pulse.map(zencodec::SharedPulse::as_pulse),
     )?;
 

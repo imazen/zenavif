@@ -11,8 +11,8 @@ selection and `SvtParity` never fall back after a refusal or encoder error.
 
 ## Inputs and settings
 
-`backend_router::StillInput` distinguishes RGB8, RGBA8, RGB16, RGBA16 and Gray8.
-Gray8 requires `encode-mono`; there is no Gray16 pixel entry point. Legacy
+`backend_router::StillInput` distinguishes RGB8, RGBA8, RGB16, RGBA16,
+Gray8 and Gray16. The grayscale entry points require `encode-mono`. Legacy
 `PlanInput` converts to its corresponding RGB/RGBA kind without a breaking
 field addition. `query_still_backends`, `validate_still_input` and
 `resolve_route` accept either type. `ResolvedRoute::input_kind` retains the
@@ -72,11 +72,12 @@ uses the separate film-grain configuration.
 
 Enable `routing-replay`. A route provides:
 
-- `to_replay_json(implementation_id)` — complete schema-2 record of config,
+- `to_replay_json(implementation_id)` — complete schema-3 record of config,
   metadata/gain-map bytes, input kind/dimensions, policy, selection, effort,
   reference, native preset, enhancements and grain parameters.
 - `ResolvedRoute::from_replay_json(json, implementation_id)` — restores the
   stored backend/configuration and revalidates support without rerouting.
+  Schema-2 records use defaults for the new fields.
 - `cache_key(implementation_id, pixel_digest)` — SHA-256 of the canonical
   record and caller-supplied SHA-256 of logical pixel samples. Exclude row
   padding from the pixel digest; include all channels and precision bits.
@@ -137,10 +138,10 @@ configuration whose `colr` box it fills with it.
 |---|---|---|---|
 | RGB8 / RGB16 | Yes, according to input and coded format | Yes, 4:2:0 or 4:4:4 | Yes, 4:4:4, 4:2:2 or 4:2:0 |
 | RGBA8 / RGBA16 | Yes | Yes | Yes; auxiliary Cs400 full-range alpha item referenced by `auxl` |
-| Gray8 | Yes | Yes, including native -3 and -2 with default monochrome tools | Yes, with luma mapped to coded range |
+| Gray8 / Gray16 | Yes | Yes, including native -3 and -2 with default monochrome tools | Yes, with luma mapped to coded range |
 | Coded depth | 8/10/12 where input/model permit | 8/10, with a preset limit on lossy 10-bit 4:4:4 | 8/10/12 color and mono |
 | Color subsampling | 4:4:4 / 4:2:0 where input/model permit | 4:4:4 / 4:2:0, with policy and preset constraints | 4:4:4 / 4:2:2 / 4:2:0 |
-| Pixel range | Existing zenravif model/range validation | Full | Full or limited; identity and lossless force full |
+| Pixel range | Existing zenravif model/range validation | Full or limited YCbCr | Full or limited; identity and lossless force full |
 | Explicit conversion matrix | Existing zenravif path | BT.601 color; unspecified mono | BT.601 color; identity (CICP 0) under the RGB model at 4:4:4; unspecified mono |
 | ICC + explicit nclx | Owner muxer behavior | Both retained independently | Both retained independently |
 | Transfer codes represented by shared muxer | Owner mapping | Full represented set 1/2/4–18 | Full represented set 1/2/4–18 |
@@ -192,10 +193,11 @@ cargo test --features routing-replay --test resolved_routing
 cargo test -p zenavif-serialize --lib
 ```
 
-Remaining backend functionality is explicit: Gray16, wider AOM wrapper formats,
-AOM alpha/gain-map/lossless controls, the full SVT HDR-fork/superres/video wrapper
-surface and corpus-calibrated adaptive
-search/routing. The SVT source audit and native10 deferred-cell manifest live in
+`SvtTuning::superres` exposes the native horizontal scaler for lossy 4:2:0.
+The port constrains loop restoration and 10-bit denoising combinations.
+The wider HDR-fork and video surface, and rate and runtime calibration, are
+tracked separately.
+The SVT source audit and native10 deferred-cell manifest live in
 `zenav1-svt/rust/docs/API-SUPPORT-AUDIT-2026-09-08.md` and
 `deferred-native10-parity.json`. AOM implementation work remains coordinated in
 [zenav1-aom #16](https://github.com/imazen/zenav1-aom/issues/16).

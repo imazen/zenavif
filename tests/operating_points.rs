@@ -1123,3 +1123,48 @@ fn aom_lossless_receipt_keeps_the_selected_cpu_used() {
     assert!(encode(&template, &replay, pixels) == bytes);
     witness("aom-lossless-cpu0", &bytes);
 }
+
+#[cfg(feature = "zenav1-aom-encode")]
+#[test]
+fn tuned_aom_cdef_is_removed_only_at_the_fastest_decode_tier() {
+    use zenavif::{AomStillTuning, AomTune, Av1Backend};
+    let config = config();
+    let image = ImageCharacteristics::new(W, H, PixelFormat::RGB8_SRGB);
+    let rgb = sample(3);
+    let pixels = PixelView::from_bytes(&rgb, W, H, &formats::RGB8_SRGB).unwrap();
+    let base = EncodeParams::new()
+        .with_effort(Effort::codec_specific(6))
+        .with_custom(
+            AvifCustomParams::new()
+                .with_backend(Av1Backend::Zenav1Aom)
+                .with_chroma_subsampling(EncodeChromaSubsampling::Yuv420)
+                .with_aom_tuning(AomStillTuning::new().with_tune(AomTune::Iq)),
+        );
+    let fast = base.clone().with_decode_complexity(DecodeComplexity::Fast);
+    let fastest = base
+        .clone()
+        .with_decode_complexity(DecodeComplexity::Fastest);
+    let resolve = |params| {
+        config
+            .try_resolve_operating_point_with(params, &image)
+            .unwrap()
+    };
+    let normal_point = resolve(&base);
+    let fast_point = resolve(&fast);
+    let fastest_point = resolve(&fastest);
+    assert!(normal_point.collapses_with(&fast_point));
+    assert_eq!(
+        fast_point.effective_decode_complexity(),
+        DecodeComplexity::Unconstrained
+    );
+    assert!(!normal_point.collapses_with(&fastest_point));
+    let normal_bytes = encode(&config, &base, pixels.clone());
+    let fastest_bytes = encode(&config, &fastest, pixels.clone());
+    assert_ne!(normal_bytes, fastest_bytes);
+    assert_eq!(
+        fastest_bytes,
+        encode(&config, &fastest_point.apply_to_params(&fastest), pixels)
+    );
+    witness("aom-tuned-normal", &normal_bytes);
+    witness("aom-tuned-fastest", &fastest_bytes);
+}

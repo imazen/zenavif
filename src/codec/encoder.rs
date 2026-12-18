@@ -450,6 +450,27 @@ impl AvifEncoder {
         }
     }
 
+    #[cfg(feature = "encode-mono")]
+    fn do_encode_gray16(mut self, pixels: PixelView<'_>) -> Result<EncodeOutput, At<Error>> {
+        let (w, h) = (pixels.width() as usize, pixels.height() as usize);
+        let cfg = self.checked_config(w, h, 2)?;
+        let stop = self.stop_token();
+        let raw = pixels
+            .to_contiguous_bytes()
+            .map_err(|_| at!(Error::OutOfMemory))?;
+        let samples: Vec<_> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_ne_bytes)
+            .collect();
+        let img = imgref::ImgRef::new(samples.as_slice(), w, h);
+        let result =
+            crate::encoder::encode_gray16_with_pulse(img, &cfg, stop, self.pulse.as_ref())?;
+        self.make_output(result.avif_file)
+    }
+
     fn do_encode_rgb_f32(mut self, pixels: PixelView<'_>) -> Result<EncodeOutput, At<Error>> {
         use linear_srgb::default::linear_to_srgb_u8;
         let w = pixels.width() as usize;
@@ -811,6 +832,8 @@ impl AvifEncoder {
             SampleLayout::RGB8 => self.do_encode_rgb8(pixels),
             SampleLayout::RGBA8 => self.do_encode_rgba8(pixels),
             SampleLayout::GRAY8 => self.do_encode_gray8(pixels),
+            #[cfg(feature = "encode-mono")]
+            SampleLayout::GRAY16 => self.do_encode_gray16(pixels),
             SampleLayout::RGB16 => self.do_encode_rgb16(pixels),
             SampleLayout::RGBA16 => self.do_encode_rgba16(pixels),
             SampleLayout::RGBF32 => self.do_encode_rgb_f32(pixels),

@@ -186,6 +186,19 @@ impl AvifEncoderConfig {
         )
     }
 
+    /// Convenience: encode 16-bit grayscale pixels with this config.
+    #[cfg(feature = "encode-mono")]
+    pub fn encode_gray16(
+        &self,
+        img: imgref::ImgRef<'_, rgb::Gray<u16>>,
+    ) -> Result<EncodeOutput, At<CodecError>> {
+        use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
+        self.clone().job().encoder()?.encode(
+            crate::pixel::try_from_imgref(img, PixelFormat::GRAY16_SRGB)
+                .map_err(zencodec::CodecError::of)?,
+        )
+    }
+
     /// Convenience: encode RGB f32 pixels with this config.
     pub fn encode_rgb_f32(
         &self,
@@ -306,6 +319,8 @@ static ENCODE_DESCRIPTORS: &[PixelFormat] = &[
     PixelFormat::RGBX8_SRGB,
     PixelFormat::BGRX8_SRGB,
     PixelFormat::GRAY8_SRGB,
+    #[cfg(feature = "encode-mono")]
+    PixelFormat::GRAY16_SRGB,
     PixelFormat::RGBF32_LINEAR,
     PixelFormat::RGBAF32_LINEAR,
     PixelFormat::GRAYF32_LINEAR,

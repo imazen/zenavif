@@ -828,6 +828,7 @@ fn support_matrix_matches_all_five_pixel_entry_points() {
                         StillInput::Gray8 { .. } => {
                             zenavif::encode_gray8(gray.as_ref(), &cfg, stop())
                         }
+                        _ => unreachable!("the matrix contains only its declared inputs"),
                     };
                     assert_eq!(
                         report.supported(),
@@ -1017,6 +1018,21 @@ fn aom_primary_tuning_changes_the_point_and_survives_replay() {
     let encode = |route: &ResolvedRoute| route.encode_rgb8(pixels, stop()).unwrap().avif_file;
     let bytes = encode(&tuned);
     assert_ne!(bytes, encode(&baseline));
+    let mut legacy: serde_json::Value =
+        serde_json::from_str(&baseline.to_replay_json("aom-tuning").unwrap()).unwrap();
+    legacy["schema"] = 2.into();
+    let fields = legacy["config"].as_object_mut().unwrap();
+    for field in ["aom_tuning", "aom_disable_cdef", "aom_film_grain"] {
+        fields.remove(field);
+    }
+    fields
+        .get_mut("svt")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("superres");
+    let legacy = ResolvedRoute::from_replay_json(&legacy.to_string(), "aom-tuning").unwrap();
+    assert_eq!(encode(&legacy), encode(&baseline));
     assert_eq!(bytes, encode(&replay));
     if let Some(dir) = std::env::var_os("AVIF_WRAPPER_ORACLE_OUT") {
         std::fs::write(std::path::Path::new(&dir).join("aom-tuned.avif"), &bytes).unwrap();
@@ -1195,6 +1211,167 @@ fn zenravif_fast_tier_budgets_change_search_and_replay() {
             std::fs::write(
                 std::path::Path::new(&dir).join(format!("ravif-{name}.avif")),
                 &bytes,
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "encode-mono")]
+#[test]
+fn gray16_routes_and_codec_encode_native_luma() {
+    use zenavif::backend_router::StillInput;
+    let (w, h) = (33, 25);
+    let src: Vec<_> = (0..w * h).map(|i| ((i % w) * 2047) as u16).collect();
+    let gray: Vec<_> = src.iter().copied().map(rgb::Gray::new).collect();
+    let backends = [Av1Backend::Zenravif, Av1Backend::Zenav1Svt];
+    for backend in backends
+        .into_iter()
+        .chain(cfg!(feature = "zenav1-aom-encode").then_some(Av1Backend::Zenav1Aom))
+    {
+        let cfg = config(backend)
+            .quality(85.0)
+            .pixel_range(zenavif::EncodePixelRange::Full);
+        let input = StillInput::Gray16 {
+            width: w as u32,
+            height: h as u32,
+        };
+        let route = cfg.resolve_route(RoutingRequest::default(), input).unwrap();
+        let out = route
+            .encode_gray16(Img::new(src.as_slice(), w, h), stop())
+            .unwrap();
+        let mut codec = zenavif::AvifEncoderConfig::new();
+        *codec.inner_mut() = cfg;
+        let encoded = codec
+            .encode_gray16(Img::new(gray.as_slice(), w, h))
+            .unwrap();
+        assert_eq!(out.avif_file, encoded.data(), "{backend:?}");
+        let parser = zenavif_parse::AvifParser::from_bytes(encoded.data()).unwrap();
+        let av1 = parser.av1_config().unwrap();
+        assert!(av1.monochrome);
+        assert_eq!(av1.bit_depth, 10);
+        if let Some(dir) = std::env::var_os("AVIF_WRAPPER_ORACLE_OUT") {
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("gray16-{backend:?}.avif")),
+                &out.avif_file,
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "zenav1-svt")]
+#[test]
+fn svt_signals_the_studio_swing_it_codes_and_scales_deep_identity() {
+    use zenavif::backend_router::StillInput;
+    use zenavif::{EncodeBitDepth, EncodeColorModel, EncodePixelRange};
+    let (w, h) = (35, 27);
+    let input = StillInput::Rgb16 {
+        width: w as u32,
+        height: h as u32,
+    };
+    let values = [Rgb::new(0u16, 0, 0), Rgb::new(16_384, 32_768, 49_152)];
+    let pixels: Vec<_> = (0..w * h)
+        .map(|i| values[usize::from(i % w >= 16)])
+        .collect();
+    let base = config(Av1Backend::Zenav1Svt)
+        .quality(100.0)
+        .bit_depth(EncodeBitDepth::Ten)
+        .speed(5);
+    let read = |cfg: EncoderConfig, name| {
+        let route = cfg.resolve_route(RoutingRequest::default(), input).unwrap();
+        let encoded = route
+            .encode_rgb16(Img::new(pixels.as_slice(), w, h), stop())
+            .unwrap();
+        if let Some(dir) = std::env::var_os("AVIF_WRAPPER_ORACLE_OUT") {
+            std::fs::write(std::path::Path::new(&dir).join(name), &encoded.avif_file).unwrap();
+        }
+        encoded.avif_file
+    };
+    let limited = read(
+        base.clone().pixel_range(EncodePixelRange::Limited),
+        "svt-limited.avif",
+    );
+    let identity = read(
+        base.color_model(EncodeColorModel::Rgb)
+            .chroma_subsampling(EncodeChromaSubsampling::Yuv444),
+        "svt-deep-rgb.avif",
+    );
+    for f in [&limited, &identity] {
+        let rendered = zenavif::decode(f).unwrap();
+        let view = rendered.as_view();
+        let img = view.as_imgref::<Rgb<u16>>().unwrap();
+        let sample = img.rows().nth(8).unwrap()[26];
+        let black = img.rows().nth(8).unwrap()[6];
+        for (actual, expected) in [
+            (sample.r, 16_384),
+            (sample.g, 32_768),
+            (sample.b, 49_152),
+            (black.r, 0),
+        ] {
+            assert!(
+                actual.abs_diff(expected) < 768,
+                "{sample:?} black {black:?}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "zenav1-svt")]
+#[test]
+fn svt_superres_resolves_native_geometry_and_keeps_the_display_canvas() {
+    use zenavif::backend_router::StillInput;
+    use zenavif::{EncodeBitDepth, SvtTuning};
+    let (w, h) = (129, 97);
+    let input = StillInput::Rgb8 {
+        width: w as u32,
+        height: h as u32,
+    };
+    let pixels: Vec<_> = (0..w * h)
+        .map(|i| Rgb::new((i * 17) as u8, (i * 11) as u8, (i * 7) as u8))
+        .collect();
+    let img = Img::new(pixels.as_slice(), w, h);
+    let tuning = SvtTuning::new().superres(Some(12));
+    let base = config(Av1Backend::Zenav1Svt);
+    let route_request =
+        RoutingRequest::default().with_backend(BackendSelection::Explicit(Av1Backend::Zenav1Svt));
+    assert!(
+        base.clone()
+            .with_svt_tuning(tuning)
+            .speed(2)
+            .resolve_route(route_request, input)
+            .is_err()
+    );
+    for depth in [EncodeBitDepth::Eight, EncodeBitDepth::Ten] {
+        let cfg = base.clone().bit_depth(depth);
+        let control = cfg.resolve_route(route_request, input).unwrap();
+        let route = cfg
+            .with_svt_tuning(tuning)
+            .resolve_route(route_request, input)
+            .unwrap();
+        assert_ne!(route.resolved_fingerprint(), control.resolved_fingerprint());
+        let encoded = route.encode_rgb8(img, stop()).unwrap();
+        assert_ne!(
+            encoded.avif_file,
+            control.encode_rgb8(img, stop()).unwrap().avif_file
+        );
+        let decoded = zenavif::decode(&encoded.avif_file).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (w as u32, h as u32));
+        #[cfg(feature = "routing-replay")]
+        {
+            let json = route.to_replay_json("svt-superres").unwrap();
+            let replay =
+                zenavif::backend_router::ResolvedRoute::from_replay_json(&json, "svt-superres")
+                    .unwrap();
+            assert_eq!(
+                encoded.avif_file,
+                replay.encode_rgb8(img, stop()).unwrap().avif_file
+            );
+        }
+        if let Some(dir) = std::env::var_os("AVIF_WRAPPER_ORACLE_OUT") {
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("svt-superres-{depth:?}.avif")),
+                &encoded.avif_file,
             )
             .unwrap();
         }

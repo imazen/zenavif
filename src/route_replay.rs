@@ -1,4 +1,4 @@
-//! Wire format v1. Configuration fields are exhaustive: adding an EncoderConfig
+//! Wire format v3. Configuration fields are exhaustive: adding an EncoderConfig
 //! field without adding it here fails compilation, rather than losing it on replay.
 use super::*;
 use crate::encoder::*;
@@ -195,7 +195,7 @@ impl ResolvedRoute {
         #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
         let requested_enhancements = enhancement_bits(self.request.svt_enhancements);
         serde_json::to_string(&Replay {
-            schema: 2,
+            schema: 3,
             implementation_id: implementation_id.into(),
             features: features(),
             config: self.config.clone().into(),
@@ -211,7 +211,7 @@ impl ResolvedRoute {
     /// Restore and revalidate the stored backend; never resolve a new selection.
     pub fn from_replay_json(json: &str, implementation_id: &str) -> Result<Self, RouteError> {
         let record: Replay = serde_json::from_str(json).map_err(error)?;
-        if record.schema != 2 {
+        if !matches!(record.schema, 2 | 3) {
             return Err(error("unsupported route replay schema"));
         }
         if record.implementation_id != implementation_id || record.features != features() {

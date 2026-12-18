@@ -231,8 +231,6 @@ pub use decoder_managed::{AnimationDecoder, ManagedAvifDecoder};
 pub use encode_plan::{
     EncodePlan, PlanInput, SpeedDerived, TilesResolution, quality_for_quantizer,
 };
-#[cfg(feature = "encode-mono")]
-pub use encoder::encode_gray8;
 #[cfg(feature = "encode")]
 pub use encoder::{
     AnimationFrame, AnimationFrame16, AnimationFrameRgba, AnimationFrameRgba16, Av1Backend,
@@ -243,6 +241,8 @@ pub use encoder::{
     encode_animation_rgba8_timed, encode_animation_rgba16, encode_animation_rgba16_timed,
     encode_rgb8, encode_rgb16, encode_rgba8, encode_rgba16,
 };
+#[cfg(feature = "encode-mono")]
+pub use encoder::{encode_gray8, encode_gray16};
 pub use enough::{Stop, StopReason, Unstoppable};
 pub use error::{Error, Result};
 pub use image::{
