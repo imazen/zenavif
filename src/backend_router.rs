@@ -191,7 +191,7 @@ pub(crate) fn query_animation(
         }
         Av1Backend::Zenravif => {
             let candidate = resolved_to(config, backend);
-            reject_foreign_svt_controls(&candidate)?;
+            reject_foreign_native_controls(&candidate)?;
             check_zenravif_animation_controls(&candidate)?;
             candidate.validate().map_err(|e| e.to_string())
         }
@@ -327,6 +327,9 @@ fn query_one(
                 match candidate.chroma_subsampling {
                     EncodeChromaSubsampling::Yuv420 => svtav1::avif::ChromaSubsampling::Yuv420,
                     EncodeChromaSubsampling::Yuv444 => svtav1::avif::ChromaSubsampling::Yuv444,
+                    EncodeChromaSubsampling::Yuv422 => {
+                        return Err("AVIF 4:2:2 requires the AOM still encoder".into());
+                    }
                 }
             };
             let preset = candidate.svt_route_preset.unwrap_or_else(|| {
@@ -377,34 +380,14 @@ fn query_one(
                 .map_err(|e| e.to_string())
         }
         #[cfg(feature = "zenav1-aom-encode")]
-        Av1Backend::Zenav1Aom => {
-            if let Some(reason) = crate::encoder_aom::aom_depth_error(depth, source.is_monochrome())
-            {
-                return Err(reason.into());
-            }
-            if input.input_has_alpha
-                && let Some(reason) = crate::encoder_aom::premultiplied_alpha_error(&candidate)
-            {
-                return Err(reason.into());
-            }
-            crate::encoder_aom::key_frame_config(
-                &candidate,
-                input.width as usize,
-                input.height as usize,
-                depth,
-                source.is_monochrome(),
-            )
-            .validate_configuration()
-            .map(|_| SuitabilityReport::NotExposedByBackend)
-            .map_err(|e| e.to_string())
-        }
+        Av1Backend::Zenav1Aom => Ok(SuitabilityReport::NotExposedByBackend),
         _ => Err("backend is not available in this build".into()),
     }
 }
 
-/// SVT-only settings must never be silently dropped by another backend:
+/// Keep native controls on the backend that consumes them:
 /// shared by the still adapter check and the direct animation entry points.
-pub(crate) fn reject_foreign_svt_controls(config: &EncoderConfig) -> Result<(), &'static str> {
+pub(crate) fn reject_foreign_native_controls(config: &EncoderConfig) -> Result<(), &'static str> {
     #[cfg(any(feature = "zenav1-svt", feature = "__expert"))]
     if config.backend != Av1Backend::Zenav1Svt
         && config.svt != crate::svt_params::SvtParams::default()
@@ -420,6 +403,13 @@ pub(crate) fn reject_foreign_svt_controls(config: &EncoderConfig) -> Result<(), 
     #[cfg(feature = "zenav1-svt")]
     if config.backend != Av1Backend::Zenav1Svt && !config.svt_route_enhancements.is_empty() {
         return Err("explicit SVT enhancements cannot migrate to another backend");
+    }
+    #[cfg(feature = "zenav1-aom-encode")]
+    if config.backend != Av1Backend::Zenav1Aom
+        && (config.aom_tuning != crate::AomStillTuning::default()
+            || config.aom_film_grain.is_some())
+    {
+        return Err("explicit AOM coding controls require the AOM still encoder");
     }
     let _ = config;
     Ok(())
@@ -477,13 +467,36 @@ pub(crate) fn validate_adapter_controls(
     config: &EncoderConfig,
     source: StillInput,
 ) -> Result<(), String> {
+    if !source.is_monochrome()
+        && config.chroma_subsampling == EncodeChromaSubsampling::Yuv422
+        && config.backend != Av1Backend::Zenav1Aom
+    {
+        return Err("AVIF 4:2:2 requires the AOM still encoder".into());
+    }
     if config.gain_map.is_none()
         && (config.gain_map_alt_colr.is_some() || config.gain_map_alt_icc.is_some())
     {
         return Err("alternate gain-map color metadata requires a gain map".into());
     }
-    reject_foreign_svt_controls(config)?;
+    reject_foreign_native_controls(config)?;
     reject_foreign_zenravif_controls(config)?;
+    #[cfg(feature = "zenav1-aom-encode")]
+    if config.backend == Av1Backend::Zenav1Aom {
+        let input = source.plan_input();
+        if input.input_has_alpha
+            && let Some(reason) = crate::encoder_aom::premultiplied_alpha_error(config)
+        {
+            return Err(reason.into());
+        }
+        crate::encoder_aom::validate_still_controls(
+            config,
+            input.width as usize,
+            input.height as usize,
+            config.coded_bit_depth_bits(input.input_is_16bit),
+            source.is_monochrome(),
+        )?;
+    }
+
     if matches!(
         config.backend,
         Av1Backend::Zenav1Svt | Av1Backend::Zenav1Aom

@@ -1243,6 +1243,7 @@ impl SweepCell {
             match plan.chroma_subsampling {
                 EncodeChromaSubsampling::Yuv444 => 0.0,
                 EncodeChromaSubsampling::Yuv420 => 1.0,
+                EncodeChromaSubsampling::Yuv422 => 2.0,
             },
             match plan.pixel_range {
                 EncodePixelRange::Full => 0.0,

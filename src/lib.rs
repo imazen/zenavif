@@ -254,6 +254,13 @@ pub use image::{
 };
 #[cfg(feature = "zenav1-svt")]
 pub use svt_params::{SvtTune, SvtTuning};
+#[cfg(feature = "zenav1-aom-encode")]
+mod aom_tuning;
+#[cfg(feature = "zenav1-aom-encode")]
+pub use aom_tuning::{AomScreenTrial, AomStillTuning, AomTune};
+/// Supplied AV1 film-grain parameters for the AOM primary image item.
+#[cfg(feature = "zenav1-aom-encode")]
+pub use backend_router::SvtFilmGrainTable as AomFilmGrainTable;
 pub use validation::ValidationError;
 pub use zenpixels::PixelBuf;
 

@@ -49,6 +49,10 @@ pub struct AvifCustomParams {
     svt_tune: Option<crate::SvtTune>,
     #[cfg(feature = "zenav1-svt")]
     svt_tuning: Option<crate::SvtTuning>,
+    #[cfg(feature = "zenav1-aom-encode")]
+    aom_tuning: Option<crate::AomStillTuning>,
+    #[cfg(feature = "zenav1-aom-encode")]
+    aom_film_grain: Option<Option<Box<crate::AomFilmGrainTable>>>,
     replay: Option<ReplayQuality>,
 }
 
@@ -84,6 +88,21 @@ impl AvifCustomParams {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(feature = "zenav1-aom-encode")]
+    native_field!(
+        aom_tuning,
+        with_aom_tuning,
+        crate::AomStillTuning,
+        "Set the AOM still-item coding controls."
+    );
+
+    /// Supply or clear the AV1 film-grain table on the AOM primary item.
+    #[cfg(feature = "zenav1-aom-encode")]
+    pub fn with_aom_film_grain(mut self, table: Option<crate::AomFilmGrainTable>) -> Self {
+        self.aom_film_grain = Some(table.filter(|table| table.apply_grain).map(Box::new));
+        self
     }
 
     native_field!(
@@ -250,6 +269,9 @@ impl EncodeControls {
             Av1Backend::Zenav1Aom => {
                 if filters.restoration {
                     config.aom_disable_restoration = Some(true);
+                }
+                if filters.cdef && tier == DecodeComplexity::Fastest {
+                    config.aom_disable_cdef = true;
                 }
             }
             #[cfg(feature = "zenav1-svt")]
@@ -563,11 +585,17 @@ fn backend_filters(
         }
         #[cfg(feature = "zenav1-aom-encode")]
         Av1Backend::Zenav1Aom => {
-            let restoration = config.speed <= 5 && !config.aom_disable_restoration.unwrap_or(false);
+            let restoration = config.speed <= 5
+                && !config.lossless_effective()
+                && !config.aom_disable_restoration.unwrap_or(false)
+                && (config.aom_tuning.superres.is_none() || has_alpha);
+            let cdef = !config.lossless_effective()
+                && !config.aom_disable_cdef
+                && config.aom_tuning.tune != crate::AomTune::Psnr;
             BackendFilters {
                 fast_differs: restoration,
-                fastest_differs: restoration,
-                cdef: false,
+                fastest_differs: cdef || restoration,
+                cdef,
                 restoration,
             }
         }
@@ -705,7 +733,15 @@ fn decode_options_for_dims(
         }
         #[cfg(feature = "zenav1-aom-encode")]
         Av1Backend::Zenav1Aom => {
-            if adaptive || filters.restoration {
+            if filters.cdef {
+                Cow::Owned(vec![
+                    DecodeComplexityOption::new(Fastest, "AV1 without CDEF or loop restoration")
+                        .with_native_level(2),
+                    DecodeComplexityOption::new(Fast, "AV1 without loop restoration")
+                        .with_native_level(1),
+                    AOM_DEFAULT,
+                ])
+            } else if adaptive || filters.restoration {
                 Cow::Borrowed(&[AOM_FAST, AOM_DEFAULT])
             } else {
                 Cow::Owned(vec![
@@ -838,6 +874,21 @@ impl AvifEncoderConfig {
                 });
             }
             inner.threads = (threads != 0).then_some(threads);
+        }
+        #[cfg(feature = "zenav1-aom-encode")]
+        if custom.aom_tuning.is_some() || custom.aom_film_grain.is_some() {
+            if inner.backend_explicit && inner.backend != Av1Backend::Zenav1Aom {
+                return Err(EncodeParamsError::UnsupportedKnob {
+                    axis: ResolutionAxis::Custom,
+                    detail: "AOM coding controls require the AOM still encoder",
+                });
+            }
+            if let Some(tuning) = custom.aom_tuning {
+                inner.aom_tuning = tuning;
+            }
+            if let Some(grain) = &custom.aom_film_grain {
+                inner.aom_film_grain = grain.clone();
+            }
         }
         #[cfg(feature = "zenav1-svt")]
         if let Some(tuning) = custom.svt_tuning {
@@ -1320,6 +1371,11 @@ impl AvifEncoderConfig {
             svt_tune: None,
             #[cfg(feature = "zenav1-svt")]
             svt_tuning: (config.backend == Av1Backend::Zenav1Svt).then(|| config.svt_tuning()),
+            #[cfg(feature = "zenav1-aom-encode")]
+            aom_tuning: (config.backend == Av1Backend::Zenav1Aom).then_some(config.aom_tuning),
+            #[cfg(feature = "zenav1-aom-encode")]
+            aom_film_grain: (config.backend == Av1Backend::Zenav1Aom)
+                .then(|| config.aom_film_grain.clone()),
             replay: Some(ReplayQuality {
                 color: config.quality.to_bits(),
                 reported_quality: config.quality.to_bits(),
