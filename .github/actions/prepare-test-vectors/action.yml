@@ -1,0 +1,20 @@
+name: Prepare AVIF test vectors
+description: Restore cached download-only fixtures and materialize missing test inputs.
+runs:
+  using: composite
+  steps:
+    - name: Cache test vectors
+      id: vectors-cache
+      uses: actions/cache@v6
+      with:
+        path: tests/vectors
+        key: avif-test-vectors-v2-${{ hashFiles('scripts/download-avif-test-vectors.sh', 'scripts/download-linku-samples.sh', 'dev/prepare-test-vectors/**', 'tests/vectors/zenavif/*.avif', 'tests/vectors/libavif/*.avif') }}
+    - name: Restore committed fixtures over the vector cache
+      shell: bash
+      run: git checkout -- tests/vectors/zenavif tests/vectors/libavif
+    - name: Download test vectors
+      if: steps.vectors-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        bash scripts/download-avif-test-vectors.sh
+        bash scripts/download-linku-samples.sh

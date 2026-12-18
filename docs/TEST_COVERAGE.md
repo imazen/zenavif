@@ -312,8 +312,8 @@ to 0. One trap is load-bearing and is commented at the call site: the buffered
 gray arm narrows Gray16→Gray8 with `downscale_to_8bit`, which truncates
 (`>> 8`), while `convert_to` rounds in f32 — routing gray through `convert_to`
 here makes streaming disagree with buffered by 1 LSB on every 10/12-bit mono
-image. Gate: `all_paths_agree_on_the_negotiated_pixel_format` +
-`all_paths_agree_on_pixels_byte_for_byte` in `tests/negotiation_matrix.rs`.
+image. The `all_paths_agree_on_the_negotiated_format_and_pixels` gate in
+`tests/negotiation_matrix.rs` checks both layout and byte identity.
 
 ### CICP transfer is lost from the streaming-family descriptors
 
