@@ -1213,10 +1213,14 @@ fn svt_rs_validate_scope() {
     let cfg = svt_config().with_lossless(true);
     assert!(cfg.validate().is_err());
 
-    // Limited range rejected.
+    // Studio-range YCbCr is supported. Identity still requires full range.
     let cfg = svt_config().pixel_range(EncodePixelRange::Limited);
+    assert!(cfg.validate().is_ok());
+    let identity = cfg
+        .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
+        .color_model(EncodeColorModel::Rgb);
     assert!(matches!(
-        cfg.validate(),
+        identity.validate(),
         Err(ValidationError::BackendUnsupportedParam { .. })
     ));
 }

@@ -103,6 +103,9 @@ pub struct SvtParams {
     pub tile_cols_log2: u8,
     /// `--tile-rows` as log2.
     pub tile_rows_log2: u8,
+    /// Horizontal superres denominator, 9–16. `None` keeps the coded width.
+    #[cfg_attr(feature = "routing-replay", serde(default))]
+    pub superres: Option<u8>,
     /// **Research-only**: fixed per-plane chroma delta-q `(u, v)` in qindex
     /// units, replacing the derived chroma deltas (zenav1-svt's `__expert`
     /// `ChromaQOverride`). Each value must be in `-64..=63` and applies to
@@ -152,6 +155,7 @@ impl Default for SvtParams {
             tile_cols_log2: 0,
             tile_rows_log2: 0,
             chroma_q: None,
+            superres: None,
             explicit: 0,
         }
     }
@@ -378,6 +382,12 @@ impl SvtTuning {
         Self::new().tune(SvtTune::StillImage)
     }
 
+    /// Use horizontal AV1 superres on lossy 4:2:0. The displayed width is unchanged.
+    pub fn superres(mut self, denominator: Option<u8>) -> Self {
+        self.params.superres = denominator;
+        self
+    }
+
     /// Select the rate-distortion target.
     #[must_use]
     pub fn tune(mut self, tune: SvtTune) -> Self {
@@ -518,6 +528,7 @@ impl SvtTuning {
         params.sharpness = t.sharpness;
         params.force_screen_content_mode = t.force_screen_content_mode;
         params.ac_bias = t.ac_bias;
+        params.superres = t.superres;
         params.explicit = t.explicit;
     }
 
@@ -539,6 +550,7 @@ impl SvtTuning {
             0.0
         };
         tuning.params.explicit = params.explicit;
+        tuning.params.superres = params.superres;
         tuning
     }
 }

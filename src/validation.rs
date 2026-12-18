@@ -568,11 +568,13 @@ impl crate::EncoderConfig {
                 detail: "identity/RGB requires Yuv444 subsampling",
             });
         }
-        if self.pixel_range == Some(crate::EncodePixelRange::Limited) {
+        if self.pixel_range == Some(crate::EncodePixelRange::Limited)
+            && self.color_model == crate::EncodeColorModel::Rgb
+        {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: BACKEND,
                 param: "pixel_range=Limited",
-                detail: "the zenav1-svt sequence header signals full range only",
+                detail: "SVT RGB identity requires full pixel range",
             });
         }
 

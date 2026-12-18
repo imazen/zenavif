@@ -483,6 +483,10 @@ fn hash_svt(h: &mut Fnv, config: &EncoderConfig, has_alpha: bool, depth: EncodeB
         h.u8(r.max_tx_size);
         h.u8(r.tile_cols_log2);
         h.u8(r.tile_rows_log2);
+        if let Some(denom) = r.superres {
+            h.bytes_opt(Some(b"svt-superres-v1"));
+            h.u8(denom);
+        }
         // Research-only per-plane chroma delta-q: it changes the chroma
         // quantizers, so two cells that differ only here are different
         // encodes and must not dedup together. Hashed only when set, so

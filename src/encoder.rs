@@ -1861,6 +1861,82 @@ pub(crate) fn encode_gray8_with_pulse(
     })
 }
 
+/// Encode 16-bit grayscale samples as a monochrome AVIF.
+#[cfg(feature = "encode-mono")]
+pub fn encode_gray16(
+    img: ImgRef<'_, u16>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+) -> Result<EncodedImage> {
+    encode_gray16_with_pulse(img, config, stop, None)
+}
+
+#[cfg(feature = "encode-mono")]
+pub(crate) fn encode_gray16_with_pulse(
+    img: ImgRef<'_, u16>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<EncodedImage> {
+    let (width, height) = (img.width(), img.height());
+    let input = crate::backend_router::StillInput::Gray16 {
+        width: dim_u32(width),
+        height: dim_u32(height),
+    };
+    let config = &*crate::backend_router::resolve_still_backend(config, input);
+    config
+        .validate_still_input(input)
+        .map_err(|e| at!(Error::InvalidParameters(e.to_string())))?;
+    stop.check().map_err(|e| at!(Error::from(e)))?;
+    let depth = config.coded_bit_depth_bits(true);
+    #[cfg_attr(not(feature = "zenav1-aom-encode"), allow(unused_mut))]
+    let mut full = config.pixel_range != Some(EncodePixelRange::Limited);
+    #[cfg(feature = "zenav1-aom-encode")]
+    if config.backend == Av1Backend::Zenav1Aom {
+        full = crate::encoder_aom::wants_full_range(config);
+    }
+    let map = |value| {
+        if full {
+            crate::convert::scale_from_u16(value, depth)
+        } else {
+            let shift = depth - 8;
+            (16 << shift) + ((u32::from(value) * (219 << shift) + 32767) / 65535) as u16
+        }
+    };
+    let mut codes = crate::alloc_util::vec_with_capacity(
+        crate::alloc_util::AllocPref::Fallible,
+        true,
+        width
+            .checked_mul(height)
+            .ok_or_else(|| at!(Error::InvalidParameters("luma dimensions overflow".into())))?,
+    )?;
+    for row in img.rows() {
+        stop.check().map_err(|e| at!(Error::from(e)))?;
+        codes.extend(row.iter().copied().map(map));
+    }
+    match config.backend {
+        #[cfg(feature = "zenav1-aom-encode")]
+        Av1Backend::Zenav1Aom => crate::encoder_aom::encode_gray_codes(
+            &codes, width, height, depth, config, &stop, pulse,
+        ),
+        #[cfg(feature = "zenav1-svt")]
+        Av1Backend::Zenav1Svt => crate::encoder_svt_rs::encode_gray_codes(
+            &codes, width, height, depth, config, &stop, pulse,
+        ),
+        _ => {
+            let result = build_ravif_encoder(config, stop, true, pulse)?
+                .encode_gray_codes(width, height, codes.into_iter())
+                .map_err_at(error_from_ravif)
+                .at_crate(crate::at_crate_info())?;
+            Ok(EncodedImage {
+                avif_file: result.avif_file,
+                color_byte_size: result.color_byte_size,
+                alpha_byte_size: result.alpha_byte_size,
+            })
+        }
+    }
+}
+
 /// Encode an 8-bit RGBA image to AVIF.
 ///
 /// Like [`encode_rgb8`], this default path carries the automatic RD-vs-time

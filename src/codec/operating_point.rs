@@ -401,6 +401,7 @@ pub(super) fn still_input_for(
     match layout {
         L::RGBA8 | L::BGRA8 => StillInput::Rgba8 { width, height },
         L::GRAY8 if cfg!(feature = "encode-mono") => StillInput::Gray8 { width, height },
+        L::GRAY16 if cfg!(feature = "encode-mono") => StillInput::Gray16 { width, height },
         L::RGB16 => StillInput::Rgb16 { width, height },
         L::RGBA16 => StillInput::Rgba16 { width, height },
         L::RGBF32 if hdr => StillInput::Rgb16 { width, height },
@@ -743,13 +744,20 @@ fn decode_options_for_dims(
         #[cfg(feature = "zenav1-aom-encode")]
         Av1Backend::Zenav1Aom => {
             if filters.cdef {
-                Cow::Owned(vec![
+                let mut options = vec![
                     DecodeComplexityOption::new(Fastest, "AV1 without CDEF or loop restoration")
                         .with_native_level(2),
-                    DecodeComplexityOption::new(Fast, "AV1 without loop restoration")
-                        .with_native_level(1),
-                    AOM_DEFAULT,
-                ])
+                ];
+                if adaptive || filters.restoration {
+                    options.push(
+                        DecodeComplexityOption::new(Fast, "AV1 without loop restoration")
+                            .with_native_level(1),
+                    );
+                    options.push(AOM_DEFAULT);
+                } else {
+                    options.push(AOM_DEFAULT.with_alias(Fast));
+                }
+                Cow::Owned(options)
             } else if adaptive || filters.restoration {
                 Cow::Borrowed(&[AOM_FAST, AOM_DEFAULT])
             } else {
@@ -1430,20 +1438,7 @@ impl AvifEncoderConfig {
         let deep = layout.sample() == zenpixels::SampleType::U16
             || (layout.sample() == zenpixels::SampleType::F32 && hdr);
         if !animated {
-            let input = if layout == zenpixels::SampleLayout::GRAY8 {
-                crate::backend_router::StillInput::Gray8 {
-                    width: image.width(),
-                    height: image.height(),
-                }
-            } else {
-                crate::PlanInput {
-                    width: image.width(),
-                    height: image.height(),
-                    input_is_16bit: deep,
-                    input_has_alpha: has_alpha,
-                }
-                .into()
-            };
+            let input = still_input_for(layout, hdr, image.width(), image.height());
             config
                 .validate_still_input(input)
                 .map_err(|error| EncodeParamsError::Codec(Box::new(error)))?;
@@ -1520,11 +1515,17 @@ impl AvifEncoderConfig {
         if let Some(level) = option.native_level() {
             point = point.with_effective_decode_level(level);
         }
-        let estimates_apply = coded_depth == 8
+        #[cfg(feature = "zenav1-aom-encode")]
+        let calibrated_controls = config.aom_tuning == crate::AomStillTuning::default()
+            && config.aom_film_grain.is_none();
+        #[cfg(not(feature = "zenav1-aom-encode"))]
+        let calibrated_controls = true;
+        let estimates_apply = calibrated_controls
+            && coded_depth == 8
             && config.chroma_subsampling == EncodeChromaSubsampling::Yuv420
             && !config.lossless
             && !has_alpha
-            && layout != zenpixels::SampleLayout::GRAY8
+            && !layout.order().is_gray_family()
             && image.frame_count() == 1
             && resembles_calibration_photo(image);
         if estimates_apply && let Some(cost) = option.decode_cost() {

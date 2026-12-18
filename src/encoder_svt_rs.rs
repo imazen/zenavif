@@ -332,6 +332,27 @@ pub(crate) fn validate_still_controls(
         return Err("AVIF 4:2:2 requires the AOM still encoder".into());
     }
     let bit_depth = effective_bit_depth(config, input_is_16bit);
+    if let Some(denom) = config.svt.superres {
+        if !(9..=16).contains(&denom) {
+            return Err("SVT superres denominator must be in 9..=16".into());
+        }
+        if monochrome
+            || config.lossless
+            || config.chroma_subsampling != EncodeChromaSubsampling::Yuv420
+        {
+            return Err("SVT superres requires lossy 4:2:0 color".into());
+        }
+        let hdr = resolved_svt_hdr(config, effective_svt_reference(config, bit_depth));
+        if bit_depth == 10
+            && config.svt_film_grain.strength() > 0
+            && config.svt_film_grain.table().is_none()
+            && !(hdr.is_fork() && hdr.noise_strength > 0)
+        {
+            return Err(
+                "SVT superres with native 10-bit input requires film-grain denoise off".into(),
+            );
+        }
+    }
     let preset = config
         .svt_route_preset
         .map(|p| p.value())
@@ -428,6 +449,28 @@ pub(crate) fn validate_still_controls(
     Ok(())
 }
 
+/// Check the native still superres geometry before preparing RGB planes.
+pub(crate) fn validate_superres_dimensions(
+    config: &EncoderConfig,
+    width: u32,
+    height: u32,
+) -> core::result::Result<(), &'static str> {
+    if config.svt.superres.is_none() {
+        return Ok(());
+    }
+    if width > u32::from(u16::MAX) {
+        return Err("SVT superres input width exceeds its 16-bit native geometry");
+    }
+    let (preset, _, _) = svt_resolved_identity(config);
+    let tools = svtav1::encoder::speed_config::seq_tools_for_preset(preset, true, 0);
+    // The native still path disables restoration when either upscaled
+    // dimension is below 64. Otherwise it cannot combine LR with superres.
+    if tools.enable_restoration && width >= 64 && height >= 64 {
+        return Err("SVT superres requires a preset or geometry with native restoration off");
+    }
+    Ok(())
+}
+
 /// All public speeds support partial and odd-size color, mono and alpha.
 /// Keep validation and encode-time checks together; the pinned port owns
 /// detailed geometry validation and returns its dimensions and reason.
@@ -464,13 +507,19 @@ fn reject_unsupported_config_inner(
         .map_err(|e| at!(Error::InvalidParameters(e.to_string())))?;
     validate_still_controls(config, monochrome, input_is_16bit)
         .map_err(|e| at!(Error::InvalidParameters(e)))?;
-    if config.pixel_range == Some(EncodePixelRange::Limited) {
-        return Err(at!(Error::Unsupported(
-            "Av1Backend::Zenav1Svt signals full pixel range only \
-             (the zenav1-svt sequence header pins color_range=1)"
-        )));
-    }
     Ok(())
+}
+
+pub(super) fn svt_full_range(config: &EncoderConfig) -> bool {
+    config.pixel_range != Some(EncodePixelRange::Limited)
+}
+
+fn svt_yuv_range(config: &EncoderConfig) -> crate::yuv_convert::YuvRange {
+    if svt_full_range(config) {
+        crate::yuv_convert::YuvRange::Full
+    } else {
+        crate::yuv_convert::YuvRange::Limited
+    }
 }
 
 /// Map a raw CICP color-primaries code point to the muxer's enum.
@@ -712,7 +761,7 @@ impl ColorPlanes {
     }
 
     /// Full-resolution 8- or 10-bit planes. Identity maps RGB to G/B/R;
-    /// YCbCr uses the full-range BT.601 conversion kernel.
+    /// YCbCr uses BT.601 at the requested output range.
     fn convert_444<P: crate::yuv_convert::ForwardPixel>(
         rgb: &[P],
         stride: usize,
@@ -726,13 +775,14 @@ impl ColorPlanes {
             let mut u = vec![0u8; width * height];
             let mut v = vec![0u8; width * height];
             if config.color_model == EncodeColorModel::Rgb {
+                let scale = 255.0 / P::MAX;
                 for row in 0..height {
                     for col in 0..width {
                         let (r, g, b) = rgb[row * stride + col].rgb_f32();
                         let i = row * width + col;
-                        y[i] = g.round().clamp(0.0, 255.0) as u8;
-                        u[i] = b.round().clamp(0.0, 255.0) as u8;
-                        v[i] = r.round().clamp(0.0, 255.0) as u8;
+                        y[i] = (g * scale).round().clamp(0.0, 255.0) as u8;
+                        u[i] = (b * scale).round().clamp(0.0, 255.0) as u8;
+                        v[i] = (r * scale).round().clamp(0.0, 255.0) as u8;
                     }
                 }
             } else {
@@ -741,7 +791,7 @@ impl ColorPlanes {
                     stride,
                     width,
                     height,
-                    crate::yuv_convert::YuvRange::Full,
+                    svt_yuv_range(config),
                     crate::yuv_convert::YuvMatrix::Bt601,
                     &mut y,
                     &mut u,
@@ -754,7 +804,7 @@ impl ColorPlanes {
             let mut u = vec![0u16; width * height];
             let mut v = vec![0u16; width * height];
             if config.color_model == EncodeColorModel::Rgb {
-                let scale = 1023.0f32 / 255.0f32;
+                let scale = 1023.0 / P::MAX;
                 for row in 0..height {
                     for col in 0..width {
                         let (r, g, b) = rgb[row * stride + col].rgb_f32();
@@ -771,7 +821,7 @@ impl ColorPlanes {
                     width,
                     height,
                     bit_depth,
-                    crate::yuv_convert::YuvRange::Full,
+                    svt_yuv_range(config),
                     crate::yuv_convert::YuvMatrix::Bt601,
                     &mut y,
                     &mut u,
@@ -783,8 +833,7 @@ impl ColorPlanes {
     }
 
     /// RGB(A) of any source depth -> 4:2:0 at `bit_depth` (8 or 10)
-    /// through the depth-generic f32 recipe (BT.601 full range — the
-    /// matrix/range this backend signals). At 8 bits from an 8-bit
+    /// through the depth-generic BT.601 f32 recipe. At 8 bits from an 8-bit
     /// source the entry points use the dedicated `rgb8_to_yuv420` /
     /// `rgba8_to_yuv420` kernels instead (byte-identical output to the
     /// 8-bit-only seam); this path serves 10-bit output and 16-bit input.
@@ -794,6 +843,7 @@ impl ColorPlanes {
         width: usize,
         height: usize,
         bit_depth: u8,
+        config: &EncoderConfig,
     ) -> Self {
         let cw = width.div_ceil(2);
         let ch = height.div_ceil(2);
@@ -806,7 +856,7 @@ impl ColorPlanes {
             width,
             height,
             bit_depth,
-            crate::yuv_convert::YuvRange::Full,
+            svt_yuv_range(config),
             crate::yuv_convert::YuvMatrix::Bt601,
             &mut y,
             &mut u,
@@ -883,14 +933,16 @@ fn encode_color_svt(
             .validate_hdr_config(&pipeline.hdr)
             .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     }
+    validate_superres_dimensions(config, w, h).map_err(|reason| at!(Error::Unsupported(reason)))?;
+    if let Some(denom) = config.svt.superres {
+        pipeline = pipeline.with_superres(denom);
+    }
     pipeline.bit_depth = planes.bit_depth();
     pipeline.color_description = svtav1::pipeline::ColorDescription {
         color_primaries,
         transfer_characteristics,
         matrix_coefficients: coded_matrix_coefficients(config),
-        // Note: the zenav1-svt sequence-header writer pins color_range=1
-        // (full) regardless of this flag; kept coherent anyway.
-        full_range: true,
+        full_range: svt_full_range(config),
     };
     pipeline = mode.configure(pipeline);
     pipeline = match pulse {
@@ -943,7 +995,7 @@ fn build_aviffy(
         .set_seq_profile(u8::from(full_chroma))
         .set_chroma_subsampling((!full_chroma, !full_chroma))
         .set_monochrome(monochrome)
-        .set_full_color_range(true)
+        .set_full_color_range(svt_full_range(config))
         .set_color_primaries(cicp_to_serialize_primaries(color_primaries))
         .set_transfer_characteristics(cicp_to_serialize_transfer(transfer_characteristics))
         .set_matrix_coefficients(matrix_coefficients);
@@ -1103,13 +1155,7 @@ fn encode_rgb8_frame(
     let bit_depth = effective_bit_depth(config, false);
     reject_out_of_envelope_depth(bit_depth, config, false)?;
 
-    // ---- RGB -> YUV 4:2:0, BT.601 full range ----------------------------
-    // Full range matches what the zenav1-svt sequence header signals
-    // (color_range is pinned to 1) and zenravif's full-range default;
-    // BT.601 matches the zenavif YCbCr convention. The in-house forward
-    // kernel is the exact inverse of the decode recipe (per-pixel f32
-    // chroma, box-averaged before quantization).
-    stop.check().map_err(|e| at!(Error::from(e)))?;
+    // The conversion range matches the sequence header and the AVIF colr box.
     let planes = if config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 {
         ColorPlanes::convert_444(img.buf(), img.stride(), width, height, bit_depth, config)
     } else if bit_depth == 8 {
@@ -1123,7 +1169,7 @@ fn encode_rgb8_frame(
             img.stride(),
             width,
             height,
-            crate::yuv_convert::YuvRange::Full,
+            svt_yuv_range(config),
             crate::yuv_convert::YuvMatrix::Bt601,
             &mut y,
             &mut u,
@@ -1131,7 +1177,7 @@ fn encode_rgb8_frame(
         );
         ColorPlanes::Eight { y, u, v }
     } else {
-        ColorPlanes::convert(img.buf(), img.stride(), width, height, bit_depth)
+        ColorPlanes::convert(img.buf(), img.stride(), width, height, bit_depth, config)
     };
 
     // ---- zenav1-svt still-frame encode -----------------------------------
@@ -1289,7 +1335,7 @@ fn encode_rgba8_frame(
             img.stride(),
             width,
             height,
-            crate::yuv_convert::YuvRange::Full,
+            svt_yuv_range(config),
             crate::yuv_convert::YuvMatrix::Bt601,
             &mut y,
             &mut u,
@@ -1297,7 +1343,7 @@ fn encode_rgba8_frame(
         );
         ColorPlanes::Eight { y, u, v }
     } else {
-        ColorPlanes::convert(img.buf(), img.stride(), width, height, bit_depth)
+        ColorPlanes::convert(img.buf(), img.stride(), width, height, bit_depth, config)
     };
     if bit_depth == 8 {
         let mut alpha = Vec::with_capacity(width * height);
@@ -1360,7 +1406,7 @@ fn encode_rgb16_frame(
     let planes = if config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 {
         ColorPlanes::convert_444(img.buf(), img.stride(), width, height, bit_depth, config)
     } else {
-        ColorPlanes::convert(img.buf(), img.stride(), width, height, bit_depth)
+        ColorPlanes::convert(img.buf(), img.stride(), width, height, bit_depth, config)
     };
 
     stop.check().map_err(|e| at!(Error::from(e)))?;
@@ -1416,7 +1462,7 @@ fn encode_rgba16_frame(
     let planes = if config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 {
         ColorPlanes::convert_444(img.buf(), img.stride(), width, height, bit_depth, config)
     } else {
-        ColorPlanes::convert(img.buf(), img.stride(), width, height, bit_depth)
+        ColorPlanes::convert(img.buf(), img.stride(), width, height, bit_depth, config)
     };
     if bit_depth == 8 {
         let mut alpha = Vec::with_capacity(width * height);
@@ -1495,15 +1541,22 @@ fn encode_gray8_frame(
         transfer_characteristics,
         // Monochrome streams carry no chroma; matrix is unspecified.
         matrix_coefficients: CICP_UNSPECIFIED,
-        full_range: true,
+        full_range: svt_full_range(config),
     };
 
+    let studio_u8 = |v: u8| (16 + (u16::from(v) * 219 + 127) / 255) as u8;
+    let studio_u10 = |v: u8| 64 + ((u32::from(v) * 876 + 127) / 255) as u16;
     let av1_payload = if bit_depth == 8 {
+        let limited = (!color_description.full_range)
+            .then(|| img.pixels().map(studio_u8).collect::<Vec<_>>());
+        let (samples, stride) = limited
+            .as_deref()
+            .map_or((*img.buf(), img.stride()), |p| (p, width));
         encode_mono_plane_svt(
-            MonoPlane::Eight(img.buf()),
+            MonoPlane::Eight(samples),
             width,
             height,
-            img.stride(),
+            stride,
             preset,
             qp,
             config.threads.unwrap_or(0),
@@ -1516,7 +1569,13 @@ fn encode_gray8_frame(
     } else {
         let mut wide = Vec::with_capacity(width * height);
         for row in img.rows() {
-            wide.extend(row.iter().map(|&v| widen_8_to_10(v)));
+            wide.extend(row.iter().map(|&v| {
+                if color_description.full_range {
+                    widen_8_to_10(v)
+                } else {
+                    studio_u10(v)
+                }
+            }));
         }
         encode_mono_plane_svt(
             MonoPlane::Ten(&wide),
@@ -1545,6 +1604,66 @@ fn encode_gray8_frame(
         transfer_characteristics,
         true,
     )
+}
+
+#[cfg(feature = "encode-mono")]
+pub(crate) fn encode_gray_codes(
+    codes: &[u16],
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    config: &EncoderConfig,
+    stop: &almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<EncodedImage> {
+    let mut narrow = Vec::new();
+    let plane = if bit_depth == 8 {
+        narrow
+            .try_reserve_exact(codes.len())
+            .map_err(|_| at!(Error::OutOfMemory))?;
+        narrow.extend(codes.iter().map(|&c| c as u8));
+        MonoPlane::Eight(&narrow)
+    } else {
+        MonoPlane::Ten(codes)
+    };
+    let preset = config.svt_route_preset.map_or_else(
+        || speed_to_svt_preset(config.speed) as i8,
+        |preset| preset.value(),
+    );
+    let color_primaries = config.color_primaries.unwrap_or(DEFAULT_COLOR_PRIMARIES);
+    let transfer_characteristics = config
+        .transfer_characteristics
+        .unwrap_or(DEFAULT_TRANSFER_CHARACTERISTICS);
+    let color = encode_mono_plane_svt(
+        plane,
+        width,
+        height,
+        width,
+        preset,
+        quality_to_qp_gated(config.quality),
+        config.threads.unwrap_or(0),
+        config.svt_fast_decode,
+        svtav1::pipeline::ColorDescription {
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients: CICP_UNSPECIFIED,
+            full_range: svt_full_range(config),
+        },
+        stop,
+        pulse,
+        FrameMode::Still,
+    )?;
+    coded_frame(
+        color,
+        None,
+        width,
+        height,
+        bit_depth,
+        color_primaries,
+        transfer_characteristics,
+        true,
+    )?
+    .mux_still(config)
 }
 
 pub(crate) fn encode_rgb8_svt_rs_with_pulse(
