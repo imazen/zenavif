@@ -284,7 +284,7 @@ fn encode_score(
     .map_err(|e| format!("decode: {e}"))?;
     let dec = {
         use zenpixels::{PeakSource, PixelViewMut};
-        use zenpixels_convert::{ConvertPolicy, ImagePlan};
+        use zenpixels_convert::{ConvertPolicy, PixelPlan};
         let slice = buf.as_view();
         let (dw, dh) = (slice.width(), slice.height());
         if dw as usize != *w || dh as usize != *h {
@@ -293,7 +293,7 @@ fn encode_score(
         let mut dst = vec![0u8; *w * 3 * *h];
         let mut view = PixelViewMut::new(&mut dst, dw, dh, *w * 3, &zenpixels::formats::RGB8_SRGB)
             .map_err(|e| format!("destination view: {e}"))?;
-        ImagePlan::convert_into_with_peak(
+        PixelPlan::convert_into_with_peak(
             &slice,
             &mut view,
             &ConvertPolicy::default(),
@@ -306,8 +306,11 @@ fn encode_score(
 
     let a: &[[u8; 3]] = bytemuck::cast_slice(raw);
     let b: &[[u8; 3]] = bytemuck::cast_slice(&dec);
-    let ssim2 = fast_ssim2::compute_ssimulacra2(ImgRef::new(a, *w, *h), ImgRef::new(b, *w, *h))
+    let a = fast_ssim2::PixelView::from_imgref(ImgRef::new(a, *w, *h), zenpixels::ColorSpace::SRGB)
         .map_err(|e| format!("ssim2: {e}"))?;
+    let b = fast_ssim2::PixelView::from_imgref(ImgRef::new(b, *w, *h), zenpixels::ColorSpace::SRGB)
+        .map_err(|e| format!("ssim2: {e}"))?;
+    let ssim2 = fast_ssim2::compute_ssimulacra2(&a, &b).map_err(|e| format!("ssim2: {e}"))?;
 
     Ok((avif.len(), enc_ms, dec_ms, ssim2))
 }

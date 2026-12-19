@@ -962,7 +962,11 @@ fn score_rgb16(
         TargetMetric::Ssim2(_) => {
             let a = to_triplet16_img(source);
             let b = to_triplet16_img(dec_img);
-            fast_ssim2::compute_ssimulacra2(a.as_ref(), b.as_ref())
+            let a = fast_ssim2::PixelView::from_imgref(a.as_ref(), zenpixels::ColorSpace::SRGB)
+                .map_err(|e| at!(Error::Encode(format!("target-quality ssim2: {e}"))))?;
+            let b = fast_ssim2::PixelView::from_imgref(b.as_ref(), zenpixels::ColorSpace::SRGB)
+                .map_err(|e| at!(Error::Encode(format!("target-quality ssim2: {e}"))))?;
+            fast_ssim2::compute_ssimulacra2(&a, &b)
                 .map_err(|e| at!(Error::Encode(format!("target-quality ssim2: {e}"))))
         }
     }
@@ -978,7 +982,11 @@ fn to_triplet16_img(src: ImgRef<'_, Rgb<u16>>) -> ImgVec<[u16; 3]> {
 }
 
 fn ssim2_score(a: ImgRef<'_, [u8; 3]>, b: ImgRef<'_, [u8; 3]>) -> Result<f64> {
-    fast_ssim2::compute_ssimulacra2(a, b)
+    let a = fast_ssim2::PixelView::from_imgref(a, zenpixels::ColorSpace::SRGB)
+        .map_err(|e| at!(Error::Encode(format!("target-quality ssim2: {e}"))))?;
+    let b = fast_ssim2::PixelView::from_imgref(b, zenpixels::ColorSpace::SRGB)
+        .map_err(|e| at!(Error::Encode(format!("target-quality ssim2: {e}"))))?;
+    fast_ssim2::compute_ssimulacra2(&a, &b)
         .map_err(|e| at!(Error::Encode(format!("target-quality ssim2: {e}"))))
 }
 
@@ -1058,7 +1066,7 @@ fn score_prepared<P: zenpsy_api::WarmReference>(
     })
 }
 
-/// fast-ssim2 wants `ImgRef<[u8; 3]>`; zenavif buffers are `Rgb<u8>`.
+/// Convert zenavif RGB buffers into triplets for SSIMULACRA2 scoring.
 /// One copy per score is trivial next to the encode it follows.
 fn to_triplet_img(src: ImgRef<'_, Rgb<u8>>) -> ImgVec<[u8; 3]> {
     let (w, h) = (src.width(), src.height());

@@ -76,7 +76,11 @@ fn fastest_photo_preserves_original_quality_and_size_budget() {
         512,
         384,
     );
-    let score = fast_ssim2::compute_ssimulacra2(original.as_ref(), output.as_ref()).unwrap();
+    let original =
+        fast_ssim2::PixelView::from_imgref(original.as_ref(), zenpixels::ColorSpace::SRGB).unwrap();
+    let output =
+        fast_ssim2::PixelView::from_imgref(output.as_ref(), zenpixels::ColorSpace::SRGB).unwrap();
+    let score = fast_ssim2::compute_ssimulacra2(&original, &output).unwrap();
     // The original July baseline, with its unchanged tolerances. Improvements
     // are allowed; a faster search must not make the file larger AND worse.
     assert!(score >= 57.477 - 0.5, "photo quality regressed: {score}");
