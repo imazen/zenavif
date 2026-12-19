@@ -2069,6 +2069,31 @@ pub(crate) fn encode_rgba8_once_with_pulse(
     })
 }
 
+fn ravif_rgb16_color(
+    config: &EncoderConfig,
+    depth: u8,
+) -> (
+    ravif::PixelRange,
+    ravif::MatrixCoefficients,
+    impl Fn(Rgb<u16>) -> [u16; 3],
+) {
+    let limited = config.pixel_range == Some(EncodePixelRange::Limited);
+    let (range, matrix) = if limited {
+        (ravif::PixelRange::Limited, ravif::MatrixCoefficients::BT601)
+    } else {
+        (ravif::PixelRange::Full, ravif::MatrixCoefficients::Identity)
+    };
+    let yuv = crate::yuv_convert::rgb16_to_limited_yuv(depth);
+    let convert = move |p: Rgb<u16>| {
+        if limited {
+            yuv(p)
+        } else {
+            [p.g, p.b, p.r].map(|v| crate::convert::scale_from_u16(v, depth))
+        }
+    };
+    (range, matrix, convert)
+}
+
 /// Encode a 16-bit RGB image to AVIF (10-bit AV1 by default)
 ///
 /// Input values should be in full u16 range (0–65535), in the image's native
@@ -2112,7 +2137,6 @@ pub(crate) fn encode_rgb16_with_pulse(
             height: dim_u32(img.height()),
         },
     );
-    use crate::convert::{narrow_to_u8, scale_from_u16};
     crate::backend_router::validate_adapter_controls(
         config,
         crate::backend_router::StillInput::Rgb16 {
@@ -2155,10 +2179,6 @@ pub(crate) fn encode_rgb16_with_pulse(
     // the same order via `rgb_to_10_bit_gbr`). Feeding [r,g,b] here was
     // issue #14: every 16-bit encode channel-rotated for conforming
     // decoders. Pinned by tests/identity_roundtrip.rs.
-    let pixel_range = match config.pixel_range {
-        Some(EncodePixelRange::Limited) => ravif::PixelRange::Limited,
-        _ => ravif::PixelRange::Full,
-    };
     // `config.bit_depth` is HONOURED here, not assumed. An explicit
     // `EncodeBitDepth::Eight` narrows this 16-bit buffer to an 8-bit coded
     // stream; before this branch existed the request was silently coded at
@@ -2170,11 +2190,12 @@ pub(crate) fn encode_rgb16_with_pulse(
     // `Auto` keeps its documented contract (16-bit input -> 10-bit AV1), so
     // the default path through here is byte-for-byte what it always was.
     let depth = config.coded_bit_depth_bits(true);
+    let (pixel_range, matrix, convert) = ravif_rgb16_color(config, depth);
     let result = match resolve_coded_bit_depth(config, true) {
         ravif::BitDepth::Eight => {
             let pixels: Vec<[u8; 3]> = img
                 .pixels()
-                .map(|p| [narrow_to_u8(p.g), narrow_to_u8(p.b), narrow_to_u8(p.r)])
+                .map(|p| convert(p).map(|code| code as u8))
                 .collect();
             enc.encode_raw_planes_8_bit(
                 width,
@@ -2182,20 +2203,11 @@ pub(crate) fn encode_rgb16_with_pulse(
                 pixels,
                 None::<std::iter::Empty<u8>>,
                 pixel_range,
-                ravif::MatrixCoefficients::Identity,
+                matrix,
             )
         }
         _ => {
-            let pixels: Vec<[u16; 3]> = img
-                .pixels()
-                .map(|p| {
-                    [
-                        scale_from_u16(p.g, depth),
-                        scale_from_u16(p.b, depth),
-                        scale_from_u16(p.r, depth),
-                    ]
-                })
-                .collect();
+            let pixels: Vec<[u16; 3]> = img.pixels().map(convert).collect();
             if depth == 12 {
                 enc.encode_raw_planes_12_bit(
                     width,
@@ -2203,7 +2215,7 @@ pub(crate) fn encode_rgb16_with_pulse(
                     pixels,
                     None::<std::iter::Empty<u16>>,
                     pixel_range,
-                    ravif::MatrixCoefficients::Identity,
+                    matrix,
                 )
             } else {
                 enc.encode_raw_planes_10_bit(
@@ -2212,7 +2224,7 @@ pub(crate) fn encode_rgb16_with_pulse(
                     pixels,
                     None::<std::iter::Empty<u16>>,
                     pixel_range,
-                    ravif::MatrixCoefficients::Identity,
+                    matrix,
                 )
             }
         }
@@ -2260,7 +2272,6 @@ pub(crate) fn encode_rgba16_with_pulse(
             height: dim_u32(img.height()),
         },
     );
-    use crate::convert::{narrow_to_u8, scale_from_u16};
     crate::backend_router::validate_adapter_controls(
         config,
         crate::backend_router::StillInput::Rgba16 {
@@ -2293,11 +2304,6 @@ pub(crate) fn encode_rgba16_with_pulse(
     let enc = build_ravif_encoder(config, stop, true, pulse)?;
     let width = img.width();
     let height = img.height();
-    // GBR plane order under identity signaling — see encode_rgb16.
-    let pixel_range = match config.pixel_range {
-        Some(EncodePixelRange::Limited) => ravif::PixelRange::Limited,
-        _ => ravif::PixelRange::Full,
-    };
     // Raw-plane APIs require associated color when the output signals premultiplication.
     // Associate in the full input domain before narrowing, preserving opaque endpoints.
     let color = |v: u16, a: u16| {
@@ -2307,42 +2313,28 @@ pub(crate) fn encode_rgba16_with_pulse(
             v
         }
     };
+    let prepare = |p: Rgba<u16>| Rgb::new(color(p.r, p.a), color(p.g, p.a), color(p.b, p.a));
     // Honours `config.bit_depth` for colour AND alpha — see encode_rgb16.
     let depth = config.coded_bit_depth_bits(true);
+    let (pixel_range, matrix, convert) = ravif_rgb16_color(config, depth);
     let result = match resolve_coded_bit_depth(config, true) {
         ravif::BitDepth::Eight => {
             let pixels: Vec<[u8; 3]> = img
                 .pixels()
-                .map(|p| {
-                    [
-                        narrow_to_u8(color(p.g, p.a)),
-                        narrow_to_u8(color(p.b, p.a)),
-                        narrow_to_u8(color(p.r, p.a)),
-                    ]
-                })
+                .map(|p| convert(prepare(p)).map(|code| code as u8))
                 .collect();
-            let alpha: Vec<u8> = img.pixels().map(|p| narrow_to_u8(p.a)).collect();
-            enc.encode_raw_planes_8_bit(
-                width,
-                height,
-                pixels,
-                Some(alpha),
-                pixel_range,
-                ravif::MatrixCoefficients::Identity,
-            )
+            let alpha: Vec<u8> = img
+                .pixels()
+                .map(|p| crate::convert::narrow_to_u8(p.a))
+                .collect();
+            enc.encode_raw_planes_8_bit(width, height, pixels, Some(alpha), pixel_range, matrix)
         }
         _ => {
-            let pixels: Vec<[u16; 3]> = img
+            let pixels: Vec<[u16; 3]> = img.pixels().map(|p| convert(prepare(p))).collect();
+            let alpha: Vec<u16> = img
                 .pixels()
-                .map(|p| {
-                    [
-                        scale_from_u16(color(p.g, p.a), depth),
-                        scale_from_u16(color(p.b, p.a), depth),
-                        scale_from_u16(color(p.r, p.a), depth),
-                    ]
-                })
+                .map(|p| crate::convert::scale_from_u16(p.a, depth))
                 .collect();
-            let alpha: Vec<u16> = img.pixels().map(|p| scale_from_u16(p.a, depth)).collect();
             if depth == 12 {
                 enc.encode_raw_planes_12_bit(
                     width,
@@ -2350,7 +2342,7 @@ pub(crate) fn encode_rgba16_with_pulse(
                     pixels,
                     Some(alpha),
                     pixel_range,
-                    ravif::MatrixCoefficients::Identity,
+                    matrix,
                 )
             } else {
                 enc.encode_raw_planes_10_bit(
@@ -2359,7 +2351,7 @@ pub(crate) fn encode_rgba16_with_pulse(
                     pixels,
                     Some(alpha),
                     pixel_range,
-                    ravif::MatrixCoefficients::Identity,
+                    matrix,
                 )
             }
         }

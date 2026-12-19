@@ -1991,6 +1991,13 @@ impl Encoder<'_> {
                 "4:2:0 chroma subsampling with RGB color model"
             )));
         }
+        if color_pixel_range == PixelRange::Limited
+            && matrix_coefficients == MatrixCoefficients::Identity
+        {
+            return Err(at!(Error::Unsupported(
+                "RGB identity requires full pixel range"
+            )));
+        }
 
         let color_description = Some(ColorDescription {
             transfer_characteristics: self

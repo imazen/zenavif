@@ -522,16 +522,9 @@ impl AvifTuning for AvifTuner {
         .map_err(|e| AutoTuneError::Inference(format!("{e}")))?
         .to_vec();
 
-        let n_cells = self.contract.cells().len();
         let mpx = request.megapixels();
         let input = tune_input(request);
-        let mut resolved = std::collections::HashSet::new();
-
-        // Score each viable cell. bytes_log is the objective (smaller is
-        // better); the time budget is a hard mask, never a penalty term.
-        let mut best: Option<(usize, f32)> = None;
-        let mut runner_up: Option<f32> = None;
-        let mut per_cell_ms = vec![None; n_cells];
+        let mut resolved = std::collections::HashMap::<u64, (usize, f32, Option<f32>)>::new();
 
         for (idx, cell) in self.contract.cells().iter().enumerate() {
             if !allowed.contains(cell.backend()) {
@@ -542,11 +535,7 @@ impl AvifTuning for AvifTuner {
                 .head_value(&scores, idx, TuneHead::Quality)
                 .unwrap_or_else(|| request.target_value());
             let config = config_for_cell(cell, quality)?;
-            if config.validate_still_input(input).is_err()
-                || !resolved.insert(crate::encode_fingerprint::fingerprint_for_input(
-                    &config, input,
-                ))
-            {
+            if config.validate_still_input(input).is_err() {
                 continue;
             }
             // Wall time: the bake's own head when it has one, else the
@@ -555,13 +544,10 @@ impl AvifTuning for AvifTuner {
                 .contract
                 .head_value(&scores, idx, TuneHead::EncodeMsLog)
                 .map(|log_ms| log_ms.exp())
+                .filter(|ms| ms.is_finite())
                 .or_else(|| stub::estimated_wall_ms(cell, mpx));
-            if cell.native_effort().is_some() && request.time_budget_ms.is_some() && ms.is_none() {
-                continue;
-            }
-            per_cell_ms[idx] = ms;
-            if let (Some(budget), Some(est)) = (request.time_budget_ms, ms)
-                && est > budget
+            if let Some(budget) = request.time_budget_ms
+                && !ms.is_some_and(|estimate| estimate <= budget)
             {
                 continue;
             }
@@ -571,21 +557,28 @@ impl AvifTuning for AvifTuner {
                     TuneHead::BytesLog.label()
                 )));
             };
-            match best {
-                Some((_, best_score)) if bytes_log >= best_score => {
-                    if runner_up.is_none_or(|r| bytes_log < r) {
-                        runner_up = Some(bytes_log);
-                    }
-                }
-                Some((_, best_score)) => {
-                    runner_up = Some(best_score);
-                    best = Some((idx, bytes_log));
-                }
-                None => best = Some((idx, bytes_log)),
+            if !bytes_log.is_finite() {
+                continue;
             }
+            // The bake can assign different runtimes to spelling-equivalent
+            // operating points. Mask each estimate first and keep the fastest
+            // viable representation of each encoded output.
+            let fingerprint = crate::encode_fingerprint::fingerprint_for_input(&config, input);
+            let candidate = (idx, bytes_log, ms);
+            resolved
+                .entry(fingerprint)
+                .and_modify(|current| {
+                    if ms.unwrap_or(f32::INFINITY) < current.2.unwrap_or(f32::INFINITY) {
+                        *current = candidate;
+                    }
+                })
+                .or_insert(candidate);
         }
 
-        let (idx, best_score) = best.ok_or(AutoTuneError::NoCellAllowed)?;
+        let mut ranked: Vec<_> = resolved.into_values().collect();
+        ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let &(idx, best_score, expected_wall_ms) =
+            ranked.first().ok_or(AutoTuneError::NoCellAllowed)?;
         let cell = &self.contract.cells()[idx];
 
         // Quality: the bake's own head when declared, else the caller's
@@ -604,8 +597,8 @@ impl AvifTuning for AvifTuner {
                 .contract
                 .head_value(&scores, idx, TuneHead::BytesLog)
                 .map(f32::exp),
-            expected_wall_ms: per_cell_ms[idx],
-            margin: runner_up.map(|r| r - best_score),
+            expected_wall_ms,
+            margin: ranked.get(1).map(|runner_up| runner_up.1 - best_score),
             source: TuneSource::Model,
         })
     }

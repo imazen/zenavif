@@ -421,4 +421,39 @@ fn a_contract_carrying_bake_drives_the_model_path_end_to_end() {
     let _ = readback_chroma(&avif);
 }
 
+#[cfg(feature = "zenav1-svt")]
+#[test]
+fn budget_tests_native_aliases_before_collapsing_them() {
+    let bake = zenpredict_bake::bake_from_json_str(
+        r#"{
+            "schema_hash": 0,
+            "scaler_mean": [0.0],
+            "scaler_scale": [1.0],
+            "layers": [{
+                "in_dim": 1, "out_dim": 6, "activation": "identity", "dtype": "f32",
+                "weights": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                "biases": [0.0, 0.0, 2.0, 4.0, 2.0, 0.0]
+            }],
+            "metadata": [
+                {"key": "zenavif.tune.cells", "type": "utf8",
+                 "text": "svt,speed=10,chroma=422\nsvt,speed=9,chroma=420\nsvt,speed=10,chroma=420"},
+                {"key": "zenavif.tune.heads", "type": "utf8", "text": "bytes_log\nencode_ms_log"},
+                {"key": "zenavif.tune.input_order", "type": "utf8", "text": "zq_norm"}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let tuner = zenavif::AvifTuner::from_bytes(&bake).unwrap();
+    let request = TuneRequest::new(QualityTarget::Zensim(80.0), W, H).with_time_budget_ms(2.0);
+    let pix = fixture_screen();
+    let tuned = tuner.tune(&pix, None, &request).unwrap();
+    assert_eq!(tuned.cell_label(), "svt,speed=10,chroma=420");
+    assert_eq!(tuned.expected_wall_ms(), Some(1.0));
+    assert_eq!(tuned.margin(), None);
+    assert_eq!(
+        readback_chroma(&encode(tuned.config(), &img(&pix))),
+        EncodeChromaSubsampling::Yuv420
+    );
+}
+
 mod tiny_bake;

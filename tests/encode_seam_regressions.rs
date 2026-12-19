@@ -288,6 +288,72 @@ fn limited_range_stills_preserve_studio_swing_across_all_backends() {
 }
 
 #[test]
+fn narrow_input_and_full_input_agree_at_the_same_coded_range() {
+    use zencodec::encode::{EncodeJob, EncodeParams, Encoder, EncoderConfig as _};
+    use zencodec::estimate::ImageCharacteristics;
+    use zenpixels::{PixelFormat, PixelView, SignalRange};
+
+    let backends = [
+        #[cfg(feature = "zenav1-svt")]
+        Av1Backend::Zenav1Svt,
+        #[cfg(feature = "zenav1-aom-encode")]
+        Av1Backend::Zenav1Aom,
+        Av1Backend::Zenravif,
+    ];
+    for backend in backends {
+        for range in [EncodePixelRange::Limited, EncodePixelRange::Full] {
+            let config = EncoderConfig::new()
+                .backend(backend)
+                .chroma_subsampling(if backend == Av1Backend::Zenravif {
+                    EncodeChromaSubsampling::Yuv444
+                } else {
+                    EncodeChromaSubsampling::Yuv420
+                })
+                .bit_depth(EncodeBitDepth::Ten)
+                .pixel_range(range)
+                .speed(8)
+                .quality(95.0);
+            let mut adapter = AvifEncoderConfig::new();
+            *adapter.inner_mut() = config;
+            let native = [Rgba::new(0u16, 65535, 65535, 32768); 64 * 64];
+            let narrow = [Rgba::new(4096u16, 60160, 60160, 32768); 64 * 64];
+            let encode = |values: &[Rgba<u16>], format| {
+                let view =
+                    PixelView::from_bytes(bytemuck::cast_slice(values), 64, 64, format).unwrap();
+                adapter
+                    .clone()
+                    .job()
+                    .encoder()
+                    .unwrap()
+                    .encode(view)
+                    .unwrap()
+            };
+            let full = encode(&native, PixelFormat::RGBA16_SRGB);
+            let format = PixelFormat::RGBA16_SRGB
+                .with_range(SignalRange::Narrow)
+                .unwrap();
+            let direct = encode(&narrow, format.clone());
+            let image = ImageCharacteristics::new(64, 64, format.clone());
+            let point = adapter.try_resolve_operating_point(&image).unwrap();
+            let params = point.apply_to_params(&EncodeParams::new());
+            let view =
+                PixelView::from_bytes(bytemuck::cast_slice(&narrow), 64, 64, format).unwrap();
+            let replay = params.apply(adapter).unwrap().encode(view).unwrap();
+            assert!(full.data() == direct.data(), "{backend:?} coded {range:?}");
+            assert!(
+                direct.data() == replay.data(),
+                "{backend:?} replay {range:?}"
+            );
+            if let Some(directory) = std::env::var_os("AVIF_NARROW_ORACLE_OUT") {
+                let file =
+                    std::path::Path::new(&directory).join(format!("{backend:?}-{range:?}.avif"));
+                std::fs::write(file, direct.data()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn effort_u32_zero_and_lossless_mode_encode_cleanly() {
     use zencodec::encode::{EncoderConfig as _, Fidelity};
     let (w, h) = (16usize, 16usize);

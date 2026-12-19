@@ -293,13 +293,11 @@ impl crate::EncoderConfig {
         input: crate::encode_plan::PlanInput,
     ) -> Result<(), ValidationError> {
         self.validate_selected()?;
-        // zenravif's 16-bit path is the identity-RGB (GBR) encode, which
-        // has no 4:2:0. The zenav1-svt backend converts 16-bit input to
-        // 10-bit YCbCr 4:2:0 instead, so the pair is exactly its shape.
-        // The zenav1-aom backend converts 16-bit input the same way
-        // (YCbCr 4:2:0, 8/10/12-bit), so the pair is its shape too.
+        // The full-range Zenravif 16-bit path codes identity RGB. Its
+        // limited-range path converts to YCbCr and supports 4:2:0.
         if input.input_is_16bit
             && self.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv420
+            && self.pixel_range != Some(crate::EncodePixelRange::Limited)
             && self.backend != crate::Av1Backend::Zenav1Svt
             && self.backend != crate::Av1Backend::Zenav1Aom
         {
