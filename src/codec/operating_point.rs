@@ -1394,13 +1394,14 @@ impl AvifEncoderConfig {
                 detail: "narrow-range AVIF input requires integer RGB or grayscale samples",
             });
         }
-        if !animated && hdr {
-            if !matches!(config.bit_depth, EncodeBitDepth::Auto | EncodeBitDepth::Ten) {
-                adjustments.push(ResolutionAdjustment::Snapped {
-                    axis: ResolutionAxis::Custom,
-                    detail: "the AVIF HDR input path codes at 10 bits",
-                });
-            }
+        if !animated
+            && hdr
+            && !matches!(config.bit_depth, EncodeBitDepth::Auto | EncodeBitDepth::Ten)
+        {
+            adjustments.push(ResolutionAdjustment::Snapped {
+                axis: ResolutionAxis::Custom,
+                detail: "the AVIF HDR input path codes at 10 bits",
+            });
         }
         if !animated {
             apply_still_format_defaults(&mut config, format);
