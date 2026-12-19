@@ -511,6 +511,11 @@ pub(crate) fn validate_adapter_controls(
     config: &EncoderConfig,
     source: StillInput,
 ) -> Result<(), String> {
+    if config.color_model == crate::EncodeColorModel::Rgb
+        && config.pixel_range == Some(crate::EncodePixelRange::Limited)
+    {
+        return Err("RGB identity requires full pixel range".into());
+    }
     if !source.is_monochrome()
         && config.chroma_subsampling == EncodeChromaSubsampling::Yuv422
         && config.backend != Av1Backend::Zenav1Aom

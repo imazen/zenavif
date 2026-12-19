@@ -411,6 +411,22 @@ pub(super) fn still_input_for(
     }
 }
 
+/// Apply the source format defaults that can affect still backend admission.
+pub(super) fn apply_still_format_defaults(
+    config: &mut EncoderConfig,
+    format: &zenpixels::PixelFormat,
+) {
+    if matches!(
+        format.transfer(),
+        Some(zenpixels::Transfer::Pq | zenpixels::Transfer::Hlg(_))
+    ) {
+        config.bit_depth = EncodeBitDepth::Ten;
+    }
+    if config.pixel_range.is_none() && format.range() == Some(zenpixels::SignalRange::Narrow) {
+        config.pixel_range = Some(EncodePixelRange::Limited);
+    }
+}
+
 /// Resolve an automatic backend for one image after probing any requested
 /// effort, since effort/speed gates backend capabilities (such as SVT 10-bit
 /// 4:4:4) without mutating the caller's config before resolution.
@@ -426,6 +442,9 @@ pub(super) fn resolve_backend_for_image_with_effort<'a>(
         .pixels()
         .saturating_mul(u64::from(image.frame_count()));
     let mut probe = config.clone();
+    if image.frame_count() <= 1 {
+        apply_still_format_defaults(&mut probe, image.pixel_format());
+    }
     if let Some(effort) = effort {
         let _ = apply_effort_to(&mut probe, effort, Some(pixels));
     }
@@ -1363,6 +1382,18 @@ impl AvifEncoderConfig {
             zenpixels::Transfer::Pq | zenpixels::Transfer::Hlg(_)
         );
         let animated = image.frame_count() > 1;
+        if !animated
+            && format.range() == Some(zenpixels::SignalRange::Narrow)
+            && !matches!(
+                layout.sample(),
+                zenpixels::SampleType::U8 | zenpixels::SampleType::U16
+            )
+        {
+            return Err(EncodeParamsError::UnsupportedKnob {
+                axis: ResolutionAxis::Custom,
+                detail: "narrow-range AVIF input requires integer RGB or grayscale samples",
+            });
+        }
         if !animated && hdr {
             if !matches!(config.bit_depth, EncodeBitDepth::Auto | EncodeBitDepth::Ten) {
                 adjustments.push(ResolutionAdjustment::Snapped {
@@ -1370,10 +1401,9 @@ impl AvifEncoderConfig {
                     detail: "the AVIF HDR input path codes at 10 bits",
                 });
             }
-            config.bit_depth = EncodeBitDepth::Ten;
         }
-        if !animated && format.range() == Some(zenpixels::SignalRange::Narrow) {
-            config.pixel_range = Some(EncodePixelRange::Limited);
+        if !animated {
+            apply_still_format_defaults(&mut config, format);
         }
         if config.backend_is_automatic() {
             config = resolve_backend_for_image_with_effort(&config, self.controls.effort, image)

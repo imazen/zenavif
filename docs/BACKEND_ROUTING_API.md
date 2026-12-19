@@ -163,6 +163,17 @@ before enabling it in a deployment bake.
 
 ## Corrections and verification
 
+For packed integer still input, the source descriptor's narrow range controls
+sample normalization before encoding. An explicit `EncodePixelRange` controls
+the coded range. When no output range is specified, narrow input defaults to
+limited coded range. The adapter retains full-range alpha. Zenravif's wide
+limited-range path codes YCbCr, and its wide full-range path codes GBR.
+
+The model-backed tuner checks input support and the requested time budget
+before collapsing equivalent operating points. For aliases that fit, it
+uses the lowest estimated runtime. An unmeasured cell cannot satisfy a
+time budget. These estimates do not guarantee a deadline.
+
 The AOM Gray8 regression was reproduced before correction: input 16 displayed
 as 0. The adapter now maps full-range Gray8 to 16..235 luma, matching the stream's
 limited-range flag. An exact displayed-sample gate covers 0/16/64/128/235/255.

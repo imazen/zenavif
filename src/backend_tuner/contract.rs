@@ -802,7 +802,7 @@ mod tests {
     #[test]
     fn out_of_range_values_are_refused() {
         assert!(TuneCell::parse("svt,speed=11").is_err());
-        assert!(TuneCell::parse("svt,chroma=422").is_err(), "no 4:2:2 seam");
+        assert!(TuneCell::parse("svt,chroma=411").is_err());
         assert!(TuneCell::parse("svt,depth=16").is_err());
         assert!(TuneCell::parse("svt,qmmin=16").is_err());
         assert!(

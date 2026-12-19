@@ -493,10 +493,12 @@ impl EncoderConfig {
         // request, which no `ravif::BitDepth` can represent.
         let bit_depth = self.coded_bit_depth_bits(input.input_is_16bit);
 
-        // The 16-bit entry points feed raw RGB planes with an identity
-        // matrix regardless of the configured color model
-        // (encoder.rs encode_rgb16/encode_rgba16).
-        let color_model = if input.input_is_16bit {
+        // The default Zenravif 16-bit path uses identity GBR. Its limited
+        // range path uses BT.601, like the RGB8 adapter.
+        let color_model = if input.input_is_16bit
+            && self.backend == crate::Av1Backend::Zenravif
+            && self.pixel_range != Some(crate::EncodePixelRange::Limited)
+        {
             EncodeColorModel::Rgb
         } else {
             self.color_model

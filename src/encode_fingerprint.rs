@@ -83,6 +83,7 @@ pub(crate) fn fingerprint_for_still(
             config.backend,
             crate::Av1Backend::Zenav1Svt | crate::Av1Backend::Zenav1Aom
         )
+        && config.pixel_range != Some(crate::EncodePixelRange::Limited)
         && config.color_model != EncodeColorModel::Rgb;
     fingerprint_inner(
         config,

@@ -19,7 +19,7 @@
 
 use archmage::prelude::*;
 use imgref::ImgVec;
-use rgb::{RGB8, Rgba};
+use rgb::{RGB8, Rgb, Rgba};
 
 /// Floor of a value that is already known to be **non-negative and finite**,
 /// returned as the integer pixel index plus the f32 fractional remainder.
@@ -1920,6 +1920,28 @@ impl FwdConsts {
             uv_span,
         }
     }
+
+    #[inline(always)]
+    fn color_codes(self, rgb: (f32, f32, f32), inv_max: f32, max: f32, center: f32) -> [u16; 3] {
+        let (r, g, b) = rgb;
+        let (r, g, b) = (r * inv_max, g * inv_max, b * inv_max);
+        let luma = self.kb.mul_add(b, self.kr.mul_add(r, self.kg * g));
+        let quantize = |v: f32| v.clamp(0.0, max).round_ties_even() as u16;
+        [
+            quantize(luma.mul_add(self.y_span, self.y_off)),
+            quantize(((b - luma) * self.inv_ub).mul_add(self.uv_span, center)),
+            quantize(((r - luma) * self.inv_vr).mul_add(self.uv_span, center)),
+        ]
+    }
+}
+
+/// Project full-range RGB16 to limited BT.601 codes for the packed raw-plane
+/// encoder. The caller owns any chroma subsampling.
+pub(crate) fn rgb16_to_limited_yuv(depth: u8) -> impl Fn(Rgb<u16>) -> [u16; 3] {
+    let c = FwdConsts::for_depth(YuvMatrix::Bt601, YuvRange::Limited, depth);
+    let max = ((1u32 << depth) - 1) as f32;
+    let center = (1u32 << (depth - 1)) as f32;
+    move |pixel| c.color_codes(pixel.rgb_f32(), 1.0 / 65535.0, max, center)
 }
 
 /// Convert RGB(A)8 rows to YUV 4:2:0 planes (8-bit). `rgb` is
@@ -2243,23 +2265,8 @@ fn rgbx_to_yuv444_u16_kernel<P: ForwardPixel>(
         let u_out = &mut u_plane[y_pos * width..][..width];
         let v_out = &mut v_plane[y_pos * width..][..width];
         for x in 0..width {
-            let (r, g, b) = src[x].rgb_f32();
-            let rn = r * inv_max;
-            let gn = g * inv_max;
-            let bn = b * inv_max;
-            let yl = c.kb.mul_add(bn, c.kr.mul_add(rn, c.kg * gn));
-            y_out[x] = yl
-                .mul_add(c.y_span, c.y_off)
-                .clamp(0.0, out_max)
-                .round_ties_even() as u16;
-            u_out[x] = ((bn - yl) * c.inv_ub)
-                .mul_add(c.uv_span, uv_center)
-                .clamp(0.0, out_max)
-                .round_ties_even() as u16;
-            v_out[x] = ((rn - yl) * c.inv_vr)
-                .mul_add(c.uv_span, uv_center)
-                .clamp(0.0, out_max)
-                .round_ties_even() as u16;
+            [y_out[x], u_out[x], v_out[x]] =
+                c.color_codes(src[x].rgb_f32(), inv_max, out_max, uv_center);
         }
     }
 }
