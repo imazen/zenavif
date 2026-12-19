@@ -183,7 +183,7 @@ fn encode_frames<F>(
             u16::from(first.color_primaries),
             u16::from(first.transfer_characteristics),
             u16::from(MATRIX_COEFFICIENTS_BT601),
-            true,
+            super::svt_full_range(config),
         );
     mux.set_premultiplied_alpha(
         alpha_seq.is_some() && config.alpha_color_mode == crate::EncodeAlphaMode::Premultiplied,

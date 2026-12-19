@@ -231,8 +231,6 @@ pub use decoder_managed::{AnimationDecoder, ManagedAvifDecoder};
 pub use encode_plan::{
     EncodePlan, PlanInput, SpeedDerived, TilesResolution, quality_for_quantizer,
 };
-#[cfg(feature = "encode-mono")]
-pub use encoder::encode_gray8;
 #[cfg(feature = "encode")]
 pub use encoder::{
     AnimationFrame, AnimationFrame16, AnimationFrameRgba, AnimationFrameRgba16, Av1Backend,
@@ -243,6 +241,8 @@ pub use encoder::{
     encode_animation_rgba8_timed, encode_animation_rgba16, encode_animation_rgba16_timed,
     encode_rgb8, encode_rgb16, encode_rgba8, encode_rgba16,
 };
+#[cfg(feature = "encode-mono")]
+pub use encoder::{encode_gray8, encode_gray16};
 pub use enough::{Stop, StopReason, Unstoppable};
 pub use error::{Error, Result};
 pub use image::{
@@ -254,6 +254,13 @@ pub use image::{
 };
 #[cfg(feature = "zenav1-svt")]
 pub use svt_params::{SvtTune, SvtTuning};
+#[cfg(feature = "zenav1-aom-encode")]
+mod aom_tuning;
+#[cfg(feature = "zenav1-aom-encode")]
+pub use aom_tuning::{AomScreenTrial, AomStillTuning, AomTune};
+/// Supplied AV1 film-grain parameters for the AOM primary image item.
+#[cfg(feature = "zenav1-aom-encode")]
+pub use backend_router::SvtFilmGrainTable as AomFilmGrainTable;
 pub use validation::ValidationError;
 pub use zenpixels::PixelBuf;
 

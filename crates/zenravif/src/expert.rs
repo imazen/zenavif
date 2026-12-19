@@ -55,6 +55,10 @@
 #[non_exhaustive]
 #[derive(Default, Clone, Debug)]
 pub struct InternalParams {
+    /// Shape the primary still's transform search.
+    pub fast_tier_tx: Option<FastTierTx>,
+    /// Enable the 32-pixel partition search with unrestricted four-way trials.
+    pub fast_tier_max32: bool,
     /// Partition block-size search range `(min, max)` in pixels. Each
     /// bound must be one of `{4, 8, 16, 32, 64}` and `min <= max`.
     /// (zenrav1e currently rejects `128` via a `max <= 64×64` debug
@@ -256,4 +260,14 @@ pub struct InternalParams {
     /// built against a zenrav1e without `FrameParameters::frame_hints` can
     /// fail honestly instead of silently double-encoding.
     pub sb_q_scale: Option<Box<[f32]>>,
+}
+
+/// Non-default transform-search configurations for fast still encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FastTierTx {
+    /// Skip transform-size search.
+    Largest,
+    /// Search one size split and the reduced set of transform types.
+    Min,
 }

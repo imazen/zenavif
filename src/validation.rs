@@ -293,13 +293,11 @@ impl crate::EncoderConfig {
         input: crate::encode_plan::PlanInput,
     ) -> Result<(), ValidationError> {
         self.validate_selected()?;
-        // zenravif's 16-bit path is the identity-RGB (GBR) encode, which
-        // has no 4:2:0. The zenav1-svt backend converts 16-bit input to
-        // 10-bit YCbCr 4:2:0 instead, so the pair is exactly its shape.
-        // The zenav1-aom backend converts 16-bit input the same way
-        // (YCbCr 4:2:0, 8/10/12-bit), so the pair is its shape too.
+        // The full-range Zenravif 16-bit path codes identity RGB. Its
+        // limited-range path converts to YCbCr and supports 4:2:0.
         if input.input_is_16bit
             && self.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv420
+            && self.pixel_range != Some(crate::EncodePixelRange::Limited)
             && self.backend != crate::Av1Backend::Zenav1Svt
             && self.backend != crate::Av1Backend::Zenav1Aom
         {
@@ -488,12 +486,25 @@ impl crate::EncoderConfig {
         // zenravif rejects the pair at encode time
         // (encode_raw_planes_internal: Error::Unsupported). Mirror of
         // zenravif 0.1.3 Encoder::validate.
-        if self.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv420
+        if self.chroma_subsampling != crate::EncodeChromaSubsampling::Yuv444
             && self.color_model == crate::EncodeColorModel::Rgb
         {
             return Err(ValidationError::MutuallyExclusive {
-                a: "chroma_subsampling=Yuv420",
+                a: if self.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv420 {
+                    "chroma_subsampling=Yuv420"
+                } else {
+                    "chroma_subsampling=Yuv422"
+                },
                 b: "color_model=Rgb",
+            });
+        }
+        if self.color_model == crate::EncodeColorModel::Rgb
+            && self.pixel_range == Some(crate::EncodePixelRange::Limited)
+        {
+            return Err(ValidationError::BackendUnsupportedParam {
+                backend: "Av1Backend::Zenravif",
+                param: "pixel_range=Limited",
+                detail: "RGB identity requires full pixel range",
             });
         }
         Ok(())
@@ -564,11 +575,13 @@ impl crate::EncoderConfig {
                 detail: "identity/RGB requires Yuv444 subsampling",
             });
         }
-        if self.pixel_range == Some(crate::EncodePixelRange::Limited) {
+        if self.pixel_range == Some(crate::EncodePixelRange::Limited)
+            && self.color_model == crate::EncodeColorModel::Rgb
+        {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: BACKEND,
                 param: "pixel_range=Limited",
-                detail: "the zenav1-svt sequence header signals full range only",
+                detail: "SVT RGB identity requires full pixel range",
             });
         }
 

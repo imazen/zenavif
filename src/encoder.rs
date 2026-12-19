@@ -164,16 +164,29 @@ pub enum EncodeAlphaMode {
 /// this one mirrors H.273's `video_full_range_flag`, which is a single bit, so
 /// the domain is genuinely closed and forcing a `_` arm on every consumer
 /// would buy nothing.
+/// Coded sample range for the AV1 bitstream and AVIF `colr` box.
+///
+/// The pixel entry points (`encode_rgb8`, `encode_rgba8`, `encode_rgb16`,
+/// `encode_rgba16`, `encode_gray8`, `encode_gray16`) always interpret their
+/// typed input buffers as full-range samples (`0..=255` or `0..=65535`).
+/// This setting selects the **coded output range** written to the AV1 stream
+/// and container signaling (`color_range`):
+/// - [`Self::Full`]: full-range coded samples (`0..=255` / `0..=1023` / `0..=4095`).
+/// - [`Self::Limited`]: converts full-range inputs into ITU-R studio swing
+///   (`16..=235` luma, `16..=240` chroma at 8-bit, scaled by `1 << (depth - 8)`
+///   at 10/12-bit) and signals `color_range = 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     feature = "routing-replay",
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub enum EncodePixelRange {
-    /// Full range (0–255 / 0–1023). Default.
+    /// Full coded range (0–255 / 0–1023 / 0–4095). Default.
     #[default]
     Full,
-    /// Limited/narrow range (16–235 / 64–940). For broadcast/studio content.
+    /// Limited/studio coded range (16–235 luma, 16–240 chroma at 8-bit;
+    /// 64–940 / 64–960 at 10-bit). Converts full-range inputs to studio levels
+    /// and signals `color_range = 0`.
     Limited,
 }
 
@@ -189,8 +202,8 @@ pub enum EncodePixelRange {
 /// [`EncoderConfig::validate`] rejects the pair and the encoder errors
 /// at encode time.
 /// `#[non_exhaustive]` (0.2.0): AV1 has 4:4:4, 4:2:2, 4:2:0 and 4:0:0 and
-/// this enum names two of them, so the set will grow. Downstream exhaustive
-/// matches need a `_` arm.
+/// Grayscale uses a separate input path. Downstream exhaustive matches need
+/// a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 #[cfg_attr(
@@ -204,6 +217,8 @@ pub enum EncodeChromaSubsampling {
     /// Quarter-resolution chroma (4:2:0). Smaller files on photographic
     /// content; not recommended for text or sharp synthetic edges.
     Yuv420,
+    /// Half-width, full-height chroma (4:2:2), available on the AOM still path.
+    Yuv422,
 }
 
 /// Mastering display metadata for HDR encoding (SMPTE ST 2086).
@@ -295,8 +310,8 @@ pub enum Av1Backend {
     /// independently coded sync samples at both supported depths. Tune it
     /// with [`EncoderConfig::with_svt_tuning`]. It codes no 12-bit color:
     /// select [`Av1Backend::Zenravif`] or [`Av1Backend::Zenav1Aom`] for that.
-    /// 10-bit 4:4:4 needs wrapper speed <= 6, and lossless needs the RGB
-    /// identity model at 4:4:4; 4:4:4 animation is not wired.
+    /// The selected SVT port determines the 10-bit 4:4:4 still presets.
+    /// RGB lossless uses identity at 4:4:4. Animation uses 4:2:0.
     /// [`EncoderConfig::validate`] rejects configs outside this scope.
     Zenav1Svt,
     /// zenav1-aom (pure Rust libaom port) — EXPERIMENTAL, behind the
@@ -386,6 +401,12 @@ pub struct EncoderConfig {
     pub(crate) speed: u8,
     #[cfg(feature = "zenav1-aom-encode")]
     pub(crate) aom_disable_restoration: Option<bool>,
+    #[cfg(feature = "zenav1-aom-encode")]
+    pub(crate) aom_tuning: crate::AomStillTuning,
+    #[cfg(feature = "zenav1-aom-encode")]
+    pub(crate) aom_disable_cdef: bool,
+    #[cfg(feature = "zenav1-aom-encode")]
+    pub(crate) aom_film_grain: Option<Box<crate::AomFilmGrainTable>>,
     pub(crate) alpha_quality: Option<f32>,
     pub(crate) bit_depth: EncodeBitDepth,
     pub(crate) color_model: EncodeColorModel,
@@ -477,17 +498,12 @@ pub struct EncoderConfig {
     /// Override trellis quantization (Viterbi DP)
     #[cfg(feature = "encode-imazen")]
     pub(crate) trellis: Option<bool>,
-    /// Palette-mode preference for the AV1 screen-content palette tool
-    /// (imazen/zenrav1e fork). `None` = encoder default. RELEASE-GATED:
-    /// stored + introspectable today, applied at the zenrav1e-past-0.1.4
-    /// dep bump — see `src/palette_gate.rs` module docs.
+    /// Palette-mode preference for the Zenravif primary still image.
     #[cfg(feature = "encode-imazen")]
     pub(crate) palette_preference: Option<crate::palette_gate::PalettePreference>,
     /// Per-image fast-tier search budgets (tx + partition heads,
     /// FAST_TIER_PARITY P2). `None` = the speed table's globals.
-    /// RELEASE-GATED like `palette_preference`: stored + introspectable
-    /// today, applied at the zenrav1e-past-0.1.4 dep bump (needs the
-    /// zenravif expert tx/prune passthroughs — see `src/fast_heads.rs`).
+    /// Stored for tooling until the Zenravif tx/prune overrides are wired.
     #[cfg(feature = "encode-imazen")]
     pub(crate) fast_tier_budgets: Option<crate::fast_heads::FastTierBudgets>,
     /// Per-64×64-superblock AC quantizer scale map for the color encode
@@ -531,6 +547,12 @@ impl Default for EncoderConfig {
             speed: 4,
             #[cfg(feature = "zenav1-aom-encode")]
             aom_disable_restoration: None,
+            #[cfg(feature = "zenav1-aom-encode")]
+            aom_tuning: crate::AomStillTuning::default(),
+            #[cfg(feature = "zenav1-aom-encode")]
+            aom_disable_cdef: false,
+            #[cfg(feature = "zenav1-aom-encode")]
+            aom_film_grain: None,
             alpha_quality: None,
             bit_depth: EncodeBitDepth::default(),
             color_model: EncodeColorModel::default(),
@@ -598,6 +620,27 @@ impl Default for EncoderConfig {
 }
 
 impl EncoderConfig {
+    /// Set optional AOM controls for the primary item of a still image.
+    #[cfg(feature = "zenav1-aom-encode")]
+    pub fn with_aom_tuning(mut self, tuning: crate::AomStillTuning) -> Self {
+        self.aom_tuning = tuning;
+        self
+    }
+
+    /// Attach a supplied AV1 film-grain table to the AOM primary item.
+    /// The table describes decoder-side synthesis.
+    #[cfg(feature = "zenav1-aom-encode")]
+    pub fn with_aom_film_grain(mut self, table: Option<crate::AomFilmGrainTable>) -> Self {
+        self.aom_film_grain = table.filter(|table| table.apply_grain).map(Box::new);
+        self
+    }
+
+    /// Return the requested AOM still controls.
+    #[cfg(feature = "zenav1-aom-encode")]
+    pub fn aom_tuning(&self) -> crate::AomStillTuning {
+        self.aom_tuning
+    }
+
     /// Configure C film-grain modeling or a supplied table on the primary SVT
     /// color stream. Auxiliary alpha stays ungrained. Automatic routes require
     /// SVT when these controls are set; monochrome refuses enabled grain.
@@ -642,7 +685,7 @@ impl EncoderConfig {
     /// [`Av1Backend::Zenav1Aom`] (with `zenav1-aom-encode`, stills only) and
     /// then [`Av1Backend::Zenravif`] when the request needs something SVT
     /// cannot code yet: 12-bit color, lossless without the RGB identity
-    /// model at 4:4:4, 10-bit 4:4:4 at speeds above 6, 4:4:4 animation,
+    /// model at 4:4:4, 4:4:4 animation,
     /// zenravif-only controls and similar. SVT-only controls
     /// ([`Self::with_svt_tuning`], film grain) keep an automatic request on
     /// SVT. Target-quality, two-pass and auto-tune encodes, which are
@@ -760,6 +803,10 @@ impl EncoderConfig {
     /// Lossy encodes always run the configured speed.
     pub fn speed(mut self, speed: u8) -> Self {
         self.speed = speed;
+        #[cfg(feature = "zenav1-svt")]
+        {
+            self.svt_route_preset = None;
+        }
         self
     }
 
@@ -916,10 +963,16 @@ impl EncoderConfig {
         self
     }
 
-    /// Set pixel value range for AV1 encoding.
+    /// Set the coded AV1 pixel range (`color_range` signaling and sample swing).
     ///
-    /// Default is full range. Use limited/narrow range for broadcast content
-    /// that already uses studio levels (16–235 for 8-bit, 64–940 for 10-bit).
+    /// Typed pixel entry points (`encode_rgb8`, `encode_rgba8`, `encode_rgb16`,
+    /// `encode_rgba16`, `encode_gray8`, `encode_gray16`) always take full-range
+    /// input samples (`0..=255` or `0..=65535`). Selecting
+    /// [`EncodePixelRange::Limited`] converts full-range YCbCr/luma samples
+    /// into ITU-R studio swing (16–235 luma / 16–240 chroma at 8-bit, scaled
+    /// by `1 << (depth - 8)` at 10/12-bit) and sets `color_range = 0` in both
+    /// the AV1 sequence header and the AVIF `colr` box. RGB identity encoding
+    /// requires [`EncodePixelRange::Full`].
     pub fn pixel_range(mut self, range: EncodePixelRange) -> Self {
         self.pixel_range = Some(range);
         self
@@ -1185,17 +1238,9 @@ impl EncoderConfig {
         self
     }
 
-    /// Palette-mode preference for the AV1 screen-content palette tool.
-    /// `None` = encoder default. Set automatically by
-    /// [`Self::auto_tune`] via the deterministic
-    /// [`crate::palette_gate::palette_gate`] descriptor rule, or manually.
-    ///
-    /// **RELEASE-GATED**: registry `zenrav1e` 0.1.4 has no palette tool, so
-    /// the stored preference is not yet forwarded to the encoder — the
-    /// forwarding line in `build_ravif_encoder` is commented until the
-    /// zenravif → zenrav1e dep chain bumps past 0.1.4 (see
-    /// `src/palette_gate.rs` docs + the CLAUDE.md dep-bump checklist).
-    #[doc(hidden)]
+    /// Chooses Zenravif's AV1 palette search for the primary still image.
+    /// `None` uses the encoder preset. The auxiliary alpha image retains
+    /// its separate preset.
     #[cfg(feature = "encode-imazen")]
     pub fn with_palette_preference(
         mut self,
@@ -1217,10 +1262,7 @@ impl EncoderConfig {
     /// [`Self::auto_tune`] via the [`crate::fast_heads`] descriptor rules,
     /// or manually.
     ///
-    /// **RELEASE-GATED**: registry `zenrav1e` 0.1.4 has none of the
-    /// underlying knobs; the stored budgets are not yet forwarded to the
-    /// encoder (see `src/fast_heads.rs` module docs + the CLAUDE.md
-    /// dep-bump checklist).
+    /// Non-default budgets apply to the primary lossy Zenravif still.
     #[doc(hidden)]
     #[cfg(feature = "encode-imazen")]
     pub fn with_fast_tier_budgets(
@@ -1418,6 +1460,11 @@ fn build_ravif_encoder<'a>(
         .with_chroma_subsampling(match config.chroma_subsampling {
             EncodeChromaSubsampling::Yuv444 => ravif::ChromaSubsampling::Yuv444,
             EncodeChromaSubsampling::Yuv420 => ravif::ChromaSubsampling::Yuv420,
+            EncodeChromaSubsampling::Yuv422 => {
+                return Err(at!(Error::Unsupported(
+                    "Zenravif requires 4:2:0 or 4:4:4 chroma",
+                )));
+            }
         })
         .with_alpha_color_mode(match config.alpha_color_mode {
             EncodeAlphaMode::UnassociatedClean => ravif::AlphaColorMode::UnassociatedClean,
@@ -1537,6 +1584,16 @@ fn build_ravif_encoder<'a>(
             // outside the defining crate.
             let mut params = ravif::expert::InternalParams::default();
             params.lrf = config.override_lrf;
+            if let Some(budgets) = config.fast_tier_budgets {
+                use crate::fast_heads::{PartitionBudget, TxBudget};
+                use ravif::expert::FastTierTx;
+                params.fast_tier_tx = match budgets.tx {
+                    TxBudget::Largest => Some(FastTierTx::Largest),
+                    TxBudget::Size1 => None,
+                    TxBudget::Min => Some(FastTierTx::Min),
+                };
+                params.fast_tier_max32 = budgets.partition == PartitionBudget::Max32;
+            }
             #[cfg(feature = "__expert")]
             {
                 params.partition_range = config.override_partition_range;
@@ -1553,19 +1610,14 @@ fn build_ravif_encoder<'a>(
         if let Some(t) = config.trellis {
             enc = enc.with_trellis(t);
         }
-        // UNCOMMENT at the zenrav1e dep bump (the palette tool lands
-        // post-0.1.4, zenrav1e@68a8d81f..df27117c; ravif gains the
-        // pass-through builder then — see src/palette_gate.rs + CLAUDE.md
-        // "Known Bugs" dep-bump checklist). Until then the preference is
-        // stored/introspectable but not forwarded:
-        // if let Some(pref) = config.palette_preference {
-        //     enc = enc.with_palette(match pref {
-        //         crate::palette_gate::PalettePreference::Auto => ravif::PaletteMode::Auto,
-        //         crate::palette_gate::PalettePreference::Always => ravif::PaletteMode::Always,
-        //         crate::palette_gate::PalettePreference::Off => ravif::PaletteMode::Off,
-        //     });
-        // }
-        let _ = &config.palette_preference; // release-gated; silence unused-field until the bump
+        if let Some(pref) = config.palette_preference {
+            use crate::palette_gate::PalettePreference;
+            enc = enc.with_palette(match pref {
+                PalettePreference::Auto => ravif::PaletteMode::Auto,
+                PalettePreference::Always => ravif::PaletteMode::Always,
+                PalettePreference::Off => ravif::PaletteMode::Off,
+            });
+        }
     }
     // Forward pulse (preferred, carries superblock progress + cancellation)
     // or stop token for per-superblock cooperative cancellation.
@@ -1575,6 +1627,46 @@ fn build_ravif_encoder<'a>(
         enc = enc.with_stop(stop);
     }
     Ok(enc)
+}
+
+#[cfg(any(feature = "zenav1-aom-encode", feature = "zenav1-svt"))]
+pub(crate) fn associated_color<P>(
+    image: ImgRef<'_, Rgba<P>>,
+    mode: EncodeAlphaMode,
+    stop: &almost_enough::StopToken,
+    scale: impl Fn(P, P) -> P,
+) -> Result<Option<Vec<Rgba<P>>>>
+where
+    P: Copy,
+{
+    if mode != EncodeAlphaMode::Premultiplied {
+        return Ok(None);
+    }
+    let size = image
+        .width()
+        .checked_mul(image.height())
+        .ok_or_else(|| at!(Error::InvalidParameters("RGBA dimensions overflow".into())))?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(size)
+        .map_err(|_| at!(Error::OutOfMemory))?;
+    for row in image.rows() {
+        stop.check().map_err(|e| at!(Error::from(e)))?;
+        output.extend(
+            row.iter()
+                .map(|p| Rgba::new(scale(p.r, p.a), scale(p.g, p.a), scale(p.b, p.a), p.a)),
+        );
+    }
+    Ok(Some(output))
+}
+
+#[cfg(any(feature = "zenav1-aom-encode", feature = "zenav1-svt"))]
+pub(crate) fn associate_u8(c: u8, a: u8) -> u8 {
+    ((u16::from(c) * u16::from(a) + 127) / 255) as u8
+}
+
+pub(crate) fn associate_u16(c: u16, a: u16) -> u16 {
+    ((u32::from(c) * u32::from(a) + 32767) / 65535) as u16
 }
 
 /// Encode an 8-bit RGB image to AVIF.
@@ -1788,6 +1880,82 @@ pub(crate) fn encode_gray8_with_pulse(
     })
 }
 
+/// Encode 16-bit grayscale samples as a monochrome AVIF.
+#[cfg(feature = "encode-mono")]
+pub fn encode_gray16(
+    img: ImgRef<'_, u16>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+) -> Result<EncodedImage> {
+    encode_gray16_with_pulse(img, config, stop, None)
+}
+
+#[cfg(feature = "encode-mono")]
+pub(crate) fn encode_gray16_with_pulse(
+    img: ImgRef<'_, u16>,
+    config: &EncoderConfig,
+    stop: almost_enough::StopToken,
+    pulse: Option<&zencodec::SharedPulse>,
+) -> Result<EncodedImage> {
+    let (width, height) = (img.width(), img.height());
+    let input = crate::backend_router::StillInput::Gray16 {
+        width: dim_u32(width),
+        height: dim_u32(height),
+    };
+    let config = &*crate::backend_router::resolve_still_backend(config, input);
+    config
+        .validate_still_input(input)
+        .map_err(|e| at!(Error::InvalidParameters(e.to_string())))?;
+    stop.check().map_err(|e| at!(Error::from(e)))?;
+    let depth = config.coded_bit_depth_bits(true);
+    #[cfg_attr(not(feature = "zenav1-aom-encode"), allow(unused_mut))]
+    let mut full = config.pixel_range != Some(EncodePixelRange::Limited);
+    #[cfg(feature = "zenav1-aom-encode")]
+    if config.backend == Av1Backend::Zenav1Aom {
+        full = crate::encoder_aom::wants_full_range(config);
+    }
+    let map = |value| {
+        if full {
+            crate::convert::scale_from_u16(value, depth)
+        } else {
+            let shift = depth - 8;
+            (16 << shift) + ((u32::from(value) * (219 << shift) + 32767) / 65535) as u16
+        }
+    };
+    let mut codes = crate::alloc_util::vec_with_capacity(
+        crate::alloc_util::AllocPref::Fallible,
+        true,
+        width
+            .checked_mul(height)
+            .ok_or_else(|| at!(Error::InvalidParameters("luma dimensions overflow".into())))?,
+    )?;
+    for row in img.rows() {
+        stop.check().map_err(|e| at!(Error::from(e)))?;
+        codes.extend(row.iter().copied().map(map));
+    }
+    match config.backend {
+        #[cfg(feature = "zenav1-aom-encode")]
+        Av1Backend::Zenav1Aom => crate::encoder_aom::encode_gray_codes(
+            &codes, width, height, depth, config, &stop, pulse,
+        ),
+        #[cfg(feature = "zenav1-svt")]
+        Av1Backend::Zenav1Svt => crate::encoder_svt_rs::encode_gray_codes(
+            &codes, width, height, depth, config, &stop, pulse,
+        ),
+        _ => {
+            let result = build_ravif_encoder(config, stop, true, pulse)?
+                .encode_gray_codes(width, height, codes.into_iter())
+                .map_err_at(error_from_ravif)
+                .at_crate(crate::at_crate_info())?;
+            Ok(EncodedImage {
+                avif_file: result.avif_file,
+                color_byte_size: result.color_byte_size,
+                alpha_byte_size: result.alpha_byte_size,
+            })
+        }
+    }
+}
+
 /// Encode an 8-bit RGBA image to AVIF.
 ///
 /// Like [`encode_rgb8`], this default path carries the automatic RD-vs-time
@@ -1822,9 +1990,9 @@ pub(crate) fn encode_rgba8_with_pulse(
             height: dim_u32(img.height()),
         },
     );
-    // Skip the probe machinery for the zenav1-svt backend: `encode_rgba8_once`
-    // dispatches it directly (no monotonicity-probe support there).
-    if config.backend == Av1Backend::Zenav1Svt {
+    // Skip the Zenravif monotonicity probe for SVT and AOM: `encode_rgba8_once`
+    // dispatches them directly (matching `encode_rgb8_with_pulse`).
+    if config.backend == Av1Backend::Zenav1Svt || config.backend == Av1Backend::Zenav1Aom {
         return encode_rgba8_once_with_pulse(img, config, stop, pulse);
     }
     #[cfg(all(feature = "target-quality", feature = "auto-tune"))]
@@ -1901,6 +2069,31 @@ pub(crate) fn encode_rgba8_once_with_pulse(
     })
 }
 
+fn ravif_rgb16_color(
+    config: &EncoderConfig,
+    depth: u8,
+) -> (
+    ravif::PixelRange,
+    ravif::MatrixCoefficients,
+    impl Fn(Rgb<u16>) -> [u16; 3],
+) {
+    let limited = config.pixel_range == Some(EncodePixelRange::Limited);
+    let (range, matrix) = if limited {
+        (ravif::PixelRange::Limited, ravif::MatrixCoefficients::BT601)
+    } else {
+        (ravif::PixelRange::Full, ravif::MatrixCoefficients::Identity)
+    };
+    let yuv = crate::yuv_convert::rgb16_to_limited_yuv(depth);
+    let convert = move |p: Rgb<u16>| {
+        if limited {
+            yuv(p)
+        } else {
+            [p.g, p.b, p.r].map(|v| crate::convert::scale_from_u16(v, depth))
+        }
+    };
+    (range, matrix, convert)
+}
+
 /// Encode a 16-bit RGB image to AVIF (10-bit AV1 by default)
 ///
 /// Input values should be in full u16 range (0–65535), in the image's native
@@ -1944,7 +2137,6 @@ pub(crate) fn encode_rgb16_with_pulse(
             height: dim_u32(img.height()),
         },
     );
-    use crate::convert::{narrow_to_u8, scale_from_u16};
     crate::backend_router::validate_adapter_controls(
         config,
         crate::backend_router::StillInput::Rgb16 {
@@ -1987,10 +2179,6 @@ pub(crate) fn encode_rgb16_with_pulse(
     // the same order via `rgb_to_10_bit_gbr`). Feeding [r,g,b] here was
     // issue #14: every 16-bit encode channel-rotated for conforming
     // decoders. Pinned by tests/identity_roundtrip.rs.
-    let pixel_range = match config.pixel_range {
-        Some(EncodePixelRange::Limited) => ravif::PixelRange::Limited,
-        _ => ravif::PixelRange::Full,
-    };
     // `config.bit_depth` is HONOURED here, not assumed. An explicit
     // `EncodeBitDepth::Eight` narrows this 16-bit buffer to an 8-bit coded
     // stream; before this branch existed the request was silently coded at
@@ -2002,11 +2190,12 @@ pub(crate) fn encode_rgb16_with_pulse(
     // `Auto` keeps its documented contract (16-bit input -> 10-bit AV1), so
     // the default path through here is byte-for-byte what it always was.
     let depth = config.coded_bit_depth_bits(true);
+    let (pixel_range, matrix, convert) = ravif_rgb16_color(config, depth);
     let result = match resolve_coded_bit_depth(config, true) {
         ravif::BitDepth::Eight => {
             let pixels: Vec<[u8; 3]> = img
                 .pixels()
-                .map(|p| [narrow_to_u8(p.g), narrow_to_u8(p.b), narrow_to_u8(p.r)])
+                .map(|p| convert(p).map(|code| code as u8))
                 .collect();
             enc.encode_raw_planes_8_bit(
                 width,
@@ -2014,20 +2203,11 @@ pub(crate) fn encode_rgb16_with_pulse(
                 pixels,
                 None::<std::iter::Empty<u8>>,
                 pixel_range,
-                ravif::MatrixCoefficients::Identity,
+                matrix,
             )
         }
         _ => {
-            let pixels: Vec<[u16; 3]> = img
-                .pixels()
-                .map(|p| {
-                    [
-                        scale_from_u16(p.g, depth),
-                        scale_from_u16(p.b, depth),
-                        scale_from_u16(p.r, depth),
-                    ]
-                })
-                .collect();
+            let pixels: Vec<[u16; 3]> = img.pixels().map(convert).collect();
             if depth == 12 {
                 enc.encode_raw_planes_12_bit(
                     width,
@@ -2035,7 +2215,7 @@ pub(crate) fn encode_rgb16_with_pulse(
                     pixels,
                     None::<std::iter::Empty<u16>>,
                     pixel_range,
-                    ravif::MatrixCoefficients::Identity,
+                    matrix,
                 )
             } else {
                 enc.encode_raw_planes_10_bit(
@@ -2044,7 +2224,7 @@ pub(crate) fn encode_rgb16_with_pulse(
                     pixels,
                     None::<std::iter::Empty<u16>>,
                     pixel_range,
-                    ravif::MatrixCoefficients::Identity,
+                    matrix,
                 )
             }
         }
@@ -2092,7 +2272,6 @@ pub(crate) fn encode_rgba16_with_pulse(
             height: dim_u32(img.height()),
         },
     );
-    use crate::convert::{narrow_to_u8, scale_from_u16};
     crate::backend_router::validate_adapter_controls(
         config,
         crate::backend_router::StillInput::Rgba16 {
@@ -2125,56 +2304,37 @@ pub(crate) fn encode_rgba16_with_pulse(
     let enc = build_ravif_encoder(config, stop, true, pulse)?;
     let width = img.width();
     let height = img.height();
-    // GBR plane order under identity signaling — see encode_rgb16.
-    let pixel_range = match config.pixel_range {
-        Some(EncodePixelRange::Limited) => ravif::PixelRange::Limited,
-        _ => ravif::PixelRange::Full,
-    };
     // Raw-plane APIs require associated color when the output signals premultiplication.
     // Associate in the full input domain before narrowing, preserving opaque endpoints.
     let color = |v: u16, a: u16| {
         if config.alpha_color_mode == EncodeAlphaMode::Premultiplied {
-            ((u32::from(v) * u32::from(a) + 32767) / 65535) as u16
+            associate_u16(v, a)
         } else {
             v
         }
     };
+    let prepare = |p: Rgba<u16>| Rgb::new(color(p.r, p.a), color(p.g, p.a), color(p.b, p.a));
     // Honours `config.bit_depth` for colour AND alpha — see encode_rgb16.
     let depth = config.coded_bit_depth_bits(true);
+    let (pixel_range, matrix, convert) = ravif_rgb16_color(config, depth);
     let result = match resolve_coded_bit_depth(config, true) {
         ravif::BitDepth::Eight => {
             let pixels: Vec<[u8; 3]> = img
                 .pixels()
-                .map(|p| {
-                    [
-                        narrow_to_u8(color(p.g, p.a)),
-                        narrow_to_u8(color(p.b, p.a)),
-                        narrow_to_u8(color(p.r, p.a)),
-                    ]
-                })
+                .map(|p| convert(prepare(p)).map(|code| code as u8))
                 .collect();
-            let alpha: Vec<u8> = img.pixels().map(|p| narrow_to_u8(p.a)).collect();
-            enc.encode_raw_planes_8_bit(
-                width,
-                height,
-                pixels,
-                Some(alpha),
-                pixel_range,
-                ravif::MatrixCoefficients::Identity,
-            )
+            let alpha: Vec<u8> = img
+                .pixels()
+                .map(|p| crate::convert::narrow_to_u8(p.a))
+                .collect();
+            enc.encode_raw_planes_8_bit(width, height, pixels, Some(alpha), pixel_range, matrix)
         }
         _ => {
-            let pixels: Vec<[u16; 3]> = img
+            let pixels: Vec<[u16; 3]> = img.pixels().map(|p| convert(prepare(p))).collect();
+            let alpha: Vec<u16> = img
                 .pixels()
-                .map(|p| {
-                    [
-                        scale_from_u16(color(p.g, p.a), depth),
-                        scale_from_u16(color(p.b, p.a), depth),
-                        scale_from_u16(color(p.r, p.a), depth),
-                    ]
-                })
+                .map(|p| crate::convert::scale_from_u16(p.a, depth))
                 .collect();
-            let alpha: Vec<u16> = img.pixels().map(|p| scale_from_u16(p.a, depth)).collect();
             if depth == 12 {
                 enc.encode_raw_planes_12_bit(
                     width,
@@ -2182,7 +2342,7 @@ pub(crate) fn encode_rgba16_with_pulse(
                     pixels,
                     Some(alpha),
                     pixel_range,
-                    ravif::MatrixCoefficients::Identity,
+                    matrix,
                 )
             } else {
                 enc.encode_raw_planes_10_bit(
@@ -2191,7 +2351,7 @@ pub(crate) fn encode_rgba16_with_pulse(
                     pixels,
                     Some(alpha),
                     pixel_range,
-                    ravif::MatrixCoefficients::Identity,
+                    matrix,
                 )
             }
         }
@@ -2394,8 +2554,8 @@ fn encode_animation_rgb8_inner<F: AnimationInput<RGB8>>(
         return Ok(result);
     }
     reject_svt_rs_backend(config, "animation encoding")?;
-    crate::backend_router::reject_foreign_svt_controls(config)
-        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
+    crate::backend_router::reject_foreign_native_controls(config)
+        .and_then(|()| crate::backend_router::check_zenravif_animation_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(false) > 8 {
         let converted = map_animation_frames(frames, |f| {
@@ -2526,8 +2686,8 @@ fn encode_animation_rgba8_inner<F: AnimationInput<RGBA8>>(
         return Ok(result);
     }
     reject_svt_rs_backend(config, "animation encoding")?;
-    crate::backend_router::reject_foreign_svt_controls(config)
-        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
+    crate::backend_router::reject_foreign_native_controls(config)
+        .and_then(|()| crate::backend_router::check_zenravif_animation_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(false) > 8 {
         let converted = map_animation_frames(frames, |f| {
@@ -2682,8 +2842,8 @@ fn encode_animation_rgb16_inner<F: AnimationInput<RGB16>>(
         return Ok(result);
     }
     reject_svt_rs_backend(config, "animation encoding")?;
-    crate::backend_router::reject_foreign_svt_controls(config)
-        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
+    crate::backend_router::reject_foreign_native_controls(config)
+        .and_then(|()| crate::backend_router::check_zenravif_animation_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(true) == 8 {
         let converted = map_animation_frames(frames, |f| {
@@ -2828,8 +2988,8 @@ fn encode_animation_rgba16_inner<F: AnimationInput<RGBA16>>(
         return Ok(result);
     }
     reject_svt_rs_backend(config, "animation encoding")?;
-    crate::backend_router::reject_foreign_svt_controls(config)
-        .and_then(|()| crate::backend_router::reject_foreign_zenravif_controls(config))
+    crate::backend_router::reject_foreign_native_controls(config)
+        .and_then(|()| crate::backend_router::check_zenravif_animation_controls(config))
         .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
     if config.coded_bit_depth_bits(true) == 8 {
         let converted = map_animation_frames(frames, |f| {

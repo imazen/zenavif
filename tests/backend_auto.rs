@@ -231,18 +231,60 @@ fn aom_configuration_refusals_are_owned_errors() {
     );
 }
 
-/// AOM codes straight alpha only; premultiplied requests are refused, and an
-/// automatic request goes elsewhere.
+/// The stored associated samples and the AVIF association flag must agree.
 #[cfg(feature = "zenav1-aom-encode")]
 #[test]
-fn aom_refuses_premultiplied_alpha_instead_of_coding_it_straight() {
-    let img = Img::new(vec![Rgba::new(40u8, 80, 120, 128); 16 * 16], 16, 16);
-    let premultiplied = EncoderConfig::new()
+fn aom_encodes_associated_alpha_instead_of_only_signaling_it() {
+    use crate::pixel_support::BufTestExt as _;
+    use zenavif::{EncodeAlphaMode, EncodeBitDepth, EncodeColorModel};
+    let base = EncoderConfig::new()
         .backend(Av1Backend::Zenav1Aom)
-        .alpha_color_mode(zenavif::EncodeAlphaMode::Premultiplied);
-    assert!(zenavif::encode_rgba8(img.as_ref(), &premultiplied, stop()).is_err());
-    let straight = EncoderConfig::new().backend(Av1Backend::Zenav1Aom);
-    zenavif::encode_rgba8(img.as_ref(), &straight, stop()).unwrap();
+        .quality(100.0)
+        .color_model(EncodeColorModel::Rgb)
+        .alpha_color_mode(EncodeAlphaMode::Premultiplied);
+    let img = Img::new(vec![Rgba::new(40u8, 80, 120, 128); 19 * 17], 19, 17);
+    let out = zenavif::encode_rgba8(img.as_ref(), &base, stop()).unwrap();
+    let decoded = zenavif::decode(&out.avif_file).unwrap();
+    assert!(
+        decoded
+            .try_as_imgref::<Rgba<u8>>()
+            .unwrap()
+            .pixels()
+            .all(|p| p == Rgba::new(40, 80, 120, 128))
+    );
+    assert!(
+        zenavif::encode_rgba8(img.as_ref(), &base.clone().with_lossless(true), stop()).is_err()
+    );
+    let img = Img::new(
+        vec![Rgba::new(40u16 * 257, 80 * 257, 120 * 257, 32776); 19 * 17],
+        19,
+        17,
+    );
+    let high = zenavif::encode_rgba16(
+        img.as_ref(),
+        &base.bit_depth(EncodeBitDepth::Twelve),
+        stop(),
+    )
+    .unwrap();
+    let decoded = zenavif::decode(&high.avif_file).unwrap();
+    assert!(
+        decoded
+            .try_as_imgref::<Rgba<u16>>()
+            .unwrap()
+            .pixels()
+            .all(|p| p.r.abs_diff(40 * 257) <= 32
+                && p.g.abs_diff(80 * 257) <= 32
+                && p.b.abs_diff(120 * 257) <= 32
+                && p.a.abs_diff(32776) <= 16)
+    );
+    if let Some(dir) = std::env::var_os("AVIF_WRAPPER_ORACLE_OUT") {
+        for (name, bytes) in [
+            ("aom-premult-8.avif", out.avif_file),
+            ("aom-premult-12.avif", high.avif_file),
+        ] {
+            std::fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
+        }
+    }
 }
 
 /// Lossless 12-bit identity encodes from 16-bit input narrow to the nearest

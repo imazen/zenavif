@@ -549,10 +549,12 @@ impl AvifAnimationFrameEncoder {
             (self.canvas_width, self.canvas_height, self.pixel_format)
         {
             if self.config.backend_is_automatic() {
-                // Resolve before effort, whose meaning depends on the backend.
+                // Probe effort on a scratch clone before resolving the backend so
+                // pre-resolution speed/preset mutations do not leak into `self.config`.
+                let mut probe = self.config.clone();
                 if let Some(effort) = self.controls.effort {
                     let _ = super::operating_point::apply_effort_to(
-                        &mut self.config,
+                        &mut probe,
                         effort,
                         Some(
                             u64::from(w)
@@ -568,8 +570,7 @@ impl AvifAnimationFrameEncoder {
                     input_has_alpha: fmt.order().has_alpha_slot(),
                 };
                 let backend =
-                    crate::backend_router::resolve_animation_backend(&self.config, Some(shape))
-                        .backend;
+                    crate::backend_router::resolve_animation_backend(&probe, Some(shape)).backend;
                 self.config.backend = backend;
                 self.config.backend_explicit = true;
             }

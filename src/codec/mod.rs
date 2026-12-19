@@ -60,6 +60,8 @@ mod inventory;
 pub(crate) mod negotiate;
 #[cfg(feature = "encode")]
 mod operating_point;
+#[cfg(feature = "auto-tune")]
+pub(crate) use operating_point::apply_effort_to;
 pub(crate) mod orientation;
 mod seekable;
 mod streaming;

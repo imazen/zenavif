@@ -107,8 +107,11 @@ fn identity_444_lossless_preserves_all_rgb_and_rgba_samples() {
 }
 
 #[test]
-fn ten_bit_ratchet_444_roundtrips_and_refuses_presets_above_8() {
-    let (w, h) = (64, 64);
+fn ten_bit_ratchet_444_uses_the_native_admission_and_preserves_plane_geometry() {
+    use svtav1::avif::{AvifEncoder, ChromaSubsampling, NativePreset, SvtReference};
+    use zenavif::backend_router::{StillInput, query_still_backends};
+
+    let (w, h) = (65, 51);
     let src: Vec<Rgb<u16>> = (0..w * h)
         .map(|i| {
             let x = i % w;
@@ -121,59 +124,71 @@ fn ten_bit_ratchet_444_roundtrips_and_refuses_presets_above_8() {
         })
         .collect();
     let img = ImgRef::new(&src, w, h);
-    let cfg = config()
-        .bit_depth(EncodeBitDepth::Ten)
-        .speed(6)
-        .quality(85.0);
-    cfg.validate_for_input(
-        zenavif::backend_router::StillInput::Rgb16 {
-            width: w as u32,
-            height: h as u32,
+    let input = StillInput::Rgb16 {
+        width: w as u32,
+        height: h as u32,
+    };
+    for (speed, native_preset) in [(6, 7), (9, 9), (10, 9)] {
+        let native = AvifEncoder::new()
+            .with_reference(SvtReference::Ratchet)
+            .with_chroma_subsampling(ChromaSubsampling::Yuv444)
+            .with_bit_depth(10)
+            .with_speed(NativePreset::new(native_preset).unwrap());
+        let native_supported = native.validate_configuration().is_ok();
+        if speed == 6 {
+            assert!(native_supported, "the existing M7 path must encode");
         }
-        .plan_input(),
-    )
-    .unwrap();
-    let out = zenavif::encode_rgb16(img, &cfg, stop()).unwrap();
-    let decoder =
-        zenavif::ManagedAvifDecoder::new(&out.avif_file, &zenavif::DecoderConfig::default())
-            .unwrap();
-    let info = decoder.probe_info().unwrap();
-    assert_eq!(info.chroma_sampling, zenavif::ChromaSampling::Cs444);
-    assert_eq!(info.bit_depth, 10);
-    let parser = zenavif_parse::AvifParser::from_owned_with_config(
-        out.avif_file.clone(),
-        &Default::default(),
-        &Unstoppable,
-    )
-    .unwrap();
-    let payload = parser.primary_data().unwrap();
-    let metadata = zenavif_parse::AV1Metadata::parse_av1_bitstream(&payload).unwrap();
-    assert_eq!(metadata.seq_profile, 1);
-    assert_eq!(metadata.bit_depth, 10);
-    let decoded = zenavif::decode_av1_obu_yuv(&payload, zenavif::DecodeBackend::Rav1dSafe).unwrap();
-    assert_eq!((decoded.subsampling_x, decoded.subsampling_y), (0, 0));
-    assert_eq!((decoded.width_uv, decoded.height_uv), (w, h));
-
-    // Presets > 8 must be refused on 10-bit 4:4:4 (Ratchet).
-    for speed in [9, 10] {
-        let too_fast = config().bit_depth(EncodeBitDepth::Ten).speed(speed);
-        assert!(too_fast.validate().is_err(), "speed {speed} should fail");
-        assert!(
-            zenavif::encode_rgb16(img, &too_fast, stop()).is_err(),
-            "speed {speed} encode should fail"
+        let cfg = config()
+            .bit_depth(EncodeBitDepth::Ten)
+            .speed(speed)
+            .quality(85.0);
+        assert_eq!(
+            cfg.validate_for_input(input.plan_input()).is_ok(),
+            native_supported,
+            "speed {speed}"
         );
+        let reports = query_still_backends(&cfg, input);
+        let report = reports
+            .iter()
+            .find(|r| r.backend == Av1Backend::Zenav1Svt)
+            .unwrap();
+        assert_eq!(report.supported(), native_supported, "speed {speed}");
+
+        let result = zenavif::encode_rgb16(img, &cfg, stop());
+        if !native_supported {
+            assert!(result.is_err(), "speed {speed}: port refused this preset");
+            continue;
+        }
+        let out = result.unwrap();
+        let decoder =
+            zenavif::ManagedAvifDecoder::new(&out.avif_file, &zenavif::DecoderConfig::default())
+                .unwrap();
+        let info = decoder.probe_info().unwrap();
+        assert_eq!(info.chroma_sampling, zenavif::ChromaSampling::Cs444);
+        assert_eq!(info.bit_depth, 10);
+        let parser = zenavif_parse::AvifParser::from_owned_with_config(
+            out.avif_file,
+            &Default::default(),
+            &Unstoppable,
+        )
+        .unwrap();
+        let payload = parser.primary_data().unwrap();
+        let metadata = zenavif_parse::AV1Metadata::parse_av1_bitstream(&payload).unwrap();
+        assert_eq!(metadata.seq_profile, 1);
+        assert_eq!(metadata.bit_depth, 10);
+        let decoded =
+            zenavif::decode_av1_obu_yuv(&payload, zenavif::DecodeBackend::Rav1dSafe).unwrap();
+        assert_eq!((decoded.subsampling_x, decoded.subsampling_y), (0, 0));
+        assert_eq!((decoded.width_uv, decoded.height_uv), (w, h));
     }
 }
 
 #[test]
 fn unsupported_444_depth_and_identity_420_remain_explicit_errors() {
     let src = pixels(8, 8, 8);
-    // speed(10) refuses 10-bit 4:4:4 (Ratchet supports <= 8) and 12-bit is always unsupported.
-    for depth in [EncodeBitDepth::Ten, EncodeBitDepth::Twelve] {
-        let cfg = config().bit_depth(depth);
-        assert!(cfg.validate_for_input(PlanInput::rgb8(8, 8)).is_err());
-        assert!(zenavif::encode_rgb8(ImgRef::new(&src, 8, 8), &cfg, stop()).is_err());
-    }
+    let cfg = config().bit_depth(EncodeBitDepth::Twelve);
+    assert!(cfg.validate_for_input(PlanInput::rgb8(8, 8)).is_err());
+    assert!(zenavif::encode_rgb8(ImgRef::new(&src, 8, 8), &cfg, stop()).is_err());
     let cfg = config()
         .color_model(EncodeColorModel::Rgb)
         .chroma_subsampling(EncodeChromaSubsampling::Yuv420);

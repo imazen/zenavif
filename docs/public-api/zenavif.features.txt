@@ -10,27 +10,28 @@
 ## summary
 #
 #   pub modules                                 7
-#   pub types (struct/enum/trait/alias)        94
-#   pub consts/statics                         40
-#   free functions                             32
-#   inherent methods                          250
-#   struct fields                             238
-#   enum variants                              83
+#   pub types (struct/enum/trait/alias)        97
+#   pub consts/statics                         43
+#   free functions                             33
+#   inherent methods                          271
+#   struct fields                             240
+#   enum variants                              93
 #   re-exports                                  3
-#   trait roster entries (type × trait)       296
-#   auto-trait-complete types                  66
+#   trait roster entries (type × trait)       319
+#   conditional trait impls (verbatim)          1
+#   auto-trait-complete types                  69
 #   auto-trait exceptions                       8
 #
 # per-module pub lines:
-#   (root)                          414
-#   backend_router                   76
-#   backend_tuner                   132
+#   (root)                          447
+#   backend_router                   81
+#   backend_tuner                   134
 #   heuristics                        1
 #   media                            50
 #   two_pass                         22
 #   two_pass_zensim                  52
 
-## items (720 lines)
+## items (760 lines)
 
 pub use StopToken
 pub use zenpsy_api
@@ -49,7 +50,10 @@ pub backend_router::RouteReason::CapabilityFallback
 pub backend_router::RouteReason::ExplicitBackend
 pub backend_router::RouteReason::PreferredBackendSupported
 pub backend_router::RouteReason::StrictParity
-pub enum backend_router::StillInput
+#[non_exhaustive] pub enum backend_router::StillInput
+pub backend_router::StillInput::Gray16
+pub backend_router::StillInput::Gray16::height: u32
+pub backend_router::StillInput::Gray16::width: u32
 pub backend_router::StillInput::Gray8
 pub backend_router::StillInput::Gray8::height: u32
 pub backend_router::StillInput::Gray8::width: u32
@@ -89,6 +93,7 @@ pub struct backend_router::ResolvedRoute
 pub fn backend_router::ResolvedRoute::backend(&self) -> Av1Backend
 pub fn backend_router::ResolvedRoute::calibration(&self) -> backend_router::RouteCalibration
 pub fn backend_router::ResolvedRoute::config(&self) -> &EncoderConfig
+pub fn backend_router::ResolvedRoute::encode_gray16(&self, imgref::ImgRef<'_, u16>, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn backend_router::ResolvedRoute::encode_gray8(&self, imgref::ImgRef<'_, u8>, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn backend_router::ResolvedRoute::encode_rgb16(&self, imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u16>>, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn backend_router::ResolvedRoute::encode_rgb8(&self, imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
@@ -99,6 +104,7 @@ pub fn backend_router::ResolvedRoute::input_kind(&self) -> backend_router::Still
 pub fn backend_router::ResolvedRoute::reason(&self) -> backend_router::RouteReason
 pub fn backend_router::ResolvedRoute::reports(&self) -> &[backend_router::BackendSupportReport]
 pub fn backend_router::ResolvedRoute::request(&self) -> backend_router::RoutingRequest
+pub fn backend_router::ResolvedRoute::resolved_fingerprint(&self) -> u64
 pub const fn backend_router::ResolvedRoute::version(&self) -> u32
 pub fn backend_router::ResolvedRoute::cache_key(&self, &str, [u8; 32]) -> core::result::Result<[u8; 32], backend_router::RouteError>
 pub fn backend_router::ResolvedRoute::from_replay_json(&str, &str) -> core::result::Result<Self, backend_router::RouteError>
@@ -128,6 +134,7 @@ pub fn backend_tuner::contract::TuneCell::chroma(&self) -> EncodeChromaSubsampli
 pub fn backend_tuner::contract::TuneCell::declares_svt_knobs(&self) -> bool
 pub fn backend_tuner::contract::TuneCell::enable_qm(&self) -> core::option::Option<bool>
 pub fn backend_tuner::contract::TuneCell::label(&self) -> &str
+pub fn backend_tuner::contract::TuneCell::native_effort(&self) -> core::option::Option<i32>
 pub fn backend_tuner::contract::TuneCell::parse(&str) -> core::result::Result<Self, AutoTuneError>
 pub fn backend_tuner::contract::TuneCell::speed(&self) -> u8
 pub fn backend_tuner::contract::TuneCell::svt_qm_window(&self) -> core::option::Option<(u8, u8)>
@@ -190,6 +197,7 @@ pub fn backend_tuner::contract::TuneCell::chroma(&self) -> EncodeChromaSubsampli
 pub fn backend_tuner::contract::TuneCell::declares_svt_knobs(&self) -> bool
 pub fn backend_tuner::contract::TuneCell::enable_qm(&self) -> core::option::Option<bool>
 pub fn backend_tuner::contract::TuneCell::label(&self) -> &str
+pub fn backend_tuner::contract::TuneCell::native_effort(&self) -> core::option::Option<i32>
 pub fn backend_tuner::contract::TuneCell::parse(&str) -> core::result::Result<Self, AutoTuneError>
 pub fn backend_tuner::contract::TuneCell::speed(&self) -> u8
 pub fn backend_tuner::contract::TuneCell::svt_qm_window(&self) -> core::option::Option<(u8, u8)>
@@ -341,6 +349,14 @@ pub two_pass_zensim::ZensimLoopResult::sb_q_scale: core::option::Option<alloc::b
 pub two_pass_zensim::ZensimLoopResult::score: f64
 pub two_pass_zensim::ZensimLoopResult::spatial_applied: bool
 pub fn two_pass_zensim::sb_q_scale_from_diffmap(&[f32], usize, usize, &two_pass_zensim::TwoShotOptions) -> alloc::boxed::Box<[f32]>
+#[non_exhaustive] pub enum AomScreenTrial
+pub AomScreenTrial::Detector
+pub AomScreenTrial::Nominated
+pub AomScreenTrial::Off
+#[non_exhaustive] pub enum AomTune
+pub AomTune::Iq
+pub AomTune::Psnr
+pub AomTune::Ssimulacra2
 pub enum AutoTuneError
 pub AutoTuneError::FeatureExtraction(alloc::string::String)
 pub AutoTuneError::Inference(alloc::string::String)
@@ -367,6 +383,7 @@ pub EncodeBitDepth::Ten
 pub EncodeBitDepth::Twelve
 #[non_exhaustive] pub enum EncodeChromaSubsampling
 pub EncodeChromaSubsampling::Yuv420
+pub EncodeChromaSubsampling::Yuv422
 pub EncodeChromaSubsampling::Yuv444
 #[non_exhaustive] pub enum EncodeColorModel
 pub EncodeColorModel::Rgb
@@ -382,11 +399,13 @@ pub LatticePolicy::Nearest
 pub enum QualityTarget
 pub QualityTarget::Zensim(f32)
 #[non_exhaustive] pub enum SvtTune
+pub SvtTune::FilmGrain
 pub SvtTune::MsSsim
 pub SvtTune::Psnr
 pub SvtTune::Ssim
 pub SvtTune::StillImage
 pub SvtTune::VisualQuality
+pub SvtTune::Vmaf
 #[non_exhaustive] pub enum TargetMetric
 pub TargetMetric::Ssim2(f64)
 pub enum TilesResolution
@@ -417,6 +436,14 @@ pub AnimationFrameRgba::pixels: imgref::ImgVec<rgb::RGBA8>
 pub struct AnimationFrameRgba16
 pub AnimationFrameRgba16::duration_ms: u32
 pub AnimationFrameRgba16::pixels: imgref::ImgVec<rgb::RGBA16>
+pub struct AomStillTuning
+pub fn AomStillTuning::new() -> Self
+pub fn AomStillTuning::with_intrabc(self, bool) -> Self
+pub fn AomStillTuning::with_max_partition(self, core::option::Option<u8>) -> Self
+pub fn AomStillTuning::with_palette(self, bool) -> Self
+pub fn AomStillTuning::with_screen_trial(self, AomScreenTrial) -> Self
+pub fn AomStillTuning::with_superres(self, core::option::Option<u8>) -> Self
+pub fn AomStillTuning::with_tune(self, AomTune) -> Self
 pub struct AutoTuneOptions
 pub AutoTuneOptions::pareto_weight: f32
 pub AutoTuneOptions::speed_range: core::option::Option<core::ops::range::RangeInclusive<u8>>
@@ -429,13 +456,16 @@ pub struct AvifAnimationFrameEncoder
 pub fn AvifAnimationFrameEncoder::push_frame_ticks(&mut self, zenpixels::pixel::view::PixelView<'_>, u32, u32, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(), whereat::at::At<zencodec::error::CodecError>>
 #[non_exhaustive] pub struct AvifCustomParams
 pub const fn AvifCustomParams::alpha_mode(&self) -> core::option::Option<EncodeAlphaMode>
+pub const fn AvifCustomParams::aom_tuning(&self) -> core::option::Option<AomStillTuning>
 pub const fn AvifCustomParams::backend(&self) -> core::option::Option<Av1Backend>
 pub const fn AvifCustomParams::bit_depth(&self) -> core::option::Option<EncodeBitDepth>
 pub const fn AvifCustomParams::cdef(&self) -> core::option::Option<bool>
 pub const fn AvifCustomParams::chroma_subsampling(&self) -> core::option::Option<EncodeChromaSubsampling>
 pub const fn AvifCustomParams::color_model(&self) -> core::option::Option<EncodeColorModel>
+pub const fn AvifCustomParams::fast_tier_budgets(&self) -> core::option::Option<crate::fast_heads::FastTierBudgets>
 pub const fn AvifCustomParams::loop_restoration(&self) -> core::option::Option<bool>
 pub fn AvifCustomParams::new() -> Self
+pub const fn AvifCustomParams::palette(&self) -> core::option::Option<crate::palette_gate::PalettePreference>
 pub const fn AvifCustomParams::pixel_range(&self) -> core::option::Option<EncodePixelRange>
 pub const fn AvifCustomParams::speed(&self) -> core::option::Option<u8>
 pub const fn AvifCustomParams::still_image_tuning(&self) -> core::option::Option<bool>
@@ -444,12 +474,16 @@ pub const fn AvifCustomParams::svt_tune(&self) -> core::option::Option<SvtTune>
 pub const fn AvifCustomParams::svt_tuning(&self) -> core::option::Option<SvtTuning>
 pub const fn AvifCustomParams::threads(&self) -> core::option::Option<usize>
 pub fn AvifCustomParams::with_alpha_mode(self, EncodeAlphaMode) -> Self
+pub fn AvifCustomParams::with_aom_film_grain(self, core::option::Option<svtav1_encoder::entropy::obu::FilmGrainParams>) -> Self
+pub fn AvifCustomParams::with_aom_tuning(self, AomStillTuning) -> Self
 pub fn AvifCustomParams::with_backend(self, Av1Backend) -> Self
 pub fn AvifCustomParams::with_bit_depth(self, EncodeBitDepth) -> Self
 pub fn AvifCustomParams::with_cdef(self, bool) -> Self
 pub fn AvifCustomParams::with_chroma_subsampling(self, EncodeChromaSubsampling) -> Self
 pub fn AvifCustomParams::with_color_model(self, EncodeColorModel) -> Self
+pub fn AvifCustomParams::with_fast_tier_budgets(self, crate::fast_heads::FastTierBudgets) -> Self
 pub fn AvifCustomParams::with_loop_restoration(self, bool) -> Self
+pub fn AvifCustomParams::with_palette(self, crate::palette_gate::PalettePreference) -> Self
 pub fn AvifCustomParams::with_pixel_range(self, EncodePixelRange) -> Self
 pub fn AvifCustomParams::with_speed(self, u8) -> Self
 pub fn AvifCustomParams::with_still_image_tuning(self, bool) -> Self
@@ -467,6 +501,7 @@ pub fn AvifEncodeJob::with_exif(self, impl core::convert::Into<alloc::rcs::arc::
 pub struct AvifEncoder
 pub fn AvifEncoder::begin_declared(&mut self, &zencodec::encode_plan::EncodeDeclaration) -> core::result::Result<zencodec::encode_plan::EncodePlan, whereat::at::At<zencodec::error::CodecError>>
 pub struct AvifEncoderConfig
+pub fn AvifEncoderConfig::encode_gray16(&self, imgref::ImgRef<'_, rgb::formats::gray::Gray_v08<u16>>) -> core::result::Result<zencodec::output::EncodeOutput, whereat::at::At<zencodec::error::CodecError>>
 pub fn AvifEncoderConfig::encode_gray8(&self, imgref::ImgRef<'_, rgb::formats::gray::Gray_v08<u8>>) -> core::result::Result<zencodec::output::EncodeOutput, whereat::at::At<zencodec::error::CodecError>>
 pub fn AvifEncoderConfig::encode_gray_f32(&self, imgref::ImgRef<'_, rgb::formats::gray::Gray_v08<f32>>) -> core::result::Result<zencodec::output::EncodeOutput, whereat::at::At<zencodec::error::CodecError>>
 pub fn AvifEncoderConfig::encode_rgb8(&self, imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>) -> core::result::Result<zencodec::output::EncodeOutput, whereat::at::At<zencodec::error::CodecError>>
@@ -539,6 +574,7 @@ pub EncodedImage::color_byte_size: usize
 pub struct EncoderConfig
 pub fn EncoderConfig::alpha_color_mode(self, EncodeAlphaMode) -> Self
 pub fn EncoderConfig::alpha_quality(self, f32) -> Self
+pub fn EncoderConfig::aom_tuning(&self) -> AomStillTuning
 pub fn EncoderConfig::backend(self, Av1Backend) -> Self
 pub fn EncoderConfig::backend_is_automatic(&self) -> bool
 pub fn EncoderConfig::bit_depth(self, EncodeBitDepth) -> Self
@@ -563,6 +599,8 @@ pub fn EncoderConfig::still_image_preset(self) -> Self
 pub fn EncoderConfig::svt_tuning(&self) -> SvtTuning
 pub fn EncoderConfig::threads(self, core::option::Option<usize>) -> Self
 pub fn EncoderConfig::transfer_characteristics(self, u8) -> Self
+pub fn EncoderConfig::with_aom_film_grain(self, core::option::Option<svtav1_encoder::entropy::obu::FilmGrainParams>) -> Self
+pub fn EncoderConfig::with_aom_tuning(self, AomStillTuning) -> Self
 pub fn EncoderConfig::with_cdef(self, core::option::Option<bool>) -> Self
 pub fn EncoderConfig::with_encode_bottomup(self, core::option::Option<bool>) -> Self
 pub fn EncoderConfig::with_gain_map(self, alloc::vec::Vec<u8>, u32, u32, u8, alloc::vec::Vec<u8>) -> Self
@@ -570,6 +608,7 @@ pub fn EncoderConfig::with_gain_map_alt_color(self, u8, u8, u8, bool) -> Self
 pub fn EncoderConfig::with_gain_map_alt_icc(self, alloc::vec::Vec<u8>) -> Self
 pub fn EncoderConfig::with_lossless(self, bool) -> Self
 pub fn EncoderConfig::with_lru_on_skip(self, core::option::Option<bool>) -> Self
+pub fn EncoderConfig::with_palette_preference(self, core::option::Option<crate::palette_gate::PalettePreference>) -> Self
 pub fn EncoderConfig::with_qm(self, bool) -> Self
 pub fn EncoderConfig::with_rdo_tx_decision(self, core::option::Option<bool>) -> Self
 pub fn EncoderConfig::with_seg_boost(self, core::option::Option<f64>) -> Self
@@ -634,6 +673,7 @@ pub fn SvtTuning::screen_content_value(&self) -> core::option::Option<bool>
 pub fn SvtTuning::sharpness(self, i8) -> Self
 pub fn SvtTuning::sharpness_value(&self) -> i8
 pub fn SvtTuning::still_image() -> Self
+pub fn SvtTuning::superres(self, core::option::Option<u8>) -> Self
 pub fn SvtTuning::tune(self, SvtTune) -> Self
 pub fn SvtTuning::tune_value(&self) -> SvtTune
 pub fn SvtTuning::variance_boost(self, core::option::Option<u8>) -> Self
@@ -736,6 +776,7 @@ pub fn encode_animation_rgba16(&[AnimationFrameRgba16], &EncoderConfig, almost_e
 pub fn encode_animation_rgba16_timed(&[TimedAnimationFrame<rgb::RGBA16>], u32, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedAnimation>
 pub fn encode_animation_rgba8(&[AnimationFrameRgba], &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedAnimation>
 pub fn encode_animation_rgba8_timed(&[TimedAnimationFrame<rgb::RGBA8>], u32, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedAnimation>
+pub fn encode_gray16(imgref::ImgRef<'_, u16>, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn encode_gray8(imgref::ImgRef<'_, u8>, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn encode_rgb16(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u16>>, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn encode_rgb16_with_metric<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u16>>, &EncoderConfig, &mut M, f64, &TargetOptions, almost_enough::stop_token::StopToken) -> Result<TargetedEncode>
@@ -753,12 +794,15 @@ pub fn encode_rgba8_with_target(imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>
 pub fn encode_with(&zenpixels::pixel::buf::PixelBuf, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn quality_for_quantizer(u8) -> f32
 
-## trait impls (73 types)
+## trait impls (76 types)
 
 AnimationFrame: Clone
 AnimationFrame16: Clone
 AnimationFrameRgba: Clone
 AnimationFrameRgba16: Clone
+AomScreenTrial: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
+AomStillTuning: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::ser::Serialize
+AomTune: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
 AutoTuneError: Debug, Display, Error
 AutoTuneOptions: Clone, Debug, Default
 Av1Backend: Clone, Copy, Debug, Default, Eq, PartialEq, serde_core::de::Deserialize<'de>, serde_core::ser::Serialize
@@ -828,10 +872,11 @@ two_pass_zensim::TwoShotOptions: Clone, Debug, Default
 two_pass_zensim::TwoShotResult: Debug
 two_pass_zensim::ZensimLoopOptions: Clone, Debug, Default
 two_pass_zensim::ZensimLoopResult: Debug
+impl<'de> serde_core::de::Deserialize<'de> for AomStillTuning where AomStillTuning: core::default::Default
 
 ## auto traits
 
-66 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+69 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 AvifAnimationFrameEncoder: !RefUnwindSafe !UnwindSafe
 AvifEncodeJob: !RefUnwindSafe !UnwindSafe
 AvifEncoder: !RefUnwindSafe !UnwindSafe
