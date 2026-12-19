@@ -539,7 +539,15 @@ fn run_ladder(pin: bool) {
                     .as_imgref::<Rgb<u8>>()
                     .expect("gate_kit ladder: decoded frame not RGB8");
                 let dec_arr = to_arr_img(dec_rgb);
-                let ssim2 = fast_ssim2::compute_ssimulacra2(src.as_ref(), dec_arr.as_ref())
+                let source =
+                    fast_ssim2::PixelView::from_imgref(src.as_ref(), zenpixels::ColorSpace::SRGB)
+                        .expect("gate_kit ladder: source view");
+                let distorted = fast_ssim2::PixelView::from_imgref(
+                    dec_arr.as_ref(),
+                    zenpixels::ColorSpace::SRGB,
+                )
+                .expect("gate_kit ladder: decoded view");
+                let ssim2 = fast_ssim2::compute_ssimulacra2(&source, &distorted)
                     .expect("gate_kit ladder: ssim2 failed");
                 rows.push((
                     format!("{}/{}/q{}", tname, img.name, *q as u32),
@@ -708,7 +716,15 @@ fn run_monotone(pin: bool) {
                     .as_imgref::<Rgb<u8>>()
                     .expect("gate_kit monotone: decoded frame not RGB8");
                 let dec_arr = to_arr_img(dec_rgb);
-                let ssim2 = fast_ssim2::compute_ssimulacra2(src.as_ref(), dec_arr.as_ref())
+                let source =
+                    fast_ssim2::PixelView::from_imgref(src.as_ref(), zenpixels::ColorSpace::SRGB)
+                        .expect("gate_kit monotone: source view");
+                let distorted = fast_ssim2::PixelView::from_imgref(
+                    dec_arr.as_ref(),
+                    zenpixels::ColorSpace::SRGB,
+                )
+                .expect("gate_kit monotone: decoded view");
+                let ssim2 = fast_ssim2::compute_ssimulacra2(&source, &distorted)
                     .expect("gate_kit monotone: ssim2 failed");
                 rows.push((
                     format!("{}/q{}", img.name, *q as u32),

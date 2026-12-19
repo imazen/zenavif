@@ -82,6 +82,21 @@ fn ssim2_target_converges_within_tolerance() {
     );
     assert!(!out.encoded.avif_file.is_empty());
     assert!(out.encodes >= 1 && out.encodes <= 8);
+    let decoded = zenavif::decode_with(
+        &out.encoded.avif_file,
+        &zenavif::DecoderConfig::new().prefer_8bit(true),
+        &stop(),
+    )
+    .unwrap();
+    let source =
+        zenpixels::PixelView::from_imgref(img.as_ref(), zenpixels::ColorSpace::SRGB).unwrap();
+    let decoded = zenpixels::PixelView::from_imgref(
+        decoded.try_as_imgref::<Rgb<u8>>().unwrap(),
+        zenpixels::ColorSpace::SRGB,
+    )
+    .unwrap();
+    let score = fast_ssim2::compute_ssimulacra2(&source, &decoded).unwrap();
+    assert!((out.score - score).abs() < 1e-8);
 }
 
 #[test]
@@ -253,6 +268,21 @@ fn rgb16_target_converges() {
         out.score, out.quality, out.encodes
     );
     assert!(!out.encoded.avif_file.is_empty());
+    let decoded = zenavif::decode_with(
+        &out.encoded.avif_file,
+        &zenavif::DecoderConfig::new().prefer_8bit(false),
+        &stop(),
+    )
+    .unwrap();
+    let source =
+        zenpixels::PixelView::from_imgref(img.as_ref(), zenpixels::ColorSpace::SRGB).unwrap();
+    let decoded = zenpixels::PixelView::from_imgref(
+        decoded.try_as_imgref::<Rgb<u16>>().unwrap(),
+        zenpixels::ColorSpace::SRGB,
+    )
+    .unwrap();
+    let score = fast_ssim2::compute_ssimulacra2(&source, &decoded).unwrap();
+    assert!((out.score - score).abs() < 1e-8);
 }
 
 /// q0-head seeding liveness (auto-tune builds): with `max_encodes = 1` the
