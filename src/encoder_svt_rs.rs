@@ -7,11 +7,12 @@
 //!
 //! Still RGB/RGBA images use full- or studio-range BT.601 YCbCr in 4:2:0
 //! or 4:4:4. RGB identity uses full-range 4:4:4. Grayscale and the separate
-//! alpha item use Cs400. The adapter supports 8- and 10-bit coded output,
-//! including native 10-bit samples from 16-bit input. Lossless stills use
-//! 8- or 10-bit RGB identity or grayscale and unassociated alpha. The lossy
-//! quality dial uses QP >= 1. SVT 4:2:0 and 4:4:4 (including lossless RGB
-//! identity) animation uses full sequence headers and independent sync samples.
+//! alpha item use Cs400. The adapter supports 8-, 10-, and 12-bit coded
+//! output, including native 10- and 12-bit samples from 16-bit input.
+//! Lossless stills use 8-, 10-, or 12-bit RGB identity or grayscale and
+//! unassociated alpha. The lossy quality dial uses QP >= 1. SVT 4:2:0 and
+//! 4:4:4 (including lossless RGB identity) animation uses 8- or 10-bit full
+//! sequence headers and independent sync samples.
 //!
 //! # Quality and speed
 //!
@@ -64,7 +65,7 @@ pub(crate) fn coded_matrix_coefficients(config: &EncoderConfig) -> u8 {
 
 /// Effective `SvtReference` for a still encode or routing query.
 ///
-/// Explicit `SvtParity(reference)` always wins. Under `Zen` policy, 10-bit
+/// Explicit `SvtParity(reference)` always wins. Under `Zen` policy, 10/12-bit
 /// 4:4:4 stills, research presets below -1 (`-2`/`-3`), and tune 6 (FilmGrain)
 /// select `SvtReference::Ratchet`; all other cases retain `Mainline431` so
 /// default 4:2:0 / 8-bit / monochrome / expert-param paths stay unchanged.
@@ -76,7 +77,8 @@ pub(crate) fn effective_svt_reference(
         return reference;
     }
     let preset = resolved_still_preset(config).value();
-    if (config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 && bit_depth == 10)
+    if (config.chroma_subsampling == EncodeChromaSubsampling::Yuv444
+        && matches!(bit_depth, 10 | 12))
         || preset < -1
         || config.svt.tune == 6
     {
@@ -324,6 +326,25 @@ pub(crate) fn validate_still_controls(
         return Err("AVIF 4:2:2 requires the AOM still encoder".into());
     }
     let bit_depth = effective_bit_depth(config, input_is_16bit);
+    if bit_depth == 12 {
+        if config.svt.superres.is_some() {
+            return Err("12-bit Profile 2 stills do not support superres".into());
+        }
+        if config.svt_film_grain.enabled() {
+            return Err("12-bit Profile 2 stills do not support film grain".into());
+        }
+        if config.svt.tune == 5 {
+            return Err("tune 5 (VMAF) still extension requires 8-bit input".into());
+        }
+        if matches!(
+            config.svt_route_policy,
+            Some(svtav1::avif::EncodingPolicy::SvtParity(_))
+        ) {
+            return Err(
+                "SvtParity: C SVT refuses 12-bit encoding; select EncodingPolicy::Zen".into(),
+            );
+        }
+    }
     if let Some(denom) = config.svt.superres {
         if !(9..=16).contains(&denom) {
             return Err("SVT superres denominator must be in 9..=16".into());
@@ -348,10 +369,12 @@ pub(crate) fn validate_still_controls(
     let preset = resolved_still_preset(config).value();
     if config.lossless {
         if input_is_16bit && bit_depth == 8 {
-            return Err("source-lossless SVT on 16-bit input requires 10-bit output".into());
+            return Err(
+                "source-lossless SVT on 16-bit input requires 10-bit or 12-bit output".into(),
+            );
         }
-        if !matches!(bit_depth, 8 | 10) {
-            return Err("source-lossless SVT supports 8- and 10-bit output only".into());
+        if !matches!(bit_depth, 8 | 10 | 12) {
+            return Err("source-lossless SVT supports 8-, 10-, and 12-bit output only".into());
         }
         if config.svt != crate::svt_params::SvtParams::default()
             || !config.svt_route_enhancements.is_empty()
@@ -409,6 +432,9 @@ pub(crate) fn validate_still_controls(
     }
     let reference = effective_svt_reference(config, bit_depth);
     let hdr = resolved_svt_hdr(config, reference);
+    if bit_depth == 12 && hdr.noise_strength > 0 {
+        return Err("12-bit Profile 2 stills do not support film grain or photon noise".into());
+    }
     if monochrome
         && (config.svt_route_policy.is_some()
             || !config.svt_route_enhancements.is_empty()
@@ -577,23 +603,20 @@ fn effective_bit_depth(config: &EncoderConfig, input_is_16bit: bool) -> u8 {
     config.coded_bit_depth_bits(input_is_16bit)
 }
 
-/// The pinned SVT port supports native 8/10-bit color, monochrome and
-/// alpha at every public speed. Twelve-bit remains an unimplemented depth.
+/// The pinned SVT port supports native 8-, 10-, and 12-bit stills (color,
+/// monochrome, and alpha) at every public speed.
 pub(crate) fn svt_rs_depth_error(
     bit_depth: u8,
     _speed: u8,
     _mono_plane: bool,
 ) -> Option<&'static str> {
-    if !matches!(bit_depth, 8 | 10) {
-        return Some(
-            "Av1Backend::Zenav1Svt codes 8- and 10-bit only; zenav1-svt has no 12-bit \
-             encode. Only Av1Backend::Zenav1Aom codes EncodeBitDepth::Twelve",
-        );
+    if !matches!(bit_depth, 8 | 10 | 12) {
+        return Some("Av1Backend::Zenav1Svt codes 8-, 10-, and 12-bit AV1 stills only");
     }
     None
 }
 
-/// Ask the selected port whether it admits native 10-bit 4:4:4 stills
+/// Ask the selected port whether it admits native 10/12-bit 4:4:4 stills
 /// at the requested preset.
 pub(crate) fn svt_rs_444_depth_preset_error(
     config: &EncoderConfig,
@@ -601,13 +624,14 @@ pub(crate) fn svt_rs_444_depth_preset_error(
 ) -> Option<&'static str> {
     use svtav1::avif::{AvifEncoder, ChromaSubsampling, EncodeError};
 
-    if config.chroma_subsampling != EncodeChromaSubsampling::Yuv444 || bit_depth != 10 {
+    if config.chroma_subsampling != EncodeChromaSubsampling::Yuv444 || !matches!(bit_depth, 10 | 12)
+    {
         return None;
     }
     let mut encoder = AvifEncoder::new()
         .with_reference(effective_svt_reference(config, bit_depth))
         .with_speed(resolved_still_preset(config))
-        .with_bit_depth(10)
+        .with_bit_depth(bit_depth)
         .with_chroma_subsampling(ChromaSubsampling::Yuv444)
         .with_lossless(config.lossless);
     if let Some(policy) = config.svt_route_policy {
@@ -618,7 +642,7 @@ pub(crate) fn svt_rs_444_depth_preset_error(
         .err()
         .map(|error| match error.error() {
             EncodeError::UnsupportedConfig(reason) => reason,
-            _ => "SVT refused native 10-bit 4:4:4 still configuration",
+            _ => "SVT refused native 10/12-bit 4:4:4 still configuration",
         })
 }
 
@@ -641,7 +665,7 @@ fn reject_out_of_envelope_depth(
 /// One monochrome plane at the depth the stream is coded at.
 enum MonoPlane<'a> {
     Eight(&'a [u8]),
-    Ten(&'a [u16]),
+    Hbd { bit_depth: u8, data: &'a [u16] },
 }
 
 /// Run one still-frame monochrome encode through the zenav1-svt pipeline.
@@ -691,7 +715,7 @@ fn encode_mono_plane_svt(
     }
     pipeline.bit_depth = match plane {
         MonoPlane::Eight(_) => 8,
-        MonoPlane::Ten(_) => 10,
+        MonoPlane::Hbd { bit_depth, .. } => bit_depth,
     };
     pipeline.color_description = color_description;
     // Cooperative cancellation inside the pipeline (SB-cadence polling) —
@@ -725,7 +749,7 @@ fn encode_mono_plane_svt(
             }
         }
         // The hbd entry point takes the stride itself.
-        MonoPlane::Ten(plane) => pipeline.try_encode_frame_hbd(plane, stride),
+        MonoPlane::Hbd { data, .. } => pipeline.try_encode_frame_hbd(data, stride),
     }
     .map_err(map_svt_encode_error)?;
     if let Some(p) = pulse {
@@ -742,7 +766,8 @@ enum ColorPlanes {
         u: Vec<u8>,
         v: Vec<u8>,
     },
-    Ten {
+    Hbd {
+        bit_depth: u8,
         y: Vec<u16>,
         u: Vec<u16>,
         v: Vec<u16>,
@@ -753,7 +778,7 @@ impl ColorPlanes {
     fn bit_depth(&self) -> u8 {
         match self {
             ColorPlanes::Eight { .. } => 8,
-            ColorPlanes::Ten { .. } => 10,
+            ColorPlanes::Hbd { bit_depth, .. } => *bit_depth,
         }
     }
 
@@ -823,15 +848,15 @@ impl ColorPlanes {
                     &mut v,
                 );
             }
-            ColorPlanes::Ten { y, u, v }
+            ColorPlanes::Hbd { bit_depth, y, u, v }
         }
     }
 
-    /// RGB(A) of any source depth -> 4:2:0 at `bit_depth` (8 or 10)
+    /// RGB(A) of any source depth -> 4:2:0 at `bit_depth` (8, 10, or 12)
     /// through the depth-generic BT.601 f32 recipe. At 8 bits from an 8-bit
     /// source the entry points use the dedicated `rgb8_to_yuv420` /
     /// `rgba8_to_yuv420` kernels instead (byte-identical output to the
-    /// 8-bit-only seam); this path serves 10-bit output and 16-bit input.
+    /// 8-bit-only seam); this path serves 10/12-bit output and 16-bit input.
     fn convert<P: crate::yuv_convert::ForwardPixel>(
         rgb: &[P],
         stride: usize,
@@ -866,7 +891,7 @@ impl ColorPlanes {
                 v: narrow(v),
             }
         } else {
-            ColorPlanes::Ten { y, u, v }
+            ColorPlanes::Hbd { bit_depth, y, u, v }
         }
     }
 }
@@ -956,7 +981,7 @@ fn encode_color_svt(
                 pipeline.try_encode_frame_420(y, u, v, width)
             }
         }
-        ColorPlanes::Ten { y, u, v } => {
+        ColorPlanes::Hbd { y, u, v, .. } => {
             if is_444 {
                 pipeline.try_encode_frame_444_hbd(y, u, v, width)
             } else {
@@ -980,12 +1005,18 @@ fn build_aviffy(
     transfer_characteristics: u8,
     matrix_coefficients: zenavif_serialize::constants::MatrixCoefficients,
     monochrome: bool,
+    bit_depth: u8,
 ) -> zenavif_serialize::Aviffy {
     let mut aviffy = zenavif_serialize::Aviffy::new();
     let full_chroma = !monochrome && config.chroma_subsampling == EncodeChromaSubsampling::Yuv444;
+    let seq_profile = if bit_depth == 12 {
+        2
+    } else {
+        u8::from(full_chroma)
+    };
     aviffy
         .set_strict_payload_agreement(true)
-        .set_seq_profile(u8::from(full_chroma))
+        .set_seq_profile(seq_profile)
         .set_chroma_subsampling((!full_chroma, !full_chroma))
         .set_monochrome(monochrome)
         .set_full_color_range(svt_full_range(config))
@@ -1049,6 +1080,7 @@ impl CodedSvtFrame {
                 zenavif_serialize::constants::MatrixCoefficients::Bt601
             },
             self.monochrome,
+            self.bit_depth,
         );
         if config.square_pixels {
             aviffy.set_pixel_aspect_ratio(1, 1);
@@ -1119,11 +1151,13 @@ fn coded_frame(
     })
 }
 
-/// Exact 8 -> 10 bit sample scaling (`round(v * 1023 / 255)`) for alpha
-/// and gray planes widened to a 10-bit Cs400 stream.
+/// Exact 8 -> `bit_depth` (10 or 12) sample scaling
+/// (`round(v * ((1 << bit_depth) - 1) / 255)`) for alpha and gray planes
+/// widened to a high-bit-depth Cs400 stream.
 #[inline]
-fn widen_8_to_10(v: u8) -> u16 {
-    ((u32::from(v) * 1023 + 127) / 255) as u16
+fn widen_8_to_hbd(v: u8, bit_depth: u8) -> u16 {
+    let max = (1u32 << bit_depth) - 1;
+    ((u32::from(v) * max + 127) / 255) as u16
 }
 
 /// Encode an 8-bit RGB image to AVIF via the zenav1-svt backend.
@@ -1368,11 +1402,14 @@ fn encode_rgba8_frame(
     } else {
         let mut alpha = Vec::with_capacity(width * height);
         for row in img.rows() {
-            alpha.extend(row.iter().map(|px| widen_8_to_10(px.a)));
+            alpha.extend(row.iter().map(|px| widen_8_to_hbd(px.a, bit_depth)));
         }
         encode_rgba_planes_svt(
             &planes,
-            MonoPlane::Ten(&alpha),
+            MonoPlane::Hbd {
+                bit_depth,
+                data: &alpha,
+            },
             width,
             height,
             config,
@@ -1499,12 +1536,15 @@ fn encode_rgba16_frame(
         for row in img.rows() {
             alpha.extend(
                 row.iter()
-                    .map(|px| crate::convert::scale_from_u16(px.a, 10)),
+                    .map(|px| crate::convert::scale_from_u16(px.a, bit_depth)),
             );
         }
         encode_rgba_planes_svt(
             &planes,
-            MonoPlane::Ten(&alpha),
+            MonoPlane::Hbd {
+                bit_depth,
+                data: &alpha,
+            },
             width,
             height,
             config,
@@ -1557,7 +1597,10 @@ fn encode_gray8_frame(
     };
 
     let studio_u8 = |v: u8| (16 + (u16::from(v) * 219 + 127) / 255) as u8;
-    let studio_u10 = |v: u8| 64 + ((u32::from(v) * 876 + 127) / 255) as u16;
+    let studio_hbd = |v: u8| {
+        let sh = u32::from(bit_depth - 8);
+        (16u32 << sh) as u16 + ((u32::from(v) * (219u32 << sh) + 127) / 255) as u16
+    };
     let av1_payload = if bit_depth == 8 {
         let limited = (!color_description.full_range)
             .then(|| img.pixels().map(studio_u8).collect::<Vec<_>>());
@@ -1583,14 +1626,17 @@ fn encode_gray8_frame(
         for row in img.rows() {
             wide.extend(row.iter().map(|&v| {
                 if color_description.full_range {
-                    widen_8_to_10(v)
+                    widen_8_to_hbd(v, bit_depth)
                 } else {
-                    studio_u10(v)
+                    studio_hbd(v)
                 }
             }));
         }
         encode_mono_plane_svt(
-            MonoPlane::Ten(&wide),
+            MonoPlane::Hbd {
+                bit_depth,
+                data: &wide,
+            },
             width,
             height,
             width,
@@ -1636,7 +1682,15 @@ pub(crate) fn encode_gray_codes(
         narrow.extend(codes.iter().map(|&c| c as u8));
         MonoPlane::Eight(&narrow)
     } else {
-        MonoPlane::Ten(codes)
+        MonoPlane::Hbd {
+            bit_depth,
+            data: codes,
+        }
+    };
+    let qp = if config.lossless {
+        0
+    } else {
+        quality_to_qp_gated(config.quality)
     };
     let preset = resolved_still_preset(config).value();
     let color_primaries = config.color_primaries.unwrap_or(DEFAULT_COLOR_PRIMARIES);
@@ -1649,7 +1703,7 @@ pub(crate) fn encode_gray_codes(
         height,
         width,
         preset,
-        quality_to_qp_gated(config.quality),
+        qp,
         config.threads.unwrap_or(0),
         config.svt_fast_decode,
         svtav1::pipeline::ColorDescription {
@@ -1914,6 +1968,40 @@ mod ratchet_override_tests {
         assert_ne!(
             fp(&mainline(SvtTuning::new().sharpness(-3))),
             fp(&mainline(SvtTuning::new()))
+        );
+    }
+
+    #[test]
+    fn twelve_bit_444_fingerprints_resolve_ratchet_and_distinguish_overrides() {
+        let ratchet12 = |tuning: SvtTuning| {
+            EncoderConfig::new()
+                .backend(Av1Backend::Zenav1Svt)
+                .bit_depth(EncodeBitDepth::Twelve)
+                .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
+                .speed(4)
+                .with_svt_tuning(tuning)
+        };
+        let untuned = ratchet12(SvtTuning::new());
+        assert_eq!(effective_svt_reference(&untuned, 12), SvtReference::Ratchet);
+        let mainline_overrides = ratchet12(
+            SvtTuning::new()
+                .sharpness(0)
+                .variance_boost(None)
+                .quantization_matrices(None)
+                .ac_bias(0.0),
+        );
+        let fp = crate::encode_fingerprint::fingerprint;
+        assert_ne!(
+            fp(&untuned),
+            fp(&mainline_overrides),
+            "12-bit 4:4:4 untuned (Ratchet) must not collide with explicit Mainline overrides"
+        );
+        assert_ne!(
+            fp(&ratchet12(SvtTuning::new().variance_octile(6))),
+            fp(&ratchet12(
+                SvtTuning::new().variance_octile(6).variance_boost(None)
+            )),
+            "12-bit 4:4:4 octile alone must not collide with variance_boost off"
         );
     }
 }

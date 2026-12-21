@@ -37,7 +37,16 @@ fn twelve_bit_routes_only_to_a_backend_and_wrapper_that_can_code_it() {
         .filter(|r| r.supported())
         .map(|r| r.backend)
         .collect();
-    assert_eq!(supported, vec![Av1Backend::Zenravif, Av1Backend::Zenav1Aom]);
+    let expected = if cfg!(feature = "encode-svt-only") {
+        vec![
+            Av1Backend::Zenravif,
+            Av1Backend::Zenav1Svt,
+            Av1Backend::Zenav1Aom,
+        ]
+    } else {
+        vec![Av1Backend::Zenravif, Av1Backend::Zenav1Aom]
+    };
+    assert_eq!(supported, expected);
 }
 
 #[cfg(feature = "zenav1-svt")]

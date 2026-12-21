@@ -87,9 +87,9 @@ pub struct EncodedImage {
 /// Downstream exhaustive matches need a `_` arm.
 ///
 /// Not every backend codes every depth. [`Av1Backend::Zenravif`] codes 8,
-/// 10 and 12; [`Av1Backend::Zenav1Svt`]
-/// codes 8 and 10 (the port has no 12-bit encode, matching C SVT-AV1 v4.2.0's
-/// own check); [`Av1Backend::Zenav1Aom`] codes 8, 10 and 12 on its 4:2:0 colour
+/// 10 and 12; [`Av1Backend::Zenav1Svt`] codes 8, 10 and 12 on stills (12-bit
+/// uses AV1 Profile 2 under `EncodingPolicy::Zen`; animation supports 8 and
+/// 10); [`Av1Backend::Zenav1Aom`] codes 8, 10 and 12 on its 4:2:0/4:4:4 colour
 /// path. A depth a backend cannot code is refused by name at
 /// [`EncoderConfig::validate`] and again at encode time — never silently
 /// served at a different depth.
@@ -307,15 +307,14 @@ pub enum Av1Backend {
     /// [`EncoderConfig`] prefers. (`Svtav1` and `SvtRs` are hidden deprecated
     /// spellings.)
     ///
-    /// Encodes 8/10-bit 4:2:0 and 4:4:4 stills (full or limited pixel range),
-    /// Cs400 alpha or grayscale at every public speed, and source-lossless
-    /// 8- or 10-bit RGB/RGBA (GBR identity at 4:4:4). Odd dimensions and
-    /// partial superblocks are supported; the container retains the true size.
-    /// RGB/RGBA animation uses independently coded sync samples in 4:2:0 or
-    /// 4:4:4 (including lossless RGB identity) at both supported depths. Tune
-    /// it with [`EncoderConfig::with_svt_tuning`]. It codes no 12-bit color:
-    /// select [`Av1Backend::Zenravif`] or [`Av1Backend::Zenav1Aom`] for that.
-    /// The selected SVT port determines the 10-bit 4:4:4 still presets.
+    /// Encodes 8-, 10-, and 12-bit 4:2:0 and 4:4:4 stills (full or limited
+    /// pixel range), Cs400 alpha or grayscale at every public speed, and
+    /// source-lossless 8-, 10-, or 12-bit RGB/RGBA (GBR identity at 4:4:4).
+    /// Twelve-bit stills use AV1 Profile 2 under `EncodingPolicy::Zen`. Odd
+    /// dimensions and partial superblocks are supported; the container retains
+    /// the true size. RGB/RGBA animation uses independently coded sync samples
+    /// in 4:2:0 or 4:4:4 (including lossless RGB identity) at 8 and 10 bits.
+    /// Tune it with [`EncoderConfig::with_svt_tuning`].
     /// [`EncoderConfig::validate`] rejects configs outside this scope.
     Zenav1Svt,
     /// zenav1-aom (pure Rust libaom port) — EXPERIMENTAL, behind the

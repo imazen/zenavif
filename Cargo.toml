@@ -311,8 +311,10 @@ ravif = { package = "zenravif", version = "0.2.0", path = "crates/zenravif", def
 # `__expert`-gated upstream), and the two uncalibrated `ZenEnhancement`
 # variants (`AomIntraEdgeFilter`, `AomRestorationUnitSearch`) were REMOVED
 # upstream — `AomScreenTools`/`DeepSearch` are the surviving set.
-# zenav1-svt: pure-Rust SVT-AV1 encoder (0.2.0 includes FastDecode + Pulse/stop wiring).
-svtav1 = { package = "zenav1-svt", version = "0.2.0", optional = true }
+# zenav1-svt: pure-Rust SVT-AV1 encoder (git-rev pinned to pick up M9 10-bit
+# 4:4:4 fast stills, 4:4:4/RGB-identity sync-sample animation, and 12-bit
+# Profile 2 stills until the next registry release).
+svtav1 = { package = "zenav1-svt", version = "0.2.0", git = "https://github.com/imazen/zenav1-svt", rev = "86cea96e25973702113c8ebe101d78f2d5567093", optional = true }
 # AVIF container muxer for the zenav1-svt backend (the zenravif backend muxes
 # inside zenravif; this backend muxes in-crate).
 zenavif-serialize = { path = "zenavif-serialize", version = "0.2.1", optional = true }

@@ -102,8 +102,8 @@ impl BackendSupportReport {
 /// (`benchmarks/backend_probe_2026-10-15.md`): zenav1-svt and zenav1-aom
 /// are within about 1% of each other on bytes at equal PSNR, svt faster at
 /// 8-bit; zenravif needs 14-18% more bytes at 8/10/12-bit and about ten
-/// times the time at the probed speeds. zenav1-svt codes no 12-bit, so a
-/// 12-bit request falls to zenav1-aom. The report order of
+/// times the time at the probed speeds. zenav1-svt codes 8-, 10-, and 12-bit
+/// stills (Profile 2 under Zen policy). The report order of
 /// [`query_still_backends`] is unchanged.
 const FALLBACK_ORDER: [Av1Backend; 3] = [
     Av1Backend::Zenav1Svt,

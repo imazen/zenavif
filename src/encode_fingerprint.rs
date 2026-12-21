@@ -427,7 +427,11 @@ fn hash_svt(h: &mut Fnv, config: &EncoderConfig, has_alpha: bool, depth: EncodeB
     let (preset, qp, alpha_qp) = crate::encoder_svt_rs::svt_resolved_identity(config);
     let reference = crate::encoder_svt_rs::effective_svt_reference(
         config,
-        if depth == EncodeBitDepth::Ten { 10 } else { 8 },
+        match depth {
+            EncodeBitDepth::Ten => 10,
+            EncodeBitDepth::Twelve => 12,
+            _ => 8,
+        },
     );
     h.u8(preset as u8); // signed research -1 has the stable 0xff identity
     let auxiliary_preset = crate::encoder_svt_rs::speed_to_svt_preset(config.speed);

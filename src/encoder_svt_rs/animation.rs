@@ -94,6 +94,9 @@ pub(crate) fn svt_animation_gate(config: &EncoderConfig) -> core::result::Result
     if config.gain_map.is_some() {
         return Err("gain maps are supported for still images only");
     }
+    if config.bit_depth == crate::EncodeBitDepth::Twelve {
+        return Err("12-bit Profile 2 animation is not supported on Zenav1Svt (stills only)");
+    }
     crate::backend_router::reject_foreign_zenravif_controls(config)?;
     Ok(())
 }
