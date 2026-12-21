@@ -403,6 +403,13 @@ impl zencodec::decode::DecoderConfig for AvifDecoderConfig {
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
+        // rav1d-safe accepts up to 256 explicit threads and clamps automatic
+        // thread selection to the same cap.
+        const NATIVE_THREAD_CAP: usize = 256;
+        // Include per-worker task context scratch, thread stack, and resident
+        // allocator pages in the conservative upper bound.
+        const WORKER_BYTES: u64 = 512 * 1024;
+
         let bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
         let lti = crate::heuristics::decode_threading_info(image.pixels());
         let ti = if lti.parallel {
@@ -410,12 +417,38 @@ impl zencodec::decode::DecoderConfig for AvifDecoderConfig {
         } else {
             ThreadingInformation::SERIAL
         };
-        match crate::heuristics::estimate_decode(image.width(), image.height(), bpp) {
+        let base = match crate::heuristics::estimate_decode(image.width(), image.height(), bpp) {
             Some(e) => ResourceEstimate::new(e.peak_memory_bytes, e.time_ms as u64)
                 .with_threading(ti)
                 .at_cores(compute.cores()),
             None => ResourceEstimate::conservative(image).at_cores(compute.cores()),
-        }
+        };
+        let workers = if cfg!(target_family = "wasm") {
+            1
+        } else if self.inner.threads > 0 {
+            (self.inner.threads as usize).clamp(1, NATIVE_THREAD_CAP)
+        } else {
+            compute.cores().clamp(1, NATIVE_THREAD_CAP)
+        };
+        // Hold native and converted canvases during packing or clean-aperture
+        // cropping. An auxiliary alpha item can leave a second native working
+        // set live while the color item and composite output are still resident.
+        let canvas_copies = image.uncompressed_frame_bytes().saturating_mul(2);
+        let alpha_work = if image.pixel_format().layout().order().has_alpha_slot() {
+            image.pixels().saturating_mul(24)
+        } else {
+            0
+        };
+        let bound = base
+            .peak_memory_bytes_max()
+            .unwrap_or_else(|| {
+                base.peak_memory_bytes_est()
+                    .unwrap_or_else(|| image.uncompressed_frame_bytes())
+            })
+            .saturating_add(WORKER_BYTES.saturating_mul(workers as u64))
+            .saturating_add(canvas_copies)
+            .saturating_add(alpha_work);
+        base.with_peak_memory_bytes_max(bound)
     }
 
     fn job<'a>(self) -> Self::Job<'a> {
@@ -546,6 +579,62 @@ mod tests {
             assert!(
                 decodes_under(ResourceLimits::none().with_max_pixels(1_000_000)),
                 "a 1 MP cap must still allow the 5x3 fixture"
+            );
+        }
+    }
+
+    mod decode_resource_estimate {
+        use super::super::AvifDecoderConfig;
+        use zencodec::decode::DecoderConfig as _;
+        use zencodec::estimate::{ComputeEnvironment, ImageCharacteristics};
+        use zenpixels::PixelFormat;
+
+        #[test]
+        fn max_bound_tracks_workers_canvases_and_alpha() {
+            let rgb = ImageCharacteristics::new(1024, 768, PixelFormat::RGB8_SRGB);
+            let rgba = ImageCharacteristics::new(1024, 768, PixelFormat::RGBA8_SRGB);
+            let c1 = ComputeEnvironment::conservative().with_cores(1);
+            let c40 = ComputeEnvironment::conservative().with_cores(40);
+            let c512 = ComputeEnvironment::conservative().with_cores(512);
+
+            let auto = AvifDecoderConfig::new();
+            let seq = AvifDecoderConfig::new().with_threads(1);
+            let capped = AvifDecoderConfig::new().with_threads(500);
+
+            let e_rgb_1 = auto.estimate_decode_resources(&rgb, &c1);
+            let e_rgb_40 = auto.estimate_decode_resources(&rgb, &c40);
+            let e_rgb_seq_40 = seq.estimate_decode_resources(&rgb, &c40);
+            let e_rgb_cap = capped.estimate_decode_resources(&rgb, &c1);
+            let e_rgb_512 = auto.estimate_decode_resources(&rgb, &c512);
+            let e_rgba_1 = auto.estimate_decode_resources(&rgba, &c1);
+
+            let est_rgb = e_rgb_1.peak_memory_bytes_est().unwrap();
+            let max_rgb_1 = e_rgb_1.peak_memory_bytes_max().unwrap();
+            let max_rgb_40 = e_rgb_40.peak_memory_bytes_max().unwrap();
+            let max_rgb_seq_40 = e_rgb_seq_40.peak_memory_bytes_max().unwrap();
+            let max_rgb_cap = e_rgb_cap.peak_memory_bytes_max().unwrap();
+            let max_rgb_512 = e_rgb_512.peak_memory_bytes_max().unwrap();
+
+            // Exact formula for opaque RGB8 with 1 worker: est + 512 KiB + 2 * frame_bytes.
+            assert_eq!(
+                max_rgb_1,
+                est_rgb + 512 * 1024 + rgb.uncompressed_frame_bytes() * 2
+            );
+            // Explicit with_threads(1) ignores extra compute cores.
+            assert_eq!(max_rgb_seq_40, max_rgb_1);
+            // Auto mode scales by 512 KiB per worker up to the 256-worker cap.
+            if !cfg!(target_family = "wasm") {
+                assert_eq!(max_rgb_40 - max_rgb_1, 39 * 512 * 1024);
+                assert_eq!(max_rgb_cap - max_rgb_1, 255 * 512 * 1024);
+                assert_eq!(max_rgb_512, max_rgb_cap);
+            }
+
+            // Alpha adds 24 B/px on top of the wider RGBA frame copies.
+            let est_rgba = e_rgba_1.peak_memory_bytes_est().unwrap();
+            let max_rgba_1 = e_rgba_1.peak_memory_bytes_max().unwrap();
+            assert_eq!(
+                max_rgba_1,
+                est_rgba + 512 * 1024 + rgba.uncompressed_frame_bytes() * 2 + rgba.pixels() * 24
             );
         }
     }
