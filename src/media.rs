@@ -1208,7 +1208,7 @@ mod tests {
         assert_eq!(resolve_color(bs, None), bs);
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn rav1d_send_kernel_cancellation_restores_prefix_and_sets_needs_reset() {
         use std::sync::atomic::AtomicBool;

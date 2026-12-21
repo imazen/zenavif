@@ -2,10 +2,13 @@
 
 use std::borrow::Cow;
 
-use whereat::{ResultAtExt as _, at};
+#[cfg(feature = "encode-ravif")]
+use whereat::ResultAtExt as _;
+use whereat::at;
 use zenavif_parse::{AV1Metadata, AvifParser};
 use zencodec::gainmap::{DecodedGainMap, GainMapInfo, GainMapSource};
 use zencodec::{ImageFormat, ResourceLimits, SharedPulse};
+#[cfg(feature = "encode-ravif")]
 use zenpixels::{SampleEncoding, SampleType};
 
 use crate::{EncoderConfig, Error, Result};
@@ -271,6 +274,7 @@ fn validate_frame(
     Ok(())
 }
 
+#[cfg(feature = "encode-ravif")]
 fn encode_pixels(
     map: &DecodedGainMap,
     config: &EncoderConfig,
@@ -382,6 +386,19 @@ fn encode_pixels(
     )
 }
 
+#[cfg(not(feature = "encode-ravif"))]
+fn encode_pixels(
+    _map: &DecodedGainMap,
+    _config: &EncoderConfig,
+    _limits: &ResourceLimits,
+    _pulse: Option<&SharedPulse>,
+) -> Result<Vec<u8>> {
+    Err(at!(Error::Unsupported(
+        "gain-map pixel encoding requires the `encode-ravif` cargo feature",
+    )))
+}
+
+#[cfg(feature = "encode-ravif")]
 fn map_code(bytes: &[u8], encoding: SampleEncoding, depth: u8) -> u16 {
     let word = if encoding.storage() == SampleType::U8 {
         u32::from(bytes[0])

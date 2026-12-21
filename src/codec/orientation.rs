@@ -128,7 +128,7 @@ pub(super) fn apply_reported_orientation(
 ///
 /// Inverse of [`avif_to_orientation`]. Returns `(rotation_code, mirror_axis)`.
 /// Rotation codes: 0=0°, 1=90°CCW, 2=180°, 3=270°CCW.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub(super) fn orientation_to_avif(orientation: zencodec::Orientation) -> (Option<u8>, Option<u8>) {
     use zencodec::Orientation;
     match orientation {
@@ -148,7 +148,7 @@ pub(super) fn orientation_to_avif(orientation: zencodec::Orientation) -> (Option
 /// `<tiff:Orientation>6</tiff:Orientation>`). Same length, so a padded
 /// packet keeps its size. `None` when there is nothing to change. (The same
 /// rewrite zencodecs applies when it bakes an orientation.)
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub(super) fn xmp_orientation_to_1(xmp: &[u8]) -> Option<Vec<u8>> {
     const NAME: &[u8] = b"tiff:Orientation";
     let skip_ws = |j: &mut usize, b: &[u8]| {
@@ -202,7 +202,7 @@ mod tests {
     /// Every EXIF orientation AVIF can express, so the round-trip below is
     /// exhaustive rather than a spot check. Gated with its only user: the
     /// round-trip needs `orientation_to_avif`, which is `encode`-only.
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     const ALL: [Orientation; 8] = [
         Orientation::Identity,
         Orientation::FlipH,
@@ -214,7 +214,7 @@ mod tests {
         Orientation::Transverse,
     ];
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     fn rot(code: u8) -> ImageRotation {
         // `orientation_to_avif` returns the raw irot CODE (0..=3); the parser
         // hands `avif_to_orientation` the angle in DEGREES. Bridging the two
@@ -229,7 +229,7 @@ mod tests {
     /// `avif_to_orientation`. Nothing checked that, and a container writing
     /// the wrong irot/imir pair silently ships rotated pixels — the failure is
     /// invisible until a human looks at the image.
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn orientation_survives_a_round_trip_through_the_avif_boxes() {
         for want in ALL {

@@ -91,9 +91,6 @@ pub(crate) fn encode_animation_rgba16_with_pulse<F: AnimationInput<RGBA16>>(
 /// resolution and the zencodec receipt so admission never disagrees with
 /// execution.
 pub(crate) fn svt_animation_gate(config: &EncoderConfig) -> core::result::Result<(), &'static str> {
-    if config.chroma_subsampling == EncodeChromaSubsampling::Yuv444 {
-        return Err("SVT 4:4:4 is wired for still images only; animation remains 4:2:0");
-    }
     if config.gain_map.is_some() {
         return Err("gain maps are supported for still images only");
     }
@@ -171,9 +168,13 @@ fn encode_frames<F>(
     let first = &coded[0];
     let color_seq = sequence_header(&first.color)?;
     let alpha_seq = first.alpha.as_deref().map(sequence_header).transpose()?;
+    let is_444 = !first.monochrome && config.chroma_subsampling == EncodeChromaSubsampling::Yuv444;
     let mut av1_config = Av1CBox::default();
+    av1_config.seq_profile = u8::from(is_444);
     av1_config.high_bitdepth = first.bit_depth > 8;
     av1_config.monochrome = first.monochrome;
+    av1_config.chroma_subsampling_x = !is_444;
+    av1_config.chroma_subsampling_y = !is_444;
     av1_config.seq_level_idx_0 =
         svtav1::pipeline::compute_seq_level_idx(first.width, first.height, framerate);
     let mut mux = AnimatedImage::new();
@@ -182,15 +183,21 @@ fn encode_frames<F>(
         .set_color_description(
             u16::from(first.color_primaries),
             u16::from(first.transfer_characteristics),
-            u16::from(MATRIX_COEFFICIENTS_BT601),
+            u16::from(if first.monochrome {
+                CICP_UNSPECIFIED
+            } else {
+                super::coded_matrix_coefficients(config)
+            }),
             super::svt_full_range(config),
         );
     mux.set_premultiplied_alpha(
         alpha_seq.is_some() && config.alpha_color_mode == crate::EncodeAlphaMode::Premultiplied,
     );
     if alpha_seq.is_some() {
-        let mut alpha_config = av1_config;
+        let mut alpha_config = Av1CBox::default();
+        alpha_config.high_bitdepth = first.bit_depth > 8;
         alpha_config.monochrome = true;
+        alpha_config.seq_level_idx_0 = av1_config.seq_level_idx_0;
         mux.set_alpha_config(alpha_config);
     }
     if let Some(icc) = &config.icc_profile {

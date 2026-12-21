@@ -1,6 +1,6 @@
 //! Pixel storage and color operations shared by the native and codec adapters.
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 use zenpixels::PixelView;
 
 use zenpixels::{
@@ -36,7 +36,7 @@ pub(crate) fn from_pixels<P: PixelElement>(
     PixelBuf::from_typed(data, w, h, native_spec(P::LAYOUT))
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub(crate) fn try_from_imgref<P: PixelElement>(
     image: imgref::ImgRef<'_, P>,
     spec: PixelFormat,
@@ -65,7 +65,7 @@ pub(crate) fn try_from_imgref<P: PixelElement>(
     .map_err(|_| invalid())
 }
 
-#[cfg(all(feature = "encode", test))]
+#[cfg(all(any(feature = "encode-svt-only", feature = "encode-ravif"), test))]
 pub(crate) fn from_imgref<P: PixelElement>(
     image: imgref::ImgRef<'_, P>,
     spec: PixelFormat,
@@ -151,7 +151,7 @@ pub(crate) fn orient(
     })
 }
 
-#[cfg(all(feature = "encode", test))]
+#[cfg(all(any(feature = "encode-svt-only", feature = "encode-ravif"), test))]
 pub(crate) fn from_native_imgref<P: PixelElement>(img: imgref::ImgRef<'_, P>) -> PixelView<'_> {
     let mut spec = native_spec(P::LAYOUT);
     match P::LAYOUT.sample() {

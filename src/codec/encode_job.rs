@@ -27,7 +27,7 @@ use super::threads::policy_to_threads;
 /// the container and can select RGB identity coding for exact CICP. An
 /// explicit `EncodeOrientation::Bake` conflicts with a required non-identity
 /// orientation.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub struct AvifEncodeJob {
     pub(super) config: AvifEncoderConfig,
     /// Cancellation and progress control, retained for the encoders.
@@ -53,7 +53,7 @@ pub struct AvifEncodeJob {
     pub(super) loop_count: Option<Option<u32>>,
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl AvifEncodeJob {
     fn requires_stored_orientation(&self) -> bool {
         self.required_metadata
@@ -90,7 +90,7 @@ impl AvifEncodeJob {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl zencodec::encode::EncodeJob for AvifEncodeJob {
     type Error = At<CodecError>;
     type Enc = AvifEncoder;
@@ -611,7 +611,7 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
 /// Carry source primaries and transfer onto the encoder. The source matrix
 /// describes how source samples were interpreted; the output matrix belongs
 /// to the backend's pixel conversion and any explicit native encoder setting.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 fn apply_cicp_to_config(
     config: crate::EncoderConfig,
     cicp: zencodec::Cicp,
@@ -645,7 +645,7 @@ pub(super) struct AvifColorCarriers {
 ///
 /// Channel count is left unset here: pixels aren't known yet at job-build time,
 /// and the resolver's grayscale path still fires off an ICC that declares gray.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub(super) fn resolve_avif_color(
     cicp: Option<zencodec::Cicp>,
     icc: Option<Arc<[u8]>>,
@@ -739,7 +739,7 @@ mod tests {
 
     /// Measured defaults (imazen/zencodec#132): vips and ImageMagick act only
     /// on an AVIF `prof`, so a wide-gamut source keeps an ICC next to the nclx.
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn wide_gamut_keeps_an_icc_next_to_nclx() {
         let p3 = zencodec::Cicp::DISPLAY_P3;
@@ -767,7 +767,7 @@ mod tests {
     use rgb::Rgb;
     use zencodec::ImageFormat;
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn encoding_with_metadata() {
         use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -793,7 +793,7 @@ mod tests {
         assert!(!output.data().is_empty());
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn four_layer_encode_flow() {
         use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(output.format(), ImageFormat::Avif);
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn try_set_policy_admits_supported_and_rejects_strict() {
         use zencodec::UnsupportedOperation;
