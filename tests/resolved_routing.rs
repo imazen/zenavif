@@ -58,13 +58,13 @@ fn uncalibrated_route_executes_preferred_backend_and_rejects_changed_input() {
 }
 #[cfg(feature = "zenav1-aom-encode")]
 #[test]
-fn twelve_bit_requirement_routes_to_aom_and_replays_the_exact_configuration() {
+fn twelve_bit_is_served_in_place_by_svt_and_yuv422_falls_back_to_aom() {
     let cfg = config(Av1Backend::Zenav1Svt).bit_depth(EncodeBitDepth::Twelve);
     let route = cfg
         .resolve_route(RoutingRequest::default(), PlanInput::rgb8(32, 32))
         .unwrap();
-    assert_eq!(route.backend(), Av1Backend::Zenav1Aom);
-    assert_eq!(route.reason(), RouteReason::CapabilityFallback);
+    assert_eq!(route.backend(), Av1Backend::Zenav1Svt);
+    assert_eq!(route.reason(), RouteReason::PreferredBackendSupported);
     let img = Img::new(vec![Rgb::new(80, 100, 120); 32 * 32], 32, 32);
     let routed = route.encode_rgb8(img.as_ref(), stop()).unwrap();
     let explicit = zenavif::encode_rgb8(img.as_ref(), route.config(), stop()).unwrap();
@@ -77,9 +77,21 @@ fn twelve_bit_requirement_routes_to_aom_and_replays_the_exact_configuration() {
     .unwrap();
     assert_eq!(parser.primary_metadata().unwrap().bit_depth, 12);
     zenavif::decode(&routed.avif_file).unwrap();
+
+    // 4:2:2 still falls back from SVT to AOM and fails under explicit SVT.
+    let cfg_422 = config(Av1Backend::Zenav1Svt).chroma_subsampling(EncodeChromaSubsampling::Yuv422);
+    let route_422 = cfg_422
+        .resolve_route(RoutingRequest::default(), PlanInput::rgb8(32, 32))
+        .unwrap();
+    assert_eq!(route_422.backend(), Av1Backend::Zenav1Aom);
+    assert_eq!(route_422.reason(), RouteReason::CapabilityFallback);
     let exact =
         RoutingRequest::default().with_backend(BackendSelection::Explicit(Av1Backend::Zenav1Svt));
-    assert!(cfg.resolve_route(exact, PlanInput::rgb8(32, 32)).is_err());
+    assert!(
+        cfg_422
+            .resolve_route(exact, PlanInput::rgb8(32, 32))
+            .is_err()
+    );
 }
 /// **Alpha no longer forces a fallback away from aom — it is served in place.**
 ///
@@ -161,7 +173,7 @@ fn both_deep_input_entry_points_execute_and_preserve_requested_depth_and_alpha()
     };
     let cfg = config(Av1Backend::Zenav1Svt).bit_depth(EncodeBitDepth::Twelve);
     let route = cfg.resolve_route(RoutingRequest::default(), deep).unwrap();
-    assert_eq!(route.backend(), Av1Backend::Zenav1Aom);
+    assert_eq!(route.backend(), Av1Backend::Zenav1Svt);
     let rgb = Img::new(vec![Rgb::new(12345u16, 23456, 34567); 1024], 32, 32);
     let out = route.encode_rgb16(rgb.as_ref(), stop()).unwrap();
     let parser = zenavif_parse::AvifParser::from_owned_with_config(
