@@ -8,16 +8,15 @@
 #[path = "route_replay.rs"]
 mod replay;
 
-#[cfg(feature = "zenav1-svt")]
 use crate::EncodeChromaSubsampling;
 use crate::{Av1Backend, EncoderConfig, PlanInput};
-#[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
+#[cfg(all(feature = "encode-svt-only", feature = "__expert"))]
 pub use svtav1::avif::ZenEnhancement as SvtEnhancement;
 
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 pub use svtav1::avif::FilmGrainConfig as SvtFilmGrainConfig;
 #[doc(hidden)]
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 pub use svtav1::pipeline::FilmGrainParams as SvtFilmGrainTable;
 
 /// Exact pixel entry point, kept separate from the legacy RGB-only `PlanInput`.
@@ -116,18 +115,20 @@ const FALLBACK_ORDER: [Av1Backend; 3] = [
 /// has no AOM path (its seam codes one key frame).
 pub(crate) fn automatic_candidates(animation: bool) -> impl Iterator<Item = Av1Backend> {
     FALLBACK_ORDER.into_iter().filter(move |b| match b {
-        Av1Backend::Zenav1Svt => cfg!(feature = "zenav1-svt"),
+        Av1Backend::Zenav1Svt => cfg!(feature = "encode-svt-only"),
         Av1Backend::Zenav1Aom => cfg!(feature = "zenav1-aom-encode") && !animation,
-        _ => true,
+        Av1Backend::Zenravif => cfg!(feature = "encode-ravif"),
+        _ => false,
     })
 }
 
 /// The backend whose refusal an automatic request reports when no backend
-/// supports it: SVT when SVT-only controls are set (its reason is the useful
-/// one), otherwise zenravif, the historical default.
+/// supports it: SVT when SVT-only controls are set (or when ravif is not built),
+/// otherwise zenravif, the historical default.
 pub(crate) fn automatic_owner(config: &EncoderConfig) -> Av1Backend {
-    #[cfg(feature = "zenav1-svt")]
-    if config.svt != crate::svt_params::SvtParams::default()
+    #[cfg(feature = "encode-svt-only")]
+    if !cfg!(feature = "encode-ravif")
+        || config.svt != crate::svt_params::SvtParams::default()
         || config.svt_film_grain != SvtFilmGrainConfig::default()
         || !config.svt_route_enhancements.is_empty()
         || config.svt_route_policy.is_some()
@@ -172,6 +173,7 @@ pub(crate) fn resolve_still_backend(
 
 /// Shape of an animation request, for automatic backend resolution.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "encode-svt-only"), allow(dead_code))]
 pub(crate) struct AnimationShape {
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -186,8 +188,9 @@ pub(crate) fn query_animation(
     shape: AnimationShape,
     backend: Av1Backend,
 ) -> Result<(), String> {
+    let _ = shape;
     match backend {
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         Av1Backend::Zenav1Svt => {
             let candidate = resolved_to(config, backend);
             crate::encoder_svt_rs::svt_animation_gate(&candidate).map_err(String::from)?;
@@ -325,11 +328,11 @@ fn query_one(
     }
     // Backend-specific explicit knobs cannot migrate to a codec that ignores
     // them. Defaults remain defaults; callers can inspect every refusal.
-    #[cfg(any(feature = "zenav1-svt", feature = "__expert"))]
+    #[cfg(any(feature = "encode-svt-only", feature = "__expert"))]
     if backend != Av1Backend::Zenav1Svt && config.svt != crate::svt_params::SvtParams::default() {
         return Err("explicit SVT coding controls require zenav1-svt".into());
     }
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     if backend != Av1Backend::Zenav1Svt && !config.svt_route_enhancements.is_empty() {
         return Err("explicit SVT enhancements cannot migrate to another backend".into());
     }
@@ -348,7 +351,7 @@ fn query_one(
             }
             Ok(SuitabilityReport::NotExposedByBackend)
         }
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         Av1Backend::Zenav1Svt => {
             crate::encoder_svt_rs::validate_still_controls(
                 &candidate,
@@ -422,19 +425,19 @@ fn query_one(
 /// Keep native controls on the backend that consumes them:
 /// shared by the still adapter check and the direct animation entry points.
 pub(crate) fn reject_foreign_native_controls(config: &EncoderConfig) -> Result<(), &'static str> {
-    #[cfg(any(feature = "zenav1-svt", feature = "__expert"))]
+    #[cfg(any(feature = "encode-svt-only", feature = "__expert"))]
     if config.backend != Av1Backend::Zenav1Svt
         && config.svt != crate::svt_params::SvtParams::default()
     {
         return Err("explicit SVT coding controls require zenav1-svt");
     }
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     if config.backend != Av1Backend::Zenav1Svt
         && config.svt_film_grain != SvtFilmGrainConfig::default()
     {
         return Err("explicit SVT film-grain controls cannot migrate to another backend");
     }
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     if config.backend != Av1Backend::Zenav1Svt && !config.svt_route_enhancements.is_empty() {
         return Err("explicit SVT enhancements cannot migrate to another backend");
     }
@@ -564,7 +567,7 @@ pub(crate) fn validate_adapter_controls(
             Av1Backend::Zenav1Aom => {
                 crate::encoder_aom::coded_matrix_coefficients(config, source.is_monochrome())
             }
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(feature = "encode-svt-only")]
             Av1Backend::Zenav1Svt => {
                 if source.is_monochrome() {
                     2
@@ -627,7 +630,7 @@ pub enum ParityReference {
     Mainline431,
     Ratchet,
 }
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 impl ParityReference {
     pub(crate) fn svt(self) -> svtav1::avif::SvtReference {
         match self {
@@ -668,13 +671,13 @@ pub struct RoutingRequest {
     pub policy: StillPolicy,
     pub backend: BackendSelection,
     pub effort: Option<Effort>,
-    #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
+    #[cfg(all(feature = "encode-svt-only", feature = "__expert"))]
     svt_enhancements: svtav1::avif::ZenEnhancements,
 }
 impl RoutingRequest {
     /// Select an explicit SVT experiment under Zen policy. The backend checks
     /// the preset and coded format against the enhancement's support.
-    #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
+    #[cfg(all(feature = "encode-svt-only", feature = "__expert"))]
     pub fn with_svt_enhancement(mut self, enhancement: SvtEnhancement) -> Self {
         self.svt_enhancements = self.svt_enhancements.with(enhancement);
         self
@@ -699,7 +702,7 @@ impl Default for RoutingRequest {
             policy: StillPolicy::Zen,
             backend: BackendSelection::Automatic,
             effort: None,
-            #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
+            #[cfg(all(feature = "encode-svt-only", feature = "__expert"))]
             svt_enhancements: Default::default(),
         }
     }
@@ -777,7 +780,7 @@ impl ResolvedRoute {
     pub fn reason(&self) -> RouteReason {
         self.reason
     }
-    #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
+    #[cfg(all(feature = "encode-svt-only", feature = "__expert"))]
     pub fn svt_enhancements(&self) -> svtav1::avif::ZenEnhancements {
         self.config.svt_route_enhancements
     }
@@ -916,7 +919,7 @@ impl EncoderConfig {
             (_, BackendSelection::Explicit(b)) => b,
             _ => base.backend,
         };
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         {
             #[cfg(feature = "__expert")]
             for enhancement in [SvtEnhancement::AomScreenTools, SvtEnhancement::DeepSearch] {
@@ -1010,7 +1013,7 @@ pub struct NativeSettings {
 impl ResolvedRoute {
     pub fn primary_native_settings(&self) -> NativeSettings {
         match self.config.backend {
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(feature = "encode-svt-only")]
             Av1Backend::Zenav1Svt => {
                 let depth = self.config.coded_bit_depth_bits(self.input.input_is_16bit);
                 let reference = crate::encoder_svt_rs::effective_svt_reference(&self.config, depth);

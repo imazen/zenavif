@@ -13,7 +13,7 @@ use super::threads::fit_encode_threads_to_memory;
 use crate::error::Error;
 
 /// Buffered frame for animation encoding.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub(super) enum BufferedFrame {
     Rgb8 {
         pixels: imgref::ImgVec<Rgb<u8>>,
@@ -56,7 +56,7 @@ impl BufferedFrame {
 ///
 /// Buffers frames and encodes them all on [`finish()`](zencodec::encode::AnimationFrameEncoder::finish).
 /// All frames must have the same dimensions and pixel format.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub struct AvifAnimationFrameEncoder {
     pub(super) controls: super::operating_point::EncodeControls,
     pub(super) config: crate::EncoderConfig,
@@ -80,7 +80,7 @@ pub struct AvifAnimationFrameEncoder {
     pub(super) begun: bool,
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl AvifAnimationFrameEncoder {
     /// Account for tightly packed storage of same-sized frames with one layout.
     fn check_buffered_frames(
@@ -226,7 +226,7 @@ impl AvifAnimationFrameEncoder {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl zencodec::encode::AnimationFrameEncoder for AvifAnimationFrameEncoder {
     type Error = At<CodecError>;
 
@@ -307,7 +307,7 @@ impl zencodec::encode::AnimationFrameEncoder for AvifAnimationFrameEncoder {
 /// Whether a frame of this size and format is one the animation encoder
 /// accepts at all (dimensions and the four supported straight-alpha,
 /// full-range layouts).
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 fn frame_format_supported(w: u32, h: u32, desc: &zenpixels::PixelFormat) -> bool {
     w != 0
         && h != 0
@@ -322,7 +322,7 @@ fn frame_format_supported(w: u32, h: u32, desc: &zenpixels::PixelFormat) -> bool
         )
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl AvifAnimationFrameEncoder {
     /// Validate the whole declaration before changing anything, so a refused
     /// `begin` leaves the encoder as it was.
@@ -759,14 +759,14 @@ mod tests {
     use crate::codec::encode_config::AvifEncoderConfig;
     use std::borrow::Cow;
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn avif_animation_frame_encoder_implements_trait() {
         fn _assert_trait<T: zencodec::encode::AnimationFrameEncoder + Send + 'static>() {}
         _assert_trait::<super::AvifAnimationFrameEncoder>();
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn zencodec_animation_encode_decode_roundtrip() {
         use zencodec::decode::{AnimationFrameDecoder, DecodeJob, DecoderConfig};
@@ -822,7 +822,7 @@ mod tests {
     /// a zero or mismatched frame count, a second `begin`, a canvas or format
     /// that differs from the frames, and a canvas the job already fixed
     /// differently are all refused; a refused `begin` changes nothing.
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn begin_declaration_is_enforced() {
         use zencodec::encode::{AnimationFrameEncoder as _, EncodeJob as _, EncoderConfig as _};

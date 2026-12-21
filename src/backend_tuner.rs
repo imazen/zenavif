@@ -68,14 +68,14 @@ impl AllowedBackends {
     /// Every backend this **build** can encode with, derived from the
     /// cargo features that gate each seam.
     ///
-    /// `Zenravif` is present whenever `encode` is on; `Zenav1Svt` needs
-    /// `zenav1-svt`; `Zenav1Aom` needs `zenav1-aom-encode`. The retired
-    /// [`Av1Backend::Svtav1`] is never included — no build can encode
-    /// with it.
+    /// `Zenravif` is present whenever `encode-ravif` is on; `Zenav1Svt` needs
+    /// `encode-svt-only` (included in `encode` and `zenav1-svt`); `Zenav1Aom`
+    /// needs `zenav1-aom-encode`. The retired [`Av1Backend::Svtav1`] is never
+    /// included — no build can encode with it.
     pub const fn built() -> Self {
         Self {
-            zenravif: cfg!(feature = "encode"),
-            zenav1_svt: cfg!(feature = "zenav1-svt"),
+            zenravif: cfg!(feature = "encode-ravif"),
+            zenav1_svt: cfg!(feature = "encode-svt-only"),
             zenav1_aom: cfg!(feature = "zenav1-aom-encode"),
         }
     }
@@ -379,7 +379,7 @@ pub(crate) fn config_for_cell(
     }
 
     if cell.declares_svt_knobs() {
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         {
             use crate::svt_params::{
                 EXPLICIT_QM, EXPLICIT_QM_LEVELS, EXPLICIT_SCREEN, EXPLICIT_SHARPNESS,
@@ -409,7 +409,7 @@ pub(crate) fn config_for_cell(
             }
             config.svt = svt;
         }
-        #[cfg(not(feature = "zenav1-svt"))]
+        #[cfg(not(feature = "encode-svt-only"))]
         return Err(AutoTuneError::LutMalformed(format!(
             "cell {:?} declares zenav1-svt knobs, which this build cannot apply \
              (the `zenav1-svt` feature is disabled). Refusing rather than encoding \
@@ -740,11 +740,11 @@ mod tests {
         let built = AllowedBackends::built();
         assert_eq!(
             built.contains(Av1Backend::Zenravif),
-            cfg!(feature = "encode")
+            cfg!(feature = "encode-ravif")
         );
         assert_eq!(
             built.contains(Av1Backend::Zenav1Svt),
-            cfg!(feature = "zenav1-svt")
+            cfg!(feature = "encode-svt-only")
         );
         assert_eq!(
             built.contains(Av1Backend::Zenav1Aom),
@@ -787,7 +787,7 @@ mod tests {
         assert!(config.validate_still_input(tune_input(&request)).is_ok());
     }
 
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn model_selects_a_reachable_native_cell_and_counts_each_alias_once() {
         let model = zenpredict_bake::bake_from_json_str(
@@ -827,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     fn svt_knobs_apply_without_expert_feature() {
         let cell =
             TuneCell::parse("svt,speed=8,chroma=420,svttune=2,qm=1,qmmin=4,qmmax=12,scm=3,sharp=5")

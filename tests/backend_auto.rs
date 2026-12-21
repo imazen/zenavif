@@ -140,7 +140,7 @@ fn source_lossless_ycbcr_falls_back_to_a_lossless_backend() {
 }
 
 #[test]
-fn automatic_animation_uses_svt_for_420_and_falls_back_for_444() {
+fn automatic_animation_uses_svt_for_420_and_444_and_falls_back_for_12bit() {
     let frames: Vec<AnimationFrame> = (0..2)
         .map(|k| AnimationFrame {
             pixels: Img::new(
@@ -179,14 +179,25 @@ fn automatic_animation_uses_svt_for_420_and_falls_back_for_444() {
             .avif_file,
         zenavif::encode_animation_rgb8(
             &frames,
-            &s444.clone().backend(Av1Backend::Zenravif),
+            &s444.clone().backend(Av1Backend::Zenav1Svt),
             stop()
         )
         .unwrap()
         .avif_file
     );
+    let s12 = EncoderConfig::new()
+        .bit_depth(zenavif::EncodeBitDepth::Twelve)
+        .speed(8);
+    assert_eq!(
+        zenavif::encode_animation_rgb8(&frames, &s12, stop())
+            .unwrap()
+            .avif_file,
+        zenavif::encode_animation_rgb8(&frames, &s12.clone().backend(Av1Backend::Zenravif), stop())
+            .unwrap()
+            .avif_file
+    );
     assert!(
-        zenavif::encode_animation_rgb8(&frames, &s444.backend(Av1Backend::Zenav1Svt), stop())
+        zenavif::encode_animation_rgb8(&frames, &s12.backend(Av1Backend::Zenav1Svt), stop())
             .is_err()
     );
 }

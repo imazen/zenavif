@@ -9,9 +9,9 @@
 //! or 4:4:4. RGB identity uses full-range 4:4:4. Grayscale and the separate
 //! alpha item use Cs400. The adapter supports 8- and 10-bit coded output,
 //! including native 10-bit samples from 16-bit input. Lossless stills use
-//! 8-bit RGB identity or grayscale and unassociated alpha. The lossy quality
-//! dial uses QP >= 1. SVT 4:2:0 animation uses full sequence headers and
-//! independent sync samples.
+//! 8- or 10-bit RGB identity or grayscale and unassociated alpha. The lossy
+//! quality dial uses QP >= 1. SVT 4:2:0 and 4:4:4 (including lossless RGB
+//! identity) animation uses full sequence headers and independent sync samples.
 //!
 //! # Quality and speed
 //!
@@ -348,8 +348,11 @@ pub(crate) fn validate_still_controls(
     }
     let preset = resolved_still_preset(config).value();
     if config.lossless {
-        if input_is_16bit || bit_depth != 8 {
-            return Err("source-lossless SVT requires 8-bit input and output".into());
+        if input_is_16bit && bit_depth == 8 {
+            return Err("source-lossless SVT on 16-bit input requires 10-bit output".into());
+        }
+        if !matches!(bit_depth, 8 | 10) {
+            return Err("source-lossless SVT supports 8- and 10-bit output only".into());
         }
         if config.svt != crate::svt_params::SvtParams::default()
             || !config.svt_route_enhancements.is_empty()
@@ -602,11 +605,15 @@ pub(crate) fn svt_rs_444_depth_preset_error(
     if config.chroma_subsampling != EncodeChromaSubsampling::Yuv444 || bit_depth != 10 {
         return None;
     }
-    let encoder = AvifEncoder::new()
+    let mut encoder = AvifEncoder::new()
         .with_reference(effective_svt_reference(config, bit_depth))
         .with_speed(resolved_still_preset(config))
         .with_bit_depth(10)
-        .with_chroma_subsampling(ChromaSubsampling::Yuv444);
+        .with_chroma_subsampling(ChromaSubsampling::Yuv444)
+        .with_lossless(config.lossless);
+    if let Some(policy) = config.svt_route_policy {
+        encoder = encoder.with_policy(policy);
+    }
     encoder
         .validate_configuration()
         .err()
@@ -766,14 +773,13 @@ impl ColorPlanes {
             let mut u = vec![0u8; width * height];
             let mut v = vec![0u8; width * height];
             if config.color_model == EncodeColorModel::Rgb {
-                let scale = 255.0 / P::MAX;
                 for row in 0..height {
                     for col in 0..width {
-                        let (r, g, b) = rgb[row * stride + col].rgb_f32();
+                        let (r, g, b) = rgb[row * stride + col].rgb_u8_exact();
                         let i = row * width + col;
-                        y[i] = (g * scale).round().clamp(0.0, 255.0) as u8;
-                        u[i] = (b * scale).round().clamp(0.0, 255.0) as u8;
-                        v[i] = (r * scale).round().clamp(0.0, 255.0) as u8;
+                        y[i] = g;
+                        u[i] = b;
+                        v[i] = r;
                     }
                 }
             } else {
@@ -795,14 +801,13 @@ impl ColorPlanes {
             let mut u = vec![0u16; width * height];
             let mut v = vec![0u16; width * height];
             if config.color_model == EncodeColorModel::Rgb {
-                let scale = 1023.0 / P::MAX;
                 for row in 0..height {
                     for col in 0..width {
-                        let (r, g, b) = rgb[row * stride + col].rgb_f32();
+                        let (r, g, b) = rgb[row * stride + col].rgb_u16_scaled(bit_depth);
                         let i = row * width + col;
-                        y[i] = (g * scale).round().clamp(0.0, 1023.0) as u16;
-                        u[i] = (b * scale).round().clamp(0.0, 1023.0) as u16;
-                        v[i] = (r * scale).round().clamp(0.0, 1023.0) as u16;
+                        y[i] = g;
+                        u[i] = b;
+                        v[i] = r;
                     }
                 }
             } else {
