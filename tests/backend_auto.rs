@@ -84,46 +84,61 @@ fn automatic_prefers_svt_when_it_codes_the_request() {
 #[test]
 fn automatic_falls_back_where_svt_refuses_and_explicit_svt_stays_strict() {
     let img = rgb16(24, 20);
-    let base = EncoderConfig::new()
+    // Automatic 12-bit stills are now served in place by SVT.
+    let base12 = EncoderConfig::new()
         .bit_depth(EncodeBitDepth::Twelve)
         .quality(70.0)
         .speed(8);
-    let auto = zenavif::encode_rgb16(img.as_ref(), &base, stop()).expect("automatic 12-bit");
-    let fallback = zenavif::encode_rgb16(
+    let auto12 = zenavif::encode_rgb16(img.as_ref(), &base12, stop()).expect("automatic 12-bit");
+    let svt12 = zenavif::encode_rgb16(
         img.as_ref(),
-        &base.clone().backend(twelve_bit_fallback()),
+        &base12.clone().backend(Av1Backend::Zenav1Svt),
         stop(),
     )
-    .unwrap();
-    assert_eq!(auto.avif_file, fallback.avif_file);
+    .expect("explicit SVT 12-bit");
+    assert_eq!(auto12.avif_file, svt12.avif_file);
 
-    let strict = base.clone().backend(Av1Backend::Zenav1Svt);
-    assert!(zenavif::encode_rgb16(img.as_ref(), &strict, stop()).is_err());
-    let input = zenavif::PlanInput {
-        width: 24,
-        height: 20,
-        input_is_16bit: true,
-        input_has_alpha: false,
-    };
-    assert!(
-        base.validate_for_input(input).is_ok(),
-        "automatic validates"
-    );
-    assert!(
-        strict.validate_for_input(input).is_err(),
-        "explicit SVT refuses 12-bit"
-    );
+    // 4:2:2 is unsupported on SVT; automatic falls back where available while
+    // explicit SVT refuses strictly.
+    #[cfg(feature = "zenav1-aom-encode")]
+    {
+        let base422 = EncoderConfig::new()
+            .chroma_subsampling(EncodeChromaSubsampling::Yuv422)
+            .quality(70.0)
+            .speed(8);
+        let auto = zenavif::encode_rgb16(img.as_ref(), &base422, stop()).expect("automatic 4:2:2");
+        let fallback = zenavif::encode_rgb16(
+            img.as_ref(),
+            &base422.clone().backend(Av1Backend::Zenav1Aom),
+            stop(),
+        )
+        .unwrap();
+        assert_eq!(auto.avif_file, fallback.avif_file);
+
+        let strict = base422.clone().backend(Av1Backend::Zenav1Svt);
+        assert!(zenavif::encode_rgb16(img.as_ref(), &strict, stop()).is_err());
+    }
+    let _ = twelve_bit_fallback();
 }
 
 #[test]
 fn svt_only_controls_keep_an_automatic_request_on_svt() {
     let img = rgb16(24, 20);
-    let tuned = EncoderConfig::new()
+    let tuned12 = EncoderConfig::new()
         .bit_depth(EncodeBitDepth::Twelve)
         .with_svt_tuning(SvtTuning::still_image());
-    let err = zenavif::encode_rgb16(img.as_ref(), &tuned, stop())
-        .expect_err("12-bit SVT tuning cannot be served by another backend");
-    assert!(err.to_string().contains("Zenav1Svt"), "{err}");
+    zenavif::encode_rgb16(img.as_ref(), &tuned12, stop())
+        .expect("12-bit SVT tuning succeeds on SVT");
+
+    let tuned_422 = EncoderConfig::new()
+        .chroma_subsampling(EncodeChromaSubsampling::Yuv422)
+        .with_svt_tuning(SvtTuning::still_image());
+    let err = zenavif::encode_rgb16(img.as_ref(), &tuned_422, stop())
+        .expect_err("4:2:2 with SVT tuning cannot migrate to another backend");
+    assert!(
+        err.to_string().contains("Zenav1Svt") || err.to_string().contains("4:2:2"),
+        "{err}"
+    );
 }
 
 /// Only zenravif codes YCbCr lossless, and only with `encode-imazen`; other
@@ -345,12 +360,27 @@ fn lossless_twelve_bit_is_bit_identical_across_backends() {
     };
     let aom = Some(Av1Backend::Zenav1Aom);
     let ravif = Some(Av1Backend::Zenravif);
-    assert_eq!(decode_rgb(aom), decode_rgb(ravif), "RGB colour");
+    let svt = Some(Av1Backend::Zenav1Svt);
+    assert_eq!(
+        decode_rgb(aom),
+        decode_rgb(ravif),
+        "RGB colour AOM vs ravif"
+    );
+    assert_eq!(
+        decode_rgb(svt),
+        decode_rgb(ravif),
+        "RGB colour SVT vs ravif"
+    );
     assert_eq!(decode_rgb(None), decode_rgb(ravif), "automatic RGB");
     assert_eq!(
         decode_rgba(aom),
         decode_rgba(ravif),
-        "RGBA colour and alpha"
+        "RGBA colour and alpha AOM vs ravif"
+    );
+    assert_eq!(
+        decode_rgba(svt),
+        decode_rgba(ravif),
+        "RGBA colour and alpha SVT vs ravif"
     );
     assert_eq!(decode_rgba(None), decode_rgba(ravif), "automatic RGBA");
 }

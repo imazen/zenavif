@@ -184,11 +184,23 @@ fn ten_bit_ratchet_444_uses_the_native_admission_and_preserves_plane_geometry() 
 }
 
 #[test]
-fn unsupported_444_depth_and_identity_420_remain_explicit_errors() {
+fn twelve_bit_444_encodes_and_identity_420_remains_explicit_error() {
     let src = pixels(8, 8, 8);
     let cfg = config().bit_depth(EncodeBitDepth::Twelve);
-    assert!(cfg.validate_for_input(PlanInput::rgb8(8, 8)).is_err());
-    assert!(zenavif::encode_rgb8(ImgRef::new(&src, 8, 8), &cfg, stop()).is_err());
+    cfg.validate_for_input(PlanInput::rgb8(8, 8))
+        .expect("12-bit 4:4:4 still must validate on SVT");
+    let out = zenavif::encode_rgb8(ImgRef::new(&src, 8, 8), &cfg, stop())
+        .expect("12-bit 4:4:4 still must encode on SVT");
+    let parser = zenavif_parse::AvifParser::from_bytes(&out.avif_file).unwrap();
+    let av1c = parser.av1_config().unwrap();
+    assert_eq!(av1c.profile, 2);
+    assert_eq!(av1c.bit_depth, 12);
+    assert_eq!(
+        (av1c.chroma_subsampling_x, av1c.chroma_subsampling_y),
+        (0, 0)
+    );
+    zenavif::decode(&out.avif_file).unwrap();
+
     let cfg = config()
         .color_model(EncodeColorModel::Rgb)
         .chroma_subsampling(EncodeChromaSubsampling::Yuv420);
@@ -258,9 +270,21 @@ fn high_precision_input_supports_10bit_lossless_and_refuses_8bit_narrowing() {
     let error = zenavif::encode_rgb16(ImgRef::new(&input, 8, 8), &narrow_8, stop()).unwrap_err();
     assert!(error.to_string().contains("10-bit"), "{error}");
 
+    let widen12 = |v: u16| ((u32::from(v) * 65535 + 2047) / 4095) as u16;
+    let input12 = vec![
+        Rgb {
+            r: widen12(1),
+            g: widen12(2048),
+            b: widen12(4095),
+        };
+        8 * 8
+    ];
     let twelve = config.bit_depth(EncodeBitDepth::Twelve);
-    assert!(
-        zenavif::encode_rgb16(ImgRef::new(&input, 8, 8), &twelve, stop()).is_err(),
-        "12-bit lossless on SVT remains refused until Profile 2 lands"
+    let encoded12 = zenavif::encode_rgb16(ImgRef::new(&input12, 8, 8), &twelve, stop())
+        .expect("12-bit Profile 2 lossless RGB16 on SVT must succeed");
+    let decoded12 = zenavif::decode(&encoded12.avif_file).unwrap();
+    assert_eq!(
+        *decoded12.as_view().as_imgref::<Rgb<u16>>().unwrap().buf(),
+        input12.as_slice()
     );
 }

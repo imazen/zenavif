@@ -319,7 +319,7 @@ impl crate::EncoderConfig {
                 return Err(ValidationError::BackendUnsupportedParam {
                     backend: "Av1Backend::Zenav1Svt",
                     param: "lossless",
-                    detail: "source-lossless SVT on 16-bit input requires 10-bit output",
+                    detail: "source-lossless SVT on 16-bit input requires 10-bit or 12-bit output",
                 });
             }
             if self.lossless
@@ -339,7 +339,7 @@ impl crate::EncoderConfig {
             ) {
                 return Err(ValidationError::BackendUnsupportedParam {
                     backend: "Av1Backend::Zenav1Svt",
-                    param: "bit_depth=Ten with alpha",
+                    param: "bit_depth",
                     detail,
                 });
             }
@@ -348,7 +348,7 @@ impl crate::EncoderConfig {
             {
                 return Err(ValidationError::BackendUnsupportedParam {
                     backend: "Av1Backend::Zenav1Svt",
-                    param: "chroma_subsampling=Yuv444 with 10-bit",
+                    param: "chroma_subsampling=Yuv444 with 10/12-bit",
                     detail,
                 });
             }
@@ -602,14 +602,50 @@ impl crate::EncoderConfig {
                 detail: "source-lossless SVT requires RGB identity planes and 4:4:4; QP 0 over converted 4:2:0 planes does not preserve RGB",
             });
         }
-        if self.bit_depth == crate::EncodeBitDepth::Ten
-            && let Some(detail) = crate::encoder_svt_rs::svt_rs_444_depth_preset_error(self, 10)
+        if let Some(depth) = match self.bit_depth {
+            crate::EncodeBitDepth::Ten => Some(10),
+            crate::EncodeBitDepth::Twelve => Some(12),
+            _ => None,
+        } && let Some(detail) = crate::encoder_svt_rs::svt_rs_444_depth_preset_error(self, depth)
         {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: BACKEND,
-                param: "chroma_subsampling=Yuv444 with 10-bit",
+                param: "chroma_subsampling=Yuv444 with 10/12-bit",
                 detail,
             });
+        }
+        if self.bit_depth == crate::EncodeBitDepth::Twelve {
+            if self.svt.superres.is_some() {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: BACKEND,
+                    param: "bit_depth=Twelve with superres",
+                    detail: "12-bit Profile 2 stills do not support superres",
+                });
+            }
+            if self.svt_film_grain.enabled() {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: BACKEND,
+                    param: "bit_depth=Twelve with film_grain",
+                    detail: "12-bit Profile 2 stills do not support film grain",
+                });
+            }
+            if self.svt.tune == 5 {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: BACKEND,
+                    param: "bit_depth=Twelve with tune=5",
+                    detail: "tune 5 (VMAF) still extension requires 8-bit input",
+                });
+            }
+            if matches!(
+                self.svt_route_policy,
+                Some(svtav1::avif::EncodingPolicy::SvtParity(_))
+            ) {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: BACKEND,
+                    param: "bit_depth=Twelve with SvtParity",
+                    detail: "SvtParity: C SVT refuses 12-bit encoding; select EncodingPolicy::Zen",
+                });
+            }
         }
         Ok(())
     }

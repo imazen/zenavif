@@ -537,3 +537,201 @@ fn automatic_routing_uses_svt_and_reports_ravif_availability() {
         );
     }
 }
+
+fn widen_12_to_16(v: u16) -> u16 {
+    ((u32::from(v) * 65535 + 2047) / 4095) as u16
+}
+
+#[test]
+fn svt_12bit_profile2_420_444_lossless_mono_and_refusals() {
+    let (w, h) = (65usize, 51usize);
+    let rgba16: Vec<RGBA16> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            RGBA16::new(
+                widen_12_to_16(((x * 63 + y * 17) % 4096) as u16),
+                widen_12_to_16(((y * 79 + x * 13) % 4096) as u16),
+                widen_12_to_16((((x + y) * 53 + 123) % 4096) as u16),
+                widen_12_to_16(((x * 29 + y * 41) % 4096) as u16),
+            )
+        })
+        .collect();
+    let rgb16: Vec<RGB16> = rgba16.iter().map(|p| RGB16::new(p.r, p.g, p.b)).collect();
+
+    // 1. 12-bit 4:2:0 lossy RGB16 & RGBA16.
+    let cfg_420 = EncoderConfig::new()
+        .backend(Av1Backend::Zenav1Svt)
+        .bit_depth(EncodeBitDepth::Twelve)
+        .chroma_subsampling(EncodeChromaSubsampling::Yuv420)
+        .quality(75.0)
+        .speed(6);
+    let enc_420 = encode_rgb16(
+        Img::new(&rgb16, w, h),
+        &cfg_420,
+        StopToken::new(Unstoppable),
+    )
+    .expect("SVT 12-bit 4:2:0 RGB16 lossy");
+    let p_420 = zenavif_parse::AvifParser::from_bytes(&enc_420.avif_file).unwrap();
+    let av1c_420 = p_420.av1_config().unwrap();
+    assert_eq!((av1c_420.profile, av1c_420.bit_depth), (2, 12));
+    assert_eq!(
+        (av1c_420.chroma_subsampling_x, av1c_420.chroma_subsampling_y),
+        (1, 1)
+    );
+    let (dec_420, _) = ManagedAvifDecoder::new(&enc_420.avif_file, &DecoderConfig::new())
+        .unwrap()
+        .decode_full(&Unstoppable)
+        .unwrap();
+    assert_eq!((dec_420.width(), dec_420.height()), (w as u32, h as u32));
+    verify_avifdec_still(&enc_420.avif_file, "svt-12bit-420-rgb16");
+
+    let enc_420a = encode_rgba16(
+        Img::new(&rgba16, w, h),
+        &cfg_420,
+        StopToken::new(Unstoppable),
+    )
+    .expect("SVT 12-bit 4:2:0 RGBA16 lossy");
+    verify_avifdec_still(&enc_420a.avif_file, "svt-12bit-420-rgba16");
+
+    // 2. 12-bit 4:4:4 source-lossless RGB16 & RGBA16 (speed 10 -> M9).
+    let cfg_lossless = EncoderConfig::new()
+        .backend(Av1Backend::Zenav1Svt)
+        .bit_depth(EncodeBitDepth::Twelve)
+        .color_model(EncodeColorModel::Rgb)
+        .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
+        .speed(10)
+        .with_lossless(true);
+    let enc_rgb12 = encode_rgb16(
+        Img::new(&rgb16, w, h),
+        &cfg_lossless,
+        StopToken::new(Unstoppable),
+    )
+    .expect("SVT 12-bit RGB16 lossless");
+    let p_rgb12 = zenavif_parse::AvifParser::from_bytes(&enc_rgb12.avif_file).unwrap();
+    let av1c_rgb12 = p_rgb12.av1_config().unwrap();
+    assert_eq!((av1c_rgb12.profile, av1c_rgb12.bit_depth), (2, 12));
+    assert_eq!(
+        (
+            av1c_rgb12.chroma_subsampling_x,
+            av1c_rgb12.chroma_subsampling_y
+        ),
+        (0, 0)
+    );
+    let (dec_rgb12, _) = ManagedAvifDecoder::new(&enc_rgb12.avif_file, &DecoderConfig::new())
+        .unwrap()
+        .decode_full(&Unstoppable)
+        .unwrap();
+    assert_eq!(
+        *dec_rgb12
+            .as_view()
+            .as_imgref::<RGB16>()
+            .expect("RGB16 output")
+            .buf(),
+        rgb16.as_slice(),
+        "12-bit RGB16 lossless must round-trip bit-exact on the 12-bit grid"
+    );
+    verify_avifdec_still(&enc_rgb12.avif_file, "svt-12bit-lossless-rgb16");
+
+    let enc_rgba12 = encode_rgba16(
+        Img::new(&rgba16, w, h),
+        &cfg_lossless,
+        StopToken::new(Unstoppable),
+    )
+    .expect("SVT 12-bit RGBA16 lossless");
+    let (dec_rgba12, _) = ManagedAvifDecoder::new(&enc_rgba12.avif_file, &DecoderConfig::new())
+        .unwrap()
+        .decode_full(&Unstoppable)
+        .unwrap();
+    assert_eq!(
+        *dec_rgba12
+            .as_view()
+            .as_imgref::<RGBA16>()
+            .expect("RGBA16 output")
+            .buf(),
+        rgba16.as_slice(),
+        "12-bit RGBA16 lossless must round-trip bit-exact on the 12-bit grid"
+    );
+    verify_avifdec_still(&enc_rgba12.avif_file, "svt-12bit-lossless-rgba16");
+
+    // 3. 12-bit 4:4:4 YCbCr lossy at speed 6.
+    let cfg_444_lossy = EncoderConfig::new()
+        .backend(Av1Backend::Zenav1Svt)
+        .bit_depth(EncodeBitDepth::Twelve)
+        .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
+        .quality(75.0)
+        .speed(6);
+    let enc_444 = encode_rgb16(
+        Img::new(&rgb16, w, h),
+        &cfg_444_lossy,
+        StopToken::new(Unstoppable),
+    )
+    .expect("SVT 12-bit 4:4:4 YCbCr lossy");
+    verify_avifdec_still(&enc_444.avif_file, "svt-12bit-444-lossy");
+
+    // 4. 12-bit Monochrome (Gray16 lossless + lossy).
+    #[cfg(feature = "encode-mono")]
+    {
+        let gray16: Vec<u16> = (0..w * h)
+            .map(|i| widen_12_to_16(((i * 97 + 19) % 4096) as u16))
+            .collect();
+        let cfg_mono_lossless = EncoderConfig::new()
+            .backend(Av1Backend::Zenav1Svt)
+            .bit_depth(EncodeBitDepth::Twelve)
+            .speed(10)
+            .with_lossless(true);
+        let enc_mono = zenavif::encode_gray16(
+            Img::new(&gray16, w, h),
+            &cfg_mono_lossless,
+            StopToken::new(Unstoppable),
+        )
+        .expect("SVT 12-bit Gray16 lossless");
+        let p_mono = zenavif_parse::AvifParser::from_bytes(&enc_mono.avif_file).unwrap();
+        let av1c_mono = p_mono.av1_config().unwrap();
+        assert_eq!((av1c_mono.profile, av1c_mono.bit_depth), (2, 12));
+        assert!(av1c_mono.monochrome);
+        let (dec_mono, _) = ManagedAvifDecoder::new(&enc_mono.avif_file, &DecoderConfig::new())
+            .unwrap()
+            .decode_full(&Unstoppable)
+            .unwrap();
+        let expected_rgb: Vec<RGB16> = gray16.iter().map(|&v| RGB16::new(v, v, v)).collect();
+        assert_eq!(
+            *dec_mono
+                .as_view()
+                .as_imgref::<RGB16>()
+                .expect("RGB16 output from 12-bit monochrome AVIF")
+                .buf(),
+            expected_rgb.as_slice(),
+            "12-bit Gray16 lossless must round-trip bit-exact"
+        );
+        verify_avifdec_still(&enc_mono.avif_file, "svt-12bit-mono-lossless");
+    }
+
+    // 5. 12-bit SVT animation remains explicitly refused.
+    let anim_frames = [AnimationFrame16 {
+        pixels: ImgVec::new(rgb16.clone(), w, h),
+        duration_ms: 100,
+    }];
+    assert!(
+        encode_animation_rgb16(&anim_frames, &cfg_420, StopToken::new(Unstoppable)).is_err(),
+        "12-bit animation must remain refused on Zenav1Svt"
+    );
+
+    // 6. 12-bit superres & film grain refused at validate and encode.
+    let sr_cfg = cfg_420
+        .clone()
+        .with_svt_tuning(zenavif::SvtTuning::new().superres(Some(12)));
+    assert!(sr_cfg.validate().is_err());
+    assert!(encode_rgb16(Img::new(&rgb16, w, h), &sr_cfg, StopToken::new(Unstoppable)).is_err());
+    let grain_cfg = cfg_420
+        .clone()
+        .with_svt_film_grain(zenavif::backend_router::SvtFilmGrainConfig::denoise(8));
+    assert!(grain_cfg.validate().is_err());
+    assert!(
+        encode_rgb16(
+            Img::new(&rgb16, w, h),
+            &grain_cfg,
+            StopToken::new(Unstoppable)
+        )
+        .is_err()
+    );
+}
