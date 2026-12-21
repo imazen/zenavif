@@ -39,7 +39,7 @@ use zencodec::estimate::ImageCharacteristics;
 ///     .with_quality(80.0)
 ///     .with_effort_u32(6);
 /// ```
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[derive(Clone, Debug)]
 pub struct AvifEncoderConfig {
     pub(super) inner: crate::EncoderConfig,
@@ -56,7 +56,7 @@ pub struct AvifEncoderConfig {
     pub(super) speed_pinned: bool,
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl AvifEncoderConfig {
     /// Create a default AVIF encoder config (quality 75, speed 4).
     #[must_use]
@@ -302,14 +302,14 @@ impl AvifEncoderConfig {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl Default for AvifEncoderConfig {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 const fn avif_bt2100(
     layout: zenpixels::SampleLayout,
     transfer: zenpixels::Transfer,
@@ -322,7 +322,7 @@ const fn avif_bt2100(
     )
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 static ENCODE_DESCRIPTORS: &[PixelFormat] = &[
     // SDR
     PixelFormat::RGB8_SRGB,
@@ -412,7 +412,7 @@ static ENCODE_DESCRIPTORS: &[PixelFormat] = &[
     ),
 ];
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub(super) static AVIF_ENCODE_CAPABILITIES: zencodec::encode::EncodeCapabilities =
     zencodec::encode::EncodeCapabilities::new()
         .with_icc(true)
@@ -448,7 +448,7 @@ pub(super) static AVIF_ENCODE_CAPABILITIES: zencodec::encode::EncodeCapabilities
 ///
 /// Calibrated on CID22-512 corpus (209 images) to produce the same median
 /// SSIMULACRA2 as libjpeg-turbo at each quality level.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 fn calibrated_avif_quality(generic_q: f32) -> f32 {
     const TABLE: &[(f32, f32)] = &[
         (5.0, 5.0),
@@ -482,7 +482,7 @@ fn calibrated_avif_quality(generic_q: f32) -> f32 {
 }
 
 /// Piecewise linear interpolation with clamping at table bounds.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 fn interp_quality(table: &[(f32, f32)], x: f32) -> f32 {
     if x <= table[0].0 {
         return table[0].1;
@@ -501,7 +501,7 @@ fn interp_quality(table: &[(f32, f32)], x: f32) -> f32 {
     table[table.len() - 1].1
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
     type Error = At<CodecError>;
     type Job = AvifEncodeJob;
@@ -776,7 +776,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn fidelity_targets_roundtrip() {
         use zencodec::encode::{EncoderConfig as _, Fidelity};
@@ -816,7 +816,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn encoding_default_roundtrip() {
         let enc = AvifEncoderConfig::new().with_quality(80.0);
@@ -834,7 +834,7 @@ mod tests {
         assert_eq!(output.format(), ImageFormat::Avif);
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn encoding_rgba8() {
         let enc = AvifEncoderConfig::new().with_quality(80.0);
@@ -852,7 +852,7 @@ mod tests {
         assert!(!output.data().is_empty());
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn encoding_gray8() {
         let enc = AvifEncoderConfig::new().with_quality(80.0);
@@ -862,7 +862,7 @@ mod tests {
         assert!(!output.data().is_empty());
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn supported_descriptors_includes_rgbx_and_bgrx() {
         use zencodec::encode::EncoderConfig;
@@ -877,7 +877,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn effort_and_quality_getters() {
         use zencodec::encode::EncoderConfig;
@@ -890,7 +890,7 @@ mod tests {
         assert_eq!(config.is_lossless(), Some(false));
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn encode_capabilities_match_native_gray_and_f32() {
         use zencodec::encode::EncoderConfig;
@@ -906,7 +906,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn encode_capabilities_include_animation() {
         use zencodec::encode::EncoderConfig;
@@ -917,7 +917,7 @@ mod tests {
     /// `estimate_encode_resources` must be thread-aware: more cores → higher
     /// peak (per-thread working-set term) and lower wall time (Amdahl), with
     /// cpu_ms carrying the single-thread work.
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn estimate_encode_resources_is_thread_aware() {
         use zencodec::encode::EncoderConfig as _;

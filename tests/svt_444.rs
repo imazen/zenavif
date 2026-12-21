@@ -214,29 +214,53 @@ fn trait_lossless_keeps_the_svt_native_mode_and_source_samples() {
 }
 
 #[test]
-fn high_precision_input_is_refused_before_lossless_conversion() {
+fn high_precision_input_supports_10bit_lossless_and_refuses_8bit_narrowing() {
+    let widen10 = |v: u16| ((u32::from(v) * 65535 + 511) / 1023) as u16;
     let input = vec![
         Rgb {
-            r: 1u16,
-            g: 127,
-            b: 65535
+            r: widen10(1),
+            g: widen10(512),
+            b: widen10(1023),
         };
         8 * 8
     ];
     let config = config()
         .color_model(EncodeColorModel::Rgb)
         .with_lossless(true);
+    config
+        .validate_for_input(
+            zenavif::backend_router::StillInput::Rgb16 {
+                width: 8,
+                height: 8,
+            }
+            .plan_input(),
+        )
+        .expect("10-bit lossless RGB16 on SVT must validate");
+    let encoded = zenavif::encode_rgb16(ImgRef::new(&input, 8, 8), &config, stop()).unwrap();
+    let decoded = zenavif::decode(&encoded.avif_file).unwrap();
+    assert_eq!(
+        *decoded.as_view().as_imgref::<Rgb<u16>>().unwrap().buf(),
+        input.as_slice()
+    );
+
+    let narrow_8 = config.clone().bit_depth(EncodeBitDepth::Eight);
     assert!(
-        config
+        narrow_8
             .validate_for_input(
                 zenavif::backend_router::StillInput::Rgb16 {
                     width: 8,
-                    height: 8
+                    height: 8,
                 }
-                .plan_input()
+                .plan_input(),
             )
             .is_err()
     );
-    let error = zenavif::encode_rgb16(ImgRef::new(&input, 8, 8), &config, stop()).unwrap_err();
-    assert!(error.to_string().contains("8-bit"), "{error}");
+    let error = zenavif::encode_rgb16(ImgRef::new(&input, 8, 8), &narrow_8, stop()).unwrap_err();
+    assert!(error.to_string().contains("10-bit"), "{error}");
+
+    let twelve = config.bit_depth(EncodeBitDepth::Twelve);
+    assert!(
+        zenavif::encode_rgb16(ImgRef::new(&input, 8, 8), &twelve, stop()).is_err(),
+        "12-bit lossless on SVT remains refused until Profile 2 lands"
+    );
 }

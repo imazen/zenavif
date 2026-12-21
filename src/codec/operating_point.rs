@@ -45,11 +45,11 @@ pub struct AvifCustomParams {
     fast_tier_budgets: Option<crate::fast_heads::FastTierBudgets>,
     // Freeze values that otherwise depend on calibration, snapping, and the
     // template. Float bits keep dynamic parameter equality reflexive.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     svt_sharpness: Option<i8>,
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     svt_tune: Option<crate::SvtTune>,
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     svt_tuning: Option<crate::SvtTuning>,
     #[cfg(feature = "zenav1-aom-encode")]
     aom_tuning: Option<crate::AomStillTuning>,
@@ -64,7 +64,7 @@ struct ReplayQuality {
     reported_quality: u32,
     alpha: Option<u32>,
     lossless: bool,
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     svt_preset: Option<i8>,
 }
 
@@ -185,21 +185,21 @@ impl AvifCustomParams {
         crate::fast_heads::FastTierBudgets,
         "Set Zenravif's primary lossy still search budgets."
     );
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     native_field!(
         svt_sharpness,
         with_svt_sharpness,
         i8,
         "Set SVT loop filter sharpness (-7–7)."
     );
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     native_field!(
         svt_tune,
         with_svt_tune,
         crate::SvtTune,
         "Select the SVT rate-distortion target."
     );
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     native_field!(
         svt_tuning,
         with_svt_tuning,
@@ -283,7 +283,7 @@ impl EncodeControls {
                     config.aom_disable_cdef = true;
                 }
             }
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(feature = "encode-svt-only")]
             Av1Backend::Zenav1Svt => {
                 if !config.lossless_effective() {
                     config.svt_fast_decode = match tier {
@@ -308,9 +308,9 @@ impl EncodeControls {
 const WRAPPER_SPEED: [i32; 2] = [10, 1];
 
 fn backend_enabled(backend: Av1Backend) -> bool {
-    backend == Av1Backend::Zenravif
+    (cfg!(feature = "encode-ravif") && backend == Av1Backend::Zenravif)
         || (cfg!(feature = "zenav1-aom-encode") && backend == Av1Backend::Zenav1Aom)
-        || (cfg!(feature = "zenav1-svt") && backend == Av1Backend::Zenav1Svt)
+        || (cfg!(feature = "encode-svt-only") && backend == Av1Backend::Zenav1Svt)
 }
 
 fn speed_range(config: &EncoderConfig) -> [i32; 2] {
@@ -327,7 +327,7 @@ fn native_speed(config: &EncoderConfig, speed: u8) -> i32 {
     match config.backend {
         #[cfg(feature = "zenav1-aom-encode")]
         Av1Backend::Zenav1Aom => crate::encoder_aom::speed_to_cpu_used(speed),
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         Av1Backend::Zenav1Svt => config.svt_route_preset.map_or_else(
             || i32::from(crate::encoder_svt_rs::speed_to_svt_preset(speed)),
             |p| i32::from(p.value()),
@@ -336,7 +336,7 @@ fn native_speed(config: &EncoderConfig, speed: u8) -> i32 {
     }
 }
 
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 fn svt_native_range(config: &EncoderConfig) -> [i32; 2] {
     use svtav1::avif::{EncodingPolicy, SvtReference};
     let slow = match config.svt_route_policy {
@@ -347,7 +347,7 @@ fn svt_native_range(config: &EncoderConfig) -> [i32; 2] {
 }
 
 /// Resolve the signed native preset and its nearest wrapper speed for alpha.
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 fn svt_native_effort(
     config: &EncoderConfig,
     native: i32,
@@ -377,7 +377,7 @@ pub(crate) fn apply_effort_to(
     pixels: Option<u64>,
 ) -> Result<(), EffortError> {
     let speed = effort_speed(config, request, pixels)?;
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     if config.backend == Av1Backend::Zenav1Svt {
         config.svt_route_preset = match request {
             Effort::CodecSpecific(native) => svt_native_effort(config, native).map(|p| p.1),
@@ -519,7 +519,7 @@ pub(super) fn effort_speed(
             Ok(Effort::map_level_to_range(level, [fast, slow]) as u8)
         }
         Effort::CodecSpecific(native) => {
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(feature = "encode-svt-only")]
             if config.backend == Av1Backend::Zenav1Svt {
                 let (speed, preset) =
                     svt_native_effort(config, native).ok_or(EffortError::Unsupported)?;
@@ -546,13 +546,13 @@ pub(super) fn effort_options(config: &EncoderConfig) -> EffortSupport {
     for speed in (slow as u8..=fast as u8).rev() {
         // Derive the practical ladder independently of any preset already
         // stored on this template.
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         let native = if config.backend == Av1Backend::Zenav1Svt {
             i32::from(crate::encoder_svt_rs::speed_to_svt_preset(speed))
         } else {
             native_speed(config, speed)
         };
-        #[cfg(not(feature = "zenav1-svt"))]
+        #[cfg(not(feature = "encode-svt-only"))]
         let native = native_speed(config, speed);
         if steps
             .last()
@@ -570,7 +570,7 @@ pub(super) fn effort_options(config: &EncoderConfig) -> EffortSupport {
         };
         steps.push(EffortStep::new(Effort::fixed(level), label).with_native_effort(native));
     }
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     if config.backend == Av1Backend::Zenav1Svt {
         let range @ [fast, slow] = svt_native_range(config);
         for native in (slow..=fast).rev() {
@@ -664,7 +664,7 @@ fn backend_filters(
                 restoration,
             }
         }
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         Av1Backend::Zenav1Svt => {
             if config.lossless_effective() {
                 return BackendFilters {
@@ -759,10 +759,10 @@ fn decode_options_for_dims(
             .with_alias(Fast)
             .with_decode_cost(3.5);
     const SVT_DEFAULT: DecodeComplexityOption = DEFAULT.with_decode_cost(3.4);
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     const SVT_FAST: DecodeComplexityOption =
         DecodeComplexityOption::new(Fast, "AV1 without loop restoration").with_native_level(1);
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     const SVT_FASTEST: DecodeComplexityOption =
         DecodeComplexityOption::new(Fastest, "AV1 without CDEF, loop restoration, or deblocking")
             .with_native_level(2);
@@ -824,7 +824,7 @@ fn decode_options_for_dims(
                 ])
             }
         }
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         Av1Backend::Zenav1Svt => {
             if config.lossless_effective() {
                 Cow::Owned(vec![DEFAULT.with_alias(Fast).with_alias(Fastest)])
@@ -834,7 +834,7 @@ fn decode_options_for_dims(
                 Cow::Borrowed(&[SVT_FASTEST, SVT_FAST, SVT_DEFAULT])
             }
         }
-        #[cfg(not(feature = "zenav1-svt"))]
+        #[cfg(not(feature = "encode-svt-only"))]
         Av1Backend::Zenav1Svt => Cow::Borrowed(&[SVT_DEFAULT]),
         _ => {
             let _ = (
@@ -896,7 +896,7 @@ pub(super) fn available_fidelity(config: &EncoderConfig) -> bool {
         });
     }
     (cfg!(feature = "encode-imazen") && config.backend == Av1Backend::Zenravif)
-        || (((cfg!(feature = "zenav1-svt") && config.backend == Av1Backend::Zenav1Svt)
+        || (((cfg!(feature = "encode-svt-only") && config.backend == Av1Backend::Zenav1Svt)
             || (cfg!(feature = "zenav1-aom-encode") && config.backend == Av1Backend::Zenav1Aom))
             && config.color_model == crate::EncodeColorModel::Rgb
             && config.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv444)
@@ -960,7 +960,7 @@ impl AvifEncoderConfig {
                 inner.aom_film_grain = grain.clone();
             }
         }
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         if let Some(tuning) = custom.svt_tuning {
             if inner.backend_explicit && inner.backend != Av1Backend::Zenav1Svt {
                 return Err(EncodeParamsError::UnsupportedKnob {
@@ -970,7 +970,7 @@ impl AvifEncoderConfig {
             }
             tuning.apply_to(&mut inner.svt);
         }
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         if let Some(sharpness) = custom.svt_sharpness {
             if inner.backend_explicit && inner.backend != Av1Backend::Zenav1Svt {
                 return Err(EncodeParamsError::UnsupportedKnob {
@@ -989,7 +989,7 @@ impl AvifEncoderConfig {
                 .sharpness(sharpness)
                 .apply_to(&mut inner.svt);
         }
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         if let Some(tune) = custom.svt_tune {
             if inner.backend_explicit && inner.backend != Av1Backend::Zenav1Svt {
                 return Err(EncodeParamsError::UnsupportedKnob {
@@ -1153,7 +1153,7 @@ impl AvifEncoderConfig {
             self.speed_pinned = true;
             if custom_speed.is_some() {
                 self.controls.effort = None;
-                #[cfg(feature = "zenav1-svt")]
+                #[cfg(feature = "encode-svt-only")]
                 {
                     self.inner.svt_route_preset = params
                         .custom_as::<AvifCustomParams>()
@@ -1448,11 +1448,11 @@ impl AvifEncoderConfig {
             palette: config.palette_preference,
             #[cfg(feature = "encode-imazen")]
             fast_tier_budgets: config.fast_tier_budgets,
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(feature = "encode-svt-only")]
             svt_sharpness: None,
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(feature = "encode-svt-only")]
             svt_tune: None,
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(feature = "encode-svt-only")]
             svt_tuning: (config.backend == Av1Backend::Zenav1Svt).then(|| config.svt_tuning()),
             #[cfg(feature = "zenav1-aom-encode")]
             aom_tuning: (config.backend == Av1Backend::Zenav1Aom).then_some(config.aom_tuning),
@@ -1464,7 +1464,7 @@ impl AvifEncoderConfig {
                 reported_quality: config.quality.to_bits(),
                 alpha: config.alpha_quality.map(f32::to_bits),
                 lossless: config.lossless,
-                #[cfg(feature = "zenav1-svt")]
+                #[cfg(feature = "encode-svt-only")]
                 svt_preset: config.svt_route_preset.map(|preset| preset.value()),
             }),
         };
@@ -1616,7 +1616,7 @@ impl AvifEncoderConfig {
     }
 }
 
-#[cfg(all(test, feature = "zenav1-svt"))]
+#[cfg(all(test, feature = "encode-svt-only"))]
 mod tests {
     use super::*;
     use zencodec::encode::EncodeParams;

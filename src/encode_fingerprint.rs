@@ -51,7 +51,7 @@ impl Fnv {
     }
 }
 
-#[cfg(any(feature = "__expert", all(test, feature = "zenav1-svt")))]
+#[cfg(any(feature = "__expert", all(test, feature = "encode-svt-only")))]
 pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
     fingerprint_inner(config, true, config.bit_depth, false, false)
 }
@@ -128,7 +128,7 @@ fn fingerprint_inner(
     }
     h.u8(u8::from(lossless));
 
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     if config.backend == Av1Backend::Zenav1Svt {
         hash_svt(&mut h, config, has_alpha, depth);
     }
@@ -422,7 +422,7 @@ fn hash_aom(h: &mut Fnv, config: &EncoderConfig, has_alpha: bool) {
     }
 }
 
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 fn hash_svt(h: &mut Fnv, config: &EncoderConfig, has_alpha: bool, depth: EncodeBitDepth) {
     let (preset, qp, alpha_qp) = crate::encoder_svt_rs::svt_resolved_identity(config);
     let reference = crate::encoder_svt_rs::effective_svt_reference(
@@ -540,7 +540,7 @@ fn hash_svt(h: &mut Fnv, config: &EncoderConfig, has_alpha: bool, depth: EncodeB
     }
 }
 
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 fn hash_svt_grain(h: &mut Fnv, grain: &crate::backend_router::SvtFilmGrainConfig) {
     h.u8(grain.strength());
     h.u8(u8::from(grain.denoise_apply()));
@@ -553,7 +553,7 @@ fn hash_svt_grain(h: &mut Fnv, grain: &crate::backend_router::SvtFilmGrainConfig
     }
 }
 
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 fn hash_grain_table(h: &mut Fnv, table: &crate::backend_router::SvtFilmGrainTable) {
     let crate::backend_router::SvtFilmGrainTable {
         apply_grain,

@@ -793,16 +793,29 @@ mod tests {
         assert_eq!(plan_a.alpha_quantizer, Some(71));
         assert!(plan_a.alpha_speed.is_some());
 
-        // 16-bit input forces 10-bit identity-RGB.
-        let plan16 = cfg.resolve_plan(PlanInput {
+        // 16-bit input forces 10-bit identity-RGB on Zenravif, while SVT keeps YCbCr.
+        let plan16_ravif = cfg
+            .clone()
+            .backend(Av1Backend::Zenravif)
+            .resolve_plan(PlanInput {
+                width: 64,
+                height: 64,
+                input_is_16bit: true,
+                input_has_alpha: false,
+            });
+        assert_eq!(plan16_ravif.bit_depth, 10);
+        assert_eq!(plan16_ravif.color_model, EncodeColorModel::Rgb);
+        assert_eq!(plan16_ravif.matrix_coefficients_cicp, 0);
+
+        let plan16_svt = cfg.backend(Av1Backend::Zenav1Svt).resolve_plan(PlanInput {
             width: 64,
             height: 64,
             input_is_16bit: true,
             input_has_alpha: false,
         });
-        assert_eq!(plan16.bit_depth, 10);
-        assert_eq!(plan16.color_model, EncodeColorModel::Rgb);
-        assert_eq!(plan16.matrix_coefficients_cicp, 0);
+        assert_eq!(plan16_svt.bit_depth, 10);
+        assert_eq!(plan16_svt.color_model, EncodeColorModel::YCbCr);
+        assert_eq!(plan16_svt.matrix_coefficients_cicp, 6);
     }
 
     #[cfg(feature = "encode-imazen")]

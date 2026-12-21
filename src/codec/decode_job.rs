@@ -1320,14 +1320,14 @@ impl zencodec::decode::DecodeRowSink for NegotiatingSink<'_> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     use super::*;
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     use crate::codec::encode_config::AvifEncoderConfig;
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     use rgb::Rgb;
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn four_layer_decode_flow() {
         use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
@@ -1357,7 +1357,7 @@ mod tests {
         assert_eq!(decoded.height(), 8);
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn decode_max_input_bytes_rejects() {
         use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
@@ -1392,7 +1392,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn decode_max_width_rejects() {
         use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
@@ -1428,7 +1428,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn decode_max_memory_rejects() {
         use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
@@ -1462,7 +1462,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn decode_push_decoder_checks_input_size() {
         use zencodec::decode::{DecodeJob, DecodeRowSink, DecoderConfig, SinkError};
@@ -1522,7 +1522,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn decode_streaming_checks_input_size() {
         use zencodec::decode::{DecodeJob, DecoderConfig};
@@ -1555,7 +1555,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn decode_memory_limit_produces_resource_limit_error() {
         use zencodec::decode::{Decode, DecodeJob, DecoderConfig};
@@ -1609,7 +1609,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn decode_input_size_limit_produces_resource_limit_error() {
         use zencodec::decode::{DecodeJob, DecoderConfig};

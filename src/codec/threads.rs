@@ -2,12 +2,12 @@
 //! [`zencodec::ThreadingPolicy`] to a concrete count, and fitting the encoder
 //! thread count to the memory budget.
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 use whereat::{At, at};
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 use zencodec::ResourceLimits;
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 use crate::error::Error;
 
 /// Convert a [`zencodec::ThreadingPolicy`] to a concrete thread count.
@@ -48,7 +48,7 @@ pub(super) fn policy_to_threads(policy: zencodec::ThreadingPolicy) -> u32 {
 /// 8-bit re-encode, i.e. conservative in the safe direction. The gray path
 /// passes 1, a slight under-estimate of its RGB expansion (working-set term
 /// dominates; the 2 B/px difference is ~5 %).
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub(super) fn fit_encode_threads_to_memory(
     limits: &ResourceLimits,
     config: &crate::EncoderConfig,

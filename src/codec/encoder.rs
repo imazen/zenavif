@@ -18,7 +18,7 @@ use crate::error::Error;
 mod tests;
 
 /// Single-image AVIF encoder.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub struct AvifEncoder {
     pub(super) controls: super::operating_point::EncodeControls,
     pub(super) planned_orientation: Option<zencodec::encode::OrientationPlan>,
@@ -44,7 +44,7 @@ pub struct AvifEncoder {
     pub(super) orientation: zencodec::Orientation,
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl AvifEncoder {
     fn validate_declared(
         &self,
@@ -530,7 +530,7 @@ impl AvifEncoder {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl AvifEncoder {
     /// Validate and lock a declared whole-raster encode plan before encoding.
     pub fn begin_declared(
@@ -569,7 +569,7 @@ impl AvifEncoder {
 }
 
 /// Row-pushing AVIF encoder backed by whole-raster buffering before AV1 encode.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub struct AvifRowEncoder {
     encoder: AvifEncoder,
     plan: zencodec::encode::EncodePlan,
@@ -578,7 +578,7 @@ pub struct AvifRowEncoder {
     bytes: Vec<u8>,
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl AvifRowEncoder {
     pub(super) fn new(
         mut encoder: AvifEncoder,
@@ -611,7 +611,7 @@ impl AvifRowEncoder {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl zencodec::encode::RowEncoder for AvifRowEncoder {
     type Error = At<CodecError>;
 
@@ -682,7 +682,7 @@ impl zencodec::encode::RowEncoder for AvifRowEncoder {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl zencodec::encode::Encoder for AvifEncoder {
     type Error = At<CodecError>;
 
@@ -698,7 +698,7 @@ impl zencodec::encode::Encoder for AvifEncoder {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl AvifEncoder {
     fn encode_inner(mut self, pixels: PixelView<'_>) -> Result<EncodeOutput, At<Error>> {
         use zenpixels::SampleLayout;
@@ -835,7 +835,7 @@ impl AvifEncoder {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 fn encoder_input_bytes<'a>(
     pixels: &PixelView<'a>,
     stop: &almost_enough::StopToken,
@@ -891,7 +891,7 @@ fn encoder_input_bytes<'a>(
     Ok(Cow::Owned(raw))
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 fn try_collect_vec<T>(iter: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>, At<Error>> {
     let mut out = Vec::new();
     out.try_reserve_exact(iter.len())

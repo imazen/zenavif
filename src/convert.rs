@@ -249,7 +249,7 @@ pub fn scale_pixels_to_u16(image: &mut PixelBuf, bit_depth: u8) {
 /// Narrow a canonical `u16` sample to native bit depth: nearest `v * max / 65535`.
 ///
 /// Every code widened by `scale_to_u16` returns to itself, and the error is at most half a code.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[inline]
 pub fn scale_from_u16(v: u16, bit_depth: u8) -> u16 {
     if bit_depth >= 16 {
@@ -265,7 +265,7 @@ pub fn scale_from_u16(v: u16, bit_depth: u8) -> u16 {
 /// This is [`scale_from_u16`] at depth 8, the nearest value, with the type change the `[u8; 3]`
 /// plane APIs need. 8-bit content promoted to 16 bits narrows back to the original byte, and it
 /// matches `downscale_to_8bit`. Pinned by the `narrow_16_to_8` tests.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[inline]
 pub fn narrow_to_u8(v: u16) -> u8 {
     // At depth 8 the value is always <= 255, and the mask keeps the cast provably lossless.
@@ -524,7 +524,7 @@ mod tests {
 /// 10-bit branch of those encoders already uses, and the same rule the
 /// decode side applies in `downscale_to_8bit`: the nearest value, `(v + 128) / 257`. That
 /// is not `(v + 128) >> 8`, which leaves the u8 domain, as the last test records.
-#[cfg(all(test, feature = "encode"))]
+#[cfg(all(test, any(feature = "encode-svt-only", feature = "encode-ravif")))]
 mod narrow_16_to_8 {
     use super::*;
 

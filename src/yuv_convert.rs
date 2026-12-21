@@ -1840,6 +1840,20 @@ pub(crate) trait ForwardPixel: Copy {
     /// recipe normalizes by it before projecting to the output depth.
     const MAX: f32;
     fn rgb_f32(self) -> (f32, f32, f32);
+    /// Exact integer RGB samples in 0..=255 (identity for 8-bit inputs,
+    /// nearest `(v + 128) / 257` for full-range 16-bit inputs).
+    #[cfg(feature = "encode-svt-only")]
+    fn rgb_u8_exact(self) -> (u8, u8, u8);
+    /// Exact integer RGB samples scaled to `bit_depth` (10 or 12 bits).
+    #[cfg(feature = "encode-svt-only")]
+    fn rgb_u16_scaled(self, bit_depth: u8) -> (u16, u16, u16);
+}
+
+#[cfg(feature = "encode-svt-only")]
+#[inline(always)]
+fn widen_u8_to_depth(v: u8, bit_depth: u8) -> u16 {
+    let max = (1u32 << bit_depth) - 1;
+    ((u32::from(v) * max + 127) / 255) as u16
 }
 
 impl ForwardPixel for RGB8 {
@@ -1847,6 +1861,20 @@ impl ForwardPixel for RGB8 {
     #[inline(always)]
     fn rgb_f32(self) -> (f32, f32, f32) {
         (self.r as f32, self.g as f32, self.b as f32)
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u8_exact(self) -> (u8, u8, u8) {
+        (self.r, self.g, self.b)
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u16_scaled(self, bit_depth: u8) -> (u16, u16, u16) {
+        (
+            widen_u8_to_depth(self.r, bit_depth),
+            widen_u8_to_depth(self.g, bit_depth),
+            widen_u8_to_depth(self.b, bit_depth),
+        )
     }
 }
 
@@ -1856,6 +1884,20 @@ impl ForwardPixel for Rgba<u8> {
     fn rgb_f32(self) -> (f32, f32, f32) {
         (self.r as f32, self.g as f32, self.b as f32)
     }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u8_exact(self) -> (u8, u8, u8) {
+        (self.r, self.g, self.b)
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u16_scaled(self, bit_depth: u8) -> (u16, u16, u16) {
+        (
+            widen_u8_to_depth(self.r, bit_depth),
+            widen_u8_to_depth(self.g, bit_depth),
+            widen_u8_to_depth(self.b, bit_depth),
+        )
+    }
 }
 
 impl ForwardPixel for rgb::Rgb<u16> {
@@ -1864,6 +1906,24 @@ impl ForwardPixel for rgb::Rgb<u16> {
     fn rgb_f32(self) -> (f32, f32, f32) {
         (self.r as f32, self.g as f32, self.b as f32)
     }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u8_exact(self) -> (u8, u8, u8) {
+        (
+            crate::convert::nearest_u8(self.r),
+            crate::convert::nearest_u8(self.g),
+            crate::convert::nearest_u8(self.b),
+        )
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u16_scaled(self, bit_depth: u8) -> (u16, u16, u16) {
+        (
+            crate::convert::scale_from_u16(self.r, bit_depth),
+            crate::convert::scale_from_u16(self.g, bit_depth),
+            crate::convert::scale_from_u16(self.b, bit_depth),
+        )
+    }
 }
 
 impl ForwardPixel for Rgba<u16> {
@@ -1871,6 +1931,24 @@ impl ForwardPixel for Rgba<u16> {
     #[inline(always)]
     fn rgb_f32(self) -> (f32, f32, f32) {
         (self.r as f32, self.g as f32, self.b as f32)
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u8_exact(self) -> (u8, u8, u8) {
+        (
+            crate::convert::nearest_u8(self.r),
+            crate::convert::nearest_u8(self.g),
+            crate::convert::nearest_u8(self.b),
+        )
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u16_scaled(self, bit_depth: u8) -> (u16, u16, u16) {
+        (
+            crate::convert::scale_from_u16(self.r, bit_depth),
+            crate::convert::scale_from_u16(self.g, bit_depth),
+            crate::convert::scale_from_u16(self.b, bit_depth),
+        )
     }
 }
 
