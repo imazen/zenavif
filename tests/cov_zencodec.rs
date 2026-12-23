@@ -576,6 +576,86 @@ fn packed_bytes(out: &zencodec::decode::DecodeOutput) -> (Vec<u8>, usize, usize,
     (packed, w, h, bpp)
 }
 
+#[test]
+fn row_sink_failures_keep_the_callers_trace_on_every_push_path() {
+    use zencodec::decode::{DecodeRowSink, RowStrip, SinkError};
+    use zencodec::errors::{CodecIoKind, ErrorCategory};
+    use zencodec::source::{ReadAtShim, SliceReadAt};
+    use zencodec::{CodecError, OrientationHint};
+
+    struct FailingSink(&'static str, CollectSink);
+
+    impl DecodeRowSink for FailingSink {
+        fn begin(&mut self, w: u32, h: u32, format: PixelFormat) -> Result<(), SinkError> {
+            if self.0 == "begin" {
+                return Err(whereat::at(zenavif::Error::Unsupported("loan"))
+                    .at_str(self.0)
+                    .into());
+            }
+            self.1.begin(w, h, format)
+        }
+
+        fn provide_next_buffer(
+            &mut self,
+            strip: RowStrip,
+            format: &PixelFormat,
+        ) -> Result<zenpixels::PixelViewMut<'_>, SinkError> {
+            if self.0 == "loan" {
+                return Err(whereat::at(zenpixels::BufferError::InvalidDimensions)
+                    .at_str(self.0)
+                    .into());
+            }
+            self.1.provide_next_buffer(strip, format)
+        }
+
+        fn finish(&mut self) -> Result<(), SinkError> {
+            Err(CodecError::of(whereat::at(zenavif::Error::OutOfMemory).at_str("finish")).into())
+        }
+    }
+
+    for (path, hint) in [
+        (
+            "tests/vectors/zenavif/mono_5x3_8b_full.avif",
+            OrientationHint::Preserve,
+        ),
+        (
+            "tests/vectors/libavif/sofa_grid1x5_420.avif",
+            OrientationHint::Preserve,
+        ),
+        (
+            "tests/vectors/libavif/clap_irot_imir_non_essential.avif",
+            OrientationHint::Correct,
+        ),
+    ] {
+        let bytes = read(path);
+        for stage in ["begin", "loan", "finish"] {
+            for seekable in [false, true] {
+                let job = AvifDecoderConfig::new().job().with_orientation(hint);
+                let mut sink = FailingSink(stage, CollectSink::new());
+                let err = if seekable {
+                    let mut source = ReadAtShim(SliceReadAt::new(&bytes));
+                    *job.push_decoder_from_source(&mut source, &mut sink, &[])
+                        .unwrap_err()
+                        .downcast::<whereat::At<CodecError>>()
+                        .unwrap()
+                } else {
+                    job.push_decoder(Cow::Borrowed(&bytes), &mut sink, &[])
+                        .unwrap_err()
+                };
+                assert_eq!(
+                    err.error().category(),
+                    ErrorCategory::Io(CodecIoKind::opaque()),
+                    "{path} {stage} seekable={seekable}: {err:?}"
+                );
+                let origin = err.frames().next().unwrap();
+                assert_eq!(origin.location().unwrap().file(), file!());
+                assert!(origin.contexts().any(|c| c.as_text() == Some(stage)));
+                assert!(err.frame_count() >= 2);
+            }
+        }
+    }
+}
+
 /// Row-sink decode must reassemble to byte-identical pixels vs the buffered
 /// decode on a colour 4:2:0 photo — the case where the sink really does
 /// convert strip-by-strip (8 strips for this 768x512 fixture).

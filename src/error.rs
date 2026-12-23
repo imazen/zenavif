@@ -50,8 +50,8 @@ pub enum Error {
 
     /// A caller-supplied output sink ([`zencodec::decode::DecodeRowSink`]'s
     /// `begin`/`provide_next_buffer`/`finish`) failed while streaming
-    /// decoded rows. `SinkError` is an opaque `Box<dyn Error>` from the
-    /// caller's own sink implementation, so only the message survives.
+    /// decoded rows. The message is stored here and the boxed cause is
+    /// available through the enclosing trace's error context.
     #[error("Sink I/O error: {0}")]
     Io(String),
 
@@ -252,11 +252,40 @@ impl zencodec::errors::CategorizedError for Error {
     }
 }
 
+/// Keep the original erased error accessible through the context's source().
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct IoCause(#[source] zencodec::decode::BoxedError);
+
+/// Move known traces onto the outer error. Other sink implementations can
+/// return any error type, including an At<E> whose E only the caller knows.
+#[track_caller]
+pub(crate) fn map_io_error(mut cause: zencodec::decode::BoxedError) -> whereat::At<Error> {
+    use whereat::At;
+
+    let mut mapped = At::wrap(Error::Io(cause.to_string()));
+    let trace = if let Some(e) = cause.downcast_mut::<At<zenpixels::BufferError>>() {
+        e.take_trace()
+    } else if let Some(e) = cause.downcast_mut::<At<std::io::Error>>() {
+        e.take_trace()
+    } else if let Some(e) = cause.downcast_mut::<At<zencodec::CodecError>>() {
+        e.take_trace()
+    } else {
+        cause.downcast_mut::<At<Error>>().and_then(At::take_trace)
+    };
+    if let Some(trace) = trace {
+        mapped.set_trace(trace);
+    }
+    mapped
+        .at()
+        .at_crate(crate::at_crate_info())
+        .at_aside_error(IoCause(cause))
+}
+
 /// Bridge a bare native [`Error`] into the shared envelope as
 /// `At<zencodec::CodecError>` — the Pattern-B (envelope) error type the zencodec
 /// trait impls return. Used at the trait boundary for errors constructed *in
-/// place* (e.g. `Encoder::reject`, `AnimationFrameDecoder::wrap_sink_error`, the
-/// `push_decoder` sink-error wrap): `.into()` starts the location trace and wraps
+/// place* (e.g. `Encoder::reject`). `.into()` starts the location trace and wraps
 /// the categorized value in one step. An *already-located* `At<Error>` is
 /// converted with [`zencodec::CodecError::of`] instead (it keeps the existing
 /// trace; `From<At<Error>> for At<CodecError>` is impossible under the orphan

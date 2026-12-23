@@ -238,11 +238,7 @@ fn encode_frames<F>(
     stop.check().map_err(|e| at!(Error::from(e)))?;
     let avif_file = mux
         .try_serialize(first.width, first.height, &samples, color_seq, alpha_seq)
-        .map_err(|e| {
-            at!(Error::Encode(format!(
-                "AVIF animation serialization failed: {e}"
-            )))
-        })?;
+        .map_err(|e| crate::encoder::map_encode_error(e, "AVIF animation serialization failed"))?;
     stop.check().map_err(|e| at!(Error::from(e)))?;
     Ok(crate::EncodedAnimation {
         avif_file,

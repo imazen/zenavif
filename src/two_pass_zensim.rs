@@ -447,11 +447,7 @@ pub fn encode_rgb8_zensim_loop<M: PrepareReference + ?Sized>(
         img.height() as u32,
         &formats::RGB8_SRGB,
     )
-    .map_err(|e| {
-        at!(Error::Encode(format!(
-            "two-pass-zensim: reference view: {e}"
-        )))
-    })?;
+    .map_err(|e| crate::encoder::map_encode_error(e, "two-pass-zensim: reference view"))?;
     let pulse = how_far::StopOnly::new(stop.clone());
     let mut pre = zenpsy_api::prepare_reference(
         metric,
@@ -1147,7 +1143,7 @@ pub fn encode_rgb8_zensim_two_shot<M: PrepareReference + ?Sized>(
         img.height() as u32,
         &formats::RGB8_SRGB,
     )
-    .map_err(|e| at!(Error::Encode(format!("two-shot: reference view: {e}"))))?;
+    .map_err(|e| crate::encoder::map_encode_error(e, "two-shot: reference view"))?;
     let pulse = how_far::StopOnly::new(stop.clone());
     let mut pre = zenpsy_api::prepare_reference(
         metric,
@@ -1338,11 +1334,7 @@ fn score_encode<P: WarmReference>(
         dec_img.height() as u32,
         &formats::RGB8_SRGB,
     )
-    .map_err(|e| {
-        at!(Error::Encode(format!(
-            "two-pass-zensim: candidate view: {e}"
-        )))
-    })?;
+    .map_err(|e| crate::encoder::map_encode_error(e, "two-pass-zensim: candidate view"))?;
     let pulse = how_far::StopOnly::new(stop.clone());
     let mut opts = EvalOpts::new().with_pulse(&pulse);
     if want_map {

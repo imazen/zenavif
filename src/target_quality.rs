@@ -193,7 +193,7 @@ pub fn encode_rgb8_with_metric<M: PrepareReference + ?Sized>(
         img.height() as u32,
         &formats::RGB8_SRGB,
     )
-    .map_err(|e| at!(Error::Encode(format!("target-quality reference view: {e}"))))?;
+    .map_err(|e| crate::encoder::map_encode_error(e, "target-quality reference view"))?;
     let pulse = how_far::StopOnly::new(stop.clone());
     let mut prepared = zenpsy_api::prepare_reference(
         metric,
@@ -224,7 +224,7 @@ pub fn encode_rgb8_with_metric<M: PrepareReference + ?Sized>(
             dec_img.height() as u32,
             &formats::RGB8_SRGB,
         )
-        .map_err(|e| at!(Error::Encode(format!("target-quality candidate view: {e}"))))?;
+        .map_err(|e| crate::encoder::map_encode_error(e, "target-quality candidate view"))?;
         let pulse = how_far::StopOnly::new(stop.clone());
         let s = score_prepared(
             &mut prepared,
@@ -583,7 +583,7 @@ pub fn encode_rgba8_with_metric<M: PrepareReference + ?Sized>(
         img.height() as u32,
         &formats::RGBA8_SRGB,
     )
-    .map_err(|e| at!(Error::Encode(format!("target-quality reference view: {e}"))))?;
+    .map_err(|e| crate::encoder::map_encode_error(e, "target-quality reference view"))?;
     let pulse = how_far::StopOnly::new(stop.clone());
     let mut prepared = zenpsy_api::prepare_reference(
         metric,
@@ -622,7 +622,7 @@ pub fn encode_rgba8_with_metric<M: PrepareReference + ?Sized>(
             )));
         };
         let cand_view = PixelView::from_bytes(&cand_bytes, w, h, &formats::RGBA8_SRGB)
-            .map_err(|e| at!(Error::Encode(format!("target-quality candidate view: {e}"))))?;
+            .map_err(|e| crate::encoder::map_encode_error(e, "target-quality candidate view"))?;
         let pulse = how_far::StopOnly::new(stop.clone());
         let s = score_prepared(
             &mut prepared,
@@ -696,7 +696,7 @@ pub fn encode_rgb16_with_metric<M: PrepareReference + ?Sized>(
         img.height() as u32,
         &formats::RGBF32_LINEAR,
     )
-    .map_err(|e| at!(Error::Encode(format!("target-quality reference view: {e}"))))?;
+    .map_err(|e| crate::encoder::map_encode_error(e, "target-quality reference view"))?;
     let pulse = how_far::StopOnly::new(stop.clone());
     let mut prepared = zenpsy_api::prepare_reference(
         metric,
@@ -728,7 +728,7 @@ pub fn encode_rgb16_with_metric<M: PrepareReference + ?Sized>(
             dec_img.height() as u32,
             &formats::RGBF32_LINEAR,
         )
-        .map_err(|e| at!(Error::Encode(format!("target-quality candidate view: {e}"))))?;
+        .map_err(|e| crate::encoder::map_encode_error(e, "target-quality candidate view"))?;
         let pulse = how_far::StopOnly::new(stop.clone());
         let s = score_prepared(
             &mut prepared,
@@ -1032,9 +1032,35 @@ fn metric_direction<M: PrepareReference + ?Sized>(metric: &M) -> Result<Directio
 
 pub(crate) fn map_metric_error(err: whereat::At<MetricError>) -> whereat::At<Error> {
     if let ErrorKind::Stopped(reason) = err.error().kind() {
-        return at!(Error::from(reason));
+        return err
+            .map_error(|_| Error::from(reason))
+            .at()
+            .at_crate(crate::at_crate_info());
     }
-    at!(Error::Encode(format!("target-quality metric: {err}")))
+    crate::encoder::map_encode_error(err, "target-quality metric")
+}
+
+#[test]
+fn metric_failure_and_cancellation_preserve_trace() {
+    let reason = enough::StopReason::TimedOut;
+    for kind in [ErrorKind::InvalidInput, ErrorKind::Stopped(reason)] {
+        let err = map_metric_error(at!(MetricError::new(kind)).at_str("scoring"));
+        assert_eq!(err.frame_count(), 2);
+        assert!(
+            err.frames()
+                .next()
+                .unwrap()
+                .contexts()
+                .any(|c| c.as_text() == Some("scoring"))
+        );
+        if kind == ErrorKind::InvalidInput {
+            assert!(
+                matches!(err.error(), Error::Encode(msg) if msg.starts_with("target-quality metric: "))
+            );
+        } else {
+            assert!(matches!(err.error(), Error::Cancelled(r) if *r == reason));
+        }
+    }
 }
 
 fn score_prepared<P: zenpsy_api::WarmReference>(

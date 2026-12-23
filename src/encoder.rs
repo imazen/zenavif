@@ -36,6 +36,17 @@ pub(crate) fn error_from_ravif(e: ravif::Error) -> Error {
     }
 }
 
+/// Add the adapter's diagnostic without formatting away the upstream trace.
+#[track_caller]
+pub(crate) fn map_encode_error(
+    err: whereat::At<impl std::fmt::Display>,
+    context: &'static str,
+) -> whereat::At<Error> {
+    err.map_error(|e| Error::Encode(format!("{context}: {e}")))
+        .at()
+        .at_crate(crate::at_crate_info())
+}
+
 /// Pre-encoded gain map data for embedding in an AVIF file.
 ///
 /// Contains a pre-encoded AV1 bitstream of the gain map image plus the
@@ -2887,11 +2898,12 @@ fn encode_animation_rgba16_inner<F: AnimationInput<RGBA16>>(
 
 // Shared payload agreement check for all three encoder backends.
 fn validated_gain_map(gm: &GainMapConfig) -> Result<zenavif_parse::AV1Metadata> {
-    let md = zenavif_parse::AV1Metadata::parse_av1_bitstream(&gm.av1_data).map_err(|e| {
-        at!(Error::InvalidParameters(format!(
-            "gain map AV1 payload failed to parse: {e}"
-        )))
-    })?;
+    let md = zenavif_parse::AV1Metadata::parse_av1_bitstream(&gm.av1_data)
+        .map_err_at(|e| {
+            Error::InvalidParameters(format!("gain map AV1 payload failed to parse: {e}"))
+        })
+        .at()
+        .at_crate(crate::at_crate_info())?;
     if (md.max_frame_width.get(), md.max_frame_height.get()) != (gm.width, gm.height) {
         return Err(at!(Error::InvalidParameters(format!(
             "gain map dimensions {}x{} do not match its AV1 payload ({}x{})",

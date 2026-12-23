@@ -1504,7 +1504,7 @@ fn map_source_err(e: BoxedError) -> At<Error> {
     {
         return at!(Error::UnexpectedEof("random-access source hit EOF"));
     }
-    at!(Error::Io(e.to_string()))
+    crate::error::map_io_error(e)
 }
 
 fn read_box_header_from_source(
@@ -2364,10 +2364,10 @@ fn push_decoder_from_source_inner(
         let out_fmt = final_buf.format().clone();
         let (w, h) = (final_buf.width(), final_buf.height());
         sink.begin(w, h, out_fmt.clone())
-            .map_err(|e| at!(Error::Io(e.to_string())))?;
+            .map_err(|e| crate::error::map_io_error(e))?;
         let view = final_buf.as_view();
-        write_view_to_sink(sink, 0, &view).map_err(|e| at!(Error::Io(e.to_string())))?;
-        sink.finish().map_err(|e| at!(Error::Io(e.to_string())))?;
+        write_view_to_sink(sink, 0, &view).map_err(|e| crate::error::map_io_error(e))?;
+        sink.finish().map_err(|e| crate::error::map_io_error(e))?;
         return Ok(OutputInfo::full_decode(w, h, out_fmt)
             .with_orientation_applied(plan.orientation_applied));
     }
@@ -2546,16 +2546,16 @@ fn push_decoder_from_source_inner(
             if !began {
                 final_fmt = strip.format().clone();
                 sink.begin(out_w, out_h, final_fmt.clone())
-                    .map_err(|e| at!(Error::Io(e.to_string())))?;
+                    .map_err(|e| crate::error::map_io_error(e))?;
                 began = true;
             }
             let view = strip.as_view();
             write_view_to_sink(sink, emitted_y, &view)
-                .map_err(|e| at!(Error::Io(e.to_string())))?;
+                .map_err(|e| crate::error::map_io_error(e))?;
             emitted_y += strip_h;
         }
         if began {
-            sink.finish().map_err(|e| at!(Error::Io(e.to_string())))?;
+            sink.finish().map_err(|e| crate::error::map_io_error(e))?;
         }
         return Ok(OutputInfo::full_decode(out_w, out_h, final_fmt));
     }
@@ -2625,7 +2625,7 @@ fn push_decoder_from_source_inner(
     let strip_h = converter.optimal_strip_height() as u32;
 
     sink.begin(w, h, out_fmt.clone())
-        .map_err(|e| at!(Error::Io(e.to_string())))?;
+        .map_err(|e| crate::error::map_io_error(e))?;
 
     let mut y_offset = 0u32;
     while y_offset < h {
@@ -2636,11 +2636,11 @@ fn push_decoder_from_source_inner(
         converter.convert_strip(y_offset as usize, batch_h as usize, &mut strip_buf)?;
         let out_strip = finalize_strip(strip_buf, strip_target.as_ref(), &source_color)?;
         let view = out_strip.as_view();
-        write_view_to_sink(sink, y_offset, &view).map_err(|e| at!(Error::Io(e.to_string())))?;
+        write_view_to_sink(sink, y_offset, &view).map_err(|e| crate::error::map_io_error(e))?;
         y_offset += batch_h;
     }
 
-    sink.finish().map_err(|e| at!(Error::Io(e.to_string())))?;
+    sink.finish().map_err(|e| crate::error::map_io_error(e))?;
     Ok(OutputInfo::full_decode(w, h, out_fmt))
 }
 

@@ -706,7 +706,13 @@ impl zencodec::encode::RowEncoder for AvifRowEncoder {
             stride,
             &self.declaration.pixel_format,
         )
-        .map_err(|_| Error::InvalidParameters("buffered AVIF raster invalid".into()))?;
+        .map_err(|e| {
+            CodecError::of(
+                e.map_error(|_| Error::InvalidParameters("buffered AVIF raster invalid".into()))
+                    .at()
+                    .at_crate(crate::at_crate_info()),
+            )
+        })?;
         self.encoder.encode(view)
     }
 

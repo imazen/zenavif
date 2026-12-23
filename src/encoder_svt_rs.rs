@@ -105,22 +105,23 @@ pub(crate) fn effective_svt_reference(
 /// refusal instead of a possibly-corrupt bitstream or a panic).
 fn map_svt_encode_error(e: whereat::At<svtav1::pipeline::EncodeError>) -> whereat::At<Error> {
     use svtav1::pipeline::EncodeError as SvtError;
-    let (err, _trace) = e.decompose();
-    match err {
-        SvtError::Cancelled(reason) => at!(Error::Cancelled(reason)),
-        SvtError::AllocFailed { .. } => at!(Error::OutOfMemory),
+    e.map_error(|err| match err {
+        SvtError::Cancelled(reason) => Error::Cancelled(reason),
+        SvtError::AllocFailed { .. } => Error::OutOfMemory,
         SvtError::InvalidDimensions {
             width,
             height,
             reason,
-        } => at!(Error::Encode(format!(
+        } => Error::Encode(format!(
             "zenav1-svt rejected dimensions {width}x{height}: {reason}"
-        ))),
-        SvtError::UnsupportedConfig(what) => at!(Error::Unsupported(what)),
+        )),
+        SvtError::UnsupportedConfig(what) => Error::Unsupported(what),
         // `EncodeError` is #[non_exhaustive]; future variants degrade to the
         // generic encode bucket rather than failing the build.
-        other => at!(Error::Encode(format!("zenav1-svt encode failed: {other}"))),
-    }
+        other => Error::Encode(format!("zenav1-svt encode failed: {other}")),
+    })
+    .at()
+    .at_crate(crate::at_crate_info())
 }
 
 /// Map the lossy quality ladder to SVT QP >= 1.
@@ -1015,7 +1016,7 @@ impl CodedSvtFrame {
                 self.height,
                 self.bit_depth,
             )
-            .map_err(|e| at!(Error::Encode(format!("AVIF serialization failed: {e}"))))?;
+            .map_err(|e| crate::encoder::map_encode_error(e, "AVIF serialization failed"))?;
         Ok(EncodedImage {
             color_byte_size: self.color.len(),
             alpha_byte_size: self.alpha.as_ref().map_or(0, Vec::len),
@@ -1590,6 +1591,90 @@ pub(crate) fn encode_gray8_svt_rs_with_pulse(
 #[cfg(test)]
 mod tests {
     use super::speed_to_svt_preset;
+
+    #[test]
+    fn still_mux_preserves_serializer_trace() {
+        let frame = super::CodedSvtFrame {
+            color: vec![0],
+            alpha: None,
+            width: 64,
+            height: 64,
+            bit_depth: 9,
+            color_primaries: 1,
+            transfer_characteristics: 1,
+            monochrome: true,
+        };
+        let err = frame.mux_still(&crate::EncoderConfig::new()).unwrap_err();
+        assert!(
+            matches!(err.error(), crate::Error::Encode(msg) if msg.starts_with("AVIF serialization failed: "))
+        );
+        assert_eq!(err.crate_info().unwrap().name(), "zenavif-serialize");
+        assert!(err.frame_count() >= 2);
+        assert_eq!(
+            err.frames().last().unwrap().location().unwrap().file(),
+            file!()
+        );
+    }
+
+    #[test]
+    fn svt_error_preserves_trace_and_classification() {
+        use crate::Error;
+        use svtav1::pipeline::{EncodeError, EncodePipeline, RcConfig};
+        use zencodec::errors::{CategorizedError, ErrorCategory, InternalKind};
+
+        let mut pipeline = EncodePipeline::new(64, 64, 6, RcConfig::default(), 0, 1);
+        let upstream = pipeline
+            .try_encode_frame(&[], 64)
+            .unwrap_err()
+            .at()
+            .at_str("luma");
+        let origin = upstream.crate_info().unwrap();
+        assert_eq!(origin.name(), "zenav1-svt-encoder");
+        let locations: Vec<_> = upstream.frames().map(|f| f.location()).collect();
+        let mapped = super::map_svt_encode_error(upstream);
+        assert!(matches!(mapped.error(), Error::Encode(msg) if msg.contains("64x64")));
+        assert_eq!(
+            mapped.category(),
+            ErrorCategory::Internal(InternalKind::Dependency)
+        );
+        assert!(std::ptr::eq(mapped.crate_info().unwrap(), origin));
+        assert_eq!(mapped.frame_count(), locations.len() + 1);
+        assert!(
+            mapped
+                .frames()
+                .take(locations.len())
+                .map(|f| f.location())
+                .eq(locations)
+        );
+        assert!(mapped.contexts().any(|c| c.as_text() == Some("luma")));
+        let boundary = mapped.frames().last().unwrap();
+        assert_eq!(boundary.location().unwrap().file(), file!());
+        assert!(
+            boundary
+                .contexts()
+                .any(|c| c.as_crate_info().is_some_and(|i| i.name() == "zenavif"))
+        );
+
+        let reason = enough::StopReason::TimedOut;
+        for (error, expected) in [
+            (EncodeError::Cancelled(reason), Error::Cancelled(reason)),
+            (
+                EncodeError::AllocFailed {
+                    requested_bytes: 64,
+                    context: "plane",
+                },
+                Error::OutOfMemory,
+            ),
+            (
+                EncodeError::UnsupportedConfig("policy"),
+                Error::Unsupported("policy"),
+            ),
+        ] {
+            let mapped = super::map_svt_encode_error(whereat::at(error));
+            assert_eq!(mapped.category(), expected.category());
+            assert_eq!(mapped.error().to_string(), expected.to_string());
+        }
+    }
 
     /// Pin the mirrored speed→preset mapping to the upstream boundary
     /// values (svtav1 avif.rs `speed_to_preset_boundaries`).
