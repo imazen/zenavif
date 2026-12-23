@@ -790,8 +790,7 @@ mod tests {
     #[cfg(feature = "encode-svt-only")]
     #[test]
     fn model_selects_a_reachable_native_cell_and_counts_each_alias_once() {
-        let model = zenpredict_bake::bake_from_json_str(
-            r#"{
+        let model = r#"{
                 "schema_hash": 0, "scaler_mean": [0.0], "scaler_scale": [1.0],
                 "layers": [{
                     "in_dim": 1, "out_dim": 4, "activation": "identity", "dtype": "f32",
@@ -803,27 +802,36 @@ mod tests {
                     {"key":"zenavif.tune.heads","type":"utf8","text":"bytes_log"},
                     {"key":"zenavif.tune.input_order","type":"utf8","text":"zq_norm"}
                 ]
-            }"#,
-        )
-        .unwrap();
-        let tuner = AvifTuner::from_bytes(&model).unwrap();
+            }"#;
         let request = TuneRequest::new(QualityTarget::Zensim(60.0), 32, 32);
-        let result = tuner.tune(&vec![127; 32 * 32 * 3], None, &request).unwrap();
-        assert_eq!(result.cell_label(), "svt,native=-3,chroma=420");
-        let route = result
-            .config()
-            .resolve_route(Default::default(), tune_input(&request))
-            .unwrap();
-        assert_eq!(route.primary_native_settings().value, -3);
         let pixels = imgref::Img::new(vec![rgb::Rgb::new(127, 127, 127); 32 * 32], 32, 32);
-        let bytes = route
-            .encode_rgb8(
-                pixels.as_ref(),
-                almost_enough::StopToken::new(almost_enough::Unstoppable),
-            )
-            .unwrap()
-            .avif_file;
-        crate::decode(&bytes).unwrap();
+        // M9 now supports 10-bit 4:4:4. With only the chroma changed to
+        // unsupported 4:2:2 the next distinct candidate must win. Counting
+        // the M9 4:2:0 alias twice would put its score of 1 ahead of -3.
+        for (chroma, label, native, margin) in [
+            ("444", "svt,native=9,chroma=444,depth=10", 9, 2.0),
+            ("422", "svt,native=-3,chroma=420", -3, 1.0),
+        ] {
+            let json = model.replace("chroma=444", &format!("chroma={chroma}"));
+            let baked = zenpredict_bake::bake_from_json_str(&json).unwrap();
+            let tuner = AvifTuner::from_bytes(&baked).unwrap();
+            let result = tuner.tune(&vec![127; 32 * 32 * 3], None, &request).unwrap();
+            assert_eq!(result.cell_label(), label);
+            assert_eq!(result.margin(), Some(margin));
+            let route = result
+                .config()
+                .resolve_route(Default::default(), tune_input(&request))
+                .unwrap();
+            assert_eq!(route.primary_native_settings().value, native);
+            let bytes = route
+                .encode_rgb8(
+                    pixels.as_ref(),
+                    almost_enough::StopToken::new(almost_enough::Unstoppable),
+                )
+                .unwrap()
+                .avif_file;
+            crate::decode(&bytes).unwrap();
+        }
     }
 
     #[test]
