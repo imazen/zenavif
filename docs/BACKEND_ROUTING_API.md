@@ -5,9 +5,9 @@ The execution router selects and runs a supported backend. It currently has
 preferred backend, otherwise uses a deterministic capability fallback: the
 first of zenav1-svt, zenav1-aom, zenravif that supports the request. That
 order comes from an exploratory probe, `benchmarks/backend_probe_2026-10-15.md`.
-zenav1-svt and zenav1-aom tie on bytes, and zenravif needs 14–18% more. A
-12-bit request therefore falls from zenav1-svt to zenav1-aom. Explicit
-selection and `SvtParity` never fall back after a refusal or encoder error.
+A 12-bit still can use zenav1-svt under the Zen policy. A 4:2:2 request
+requires zenav1-aom. Explicit selection and `SvtParity` never fall back
+after a refusal or encoder error.
 
 ## Inputs and settings
 
@@ -139,14 +139,14 @@ configuration whose `colr` box it fills with it.
 | RGB8 / RGB16 | Yes, according to input and coded format | Yes, 4:2:0 or 4:4:4 | Yes, 4:4:4, 4:2:2 or 4:2:0 |
 | RGBA8 / RGBA16 | Yes | Yes | Yes; auxiliary Cs400 full-range alpha item referenced by `auxl` |
 | Gray8 / Gray16 | Yes | Yes, including native -3 and -2 with default monochrome tools | Yes, with luma mapped to coded range |
-| Coded depth | 8/10/12 where input/model permit | 8/10, with a preset limit on lossy 10-bit 4:4:4 | 8/10/12 color and mono |
+| Coded depth | 8/10/12 where input/model permit | 8/10/12 under Zen policy, subject to preset and tool support | 8/10/12 color and mono |
 | Color subsampling | 4:4:4 / 4:2:0 where input/model permit | 4:4:4 / 4:2:0, with policy and preset constraints | 4:4:4 / 4:2:2 / 4:2:0 |
 | Pixel range | Existing zenravif model/range validation | Full or limited YCbCr | Full or limited; identity and lossless force full |
-| Explicit conversion matrix | Existing zenravif path | BT.601 color; unspecified mono | BT.601 color; identity (CICP 0) under the RGB model at 4:4:4; unspecified mono |
+| Explicit conversion matrix | Existing zenravif path | BT.601 color, full-range RGB identity at 4:4:4, unspecified mono | BT.601 color; identity (CICP 0) under the RGB model at 4:4:4; unspecified mono |
 | ICC + explicit nclx | Owner muxer behavior | Both retained independently | Both retained independently |
 | Transfer codes represented by shared muxer | Owner mapping | Full represented set 1/2/4–18 | Full represented set 1/2/4–18 |
 | Exif/XMP, rotation/mirror, CLLI/mastering display | Existing paths | Existing paths, replayed | Existing paths, replayed |
-| Source-lossless / gain map | Existing supported formats | Exact RGB8 in full-range 4:4:4 identity with default tools, Gray8, and still gain-map byte carry supported | Lossless: yes, at 4:4:4 + RGB/identity + full range (measured bit-exact round trip); gain map: still-image byte carry |
+| Source-lossless / gain map | Existing supported formats | Exact at coded precision for full-range 4:4:4 RGB identity or grayscale with unassociated alpha. Still gain-map byte carry supported | Lossless: yes, at 4:4:4 + RGB/identity + full range (measured bit-exact round trip); gain map: still-image byte carry |
 | C film-grain model or table | No exposed route requirement | Wired for primary color | Supplied primary table |
 | SvtParity / named C reference | Refused | Supported policy, subject to tracked parity divergences | Refused |
 | Explicit Zen SVT enhancements | Refused | Opt-in, validated for policy, depth and subsampling | Refused |

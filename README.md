@@ -178,8 +178,9 @@ std::fs::write("output.avif", &encoded.avif_file).unwrap();
 ### Choosing and tuning the encoder backend
 
 `encode` builds two AV1 encoders. **zenav1-svt** (`Av1Backend::Zenav1Svt`)
-codes 8/10-bit 4:2:0 and 4:4:4 stills, alpha, grayscale, source-lossless 8-bit
-RGB/RGBA and 4:2:0 animation. **zenravif** (`Av1Backend::Zenravif`) covers
+supports 8/10/12-bit stills, alpha and grayscale. It encodes 4:2:0 and 4:4:4
+animation at 8 or 10 bits. For lossless RGB/RGBA, use full-range 4:4:4 RGB
+identity with unassociated alpha. **zenravif** (`Av1Backend::Zenravif`) covers
 8/10/12-bit color, 4:4:4 animation and the `encode-imazen` controls below.
 
 Until you call `.backend(..)`, the backend is chosen per request: zenav1-svt
@@ -310,11 +311,10 @@ Override with `.bit_depth(EncodeBitDepth::Ten)` or
 `.bit_depth(EncodeBitDepth::Twelve)` for explicit 10/12-bit native output.
 Automatic routing chooses **zenav1-svt** by default when eligible and falls
 back to **zenav1-aom** (with `zenav1-aom-encode`, still-only) or **zenravif**
-where needed: twelve-bit output uses AV1 profile 2, where `Av1Backend::Zenravif`
-supports both stills and RGB/RGBA animation, `Av1Backend::Zenav1Aom` supports
-stills only (monochrome, 4:2:0, and 4:4:4/GBR), and `Av1Backend::Zenav1Svt`
-rejects 12-bit. Packed RGB16 input/output spans 0..65535; the
-encoder scales it to the requested coded precision, including low code bits.
+where needed. All three support 12-bit Profile 2 stills. For 12-bit
+animation use zenravif. Packed RGB16 input spans 0..65535. The encoder
+scales these samples to the requested coded precision. Lossless coding
+preserves those codes, so arbitrary 16-bit samples can still lose precision.
 
 The zencodec animation adapter preserves exact rational frame durations and
 source color interpretation. Admission rejects incompatible dimensions,
@@ -342,12 +342,14 @@ let image = decode_with(&avif_data, &config, &Unstoppable).unwrap();
 |---|---|
 | *(default)* | Pure-Rust decode via rav1d-safe (`#![forbid(unsafe_code)]` in `zenavif` and `zenavif-parse`; transitive `rav1d-disjoint-mut` uses `unsafe` for disjoint slice tracking). |
 | `encode` | AVIF encoding: zenav1-svt (preferred automatically) and zenravif, pure Rust |
+| `encode-svt-only` | Enables SVT encoding without pulling in zenravif or zenrav1e. Use with `--no-default-features` for a slim Wasm build. |
+| `encode-ravif` | Enables zenravif encoding independently of SVT. |
 | `encode-asm` | Encoding with hand-written assembly (fastest, uses unsafe) |
 | `encode-threading` | Multi-threaded encoding |
 | `encode-imazen` | zenravif extras (QM, VAQ, still-image tune, lossless) |
 | `zenav1-svt` | Synonym of `encode` (zenav1-svt is always built with it); kept for existing manifests |
 | `zenav1-aom` | EXPERIMENTAL second AV1 KEY-frame **decode** backend via zenav1-aom (`DecodeBackend::Zenav1Aom`). `zenav1-aom-decode` is an additive synonym. |
-| `zenav1-aom-encode` | EXPERIMENTAL **encode** backend via zenav1-aom (`Av1Backend::Zenav1Aom`). KEY-frame / still scope only: RGB/RGBA → 4:2:0 or 4:4:4 at 8, 10 or 12 bits, GBR identity at 4:4:4, alpha, and grayscale → monochrome. Animation and 4:2:2 are refused by name. |
+| `zenav1-aom-encode` | Experimental AOM still encoder for 8/10/12-bit 4:2:0, 4:2:2, 4:4:4, grayscale and auxiliary alpha. RGB identity requires 4:4:4. |
 | `media` | `zencodec-media` `Av1VideoDecoder` session over `rav1d-safe` |
 | `media-encode` | Implies `media`; adds `Av1VideoEncoder` over `zenrav1e` and `zenav1-svt` (enable `encode` too for still-image encoding) |
 | `unsafe-asm` | Decoding with hand-written assembly via C FFI (fastest, uses unsafe) |

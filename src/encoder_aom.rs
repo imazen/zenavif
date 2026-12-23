@@ -17,35 +17,10 @@
 //! [`reject_aom_backend`](crate::encoder::reject_aom_backend). Nothing here
 //! falls back to zenravif: the `backend` field is a contract, not a hint.
 //!
-//! Within stills, this seam is deliberately narrower than the encoder it
-//! drives. Wired:
-//!
-//! * RGB -> YCbCr **4:2:0**, BT.601, **limited (studio) range**, at **8, 10 or
-//!   12 bits** ([`crate::EncodeBitDepth`]), from both the 8-bit
-//!   ([`crate::encoder::encode_rgb8`]) and 16-bit
-//!   ([`crate::encoder::encode_rgb16`]) entry points. See "Colour signalling"
-//!   below for why the range is not full, and "Bit depth" for how the depth is
-//!   chosen.
-//! * grayscale -> true monochrome (Cs400), coded at 8, 10 or 12 bits. The
-//!   input is 8-bit (`encode_gray8`); the CODED depth is the caller's, and
-//!   the samples are scaled to it by the same rule the colour and alpha
-//!   paths use.
-//!
-//! Refused by name, each with the reason (`reject_unsupported_config`,
-//! [`aom_depth_error`]):
-//!
-//! * 4:4:4 and the identity/RGB colour model — the *encoder* gates 4:2:0,
-//!   4:2:2 and 4:4:4 (186/186 cells), but this seam has no forward RGB->YUV
-//!   4:4:4 kernel: `src/yuv_convert.rs` ships 4:2:0 kernels and no 4:4:4
-//!   counterpart. Same refusal, and the same reason, as the zenav1-svt seam.
-//!   Note this is a CHROMA-FORMAT gap and has nothing to do with bit depth —
-//!   conflating the two is what kept 10/12-bit refused until 2026-09-03.
-//! * Alpha (`encode_rgba8` / `encode_rgba16`) — the auxiliary Cs400 item is
-//!   not wired yet; the mono encode it needs already exists here.
-//! * High-bit-depth GRAYSCALE — `encode_gray8` takes `u8` samples and this
-//!   seam passes them through as the coded luma, so promoting them to a 10- or
-//!   12-bit swing would need a value-scaling rule nothing here measures.
-//! * Full pixel range and animation. Gain-map items use the shared muxer.
+//! Stills accept RGB and RGBA at 4:2:0, 4:2:2 and 4:4:4, plus monochrome.
+//! RGB identity requires full-range 4:4:4. Alpha is a separate full-range
+//! monochrome item. See `tests/aom_roundtrip_loss.rs` for agreement between
+//! the support query and actual encoding.
 //!
 //! # Bit depth (wired 2026-09-03)
 //!
@@ -55,13 +30,12 @@
 //! [`crate::EncodeBitDepth::Auto`] (8-bit input -> 8, 16-bit input -> 10),
 //! `::Ten` and `::Twelve` all land in [`resolve_aom_depth`].
 //!
-//! Conversion is [`crate::yuv_convert::rgbx_to_yuv420_u16`], the depth-generic
+//! For 4:2:0 the conversion uses [`crate::yuv_convert::rgbx_to_yuv420_u16`], the depth-generic
 //! recipe the zenav1-svt seam already used: it quantizes at the OUTPUT depth,
 //! so the 2x2 chroma average keeps fraction bits an 8-bit
 //! quantize-then-widen would drop, and `FwdConsts::for_depth` shifts the studio
 //! swing by `<< (depth - 8)` per H.273 (offset `16 << (d-8)`, span
-//! `219 << (d-8)`). The sequence header pins `color_range = 0` at **every**
-//! depth, so full range stays refused at every depth too.
+//! `219 << (d-8)`).
 //!
 //! One cell does not use that recipe: **8-bit input at depth 8** keeps the
 //! dedicated `rgb8_to_yuv420` u8 kernel and widens, exactly as this seam
@@ -77,40 +51,13 @@
 //! and raises `seq_profile` to match (`aom_backend_12_bit_signals_profile_2`
 //! reads all three back out of the box).
 //!
-//! # Colour signalling (read this before comparing against the zenav1-svt seam)
+//! # Colour signalling
 //!
-//! The port's `derive_sequence_header` pins the AV1 `color_config` to real
-//! aomenc's defaults: CICP 2/2/2 (`color_description_present_flag = 0`) and
-//! **`color_range = 0`, i.e. STUDIO/LIMITED range** (`AOM_CR_STUDIO_RANGE`;
-//! `crates/aom-encode/src/key_frame.rs`, the `ColorConfigParams` literal).
-//! That is the opposite of the zenav1-svt seam, whose sequence header pins
-//! `color_range = 1`.
+//! Colour conversion, the AV1 sequence header and the muxer share the
+//! selected range. YCbCr uses BT.601, RGB uses the identity matrix and
+//! monochrome leaves the matrix unspecified. The cross-backend tests in
+//! `tests/encode_seam_regressions.rs` check the studio swing.
 //!
-//! So this backend converts with [`crate::yuv_convert::YuvRange::Limited`] and
-//! muxes `colr` with `full_color_range = false`. Converting full-range samples
-//! into a stream that declares limited range would decode to stretched
-//! contrast, so the two have to agree.
-//!
-//! **Which of the two a decoder actually obeys, MEASURED (2026-09-02):**
-//! `zenavif::decode` takes both the range and the matrix from the **AV1
-//! sequence header**, not from the container `colr` — `src/decoder.rs`
-//! reads `seq_hdr.color_range` / `seq_hdr.mtrx`, and flipping the `colr`
-//! nclx `full_range` bit in an encoded file changes the decoded pixels not at
-//! all (PSNR identical to six decimals). The `colr` value is therefore
-//! written to agree, not to be the source of truth. The bitstream's
-//! `matrix_coefficients` is 2 (unspecified), and `to_yuv_matrix`'s fallback
-//! for that is BT.601 — which is what this seam converts with, so they agree
-//! there too.
-//!
-//! The load-bearing gate is `tests/aom_encode_backend.rs`'s flat-content
-//! round trip: a flat 235 source codes to luma 218 under the studio swing, so
-//! a decoder that read the range wrongly would return 218 instead of 235. It
-//! returns 235 exactly.
-//!
-//! The `colr` box still carries the colorimetry the bitstream declines to:
-//! BT.709 primaries + sRGB transfer by default (override with
-//! [`crate::EncoderConfig::color_primaries`] /
-//! [`crate::EncoderConfig::transfer_characteristics`]) and BT.601 matrix.
 //!
 //! # Quality / speed mapping
 //!
@@ -1386,11 +1333,7 @@ pub(crate) fn encode_rgb8_aom_with_pulse(
 /// documented rule (16-bit input -> 10-bit AV1) unchanged.
 /// [`crate::EncodeBitDepth::Twelve`] is what reaches profile 2.
 ///
-/// Unlike the zenravif 16-bit path — which encodes identity-matrix GBR planes
-/// at 4:4:4 — this converts to YCbCr 4:2:0 BT.601 limited range, the only
-/// shape this seam has. That is the same shape as the zenav1-svt 16-bit path,
-/// and it is why [`crate::EncoderConfig::validate_for_input`] allows
-/// `16-bit + Yuv420` for these two backends and no other.
+/// Colour conversion respects the requested range and chroma sampling.
 pub(crate) fn encode_rgb16_aom_with_pulse(
     img: ImgRef<'_, rgb::Rgb<u16>>,
     config: &EncoderConfig,

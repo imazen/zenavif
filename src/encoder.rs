@@ -103,7 +103,7 @@ pub struct EncodedImage {
 /// Not every backend codes every depth. [`Av1Backend::Zenravif`] codes 8,
 /// 10 and 12; [`Av1Backend::Zenav1Svt`] codes 8, 10 and 12 on stills (12-bit
 /// uses AV1 Profile 2 under `EncodingPolicy::Zen`; animation supports 8 and
-/// 10); [`Av1Backend::Zenav1Aom`] codes 8, 10 and 12 on its 4:2:0/4:4:4 colour
+/// 10); [`Av1Backend::Zenav1Aom`] codes 8, 10 and 12 on its 4:2:0/4:2:2/4:4:4 colour
 /// path. A depth a backend cannot code is refused by name at
 /// [`EncoderConfig::validate`] and again at encode time — never silently
 /// served at a different depth.
@@ -214,13 +214,9 @@ pub enum EncodePixelRange {
 /// content. Keep the 4:4:4 default for text, screen content, line art,
 /// or anything with sharp chroma edges.
 ///
-/// 4:2:0 cannot be combined with [`EncodeColorModel::Rgb`] (the
-/// identity matrix has no meaningful "chroma" to subsample);
-/// [`EncoderConfig::validate`] rejects the pair and the encoder errors
-/// at encode time.
-/// `#[non_exhaustive]` (0.2.0): AV1 has 4:4:4, 4:2:2, 4:2:0 and 4:0:0 and
-/// Grayscale uses a separate input path. Downstream exhaustive matches need
-/// a `_` arm.
+/// RGB identity requires 4:4:4. [`EncoderConfig::validate`] rejects both
+/// subsampled formats with [`EncodeColorModel::Rgb`]. Grayscale uses a
+/// separate input path. Downstream exhaustive matches need a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 #[cfg_attr(
@@ -340,15 +336,13 @@ pub enum Av1Backend {
     /// prediction and no multi-frame state in it — so
     /// [`encode_animation_rgb8`] and the other animation entry points
     /// refuse this backend by name. Within stills this seam wires
-    /// **RGB/RGBA → 4:4:4 or 4:2:0 at 8, 10 or 12 bits, in either pixel
+    /// **RGB/RGBA → 4:4:4, 4:2:2 or 4:2:0 at 8, 10 or 12 bits, in either pixel
     /// range** (from [`encode_rgb8`], [`encode_rgb16`], [`encode_rgba8`] and
     /// [`encode_rgba16`]; [`EncodeBitDepth::Twelve`] is AV1 profile 2), the
     /// **GBR identity model** at 4:4:4 — which is what makes a
     /// mathematically lossless encode possible — **alpha** as the auxiliary
     /// Cs400 item AVIF specifies, and **grayscale → monochrome (Cs400) at 8,
-    /// 10 or 12 bits**. 4:2:2 is refused with a message naming
-    /// what is unimplemented (see `src/encoder_aom.rs`), and identity outside
-    /// 4:4:4 is refused because AV1 5.5.2 does not define it.
+    /// 10 or 12 bits**. RGB identity requires full-range 4:4:4.
     ///
     /// That list is asserted rather than maintained by hand:
     /// `tests/aom_roundtrip_loss.rs` requires the support query, the routing
@@ -360,12 +354,8 @@ pub enum Av1Backend {
     /// and the reason the retired [`Av1Backend::Svtav1`] draft (which
     /// returned raw OBUs) is rejected.
     ///
-    /// Note the colour-range asymmetry with the zenav1-svt backend: the
-    /// zenav1-aom sequence header pins `color_range = 0`
-    /// (`AOM_CR_STUDIO_RANGE`, real aomenc's default), so this backend
-    /// converts to **limited** range and signals `full_color_range = false`
-    /// in `colr`; zenav1-svt pins full range. Requesting
-    /// [`EncodePixelRange::Full`] is refused rather than mis-signalled.
+    /// YCbCr supports both full and limited range. The AV1 sequence header
+    /// and the container describe the same range. Auxiliary alpha uses full range.
     ///
     /// At the pinned rev the encoder is 186/186 cells byte-identical to real
     /// aomenc across mono/4:2:0/4:2:2/4:4:4, bit depths 8/10/12,
@@ -1433,15 +1423,11 @@ fn reject_svt_rs_backend(config: &EncoderConfig, entry: &'static str) -> Result<
 /// so it could not have been signalled correctly before `ColorDescription`
 /// landed.
 ///
-/// Depth is NOT on this list any more (2026-09-03): the colour 4:2:0 path
-/// codes 8, 10 and 12 bits from both 8- and 16-bit input. What refuses a
-/// depth now is `encoder_aom::aom_depth_error`, which names the one case that
-/// is still 8-bit-only — the Cs400 grayscale path.
 pub(crate) fn reject_aom_backend(config: &EncoderConfig, entry: &'static str) -> Result<()> {
     if config.backend == Av1Backend::Zenav1Aom {
         return Err(at!(Error::Encode(format!(
             "Av1Backend::Zenav1Aom does not support {entry}: it encodes ONE AV1 \
-             KEY frame (RGB/RGBA → 4:4:4 or 4:2:0 at 8/10/12 bits, GBR identity, \
+             KEY frame (RGB/RGBA → 4:4:4, 4:2:2 or 4:2:0 at 8/10/12 bits, GBR identity, \
              and grayscale stills at 8/10/12 — no animation); \
              use Av1Backend::Zenravif"
         ))));

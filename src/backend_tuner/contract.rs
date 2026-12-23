@@ -260,7 +260,7 @@ impl TuneCell {
                         "420" => EncodeChromaSubsampling::Yuv420,
                         "422" => EncodeChromaSubsampling::Yuv422,
                         "444" => EncodeChromaSubsampling::Yuv444,
-                        _ => return Err(bad("expected 420 or 444")),
+                        _ => return Err(bad("expected 420, 422 or 444")),
                     };
                 }
                 "depth" => {
