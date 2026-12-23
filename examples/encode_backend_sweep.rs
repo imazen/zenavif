@@ -175,7 +175,11 @@ fn ssim2(a: ImgRef<'_, Rgb<u8>>, b: ImgRef<'_, Rgb<u8>>) -> Result<f64, String> 
         Img::new(out, src.width(), src.height())
     };
     let (ta, tb) = (tri(a), tri(b));
-    fast_ssim2::compute_ssimulacra2(ta.as_ref(), tb.as_ref()).map_err(|e| e.to_string())
+    let a = fast_ssim2::PixelView::from_imgref(ta.as_ref(), zenpixels::ColorSpace::SRGB)
+        .map_err(|e| e.to_string())?;
+    let b = fast_ssim2::PixelView::from_imgref(tb.as_ref(), zenpixels::ColorSpace::SRGB)
+        .map_err(|e| e.to_string())?;
+    fast_ssim2::compute_ssimulacra2(&a, &b).map_err(|e| e.to_string())
 }
 
 /// Cross-decoder gate: decode the AV1 payload with rav1d-safe and zenav1-aom

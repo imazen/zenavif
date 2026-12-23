@@ -114,7 +114,14 @@ fn main() -> Result<(), String> {
             .as_imgref::<Rgb<u8>>()
             .map_err(|_| "decoded image not RGB8-viewable")?;
         write_png(&format!("{out_dir}/q{q:02.0}.dec.png"), dec_img)?;
-        let ssim2 = fast_ssim2::compute_ssimulacra2(src_tri.as_ref(), tri(dec_img).as_ref())
+        let dec_tri = tri(dec_img);
+        let source =
+            fast_ssim2::PixelView::from_imgref(src_tri.as_ref(), zenpixels::ColorSpace::SRGB)
+                .map_err(|e| format!("q{q}: ssim2: {e}"))?;
+        let distorted =
+            fast_ssim2::PixelView::from_imgref(dec_tri.as_ref(), zenpixels::ColorSpace::SRGB)
+                .map_err(|e| format!("q{q}: ssim2: {e}"))?;
+        let ssim2 = fast_ssim2::compute_ssimulacra2(&source, &distorted)
             .map_err(|e| format!("q{q}: ssim2: {e}"))?;
         let ba = butteraugli::butteraugli(reference.as_ref(), dec_img, &ba_params)
             .map_err(|e| format!("q{q}: butteraugli: {e}"))?;

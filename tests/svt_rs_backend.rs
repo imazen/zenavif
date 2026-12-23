@@ -1315,7 +1315,13 @@ fn svt_rs_quality_100_does_not_corrupt() {
             }
             Img::new(out, src.width(), src.height())
         };
-        compute_ssimulacra2(tri(img.as_ref()).as_ref(), tri(dec).as_ref()).expect("ssim2")
+        let a = tri(img.as_ref());
+        let b = tri(dec);
+        let a = fast_ssim2::PixelView::from_imgref(a.as_ref(), zenpixels::ColorSpace::SRGB)
+            .expect("source view");
+        let b = fast_ssim2::PixelView::from_imgref(b.as_ref(), zenpixels::ColorSpace::SRGB)
+            .expect("decoded view");
+        compute_ssimulacra2(&a, &b).expect("ssim2")
     };
     let s90 = score(90.0);
     let s100 = score(100.0);
