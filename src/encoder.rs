@@ -10,9 +10,7 @@ use almost_enough::Stop;
 use imgref::{ImgRef, ImgVec};
 use rgb::{RGB8, RGBA8, Rgb, Rgba};
 use rgb::{RGB16, RGBA16};
-#[cfg(feature = "encode-ravif")]
-use whereat::ResultAtExt;
-use whereat::at;
+use whereat::{ResultAtExt, at};
 
 /// Classify a `ravif` (zenravif) encode failure into the right zenavif
 /// [`Error`], instead of collapsing every case into the opaque `Encode`
@@ -40,6 +38,11 @@ pub(crate) fn error_from_ravif(e: ravif::Error) -> Error {
 }
 
 /// Add the adapter's diagnostic without formatting away the upstream trace.
+#[cfg(any(
+    feature = "encode-svt-only",
+    feature = "zenav1-aom-encode",
+    feature = "target-quality"
+))]
 #[track_caller]
 pub(crate) fn map_encode_error(
     err: whereat::At<impl std::fmt::Display>,
@@ -3253,7 +3256,7 @@ pub(crate) fn mux_gain_map(
     Ok(())
 }
 
-/// Sol P1 #3: the zencodec finish-time borrowed stop reaches SVT frame work.
+/// The zencodec finish-time borrowed stop reaches SVT frame work.
 #[cfg(all(test, feature = "encode-svt-only"))]
 mod borrowed_stop_tests {
     use super::*;
@@ -3283,7 +3286,7 @@ mod borrowed_stop_tests {
             .chroma_subsampling(EncodeChromaSubsampling::Yuv420)
             .speed(8);
         let owned = almost_enough::StopToken::new(almost_enough::Unstoppable);
-        // Entry check passes, the first frame starts, then the stop fires.
+        // Stop during frame admission, before any frame is encoded.
         let call_stop = StopOnCall(AtomicUsize::new(0), 3);
         let result = encode_animation_rgb8_timed_with_pulse(
             &frames,
