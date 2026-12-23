@@ -751,6 +751,29 @@ fn hlg_display_p3_signals_correct_cicp() {
 }
 
 #[test]
+fn gray8_limited_matches_native_luma_codes() {
+    let gray = [0, 128, 255].repeat(16 * 16);
+    for (depth, codes) in [
+        (BitDepth::Eight, [16, 126, 235]),
+        (BitDepth::Ten, [64, 504, 940]),
+        (BitDepth::Twelve, [256, 2015, 3760]),
+    ] {
+        let enc = Encoder::new()
+            .with_speed(10)
+            .with_num_threads(Some(1))
+            .with_bit_depth(depth)
+            .with_pixel_range(PixelRange::Limited);
+        let gray8 = enc
+            .encode_gray8(imgref::Img::new(gray.as_slice(), 48, 16))
+            .unwrap();
+        let native = enc
+            .encode_gray_codes(48, 16, codes.into_iter().cycle().take(gray.len()))
+            .unwrap();
+        assert_eq!(gray8.avif_file, native.avif_file);
+    }
+}
+
+#[test]
 fn limited_range_signals_correctly() {
     let img = imgref::ImgVec::new(vec![RGB8::new(128, 128, 128); 64 * 64], 64, 64);
 

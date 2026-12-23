@@ -2395,6 +2395,42 @@ pub(crate) fn rgbx_to_yuv444_u16<P: ForwardPixel>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn limited_rgb16_matches_bt601_codes_in_packed_and_planar_paths() {
+        let pixels = [
+            Rgb::new(0u16, 0, 0),
+            Rgb::new(65535, 65535, 65535),
+            Rgb::new(65535, 0, 0),
+        ];
+        for depth in [8, 10, 12] {
+            let scale = 1 << (depth - 8);
+            let convert = rgb16_to_limited_yuv(depth);
+            let mut y = [0; 3];
+            let mut u = [0; 3];
+            let mut v = [0; 3];
+            rgbx_to_yuv444_u16(
+                &pixels,
+                3,
+                3,
+                1,
+                depth,
+                YuvRange::Limited,
+                YuvMatrix::Bt601,
+                &mut y,
+                &mut u,
+                &mut v,
+            );
+            assert_eq!(y[..2], [16 * scale, 235 * scale]);
+            assert_eq!(u[..2], [128 * scale; 2]);
+            assert_eq!(v, [128 * scale, 128 * scale, 240 * scale]);
+            assert_eq!(y[2], (81.481 * f64::from(scale)).round() as u16);
+            assert_eq!(u[2], (90.203 * f64::from(scale)).round() as u16);
+            for (idx, pixel) in pixels.into_iter().enumerate() {
+                assert_eq!(convert(pixel), [y[idx], u[idx], v[idx]]);
+            }
+        }
+    }
+
     /// `floor_nonneg_idx` must equal `(x.floor() as usize, x - x.floor())` for
     /// every non-negative finite input, including exact-integer boundaries.
     #[test]
