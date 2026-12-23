@@ -498,7 +498,7 @@ impl ManagedAvifDecoder {
         let bpp = desc.layout().bytes_per_pixel();
 
         sink.begin(width, height, desc.clone())
-            .map_err(|e| at!(Error::Io(e.to_string())))?;
+            .map_err(|e| crate::error::map_io_error(e))?;
 
         // Reusable strip buffer for conversion (lazily allocated per strip height;
         // dropped before `on_row_end` when `NegotiatingSink` needs conversion headroom).
@@ -541,7 +541,7 @@ impl ManagedAvifDecoder {
                         zencodec::decode::RowStrip::new(y_offset as u32, width, h as u32),
                         &desc,
                     )
-                    .map_err(|e| at!(Error::Io(e.to_string())))?;
+                    .map_err(|e| crate::error::map_io_error(e))?;
 
                 let src = strip_buf.as_view();
                 let row_bytes = width as usize * bpp;
@@ -556,7 +556,7 @@ impl ManagedAvifDecoder {
             y_offset += h;
         }
 
-        sink.finish().map_err(|e| at!(Error::Io(e.to_string())))?;
+        sink.finish().map_err(|e| crate::error::map_io_error(e))?;
 
         Ok(info)
     }
@@ -756,7 +756,7 @@ impl ManagedAvifDecoder {
                 // Signal begin on the first overlapping strip.
                 if !began {
                     sink.begin(crop_w as u32, crop_h as u32, desc.clone())
-                        .map_err(|e| at!(Error::Io(e.to_string())))?;
+                        .map_err(|e| crate::error::map_io_error(e))?;
                     began = true;
                 }
 
@@ -766,7 +766,7 @@ impl ManagedAvifDecoder {
                         zencodec::decode::RowStrip::new(emitted_y, crop_w as u32, strip_h as u32),
                         &desc,
                     )
-                    .map_err(|e| at!(Error::Io(e.to_string())))?;
+                    .map_err(|e| crate::error::map_io_error(e))?;
                 blit_tile_into_strip_view(
                     &pixels0,
                     0,
@@ -852,7 +852,7 @@ impl ManagedAvifDecoder {
         res?;
 
         if began {
-            sink.finish().map_err(|e| at!(Error::Io(e.to_string())))?;
+            sink.finish().map_err(|e| crate::error::map_io_error(e))?;
         }
 
         self.probe_info()

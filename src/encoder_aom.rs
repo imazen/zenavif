@@ -669,7 +669,7 @@ fn mux_aom(
     // be a container that contradicts its own bitstream.
     let avif_file = aviffy
         .try_to_vec(&payload, alpha.as_deref(), w, h, bit_depth)
-        .map_err(|e| at!(Error::Encode(format!("AVIF serialization failed: {e}"))))?;
+        .map_err(|e| crate::encoder::map_encode_error(e, "AVIF serialization failed"))?;
     Ok(EncodedImage {
         avif_file,
         color_byte_size,

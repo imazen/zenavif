@@ -79,8 +79,7 @@ impl zencodec::decode::AnimationFrameDecoder for AvifAnimationFrameDecoder {
     type Error = At<CodecError>;
 
     fn wrap_sink_error(err: zencodec::decode::SinkError) -> Self::Error {
-        // Bare native error -> envelope via the `From<Error> for At<CodecError>` bridge.
-        Error::ResourceLimit(err.to_string()).into()
+        CodecError::of(crate::error::map_io_error(err))
     }
 
     fn info(&self) -> &ImageInfo {

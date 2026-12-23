@@ -185,7 +185,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
     type AnimationFrameDec = AvifAnimationFrameDecoder;
 
     fn wrap_sink_error(err: zencodec::decode::SinkError) -> Self::Error {
-        Error::ResourceLimit(err.to_string()).into()
+        CodecError::of(crate::error::map_io_error(err))
     }
 
     fn with_pulse(mut self, pulse: zencodec::SharedPulse) -> Self {
@@ -284,10 +284,8 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
         // memory streaming sink unchanged.
         //
         // `copy_decode_to_sink` is generic over `Self`, so it already returns
-        // `Self::Error` (= `At<CodecError>`); the sink-error wrap bridges a bare
-        // native `Error` into the envelope via `.into()`. The non-bake path keeps
-        // its verbatim `At<Error>` body in `push_decoder_inner` and is re-wrapped
-        // once at this boundary.
+        // `Self::Error` (= `At<CodecError>`) via `wrap_sink_error`. The non-bake
+        // path wraps the native `At<Error>` once at this boundary.
         //
         // `ReconstructHdr` takes the same route, for the same reason: applying
         // a gain map is whole-image (the map is sampled at an image-to-map
@@ -307,9 +305,13 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
                 zencodec::decode::GainMapRender::ReconstructHdr { .. }
             )
         {
-            return zencodec::helpers::copy_decode_to_sink(self, data, sink, preferred, |e| {
-                Error::Io(e.to_string()).into()
-            });
+            return zencodec::helpers::copy_decode_to_sink(
+                self,
+                data,
+                sink,
+                preferred,
+                Self::wrap_sink_error,
+            );
         }
         self.push_decoder_inner(data, sink, preferred)
             .map_err(zencodec::CodecError::of)
@@ -1084,7 +1086,7 @@ impl AvifDecodeJob {
                 rec.flush_pending().map_err(|e| {
                     rec.budget_err
                         .take()
-                        .unwrap_or_else(|| at!(Error::Io(e.to_string())))
+                        .unwrap_or_else(|| crate::error::map_io_error(e))
                 })
             },
         );
@@ -1295,10 +1297,10 @@ impl zencodec::decode::DecodeRowSink for NegotiatingSink<'_> {
                 self.pending = Some(strip);
                 self.scratch = Some(
                     zenpixels::PixelBuf::new(strip.width, strip.height, stamped)
-                        .map_err(|_| {
-                            zencodec::decode::SinkError::from(
-                                "could not allocate strip staging buffer",
-                            )
+                        .map_err(|e| {
+                            e.at()
+                                .at_crate(crate::at_crate_info())
+                                .at_str("could not allocate strip staging buffer")
                         })?
                         .with_origin(self.source_color.color_origin())
                         .with_hdr(hdr_for_source(&self.source_color)),
@@ -1320,6 +1322,84 @@ impl zencodec::decode::DecodeRowSink for NegotiatingSink<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sink_error_preserves_trace_and_classification() {
+        use zencodec::decode::{AnimationFrameDecoder, DecodeJob};
+        use zencodec::errors::{CodecIoKind, ErrorCategory};
+
+        let wrappers = [
+            super::AvifDecodeJob::wrap_sink_error,
+            super::AvifAnimationFrameDecoder::wrap_sink_error,
+        ];
+        for (wrap, file) in wrappers
+            .into_iter()
+            .zip(["decode_job.rs", "anim_decoder.rs"])
+        {
+            let upstream =
+                zenpixels::PixelView::from_bytes(&[], 2, 2, &zenpixels::formats::RGB8_SRGB)
+                    .unwrap_err()
+                    .at()
+                    .at_str("sink loan");
+            let message = upstream.to_string();
+            let origin = upstream.crate_info().unwrap();
+            assert_eq!(origin.name(), "zenpixels");
+            let locations: Vec<_> = upstream.frames().map(|f| f.location()).collect();
+            let mapped = wrap(Box::new(upstream));
+            assert_eq!(
+                mapped.error().category(),
+                ErrorCategory::Io(CodecIoKind::opaque())
+            );
+            let detail = mapped
+                .error()
+                .detail()
+                .unwrap()
+                .downcast_ref::<crate::Error>();
+            assert!(matches!(detail, Some(crate::Error::Io(msg)) if msg == &message));
+            assert!(std::ptr::eq(mapped.crate_info().unwrap(), origin));
+            assert_eq!(mapped.frame_count(), locations.len() + 1);
+            assert!(
+                mapped
+                    .frames()
+                    .take(locations.len())
+                    .map(|f| f.location())
+                    .eq(locations)
+            );
+            assert!(mapped.contexts().any(|c| c.as_text() == Some("sink loan")));
+            let boundary = mapped.frames().last().unwrap();
+            assert!(boundary.location().unwrap().file().ends_with(file));
+            assert!(
+                boundary
+                    .contexts()
+                    .any(|c| c.as_crate_info().is_some_and(|i| i.name() == "zenavif"))
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_sink_error_preserves_cause() {
+        use zencodec::decode::DecodeJob;
+
+        let mapped =
+            super::AvifDecodeJob::wrap_sink_error(std::io::Error::other("flush failed").into());
+        assert_eq!(mapped.crate_info().unwrap().name(), "zenavif");
+        assert_eq!(
+            mapped.frames().next().unwrap().location().unwrap().file(),
+            file!()
+        );
+        let cause = mapped.contexts().find_map(|c| c.as_error()).unwrap();
+        let io = cause
+            .source()
+            .unwrap()
+            .downcast_ref::<std::io::Error>()
+            .unwrap();
+        assert_eq!(io.to_string(), "flush failed");
+
+        let traced = whereat::at(std::io::Error::other("write failed")).at_str("output");
+        let mapped = super::AvifDecodeJob::wrap_sink_error(Box::new(traced));
+        assert_eq!(mapped.frame_count(), 2);
+        assert!(mapped.contexts().any(|c| c.as_text() == Some("output")));
+    }
+
     #[cfg(feature = "encode")]
     use super::*;
     #[cfg(feature = "encode")]
