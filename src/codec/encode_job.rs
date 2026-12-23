@@ -47,6 +47,8 @@ pub struct AvifEncodeJob {
     pub(super) orientation_mode: Option<zencodec::encode::EncodeOrientation>,
     pub(super) policy: Option<zencodec::encode::EncodePolicy>,
     pub(super) required_metadata: Option<Metadata>,
+    pub(super) discard_icc: bool,
+    pub(super) discard_cicp: bool,
     pub(super) canvas_size: Option<(u32, u32)>,
     pub(super) gain_map: Option<super::gain_map_encode::GainMapInput>,
     pub(super) square_pixels: bool,
@@ -242,6 +244,9 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
         config.mirror = None;
         config.color_primaries = None;
         config.transfer_characteristics = None;
+        let fields = policy.fields();
+        self.discard_icc = matches!(fields.icc, zencodec::IccRetention::Drop);
+        self.discard_cicp = fields.cicp.discards();
         self.required_metadata = Some(meta);
         Ok(())
     }
@@ -466,6 +471,8 @@ impl zencodec::encode::EncodeJob for AvifEncodeJob {
             limits: self.limits,
             caller_cicp: plan_cicp,
             required_metadata: self.required_metadata,
+            discard_icc: self.discard_icc,
+            discard_cicp: self.discard_cicp,
             threads_note: None,
         })
     }

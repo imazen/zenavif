@@ -30,7 +30,7 @@ use super::decode_job::AvifDecodeJob;
 use super::gain_map::{
     convert_gain_map_info, decode_gain_map_pixels, prepare_gain_map_config, reconstruct_hdr_pixels,
 };
-use super::info::{apply_decode_policy, convert_native_info};
+use super::info::{apply_decode_policy, apply_decode_policy_to_native, convert_native_info};
 use super::negotiate::{
     apply_strip_reduction, negotiate_format, negotiate_strip_descriptor, wants_gray_output,
 };
@@ -2044,7 +2044,7 @@ fn push_decoder_from_source_inner(
         None
     };
 
-    let probe_native = build_probe_native_info(
+    let mut probe_native = build_probe_native_info(
         &meta,
         av1_meta.as_ref(),
         cfg.apply_clean_aperture,
@@ -2053,6 +2053,7 @@ fn push_decoder_from_source_inner(
         None,
         None,
     )?;
+    apply_decode_policy_to_native(&mut probe_native, job.policy.as_ref());
     let plan = build_decode_plan(&job, &meta, &probe_native, preferred, stop)?;
     let mut av1 = Av1FrameBackend::new_for_managed(&cfg)?;
     let tile_opts = FrameConvertOpts {
@@ -2604,7 +2605,7 @@ fn push_decoder_from_source_inner(
         None
     };
 
-    let (mut converter, frame_info) = sparse_frame_to_strip_converter(
+    let (mut converter, mut frame_info) = sparse_frame_to_strip_converter(
         &meta,
         primary_frame,
         alpha_frame,
@@ -2616,6 +2617,7 @@ fn push_decoder_from_source_inner(
         },
         stop,
     )?;
+    apply_decode_policy_to_native(&mut frame_info, job.policy.as_ref());
     let source_color = native_source_color(&frame_info);
     let native_desc = spec_for_source(converter.descriptor(), &source_color);
     let strip_target = negotiate_strip_descriptor(&native_desc, preferred);
