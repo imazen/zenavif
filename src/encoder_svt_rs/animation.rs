@@ -87,6 +87,42 @@ pub(crate) fn encode_animation_rgba16_with_pulse<F: AnimationInput<RGBA16>>(
     )
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn borrowed_finish_stop_reaches_an_inflight_svt_frame() {
+    use std::time::{Duration, Instant};
+
+    let call = almost_enough::StopSource::new();
+    let config = EncoderConfig::new().backend(crate::Av1Backend::Zenav1Svt);
+    let result = encode_frames(
+        &[()],
+        1000,
+        &config,
+        almost_enough::StopToken::new(almost_enough::Unstoppable),
+        Some(&call),
+        |_| (32, 32, 10),
+        false,
+        |_, _, token| {
+            token.check().unwrap();
+            call.cancel();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Err(reason) = token.check() {
+                    return Err(at!(Error::from(reason)));
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "SVT frame missed the finish stop"
+                );
+                std::thread::yield_now();
+            }
+        },
+    );
+    assert!(matches!(result, Err(err) if matches!(
+        err.error(), Error::Cancelled(enough::StopReason::Cancelled)
+    )));
+}
+
 /// Animation-only refusals, shared by the encoder, automatic backend
 /// resolution and the zencodec receipt so admission never disagrees with
 /// execution.
@@ -115,7 +151,11 @@ fn encode_frames<F>(
     input_is_16bit: bool,
     encode: impl Fn(&F, FrameMode, almost_enough::StopToken) -> Result<CodedSvtFrame>,
 ) -> Result<crate::EncodedAnimation> {
-    stop.check().map_err(|e| at!(Error::from(e)))?;
+    let check_all = || -> Result<()> {
+        stop.check().map_err(|e| at!(Error::from(e)))?;
+        call_stop.check().map_err(|e| at!(Error::from(e)))
+    };
+    check_all()?;
     reject_unsupported_config(config, input_is_16bit)?;
     svt_animation_gate(config).map_err(|reason| at!(Error::Unsupported(reason)))?;
     let first = frames
@@ -135,7 +175,7 @@ fn encode_frames<F>(
     let mut shortest = u32::MAX;
     let mut total_duration_ticks = 0u64;
     for frame in frames {
-        stop.check().map_err(|e| at!(Error::from(e)))?;
+        check_all()?;
         let (w, h, duration) = layout(frame);
         if (w, h) != (width, height) || duration == 0 {
             return Err(at!(Error::Encode(
@@ -153,20 +193,21 @@ fn encode_frames<F>(
     coded
         .try_reserve_exact(frames.len())
         .map_err(|_| at!(Error::OutOfMemory))?;
-    // The finish-time borrowed stop cannot enter the owned per-frame token
-    // ('static), so it is polled between frames: a stop lands within one
-    // frame's encode.
-    let check_all = || -> Result<()> {
-        stop.check().map_err(|e| at!(Error::from(e)))?;
-        if let Some(call_stop) = call_stop {
-            call_stop.check().map_err(|e| at!(Error::from(e)))?;
+    // Relay the borrowed finish token into SVT's owned per-frame token.
+    // Keep polling both directly at phase boundaries, including on Wasm.
+    crate::cancel::with_relayed_stop(&call_stop, |relay| -> Result<()> {
+        let token = match relay {
+            Some(relay) => {
+                almost_enough::StopToken::new(almost_enough::OrStop::new(stop.clone(), relay))
+            }
+            None => stop.clone(),
+        };
+        for frame in frames {
+            check_all()?;
+            coded.push(encode(frame, mode, token.clone())?);
         }
         Ok(())
-    };
-    for frame in frames {
-        check_all()?;
-        coded.push(encode(frame, mode, stop.clone())?);
-    }
+    })?;
     check_all()?;
     let first = &coded[0];
     let color_seq = sequence_header(&first.color)?;
@@ -237,6 +278,7 @@ fn encode_frames<F>(
         .try_reserve_exact(frames.len())
         .map_err(|_| at!(Error::OutOfMemory))?;
     for (pixels, source) in coded.iter().zip(frames) {
+        check_all()?;
         let sample =
             AnimFrame::new(without_delimiter(&pixels.color), layout(source).2).with_sync(true);
         samples.push(if let Some(alpha) = &pixels.alpha {
@@ -245,11 +287,11 @@ fn encode_frames<F>(
             sample
         });
     }
-    stop.check().map_err(|e| at!(Error::from(e)))?;
+    check_all()?;
     let avif_file = mux
         .try_serialize(first.width, first.height, &samples, color_seq, alpha_seq)
         .map_err(|e| crate::encoder::map_encode_error(e, "AVIF animation serialization failed"))?;
-    stop.check().map_err(|e| at!(Error::from(e)))?;
+    check_all()?;
     Ok(crate::EncodedAnimation {
         avif_file,
         frame_count: frames.len(),
