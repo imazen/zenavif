@@ -288,3 +288,35 @@ fn high_precision_input_supports_10bit_lossless_and_refuses_8bit_narrowing() {
         input12.as_slice()
     );
 }
+
+#[test]
+fn eight_bit_ycbcr_normalizes_rgb_and_rgba_by_source_depth() {
+    let rgb = vec![Rgb::new(64u8, 128, 192); 32 * 32];
+    let wide = vec![Rgb::new(64u16 * 257, 128 * 257, 192 * 257); 32 * 32];
+    let rgba = vec![Rgba::new(64u8, 128, 192, 85); 32 * 32];
+    let wide_alpha = vec![Rgba::new(64u16 * 257, 128 * 257, 192 * 257, 85 * 257); 32 * 32];
+    for chroma in [
+        EncodeChromaSubsampling::Yuv444,
+        EncodeChromaSubsampling::Yuv420,
+    ] {
+        let cfg = config()
+            .chroma_subsampling(chroma)
+            .bit_depth(EncodeBitDepth::Eight);
+        let expected = zenavif::encode_rgb8(ImgRef::new(&rgb, 32, 32), &cfg, stop()).unwrap();
+        let actual = zenavif::encode_rgb16(ImgRef::new(&wide, 32, 32), &cfg, stop()).unwrap();
+        let first_pixel = |file: &[u8]| {
+            let image = zenavif::decode(file).unwrap();
+            image.as_view().as_imgref::<Rgb<u8>>().unwrap().buf()[0]
+        };
+        assert_eq!(
+            first_pixel(&actual.avif_file),
+            first_pixel(&expected.avif_file)
+        );
+        assert_eq!(actual.avif_file, expected.avif_file);
+
+        let expected = zenavif::encode_rgba8(ImgRef::new(&rgba, 32, 32), &cfg, stop()).unwrap();
+        let actual =
+            zenavif::encode_rgba16(ImgRef::new(&wide_alpha, 32, 32), &cfg, stop()).unwrap();
+        assert_eq!(actual.avif_file, expected.avif_file);
+    }
+}

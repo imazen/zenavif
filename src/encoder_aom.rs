@@ -38,7 +38,7 @@
 //! `219 << (d-8)`).
 //!
 //! That includes 8-bit input at depth 8: the recipe there is arithmetically the
-//! dedicated `rgb8_to_yuv420` u8 kernel (which is itself `FwdConsts::for_depth`
+//! `rgbx_to_yuv420` u8 kernel (which is itself `FwdConsts::for_depth`
 //! at 8), and `benchmarks/aom_bd8_identity_2026-09-03.*` measured 0 of 60 cells
 //! changing between the two.
 //!

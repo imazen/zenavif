@@ -708,18 +708,9 @@ fn encode_mono_plane_svt(
     )
 }
 
-/// A dedicated 8-bit forward kernel: pixels, stride, width, height, range,
-/// matrix, then the tight Y, U and V planes.
-type YuvKernel8<P> =
-    fn(&[P], usize, usize, usize, YuvRange, YuvMatrix, &mut [u8], &mut [u8], &mut [u8]);
-
 /// An input sample type of this adapter's RGB, RGBA and animation entries.
 pub(crate) trait SvtSample: Copy {
     const IS_16BIT: bool;
-    /// Direct 8-bit 4:2:0 kernels. Only 8-bit sources have them; 16-bit input
-    /// quantizes through the depth-generic recipe instead.
-    const RGB_TO_420: Option<YuvKernel8<Rgb<Self>>>;
-    const RGBA_TO_420: Option<YuvKernel8<Rgba<Self>>>;
     fn to_u8(self) -> u8;
     /// Nearest code at `bit_depth` (10 or 12), for Cs400 planes.
     fn to_hbd(self, bit_depth: u8) -> u16;
@@ -729,8 +720,6 @@ pub(crate) trait SvtSample: Copy {
 
 impl SvtSample for u8 {
     const IS_16BIT: bool = false;
-    const RGB_TO_420: Option<YuvKernel8<Rgb<u8>>> = Some(crate::yuv_convert::rgb8_to_yuv420);
-    const RGBA_TO_420: Option<YuvKernel8<Rgba<u8>>> = Some(crate::yuv_convert::rgba8_to_yuv420);
     fn to_u8(self) -> u8 {
         self
     }
@@ -745,8 +734,6 @@ impl SvtSample for u8 {
 
 impl SvtSample for u16 {
     const IS_16BIT: bool = true;
-    const RGB_TO_420: Option<YuvKernel8<Rgb<u16>>> = None;
-    const RGBA_TO_420: Option<YuvKernel8<Rgba<u16>>> = None;
     fn to_u8(self) -> u8 {
         crate::convert::narrow_to_u8(self)
     }
@@ -785,13 +772,10 @@ impl ColorPlanes {
     /// `bit_depth` (8, 10 or 12). Identity maps RGB to G/B/R at full
     /// resolution; YCbCr uses BT.601 at the requested output range, which
     /// matches the sequence header and the AVIF `colr` box.
-    fn convert<P: ForwardPixel>(
-        img: ImgRef<'_, P>,
-        bit_depth: u8,
-        config: &EncoderConfig,
-        kernel_420: Option<YuvKernel8<P>>,
-    ) -> Self {
-        use crate::yuv_convert::{rgbx_to_yuv420_u16, rgbx_to_yuv444, rgbx_to_yuv444_u16};
+    fn convert<P: ForwardPixel>(img: ImgRef<'_, P>, bit_depth: u8, config: &EncoderConfig) -> Self {
+        use crate::yuv_convert::{
+            rgbx_to_yuv420, rgbx_to_yuv420_u16, rgbx_to_yuv444, rgbx_to_yuv444_u16,
+        };
 
         let is_444 = config.chroma_subsampling == EncodeChromaSubsampling::Yuv444;
         if is_444 && config.color_model == EncodeColorModel::Rgb {
@@ -814,14 +798,12 @@ impl ColorPlanes {
             width.div_ceil(2) * height.div_ceil(2)
         };
 
-        let kernel_8: Option<YuvKernel8<P>> = if is_444 {
-            Some(rgbx_to_yuv444::<P>)
-        } else {
-            kernel_420
-        };
-        if bit_depth == 8
-            && let Some(kernel) = kernel_8
-        {
+        if bit_depth == 8 {
+            let kernel = if is_444 {
+                rgbx_to_yuv444::<P>
+            } else {
+                rgbx_to_yuv420::<P>
+            };
             let mut y = vec![0u8; luma_len];
             let mut u = vec![0u8; chroma_len];
             let mut v = vec![0u8; chroma_len];
@@ -842,17 +824,7 @@ impl ColorPlanes {
         kernel(
             rgb, stride, width, height, bit_depth, range, matrix, &mut y, &mut u, &mut v,
         );
-        if bit_depth == 8 {
-            // Quantized at 8 bits by the kernel; narrow the container.
-            let narrow = |p: Vec<u16>| p.into_iter().map(|s| s as u8).collect();
-            ColorPlanes::Eight {
-                y: narrow(y),
-                u: narrow(u),
-                v: narrow(v),
-            }
-        } else {
-            ColorPlanes::Hbd { bit_depth, y, u, v }
-        }
+        ColorPlanes::Hbd { bit_depth, y, u, v }
     }
 }
 
@@ -1119,7 +1091,7 @@ where
 {
     let (width, height) = (img.width(), img.height());
     let bit_depth = admit((width, height), config, S::IS_16BIT, false, false, &stop)?;
-    let planes = ColorPlanes::convert(img, bit_depth, config, S::RGB_TO_420);
+    let planes = ColorPlanes::convert(img, bit_depth, config);
     encode_planes(&planes, None, width, height, config, &stop, pulse, mode)
 }
 
@@ -1149,7 +1121,7 @@ where
     let color = associated
         .as_deref()
         .map_or(img, |pixels| ImgRef::new(pixels, width, height));
-    let planes = ColorPlanes::convert(color, bit_depth, config, S::RGBA_TO_420);
+    let planes = ColorPlanes::convert(color, bit_depth, config);
     let (narrow, wide);
     let alpha = if bit_depth == 8 {
         narrow = tight_plane(img, &stop, |p| p.a.to_u8())?;
