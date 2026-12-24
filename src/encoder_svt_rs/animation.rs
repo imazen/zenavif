@@ -1,20 +1,22 @@
 //! SVT sync-sample animation using the same pixel coding as still images.
 use super::*;
 use crate::encoder::AnimationInput;
-use rgb::{RGB8, RGB16, RGBA8, RGBA16};
 use zenavif_serialize::{
     Av1CBox,
     animated::{AnimFrame, AnimatedImage},
 };
 
-pub(crate) fn encode_animation_rgb8_with_pulse<F: AnimationInput<RGB8>>(
+pub(crate) fn encode_animation_rgb<S: SvtSample, F: AnimationInput<Rgb<S>>>(
     frames: &[F],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
     pulse: Option<&zencodec::SharedPulse>,
-) -> Result<crate::EncodedAnimation> {
+) -> Result<crate::EncodedAnimation>
+where
+    Rgb<S>: ForwardPixel,
+{
     encode_frames(
         frames,
         timescale,
@@ -22,19 +24,22 @@ pub(crate) fn encode_animation_rgb8_with_pulse<F: AnimationInput<RGB8>>(
         stop,
         call_stop,
         |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
-        false,
-        |f, mode, token| encode_rgb8_frame(f.pixels(), config, token, pulse, mode),
+        S::IS_16BIT,
+        |f, mode, token| encode_rgb_frame(f.pixels(), config, token, pulse, mode),
     )
 }
 
-pub(crate) fn encode_animation_rgba8_with_pulse<F: AnimationInput<RGBA8>>(
+pub(crate) fn encode_animation_rgba<S: SvtSample, F: AnimationInput<Rgba<S>>>(
     frames: &[F],
     timescale: u32,
     config: &EncoderConfig,
     stop: almost_enough::StopToken,
     call_stop: Option<&dyn almost_enough::Stop>,
     pulse: Option<&zencodec::SharedPulse>,
-) -> Result<crate::EncodedAnimation> {
+) -> Result<crate::EncodedAnimation>
+where
+    Rgba<S>: ForwardPixel,
+{
     encode_frames(
         frames,
         timescale,
@@ -42,48 +47,8 @@ pub(crate) fn encode_animation_rgba8_with_pulse<F: AnimationInput<RGBA8>>(
         stop,
         call_stop,
         |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
-        false,
-        |f, mode, token| encode_rgba8_frame(f.pixels(), config, token, pulse, mode),
-    )
-}
-
-pub(crate) fn encode_animation_rgb16_with_pulse<F: AnimationInput<RGB16>>(
-    frames: &[F],
-    timescale: u32,
-    config: &EncoderConfig,
-    stop: almost_enough::StopToken,
-    call_stop: Option<&dyn almost_enough::Stop>,
-    pulse: Option<&zencodec::SharedPulse>,
-) -> Result<crate::EncodedAnimation> {
-    encode_frames(
-        frames,
-        timescale,
-        config,
-        stop,
-        call_stop,
-        |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
-        true,
-        |f, mode, token| encode_rgb16_frame(f.pixels(), config, token, pulse, mode),
-    )
-}
-
-pub(crate) fn encode_animation_rgba16_with_pulse<F: AnimationInput<RGBA16>>(
-    frames: &[F],
-    timescale: u32,
-    config: &EncoderConfig,
-    stop: almost_enough::StopToken,
-    call_stop: Option<&dyn almost_enough::Stop>,
-    pulse: Option<&zencodec::SharedPulse>,
-) -> Result<crate::EncodedAnimation> {
-    encode_frames(
-        frames,
-        timescale,
-        config,
-        stop,
-        call_stop,
-        |f| (f.pixels().width(), f.pixels().height(), f.duration_ticks()),
-        true,
-        |f, mode, token| encode_rgba16_frame(f.pixels(), config, token, pulse, mode),
+        S::IS_16BIT,
+        |f, mode, token| encode_rgba_frame(f.pixels(), config, token, pulse, mode),
     )
 }
 
@@ -156,7 +121,7 @@ fn encode_frames<F>(
         call_stop.check().map_err(|e| at!(Error::from(e)))
     };
     check_all()?;
-    reject_unsupported_config(config, input_is_16bit)?;
+    reject_unsupported_config(config, input_is_16bit, false)?;
     svt_animation_gate(config).map_err(|reason| at!(Error::Unsupported(reason)))?;
     let first = frames
         .first()
@@ -227,11 +192,7 @@ fn encode_frames<F>(
         .set_color_description(
             u16::from(first.color_primaries),
             u16::from(first.transfer_characteristics),
-            u16::from(if first.monochrome {
-                CICP_UNSPECIFIED
-            } else {
-                super::coded_matrix_coefficients(config)
-            }),
+            u16::from(coded_matrix_coefficients(config, first.monochrome)),
             super::svt_full_range(config),
         );
     mux.set_premultiplied_alpha(

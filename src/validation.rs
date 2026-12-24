@@ -306,9 +306,7 @@ impl crate::EncoderConfig {
                 b: "16-bit input (identity-RGB encode path)",
             });
         }
-        // The zenav1-svt bit-depth envelope (issue #33): 10-bit Cs400
-        // alpha/gray streams need SVT preset >= 9 (speed >= 7). Same
-        // predicate as the encode path (`encoder_svt_rs::svt_rs_depth_error`).
+        // Use the same depth and preset checks as the SVT encoder.
         #[cfg(feature = "encode-svt-only")]
         if self.backend == crate::Av1Backend::Zenav1Svt {
             // The one shared resolver, not a local copy of the rule: a
@@ -332,11 +330,7 @@ impl crate::EncoderConfig {
                     detail: "source-lossless RGBA requires unassociated alpha",
                 });
             }
-            if let Some(detail) = crate::encoder_svt_rs::svt_rs_depth_error(
-                bit_depth,
-                self.speed,
-                input.input_has_alpha,
-            ) {
+            if let Some(detail) = crate::encoder_svt_rs::svt_rs_depth_error(bit_depth) {
                 return Err(ValidationError::BackendUnsupportedParam {
                     backend: "Av1Backend::Zenav1Svt",
                     param: "bit_depth",
@@ -384,8 +378,6 @@ impl crate::EncoderConfig {
             && let Some(detail) = crate::encoder_svt_rs::svt_rs_dims_error(
                 input.width as usize,
                 input.height as usize,
-                self.speed,
-                input.input_has_alpha,
             )
         {
             return Err(ValidationError::BackendUnsupportedParam {
@@ -547,13 +539,8 @@ impl crate::EncoderConfig {
                 reason: e.to_string(),
             }
         })?;
-        // Depth: 8, 10 and 12 all encode on the colour path. Only a value the
-        // encoder has no gate for is refused config-side; the
-        // grayscale-is-8-bit-only half needs the input shape and lives in
-        // `validate_for_input`. Same predicate as the encode path
-        // (`encoder_aom::aom_depth_error`).
-        if let Some(detail) =
-            crate::encoder_aom::aom_depth_error(self.coded_bit_depth_bits(false), false)
+        // AOM accepts the same coded depths for color and grayscale.
+        if let Some(detail) = crate::encoder_aom::aom_depth_error(self.coded_bit_depth_bits(false))
         {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: "Av1Backend::Zenav1Aom",
