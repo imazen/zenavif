@@ -211,7 +211,7 @@ impl crate::expert::InternalParams {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 impl crate::EncoderConfig {
     /// Validate this `EncoderConfig` value.
     ///
@@ -293,13 +293,11 @@ impl crate::EncoderConfig {
         input: crate::encode_plan::PlanInput,
     ) -> Result<(), ValidationError> {
         self.validate_selected()?;
-        // zenravif's 16-bit path is the identity-RGB (GBR) encode, which
-        // has no 4:2:0. The zenav1-svt backend converts 16-bit input to
-        // 10-bit YCbCr 4:2:0 instead, so the pair is exactly its shape.
-        // The zenav1-aom backend converts 16-bit input the same way
-        // (YCbCr 4:2:0, 8/10/12-bit), so the pair is its shape too.
+        // The full-range Zenravif 16-bit path codes identity RGB. Its
+        // limited-range path converts to YCbCr and supports 4:2:0.
         if input.input_is_16bit
             && self.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv420
+            && self.pixel_range != Some(crate::EncodePixelRange::Limited)
             && self.backend != crate::Av1Backend::Zenav1Svt
             && self.backend != crate::Av1Backend::Zenav1Aom
         {
@@ -308,20 +306,18 @@ impl crate::EncoderConfig {
                 b: "16-bit input (identity-RGB encode path)",
             });
         }
-        // The zenav1-svt bit-depth envelope (issue #33): 10-bit Cs400
-        // alpha/gray streams need SVT preset >= 9 (speed >= 7). Same
-        // predicate as the encode path (`encoder_svt_rs::svt_rs_depth_error`).
-        #[cfg(feature = "zenav1-svt")]
+        // Use the same depth and preset checks as the SVT encoder.
+        #[cfg(feature = "encode-svt-only")]
         if self.backend == crate::Av1Backend::Zenav1Svt {
             // The one shared resolver, not a local copy of the rule: a
             // duplicated match is exactly what let `EncodeBitDepth::Twelve`
             // reach a backend that cannot code it.
             let bit_depth = self.coded_bit_depth_bits(input.input_is_16bit);
-            if self.lossless && (input.input_is_16bit || bit_depth != 8) {
+            if self.lossless && input.input_is_16bit && bit_depth == 8 {
                 return Err(ValidationError::BackendUnsupportedParam {
                     backend: "Av1Backend::Zenav1Svt",
                     param: "lossless",
-                    detail: "source-lossless SVT requires 8-bit input and output",
+                    detail: "source-lossless SVT on 16-bit input requires 10-bit or 12-bit output",
                 });
             }
             if self.lossless
@@ -334,14 +330,10 @@ impl crate::EncoderConfig {
                     detail: "source-lossless RGBA requires unassociated alpha",
                 });
             }
-            if let Some(detail) = crate::encoder_svt_rs::svt_rs_depth_error(
-                bit_depth,
-                self.speed,
-                input.input_has_alpha,
-            ) {
+            if let Some(detail) = crate::encoder_svt_rs::svt_rs_depth_error(bit_depth) {
                 return Err(ValidationError::BackendUnsupportedParam {
                     backend: "Av1Backend::Zenav1Svt",
-                    param: "bit_depth=Ten with alpha",
+                    param: "bit_depth",
                     detail,
                 });
             }
@@ -350,7 +342,7 @@ impl crate::EncoderConfig {
             {
                 return Err(ValidationError::BackendUnsupportedParam {
                     backend: "Av1Backend::Zenav1Svt",
-                    param: "chroma_subsampling=Yuv444 with 10-bit",
+                    param: "chroma_subsampling=Yuv444 with 10/12-bit",
                     detail,
                 });
             }
@@ -381,13 +373,11 @@ impl crate::EncoderConfig {
         // grayscale stream needs SVT preset >= 6 (speed >= 5) AND multiples
         // of 8, else multiples of 64. One predicate serves this check and
         // the encode path (`encoder_svt_rs::svt_rs_dims_error`).
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         if self.backend == crate::Av1Backend::Zenav1Svt
             && let Some(detail) = crate::encoder_svt_rs::svt_rs_dims_error(
                 input.width as usize,
                 input.height as usize,
-                self.speed,
-                input.input_has_alpha,
             )
         {
             return Err(ValidationError::BackendUnsupportedParam {
@@ -400,6 +390,13 @@ impl crate::EncoderConfig {
     }
 
     fn validate_backend_and_color(&self) -> Result<(), ValidationError> {
+        if self.backend == crate::Av1Backend::Zenravif {
+            #[cfg(not(feature = "encode-ravif"))]
+            return Err(ValidationError::BackendUnavailable {
+                backend: "Av1Backend::Zenravif",
+                feature: "encode-ravif",
+            });
+        }
         if let Some(detail) = crate::encoder::zenravif_lossless_error(self) {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: "Av1Backend::Zenravif",
@@ -411,7 +408,7 @@ impl crate::EncoderConfig {
         // that asks for it and ships without it would be mislabelled, so it
         // is refused (not ignored, as the other SvtParams are) off the svt
         // backend, and out of the FH `su(1+6)` range.
-        #[cfg(any(feature = "zenav1-svt", feature = "__expert"))]
+        #[cfg(any(feature = "encode-svt-only", feature = "__expert"))]
         if let Some((u, v)) = self.svt.chroma_q {
             if self.backend != crate::Av1Backend::Zenav1Svt {
                 return Err(ValidationError::BackendUnsupportedParam {
@@ -428,7 +425,7 @@ impl crate::EncoderConfig {
                 });
             }
         }
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         if !self.svt_route_enhancements.is_empty()
             && (self.svt_route_policy.is_some() || self.backend != crate::Av1Backend::Zenav1Svt)
         {
@@ -439,7 +436,7 @@ impl crate::EncoderConfig {
             });
         }
 
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         if self.svt_route_policy.is_some() && self.backend != crate::Av1Backend::Zenav1Svt {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: "SvtParity",
@@ -463,12 +460,12 @@ impl crate::EncoderConfig {
         // it implements is accepted (the encode path rejects the same
         // combinations — see `src/encoder_svt_rs.rs`).
         if self.backend == crate::Av1Backend::Zenav1Svt {
-            #[cfg(not(feature = "zenav1-svt"))]
+            #[cfg(not(feature = "encode-svt-only"))]
             return Err(ValidationError::BackendUnavailable {
                 backend: "Av1Backend::Zenav1Svt",
                 feature: "zenav1-svt",
             });
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(feature = "encode-svt-only")]
             self.validate_svt_rs_scope()?;
         }
         // The experimental zenav1-aom encode backend: unavailable without its
@@ -488,12 +485,25 @@ impl crate::EncoderConfig {
         // zenravif rejects the pair at encode time
         // (encode_raw_planes_internal: Error::Unsupported). Mirror of
         // zenravif 0.1.3 Encoder::validate.
-        if self.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv420
+        if self.chroma_subsampling != crate::EncodeChromaSubsampling::Yuv444
             && self.color_model == crate::EncodeColorModel::Rgb
         {
             return Err(ValidationError::MutuallyExclusive {
-                a: "chroma_subsampling=Yuv420",
+                a: if self.chroma_subsampling == crate::EncodeChromaSubsampling::Yuv420 {
+                    "chroma_subsampling=Yuv420"
+                } else {
+                    "chroma_subsampling=Yuv422"
+                },
                 b: "color_model=Rgb",
+            });
+        }
+        if self.color_model == crate::EncodeColorModel::Rgb
+            && self.pixel_range == Some(crate::EncodePixelRange::Limited)
+        {
+            return Err(ValidationError::BackendUnsupportedParam {
+                backend: "Av1Backend::Zenravif",
+                param: "pixel_range=Limited",
+                detail: "RGB identity requires full pixel range",
             });
         }
         Ok(())
@@ -529,13 +539,8 @@ impl crate::EncoderConfig {
                 reason: e.to_string(),
             }
         })?;
-        // Depth: 8, 10 and 12 all encode on the colour path. Only a value the
-        // encoder has no gate for is refused config-side; the
-        // grayscale-is-8-bit-only half needs the input shape and lives in
-        // `validate_for_input`. Same predicate as the encode path
-        // (`encoder_aom::aom_depth_error`).
-        if let Some(detail) =
-            crate::encoder_aom::aom_depth_error(self.coded_bit_depth_bits(false), false)
+        // AOM accepts the same coded depths for color and grayscale.
+        if let Some(detail) = crate::encoder_aom::aom_depth_error(self.coded_bit_depth_bits(false))
         {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: "Av1Backend::Zenav1Aom",
@@ -552,7 +557,7 @@ impl crate::EncoderConfig {
     /// speed >= 5; multiples of 8 at speed >= 5 with alpha) is a
     /// config×input concern checked by [`Self::validate_for_input`] and at
     /// encode time.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     fn validate_svt_rs_scope(&self) -> Result<(), ValidationError> {
         const BACKEND: &str = "Av1Backend::Zenav1Svt";
         if self.color_model == crate::EncodeColorModel::Rgb
@@ -564,11 +569,13 @@ impl crate::EncoderConfig {
                 detail: "identity/RGB requires Yuv444 subsampling",
             });
         }
-        if self.pixel_range == Some(crate::EncodePixelRange::Limited) {
+        if self.pixel_range == Some(crate::EncodePixelRange::Limited)
+            && self.color_model == crate::EncodeColorModel::Rgb
+        {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: BACKEND,
                 param: "pixel_range=Limited",
-                detail: "the zenav1-svt sequence header signals full range only",
+                detail: "SVT RGB identity requires full pixel range",
             });
         }
 
@@ -582,14 +589,50 @@ impl crate::EncoderConfig {
                 detail: "source-lossless SVT requires RGB identity planes and 4:4:4; QP 0 over converted 4:2:0 planes does not preserve RGB",
             });
         }
-        if self.bit_depth == crate::EncodeBitDepth::Ten
-            && let Some(detail) = crate::encoder_svt_rs::svt_rs_444_depth_preset_error(self, 10)
+        if let Some(depth) = match self.bit_depth {
+            crate::EncodeBitDepth::Ten => Some(10),
+            crate::EncodeBitDepth::Twelve => Some(12),
+            _ => None,
+        } && let Some(detail) = crate::encoder_svt_rs::svt_rs_444_depth_preset_error(self, depth)
         {
             return Err(ValidationError::BackendUnsupportedParam {
                 backend: BACKEND,
-                param: "chroma_subsampling=Yuv444 with 10-bit",
+                param: "chroma_subsampling=Yuv444 with 10/12-bit",
                 detail,
             });
+        }
+        if self.bit_depth == crate::EncodeBitDepth::Twelve {
+            if self.svt.superres.is_some() {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: BACKEND,
+                    param: "bit_depth=Twelve with superres",
+                    detail: "12-bit Profile 2 stills do not support superres",
+                });
+            }
+            if self.svt_film_grain.enabled() {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: BACKEND,
+                    param: "bit_depth=Twelve with film_grain",
+                    detail: "12-bit Profile 2 stills do not support film grain",
+                });
+            }
+            if self.svt.tune == 5 {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: BACKEND,
+                    param: "bit_depth=Twelve with tune=5",
+                    detail: "tune 5 (VMAF) still extension requires 8-bit input",
+                });
+            }
+            if matches!(
+                self.svt_route_policy,
+                Some(svtav1::avif::EncodingPolicy::SvtParity(_))
+            ) {
+                return Err(ValidationError::BackendUnsupportedParam {
+                    backend: BACKEND,
+                    param: "bit_depth=Twelve with SvtParity",
+                    detail: "SvtParity: C SVT refuses 12-bit encoding; select EncodingPolicy::Zen",
+                });
+            }
         }
         Ok(())
     }
@@ -702,10 +745,10 @@ impl crate::EncoderConfig {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 const QUALITY_RANGE: RangeInclusive<f32> = 0.0..=100.0;
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 fn check_cicp_reserved(
     field_value: Option<u8>,
     field_name: &'static str,

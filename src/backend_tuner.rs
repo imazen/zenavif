@@ -68,14 +68,14 @@ impl AllowedBackends {
     /// Every backend this **build** can encode with, derived from the
     /// cargo features that gate each seam.
     ///
-    /// `Zenravif` is present whenever `encode` is on; `Zenav1Svt` needs
-    /// `zenav1-svt`; `Zenav1Aom` needs `zenav1-aom-encode`. The retired
-    /// [`Av1Backend::Svtav1`] is never included — no build can encode
-    /// with it.
+    /// `Zenravif` is present whenever `encode-ravif` is on; `Zenav1Svt` needs
+    /// `encode-svt-only` (included in `encode` and `zenav1-svt`); `Zenav1Aom`
+    /// needs `zenav1-aom-encode`. The retired [`Av1Backend::Svtav1`] is never
+    /// included — no build can encode with it.
     pub const fn built() -> Self {
         Self {
-            zenravif: cfg!(feature = "encode"),
-            zenav1_svt: cfg!(feature = "zenav1-svt"),
+            zenravif: cfg!(feature = "encode-ravif"),
+            zenav1_svt: cfg!(feature = "encode-svt-only"),
             zenav1_aom: cfg!(feature = "zenav1-aom-encode"),
         }
     }
@@ -355,6 +355,14 @@ pub(crate) fn config_for_cell(
     if let Some(depth) = cell.bit_depth() {
         config = config.bit_depth(depth);
     }
+    if let Some(native) = cell.native_effort() {
+        crate::codec::apply_effort_to(
+            &mut config,
+            zencodec::encode::Effort::codec_specific(native),
+            None,
+        )
+        .map_err(|e| AutoTuneError::LutMalformed(format!("cell {:?}: {e}", cell.label())))?;
+    }
 
     // zenravif's own knobs (rav1e's `Tune`, its window-less QM switch).
     #[cfg(feature = "encode-imazen")]
@@ -365,34 +373,46 @@ pub(crate) fn config_for_cell(
         if let Some(still) = cell.tune_still_image() {
             config = config.with_still_image_tuning(still);
         }
+        if let Some(palette) = cell.palette() {
+            config = config.with_palette_preference(Some(palette));
+        }
     }
 
     if cell.declares_svt_knobs() {
-        #[cfg(feature = "__expert")]
+        #[cfg(feature = "encode-svt-only")]
         {
-            let mut svt = crate::expert::SvtParams::default();
+            use crate::svt_params::{
+                EXPLICIT_QM, EXPLICIT_QM_LEVELS, EXPLICIT_SCREEN, EXPLICIT_SHARPNESS,
+                EXPLICIT_TUNE, SvtParams,
+            };
+            let mut svt = SvtParams::default();
             if let Some(t) = cell.svt_tune() {
                 svt.tune = t;
+                svt.explicit |= EXPLICIT_TUNE;
             }
             if let Some(on) = cell.enable_qm() {
                 svt.enable_qm = on;
+                svt.explicit |= EXPLICIT_QM;
             }
             if let Some((lo, hi)) = cell.svt_qm_window() {
                 svt.min_qm_level = lo;
                 svt.max_qm_level = hi;
+                svt.explicit |= EXPLICIT_QM_LEVELS;
             }
             if let Some(scm) = cell.svt_screen_content_mode() {
                 svt.force_screen_content_mode = Some(scm);
+                svt.explicit |= EXPLICIT_SCREEN;
             }
             if let Some(s) = cell.svt_sharpness() {
                 svt.sharpness = s;
+                svt.explicit |= EXPLICIT_SHARPNESS;
             }
-            config = config.with_svt_params(svt);
+            config.svt = svt;
         }
-        #[cfg(not(feature = "__expert"))]
+        #[cfg(not(feature = "encode-svt-only"))]
         return Err(AutoTuneError::LutMalformed(format!(
             "cell {:?} declares zenav1-svt knobs, which this build cannot apply \
-             (they need the `__expert` feature). Refusing rather than encoding \
+             (the `zenav1-svt` feature is disabled). Refusing rather than encoding \
              with the knobs dropped.",
             cell.label()
         )));
@@ -400,21 +420,12 @@ pub(crate) fn config_for_cell(
     Ok(config)
 }
 
-/// Whether a cell can serve this request at all, before any scoring.
-///
-/// Masks, in order: the caller's backend mask (already intersected with
-/// the build's), then alpha support. A cell that fails either is not a
-/// candidate — it is never merely penalized.
-pub(crate) fn cell_is_viable(cell: &TuneCell, allowed: AllowedBackends, has_alpha: bool) -> bool {
-    if !allowed.contains(cell.backend()) {
-        return false;
+fn tune_input(request: &TuneRequest) -> crate::PlanInput {
+    if request.has_alpha {
+        crate::PlanInput::rgba8(request.width, request.height)
+    } else {
+        crate::PlanInput::rgb8(request.width, request.height)
     }
-    // zenav1-aom's still seam refuses alpha by name (src/encoder_aom.rs);
-    // asking for it would be a runtime error, so mask it here instead.
-    if has_alpha && cell.backend() == Av1Backend::Zenav1Aom {
-        return false;
-    }
-    true
 }
 
 /// A bake-driven backend + knob tuner.
@@ -491,7 +502,14 @@ impl AvifTuning for AvifTuner {
         }
 
         let zq_norm = request.target_value() / 100.0;
-        let resolver = features::Resolver::new(rgb, request.width, request.height, offer);
+        let resolver = features::Resolver::new(
+            rgb,
+            request.width,
+            request.height,
+            offer,
+            self.model.analyzer_version(),
+            self.model.feature_config_hash(),
+        );
         let values = resolver.resolve(self.contract.image_features())?;
         let input = self.contract.build_input(zq_norm, &values)?;
 
@@ -504,17 +522,20 @@ impl AvifTuning for AvifTuner {
         .map_err(|e| AutoTuneError::Inference(format!("{e}")))?
         .to_vec();
 
-        let n_cells = self.contract.cells().len();
         let mpx = request.megapixels();
-
-        // Score each viable cell. bytes_log is the objective (smaller is
-        // better); the time budget is a hard mask, never a penalty term.
-        let mut best: Option<(usize, f32)> = None;
-        let mut runner_up: Option<f32> = None;
-        let mut per_cell_ms = vec![None; n_cells];
+        let input = tune_input(request);
+        let mut resolved = std::collections::HashMap::<u64, (usize, f32, Option<f32>)>::new();
 
         for (idx, cell) in self.contract.cells().iter().enumerate() {
-            if !cell_is_viable(cell, allowed, request.has_alpha) {
+            if !allowed.contains(cell.backend()) {
+                continue;
+            }
+            let quality = self
+                .contract
+                .head_value(&scores, idx, TuneHead::Quality)
+                .unwrap_or_else(|| request.target_value());
+            let config = config_for_cell(cell, quality)?;
+            if config.validate_still_input(input).is_err() {
                 continue;
             }
             // Wall time: the bake's own head when it has one, else the
@@ -523,10 +544,10 @@ impl AvifTuning for AvifTuner {
                 .contract
                 .head_value(&scores, idx, TuneHead::EncodeMsLog)
                 .map(|log_ms| log_ms.exp())
+                .filter(|ms| ms.is_finite())
                 .or_else(|| stub::estimated_wall_ms(cell, mpx));
-            per_cell_ms[idx] = ms;
-            if let (Some(budget), Some(est)) = (request.time_budget_ms, ms)
-                && est > budget
+            if let Some(budget) = request.time_budget_ms
+                && !ms.is_some_and(|estimate| estimate <= budget)
             {
                 continue;
             }
@@ -536,21 +557,28 @@ impl AvifTuning for AvifTuner {
                     TuneHead::BytesLog.label()
                 )));
             };
-            match best {
-                Some((_, best_score)) if bytes_log >= best_score => {
-                    if runner_up.is_none_or(|r| bytes_log < r) {
-                        runner_up = Some(bytes_log);
-                    }
-                }
-                Some((_, best_score)) => {
-                    runner_up = Some(best_score);
-                    best = Some((idx, bytes_log));
-                }
-                None => best = Some((idx, bytes_log)),
+            if !bytes_log.is_finite() {
+                continue;
             }
+            // The bake can assign different runtimes to spelling-equivalent
+            // operating points. Mask each estimate first and keep the fastest
+            // viable representation of each encoded output.
+            let fingerprint = crate::encode_fingerprint::fingerprint_for_input(&config, input);
+            let candidate = (idx, bytes_log, ms);
+            resolved
+                .entry(fingerprint)
+                .and_modify(|current| {
+                    if ms.unwrap_or(f32::INFINITY) < current.2.unwrap_or(f32::INFINITY) {
+                        *current = candidate;
+                    }
+                })
+                .or_insert(candidate);
         }
 
-        let (idx, best_score) = best.ok_or(AutoTuneError::NoCellAllowed)?;
+        let mut ranked: Vec<_> = resolved.into_values().collect();
+        ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let &(idx, best_score, expected_wall_ms) =
+            ranked.first().ok_or(AutoTuneError::NoCellAllowed)?;
         let cell = &self.contract.cells()[idx];
 
         // Quality: the bake's own head when declared, else the caller's
@@ -569,8 +597,8 @@ impl AvifTuning for AvifTuner {
                 .contract
                 .head_value(&scores, idx, TuneHead::BytesLog)
                 .map(f32::exp),
-            expected_wall_ms: per_cell_ms[idx],
-            margin: runner_up.map(|r| r - best_score),
+            expected_wall_ms,
+            margin: ranked.get(1).map(|runner_up| runner_up.1 - best_score),
             source: TuneSource::Model,
         })
     }
@@ -591,6 +619,8 @@ pub(crate) mod features {
         width: u32,
         height: u32,
         offer: Option<&'a zenanalyze_api::Offer<'a>>,
+        analyzer_version: Option<&'a str>,
+        feature_config_hash: Option<u64>,
     }
 
     impl<'a> Resolver<'a> {
@@ -599,12 +629,16 @@ pub(crate) mod features {
             width: u32,
             height: u32,
             offer: Option<&'a zenanalyze_api::Offer<'a>>,
+            analyzer_version: Option<&'a str>,
+            feature_config_hash: Option<u64>,
         ) -> Self {
             Self {
                 rgb,
                 width,
                 height,
                 offer,
+                analyzer_version,
+                feature_config_hash,
             }
         }
 
@@ -624,6 +658,17 @@ pub(crate) mod features {
         /// does not cover these columns" — the caller then runs its own.
         fn reuse_from_offer(&self, columns: &[String]) -> Option<Vec<f32>> {
             let offer = self.offer?;
+            let provenance = offer.provenance();
+            if let Some(expected) = self.analyzer_version
+                && provenance.analyzer_version() != expected
+            {
+                return None;
+            }
+            if let Some(expected) = self.feature_config_hash
+                && provenance.config_hash() != expected
+            {
+                return None;
+            }
             let qualified: Vec<Option<String>> = columns
                 .iter()
                 .map(|c| {
@@ -695,11 +740,11 @@ mod tests {
         let built = AllowedBackends::built();
         assert_eq!(
             built.contains(Av1Backend::Zenravif),
-            cfg!(feature = "encode")
+            cfg!(feature = "encode-ravif")
         );
         assert_eq!(
             built.contains(Av1Backend::Zenav1Svt),
-            cfg!(feature = "zenav1-svt")
+            cfg!(feature = "encode-svt-only")
         );
         assert_eq!(
             built.contains(Av1Backend::Zenav1Aom),
@@ -734,15 +779,74 @@ mod tests {
     }
 
     #[test]
-    fn alpha_masks_out_the_aom_still_seam() {
+    #[cfg(feature = "zenav1-aom-encode")]
+    fn aom_cells_admit_alpha_through_the_live_support_query() {
         let cell = TuneCell::parse("aom,chroma=420,speed=6").expect("parses");
-        let all = AllowedBackends::none().with(Av1Backend::Zenav1Aom);
-        assert!(cell_is_viable(&cell, all, false));
-        assert!(
-            !cell_is_viable(&cell, all, true),
-            "zenav1-aom's still seam refuses alpha by name; the tuner must \
-             mask it rather than hand back a config that errors at encode"
-        );
+        let config = config_for_cell(&cell, 60.0).unwrap();
+        let request = TuneRequest::new(QualityTarget::Zensim(60.0), 64, 64).with_alpha(true);
+        assert!(config.validate_still_input(tune_input(&request)).is_ok());
+    }
+
+    #[cfg(feature = "encode-svt-only")]
+    #[test]
+    fn model_selects_a_reachable_native_cell_and_counts_each_alias_once() {
+        let model = r#"{
+                "schema_hash": 0, "scaler_mean": [0.0], "scaler_scale": [1.0],
+                "layers": [{
+                    "in_dim": 1, "out_dim": 4, "activation": "identity", "dtype": "f32",
+                    "weights": [0.0, 0.0, 0.0, 0.0], "biases": [3.0, 1.0, 0.0, 2.0]
+                }],
+                "metadata": [
+                    {"key":"zenavif.tune.cells","type":"utf8",
+                     "text":"svt,speed=10,chroma=420\nsvt,native=9,chroma=420\nsvt,native=9,chroma=444,depth=10\nsvt,native=-3,chroma=420"},
+                    {"key":"zenavif.tune.heads","type":"utf8","text":"bytes_log"},
+                    {"key":"zenavif.tune.input_order","type":"utf8","text":"zq_norm"}
+                ]
+            }"#;
+        let request = TuneRequest::new(QualityTarget::Zensim(60.0), 32, 32);
+        let pixels = imgref::Img::new(vec![rgb::Rgb::new(127, 127, 127); 32 * 32], 32, 32);
+        // M9 now supports 10-bit 4:4:4. With only the chroma changed to
+        // unsupported 4:2:2 the next distinct candidate must win. Counting
+        // the M9 4:2:0 alias twice would put its score of 1 ahead of -3.
+        for (chroma, label, native, margin) in [
+            ("444", "svt,native=9,chroma=444,depth=10", 9, 2.0),
+            ("422", "svt,native=-3,chroma=420", -3, 1.0),
+        ] {
+            let json = model.replace("chroma=444", &format!("chroma={chroma}"));
+            let baked = zenpredict_bake::bake_from_json_str(&json).unwrap();
+            let tuner = AvifTuner::from_bytes(&baked).unwrap();
+            let result = tuner.tune(&vec![127; 32 * 32 * 3], None, &request).unwrap();
+            assert_eq!(result.cell_label(), label);
+            assert_eq!(result.margin(), Some(margin));
+            let route = result
+                .config()
+                .resolve_route(Default::default(), tune_input(&request))
+                .unwrap();
+            assert_eq!(route.primary_native_settings().value, native);
+            let bytes = route
+                .encode_rgb8(
+                    pixels.as_ref(),
+                    almost_enough::StopToken::new(almost_enough::Unstoppable),
+                )
+                .unwrap()
+                .avif_file;
+            crate::decode(&bytes).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "encode-svt-only")]
+    fn svt_knobs_apply_without_expert_feature() {
+        let cell =
+            TuneCell::parse("svt,speed=8,chroma=420,svttune=2,qm=1,qmmin=4,qmmax=12,scm=3,sharp=5")
+                .expect("SVT cell parses");
+        let cfg = config_for_cell(&cell, 75.0)
+            .expect("SVT knobs must apply under zenav1-svt without __expert");
+        assert_eq!(cfg.svt.tune, 2);
+        assert!(cfg.svt.enable_qm);
+        assert_eq!((cfg.svt.min_qm_level, cfg.svt.max_qm_level), (4, 12));
+        assert_eq!(cfg.svt.force_screen_content_mode, Some(3));
+        assert_eq!(cfg.svt.sharpness, 5);
     }
 
     #[test]

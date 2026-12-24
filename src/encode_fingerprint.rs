@@ -51,7 +51,56 @@ impl Fnv {
     }
 }
 
+#[cfg(any(feature = "__expert", all(test, feature = "encode-svt-only")))]
 pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
+    fingerprint_inner(config, true, config.bit_depth, false, false)
+}
+
+pub(crate) fn fingerprint_for_input(config: &EncoderConfig, input: crate::PlanInput) -> u64 {
+    let depth = match config.coded_bit_depth_bits(input.input_is_16bit) {
+        8 => EncodeBitDepth::Eight,
+        10 => EncodeBitDepth::Ten,
+        12 => EncodeBitDepth::Twelve,
+        _ => config.bit_depth,
+    };
+    fingerprint_inner(config, input.input_has_alpha, depth, false, false)
+}
+
+pub(crate) fn fingerprint_for_still(
+    config: &EncoderConfig,
+    source: crate::backend_router::StillInput,
+) -> u64 {
+    let input = source.plan_input();
+    let depth = match config.coded_bit_depth_bits(input.input_is_16bit) {
+        8 => EncodeBitDepth::Eight,
+        10 => EncodeBitDepth::Ten,
+        12 => EncodeBitDepth::Twelve,
+        _ => config.bit_depth,
+    };
+    let zenravif_16bit_identity = !source.is_monochrome()
+        && input.input_is_16bit
+        && !matches!(
+            config.backend,
+            crate::Av1Backend::Zenav1Svt | crate::Av1Backend::Zenav1Aom
+        )
+        && config.pixel_range != Some(crate::EncodePixelRange::Limited)
+        && config.color_model != EncodeColorModel::Rgb;
+    fingerprint_inner(
+        config,
+        input.input_has_alpha,
+        depth,
+        source.is_monochrome(),
+        zenravif_16bit_identity,
+    )
+}
+
+fn fingerprint_inner(
+    config: &EncoderConfig,
+    has_alpha: bool,
+    depth: EncodeBitDepth,
+    monochrome: bool,
+    zenravif_16bit_identity: bool,
+) -> u64 {
     use crate::Av1Backend;
 
     let mut h = Fnv::new();
@@ -68,23 +117,27 @@ pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
     );
     let lossless = config.lossless_effective();
     let quantizer = quality_to_quantizer(config.quality);
-    let alpha_quantizer = quality_to_quantizer(crate::encoder::effective_alpha_quality(config));
+    let alpha_quantizer = if has_alpha {
+        quality_to_quantizer(crate::encoder::effective_alpha_quality(config))
+    } else {
+        quantizer
+    };
     if zenravif {
         h.u8(if lossless { 0 } else { quantizer });
         h.u8(if lossless { 0 } else { alpha_quantizer });
     }
     h.u8(u8::from(lossless));
 
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     if config.backend == Av1Backend::Zenav1Svt {
-        hash_svt(&mut h, config);
+        hash_svt(&mut h, config, has_alpha, depth);
     }
     #[cfg(feature = "zenav1-aom-encode")]
     if config.backend == Av1Backend::Zenav1Aom {
-        hash_aom(&mut h, config);
+        hash_aom(&mut h, config, has_alpha);
     }
 
-    h.u8(match config.bit_depth {
+    h.u8(match depth {
         EncodeBitDepth::Eight => 0,
         EncodeBitDepth::Ten => 1,
         // Auto still depends on the input. A caller with concrete input
@@ -99,6 +152,7 @@ pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
     h.u8(match config.chroma_subsampling {
         EncodeChromaSubsampling::Yuv444 => 0,
         EncodeChromaSubsampling::Yuv420 => 1,
+        EncodeChromaSubsampling::Yuv422 => 2,
     });
     #[cfg(feature = "zenav1-aom-encode")]
     if config.backend == Av1Backend::Zenav1Aom {
@@ -110,10 +164,10 @@ pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
     #[cfg(not(feature = "zenav1-aom-encode"))]
     hash_pixel_range(&mut h, config);
 
-    h.u8(match config.alpha_color_mode {
-        crate::EncodeAlphaMode::UnassociatedClean => 0,
-        crate::EncodeAlphaMode::UnassociatedDirty => 1,
-        crate::EncodeAlphaMode::Premultiplied => 2,
+    h.u8(match has_alpha.then_some(config.alpha_color_mode) {
+        Some(crate::EncodeAlphaMode::UnassociatedDirty) => 1,
+        Some(crate::EncodeAlphaMode::Premultiplied) => 2,
+        _ => 0,
     });
 
     h.u8(u8::from(config.qm_effective()));
@@ -140,6 +194,12 @@ pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
     h.u64(threads.map_or(u64::MAX, |t| t as u64));
 
     hash_metadata(&mut h, config);
+    if monochrome {
+        h.bytes_opt(Some(b"still-monochrome-v1"));
+    }
+    if zenravif_16bit_identity {
+        h.bytes_opt(Some(b"zenravif-16bit-identity-v1"));
+    }
     h.0
 }
 
@@ -159,26 +219,42 @@ fn hash_zenravif_speed(h: &mut Fnv, config: &EncoderConfig, quantizer: u8, alpha
 
     #[cfg(feature = "encode-imazen")]
     {
+        use crate::palette_gate::PalettePreference;
+        if let Some(mode @ (PalettePreference::Auto | PalettePreference::Always)) =
+            config.palette_preference
+        {
+            h.bytes_opt(Some(b"zenravif-palette-v1"));
+            h.u8(u8::from(mode == PalettePreference::Always));
+        }
+        if let Some(budgets) = config
+            .fast_tier_budgets
+            .filter(|v| *v != crate::fast_heads::FastTierBudgets::default())
+        {
+            h.bytes_opt(Some(b"zenravif-fast-tier-v1"));
+            h.u8(budgets.tx as u8);
+            h.u8(budgets.partition as u8);
+        }
         let preset = color;
+        let coded_q = if lossless { 0 } else { quantizer };
         crate::encode_plan::apply_overrides(&mut color, config);
         // The original table bytes are the archived spelling of the base
         // speed/qindex. Encode a filter change relative to the current
         // preset, since CDEF at s9/s10 changed after the archive was minted.
-        let (cdef, lrf) = crate::encode_plan::zenravif_filter_defaults(speed, quantizer);
+        let (cdef, lrf) = crate::encode_plan::zenravif_filter_defaults(speed, coded_q);
         color.cdef = preset.cdef ^ config.override_cdef.is_some_and(|v| v != cdef);
         color.lrf = preset.lrf ^ config.override_lrf.is_some_and(|v| v != lrf);
 
         // At high quality the s2–s4 RDO default also depends on image size.
         // Preserve explicit requests in a config-only key for those presets.
         let rdo = config.override_rdo_tx_decision;
-        if (2..=4).contains(&speed) && quantizer < 80 {
+        if (2..=4).contains(&speed) && coded_q < 80 {
             color.rdo_tx_decision = preset.rdo_tx_decision;
             if let Some(rdo) = rdo {
                 h.bytes_opt(Some(b"zenravif-size-dependent-rdo-tx-v1"));
                 h.u8(u8::from(rdo));
             }
         } else {
-            let rdo_default = speed <= 1 || speed <= 4 && quantizer >= 80;
+            let rdo_default = speed <= 1 || speed <= 4 && coded_q >= 80;
             color.rdo_tx_decision = preset.rdo_tx_decision ^ rdo.is_some_and(|v| v != rdo_default);
         }
 
@@ -303,11 +379,11 @@ fn hash_metadata(h: &mut Fnv, config: &EncoderConfig) {
 }
 
 #[cfg(feature = "zenav1-aom-encode")]
-fn hash_aom(h: &mut Fnv, config: &EncoderConfig) {
+fn hash_aom(h: &mut Fnv, config: &EncoderConfig, has_alpha: bool) {
     let (cpu_used, cq) = crate::encoder_aom::aom_resolved_identity(config);
     h.u8(cpu_used);
     h.u8(cq);
-    if !config.lossless_effective() {
+    if has_alpha && !config.lossless_effective() {
         let alpha_cq = crate::encoder_aom::quality_to_cq_level(
             crate::encoder::effective_alpha_quality(config),
         );
@@ -316,29 +392,66 @@ fn hash_aom(h: &mut Fnv, config: &EncoderConfig) {
             h.u8(alpha_cq as u8);
         }
     }
-    if cpu_used < 5 && config.aom_disable_restoration == Some(true) {
+    let tuning = config.aom_tuning;
+    if cpu_used < 5
+        && (config.aom_disable_restoration == Some(true)
+            || (tuning.superres.is_some() && !has_alpha))
+    {
         h.bytes_opt(Some(b"aom-restoration-off-v1"));
+    }
+    let controls = [
+        tuning.tune as u8,
+        u8::from(tuning.palette),
+        u8::from(tuning.intrabc),
+        tuning.effective_screen_trial() as u8,
+        tuning.max_partition.filter(|&p| p != 128).unwrap_or(0),
+        tuning.superres.unwrap_or(0),
+        u8::from(config.aom_disable_cdef && tuning.tune != crate::AomTune::Psnr),
+    ];
+    if controls != [0; 7] {
+        h.bytes_opt(Some(b"aom-still-tuning-v1"));
+        h.write(&controls);
+    }
+    if let Some(table) = config
+        .aom_film_grain
+        .as_deref()
+        .filter(|table| table.apply_grain)
+    {
+        h.bytes_opt(Some(b"aom-film-grain-v1"));
+        hash_grain_table(h, table);
     }
 }
 
-#[cfg(feature = "zenav1-svt")]
-fn hash_svt(h: &mut Fnv, config: &EncoderConfig) {
+#[cfg(feature = "encode-svt-only")]
+fn hash_svt(h: &mut Fnv, config: &EncoderConfig, has_alpha: bool, depth: EncodeBitDepth) {
     let (preset, qp, alpha_qp) = crate::encoder_svt_rs::svt_resolved_identity(config);
+    let reference = crate::encoder_svt_rs::effective_svt_reference(
+        config,
+        match depth {
+            EncodeBitDepth::Ten => 10,
+            EncodeBitDepth::Twelve => 12,
+            _ => 8,
+        },
+    );
     h.u8(preset as u8); // signed research -1 has the stable 0xff identity
-    if config.svt_route_preset.is_some() {
+    let auxiliary_preset = crate::encoder_svt_rs::speed_to_svt_preset(config.speed);
+    if has_alpha && preset != auxiliary_preset as i8 {
         h.bytes_opt(Some(b"svt-route-native-v1"));
         // Auxiliary monochrome streams still follow the wrapper speed.
-        h.u8(crate::encoder_svt_rs::speed_to_svt_preset(config.speed));
+        h.u8(auxiliary_preset);
     }
-    if let Some(svtav1::avif::EncodingPolicy::SvtParity(reference)) = config.svt_route_policy {
-        h.bytes_opt(Some(b"svt-parity-v1"));
+    if reference != svtav1::avif::SvtReference::Mainline431 {
+        h.bytes_opt(Some(b"svt-reference-v1"));
         h.bytes_opt(Some(reference.id().as_bytes()));
     }
     for enhancement in [
         svtav1::avif::ZenEnhancement::AomScreenTools,
         svtav1::avif::ZenEnhancement::DeepSearch,
     ] {
-        if config.svt_route_enhancements.contains(enhancement) {
+        // The native MR already runs the search ladders selected by DeepSearch.
+        if config.svt_route_enhancements.contains(enhancement)
+            && !(preset == -1 && enhancement == svtav1::avif::ZenEnhancement::DeepSearch)
+        {
             h.bytes_opt(Some(enhancement.id().as_bytes()));
         }
     }
@@ -362,12 +475,10 @@ fn hash_svt(h: &mut Fnv, config: &EncoderConfig) {
         }
     }
     h.u8(qp);
-    h.u8(alpha_qp);
+    h.u8(if has_alpha { alpha_qp } else { qp });
     // Hash what the encoder runs: the selected reference's defaults with the
     // caller's explicit overrides, then the tune rewrite. For Mainline this is
     // exactly the clamped params, so Mainline identities are unchanged.
-    let reference =
-        crate::encoder_svt_rs::effective_svt_reference(config, config.coded_bit_depth_bits(false));
     let hdr = crate::encoder_svt_rs::resolved_svt_hdr(config, reference);
     let mut actual = config.svt_params_resolved();
     actual.tune = hdr.tune;
@@ -417,6 +528,10 @@ fn hash_svt(h: &mut Fnv, config: &EncoderConfig) {
         h.u8(r.max_tx_size);
         h.u8(r.tile_cols_log2);
         h.u8(r.tile_rows_log2);
+        if let Some(denom) = r.superres {
+            h.bytes_opt(Some(b"svt-superres-v1"));
+            h.u8(denom);
+        }
         // Research-only per-plane chroma delta-q: it changes the chroma
         // quantizers, so two cells that differ only here are different
         // encodes and must not dedup together. Hashed only when set, so
@@ -429,7 +544,7 @@ fn hash_svt(h: &mut Fnv, config: &EncoderConfig) {
     }
 }
 
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 fn hash_svt_grain(h: &mut Fnv, grain: &crate::backend_router::SvtFilmGrainConfig) {
     h.u8(grain.strength());
     h.u8(u8::from(grain.denoise_apply()));
@@ -438,75 +553,80 @@ fn hash_svt_grain(h: &mut Fnv, grain: &crate::backend_router::SvtFilmGrainConfig
     let table = grain.table();
     h.u8(u8::from(table.is_some()));
     if let Some(table) = table {
-        let crate::backend_router::SvtFilmGrainTable {
-            apply_grain,
-            random_seed,
-            num_y_points,
-            scaling_points_y,
-            chroma_scaling_from_luma,
-            num_cb_points,
-            scaling_points_cb,
-            num_cr_points,
-            scaling_points_cr,
-            scaling_shift,
-            ar_coeff_lag,
-            ar_coeffs_y,
-            ar_coeffs_cb,
-            ar_coeffs_cr,
-            ar_coeff_shift,
-            grain_scale_shift,
-            cb_mult,
-            cb_luma_mult,
-            cb_offset,
-            cr_mult,
-            cr_luma_mult,
-            cr_offset,
-            overlap_flag,
-            clip_to_restricted_range,
-        } = table;
-        h.u8(u8::from(*apply_grain));
-        h.u16(*random_seed);
-        h.u64(*num_y_points as u64);
-        for point in scaling_points_y {
-            for value in point {
-                h.u8(*value);
-            }
-        }
-        h.u8(u8::from(*chroma_scaling_from_luma));
-        h.u64(*num_cb_points as u64);
-        for point in scaling_points_cb {
-            for value in point {
-                h.u8(*value);
-            }
-        }
-        h.u64(*num_cr_points as u64);
-        for point in scaling_points_cr {
-            for value in point {
-                h.u8(*value);
-            }
-        }
-        h.u8(*scaling_shift);
-        h.u8(*ar_coeff_lag);
-        for value in ar_coeffs_y {
-            h.u16(*value as u16);
-        }
-        for value in ar_coeffs_cb {
-            h.u16(*value as u16);
-        }
-        for value in ar_coeffs_cr {
-            h.u16(*value as u16);
-        }
-        h.u8(*ar_coeff_shift);
-        h.u8(*grain_scale_shift);
-        h.u8(*cb_mult);
-        h.u8(*cb_luma_mult);
-        h.u16(*cb_offset);
-        h.u8(*cr_mult);
-        h.u8(*cr_luma_mult);
-        h.u16(*cr_offset);
-        h.u8(u8::from(*overlap_flag));
-        h.u8(u8::from(*clip_to_restricted_range));
+        hash_grain_table(h, table);
     }
+}
+
+#[cfg(feature = "encode-svt-only")]
+fn hash_grain_table(h: &mut Fnv, table: &crate::backend_router::SvtFilmGrainTable) {
+    let crate::backend_router::SvtFilmGrainTable {
+        apply_grain,
+        random_seed,
+        num_y_points,
+        scaling_points_y,
+        chroma_scaling_from_luma,
+        num_cb_points,
+        scaling_points_cb,
+        num_cr_points,
+        scaling_points_cr,
+        scaling_shift,
+        ar_coeff_lag,
+        ar_coeffs_y,
+        ar_coeffs_cb,
+        ar_coeffs_cr,
+        ar_coeff_shift,
+        grain_scale_shift,
+        cb_mult,
+        cb_luma_mult,
+        cb_offset,
+        cr_mult,
+        cr_luma_mult,
+        cr_offset,
+        overlap_flag,
+        clip_to_restricted_range,
+    } = table;
+    h.u8(u8::from(*apply_grain));
+    h.u16(*random_seed);
+    h.u64(*num_y_points as u64);
+    for point in scaling_points_y {
+        for value in point {
+            h.u8(*value);
+        }
+    }
+    h.u8(u8::from(*chroma_scaling_from_luma));
+    h.u64(*num_cb_points as u64);
+    for point in scaling_points_cb {
+        for value in point {
+            h.u8(*value);
+        }
+    }
+    h.u64(*num_cr_points as u64);
+    for point in scaling_points_cr {
+        for value in point {
+            h.u8(*value);
+        }
+    }
+    h.u8(*scaling_shift);
+    h.u8(*ar_coeff_lag);
+    for value in ar_coeffs_y {
+        h.u16(*value as u16);
+    }
+    for value in ar_coeffs_cb {
+        h.u16(*value as u16);
+    }
+    for value in ar_coeffs_cr {
+        h.u16(*value as u16);
+    }
+    h.u8(*ar_coeff_shift);
+    h.u8(*grain_scale_shift);
+    h.u8(*cb_mult);
+    h.u8(*cb_luma_mult);
+    h.u16(*cb_offset);
+    h.u8(*cr_mult);
+    h.u8(*cr_luma_mult);
+    h.u16(*cr_offset);
+    h.u8(u8::from(*overlap_flag));
+    h.u8(u8::from(*clip_to_restricted_range));
 }
 
 #[cfg(all(test, feature = "zenav1-aom-encode"))]

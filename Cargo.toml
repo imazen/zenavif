@@ -311,8 +311,10 @@ ravif = { package = "zenravif", version = "0.2.0", path = "crates/zenravif", def
 # `__expert`-gated upstream), and the two uncalibrated `ZenEnhancement`
 # variants (`AomIntraEdgeFilter`, `AomRestorationUnitSearch`) were REMOVED
 # upstream — `AomScreenTools`/`DeepSearch` are the surviving set.
-# zenav1-svt: pure-Rust SVT-AV1 encoder (0.2.0 includes FastDecode + Pulse/stop wiring).
-svtav1 = { package = "zenav1-svt", version = "0.2.0", optional = true }
+# zenav1-svt: pure-Rust SVT-AV1 encoder (git-rev pinned to pick up M9 10-bit
+# 4:4:4 fast stills, 4:4:4/RGB-identity sync-sample animation, and 12-bit
+# Profile 2 stills until the next registry release).
+svtav1 = { package = "zenav1-svt", version = "0.2.0", git = "https://github.com/imazen/zenav1-svt", rev = "86cea96e25973702113c8ebe101d78f2d5567093", optional = true }
 # AVIF container muxer for the zenav1-svt backend (the zenravif backend muxes
 # inside zenravif; this backend muxes in-crate).
 zenavif-serialize = { path = "zenavif-serialize", version = "0.2.1", optional = true }
@@ -611,24 +613,31 @@ zenav1-aom-decode = ["zenav1-aom"]
 # default. Pulls in `zenavif-serialize` because, unlike the zenravif backend
 # (where zenravif muxes), this backend gets raw AV1 OBUs back and must mux the
 # AVIF container itself -- the same shape as `zenav1-svt`.
-zenav1-aom-encode = ["encode", "dep:aom-encode", "dep:zenavif-serialize"]
+zenav1-aom-encode = ["encode", "dep:aom-encode", "aom-encode/__internals", "dep:zenavif-serialize"]
 # Decode with hand-written assembly via C FFI (fastest, uses unsafe)
 unsafe-asm = ["dep:rav1d", "rav1d/asm"]
-# AVIF encoding: zenravif over zenrav1e (the default `Av1Backend::Zenravif`)
-# and zenav1-svt (pure-Rust SVT-AV1, `Av1Backend::Zenav1Svt`), always together.
-encode = ["zenav1-svt", "dep:ravif", "dep:zenmeta"]
+# AVIF encoding via zenravif (zenrav1e). Included in `encode` for backwards
+# compatibility; omit via `--no-default-features --features encode-svt-only`
+# for slim browser WASM builds without zenrav1e.
+encode-ravif = ["dep:ravif", "dep:zenmeta"]
+# Slim SVT-only AVIF encoding without zenravif or zenrav1e. Supports
+# 8/10/12-bit stills and 8/10-bit sync-sample animations.
+encode-svt-only = ["dep:svtav1", "svtav1/__expert", "dep:zenavif-serialize", "dep:zenmeta"]
+# AVIF encoding: zenravif over zenrav1e (`Av1Backend::Zenravif`) and
+# zenav1-svt (pure-Rust SVT-AV1, `Av1Backend::Zenav1Svt`), always together.
+encode = ["encode-svt-only", "encode-ravif", "zenav1-svt"]
 # Versioned complete route replay and SHA-256 cache identities.
 routing-replay = ["encode", "dep:serde", "dep:serde_json", "dep:sha2"]
 # Precise perceptual-quality targeting: encode->decode->score convergence on
 # a requested SSIMULACRA2 score or any injected `zenpsy-api` metric.
-target-quality = ["encode", "dep:fast-ssim2", "dep:zenpsy-api", "dep:how-far"]
+target-quality = ["encode", "encode-ravif", "dep:fast-ssim2", "dep:zenpsy-api", "dep:how-far"]
 # Butteraugli-diffmap-guided second pass (spatial closed loop): encode,
 # decode, pool the per-pixel butteraugli map per 64×64 superblock, re-encode
 # with per-SB quantizer scaling (encode_rgb8_two_pass). Pulls zenravif's
 # `__expert` passthrough internally without exposing zenavif's own
 # `__expert` surface. RELEASE-GATED at runtime behind
 # `zenravif::FRAME_HINTS_LIVE` (fails honestly until the zenrav1e dep bump).
-two-pass-butteraugli = ["encode-imazen", "ravif/__expert", "dep:butteraugli"]
+two-pass-butteraugli = ["encode-imazen", "encode-ravif", "ravif/__expert", "dep:butteraugli"]
 # zensim-diffmap-driven closed loop (encode_rgb8_zensim_loop): encode ->
 # decode -> Zensim::compute_with_ref_and_diffmap -> global quality correction
 # from the score AND per-64x64-superblock quantizer scales from the diffmap
@@ -638,17 +647,13 @@ two-pass-butteraugli = ["encode-imazen", "ravif/__expert", "dep:butteraugli"]
 # when `zenravif::FRAME_HINTS_LIVE`, reported per call as
 # `ZensimLoopResult::spatial_applied`. Builds on `target-quality` (shares
 # the search, the q0 seed, and the zensim dep).
-two-pass-zensim = ["target-quality", "encode-imazen", "ravif/__expert"]
-# zenav1-svt (the pure-Rust SVT-AV1 port, git-rev pinned above until it
-# publishes): `Av1Backend::Zenav1Svt`, tuned through
-# `EncoderConfig::with_svt_tuning`. A synonym of `encode`, which turns it on;
-# kept so existing `features = ["zenav1-svt"]` entries keep building.
-#
-# Scope: 8/10-bit 4:2:0 and 4:4:4 stills, Cs400 alpha/gray, source-lossless
-# 8-bit RGB/RGBA, and RGB/RGBA animation with independent sync samples. No
-# 12-bit color (select Zenravif or Zenav1Aom). See src/encoder_svt_rs.rs and
-# tests/svt_rs_backend.rs for the checked scope.
-zenav1-svt = ["encode", "dep:svtav1", "svtav1/__expert", "dep:zenavif-serialize"]
+two-pass-zensim = ["target-quality", "encode-imazen", "encode-ravif", "ravif/__expert"]
+# zenav1-svt (the pure-Rust SVT-AV1 port): `Av1Backend::Zenav1Svt`, tuned
+# through `EncoderConfig::with_svt_tuning`. A synonym of `encode`, which turns
+# it on; kept so existing `features = ["zenav1-svt"]` entries keep building.
+# SVT supports 4:2:0 and 4:4:4, monochrome and auxiliary alpha. The Zen
+# policy allows Profile 2 stills. See src/encoder_svt_rs.rs for tool limits.
+zenav1-svt = ["encode"]
 # DEPRECATED alias for `zenav1-svt`, kept so existing consumers keep building.
 # Cargo has no `#[deprecated]` for features; this comment and the 0.1.8
 # CHANGELOG entry are the deprecation notice. NOT removed in 0.2.0 — a live
@@ -657,11 +662,11 @@ zenav1-svt = ["encode", "dep:svtav1", "svtav1/__expert", "dep:zenavif-serialize"
 # it is not tied to a version until something needs the name back.
 encode-svt-rs = ["zenav1-svt"]
 # Encoding with hand-written assembly (fastest, uses unsafe)
-encode-asm = ["encode", "ravif/asm"]
+encode-asm = ["encode", "encode-ravif", "ravif/asm"]
 # Encoding with multi-threading
-encode-threading = ["encode", "ravif/threading"]
+encode-threading = ["encode", "encode-ravif", "ravif/threading"]
 # Encoding with imazen/zenrav1e fork features (QM, VAQ, still-image tuning, lossless)
-encode-imazen = ["encode", "ravif/imazen", "ravif/__expert"]
+encode-imazen = ["encode", "encode-ravif", "ravif/imazen", "ravif/__expert"]
 # True monochrome (Cs400) encode for Gray8 input: encode_gray8 routes through
 # zenravif's Encoder::encode_gray8 (luma-only bitstream — chroma RDO skipped,
 # measured 2-3x faster at byte parity; imazen/zenavif#6). TEMPORARY GATE:

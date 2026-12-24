@@ -56,16 +56,8 @@
 //! nothing). The s4-tier intra arm is top-5; top-7 stays the s6/s8
 //! global-arm candidate at its own tiers.
 //!
-//! # Release gating
-//!
-//! Registry `zenrav1e` 0.1.4 has none of the underlying knobs (tx-RDO
-//! decouple d82c16ba, topdown_prune 725f5f71/767c8ff5 landed on master
-//! post-0.1.4), so today this module only *recommends*. Forwarding needs the
-//! zenrav1e release + zenravif expert passthroughs for
-//! `rdo_tx_type_override`/`reduced_tx_set`/`topdown_prune`/
-//! `non_square_partition_max_threshold` (additive `InternalParams` fields,
-//! same shape as the landed `sb_q_scale`) — see the CLAUDE.md dep-bump
-//! checklist.
+//! Apply a chosen recommendation with `EncoderConfig::with_fast_tier_budgets`.
+//! Default recommendations inherit the still preset.
 
 /// Per-image transform-search budget for the fast tier (head 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -493,10 +493,12 @@ impl EncoderConfig {
         // request, which no `ravif::BitDepth` can represent.
         let bit_depth = self.coded_bit_depth_bits(input.input_is_16bit);
 
-        // The 16-bit entry points feed raw RGB planes with an identity
-        // matrix regardless of the configured color model
-        // (encoder.rs encode_rgb16/encode_rgba16).
-        let color_model = if input.input_is_16bit {
+        // The default Zenravif 16-bit path uses identity GBR. Its limited
+        // range path uses BT.601, like the RGB8 adapter.
+        let color_model = if input.input_is_16bit
+            && self.backend == crate::Av1Backend::Zenravif
+            && self.pixel_range != Some(crate::EncodePixelRange::Limited)
+        {
             EncodeColorModel::Rgb
         } else {
             self.color_model
@@ -602,8 +604,8 @@ impl EncoderConfig {
     }
 
     /// The speed preset the encode will actually run: the configured
-    /// speed, clamped into [`LOSSLESS_REGISTRY_SPEED_BAND`] when lossless
-    /// is effective (imazen/zenavif#8).
+    /// speed, clamped into [`LOSSLESS_REGISTRY_SPEED_BAND`] for Zenravif
+    /// lossless (imazen/zenavif#8).
     ///
     /// Registry zenrav1e 0.1.4's lossless path floors qindex at 1
     /// (zenrav1e#9 — every "lossless" encode is actually qi=1 lossy;
@@ -629,8 +631,12 @@ impl EncoderConfig {
     /// `tests/identity_roundtrip.rs` to exact, and close zenavif#8 if
     /// still open (CLAUDE.md dep-bump checklist).
     pub(crate) fn speed_effective(&self) -> u8 {
-        match (self.lossless_effective(), LOSSLESS_REGISTRY_SPEED_BAND) {
-            (true, Some((lo, hi))) => self.speed.clamp(lo, hi),
+        match (
+            self.backend,
+            self.lossless_effective(),
+            LOSSLESS_REGISTRY_SPEED_BAND,
+        ) {
+            (Av1Backend::Zenravif, true, Some((lo, hi))) => self.speed.clamp(lo, hi),
             _ => self.speed,
         }
     }
@@ -787,16 +793,29 @@ mod tests {
         assert_eq!(plan_a.alpha_quantizer, Some(71));
         assert!(plan_a.alpha_speed.is_some());
 
-        // 16-bit input forces 10-bit identity-RGB.
-        let plan16 = cfg.resolve_plan(PlanInput {
+        // 16-bit input forces 10-bit identity-RGB on Zenravif, while SVT keeps YCbCr.
+        let plan16_ravif = cfg
+            .clone()
+            .backend(Av1Backend::Zenravif)
+            .resolve_plan(PlanInput {
+                width: 64,
+                height: 64,
+                input_is_16bit: true,
+                input_has_alpha: false,
+            });
+        assert_eq!(plan16_ravif.bit_depth, 10);
+        assert_eq!(plan16_ravif.color_model, EncodeColorModel::Rgb);
+        assert_eq!(plan16_ravif.matrix_coefficients_cicp, 0);
+
+        let plan16_svt = cfg.backend(Av1Backend::Zenav1Svt).resolve_plan(PlanInput {
             width: 64,
             height: 64,
             input_is_16bit: true,
             input_has_alpha: false,
         });
-        assert_eq!(plan16.bit_depth, 10);
-        assert_eq!(plan16.color_model, EncodeColorModel::Rgb);
-        assert_eq!(plan16.matrix_coefficients_cicp, 0);
+        assert_eq!(plan16_svt.bit_depth, 10);
+        assert_eq!(plan16_svt.color_model, EncodeColorModel::YCbCr);
+        assert_eq!(plan16_svt.matrix_coefficients_cicp, 6);
     }
 
     #[cfg(feature = "encode-imazen")]
@@ -822,19 +841,20 @@ mod tests {
             "band const gone: this test should have been deleted with it (dep-bump checklist)",
         );
         let input = PlanInput::rgb8(256, 256);
+        let config = EncoderConfig::new().backend(Av1Backend::Zenravif);
 
         // Below the band → floor.
-        let slow = EncoderConfig::new().speed(1).with_lossless(true);
+        let slow = config.clone().speed(1).with_lossless(true);
         assert_eq!(slow.resolve_plan(input).speed_preset, lo);
         // Above the band → ceiling.
-        let fast = EncoderConfig::new().speed(10).with_lossless(true);
+        let fast = config.clone().speed(10).with_lossless(true);
         assert_eq!(fast.resolve_plan(input).speed_preset, hi);
         // Interior of the band → untouched.
-        let mid = EncoderConfig::new().speed(hi).with_lossless(true);
+        let mid = config.clone().speed(hi).with_lossless(true);
         assert_eq!(mid.resolve_plan(input).speed_preset, hi);
 
         // Lossy encodes never clamp.
-        let lossy = EncoderConfig::new().speed(1).quality(80.0);
+        let lossy = config.clone().speed(1).quality(80.0);
         assert_eq!(lossy.resolve_plan(input).speed_preset, 1);
 
         // The derived search settings follow the effective preset, not
@@ -842,7 +862,7 @@ mod tests {
         // into a clamped lossless plan).
         assert_eq!(
             slow.resolve_plan(input).speed.encode_bottomup,
-            EncoderConfig::new()
+            config
                 .speed(lo)
                 .with_lossless(true)
                 .resolve_plan(input)

@@ -325,6 +325,10 @@ pub struct Encoder<'exif_slice> {
     /// larger maxes help smooth photo content.
     #[cfg(feature = "imazen")]
     override_partition_range: Option<(u8, u8)>,
+    #[cfg(feature = "__expert")]
+    fast_tier_tx: Option<crate::expert::FastTierTx>,
+    #[cfg(feature = "__expert")]
+    fast_tier_max32: bool,
     /// Override prediction-modes setting. `Some(true)` = ComplexAll (slowest,
     /// all intra modes). `Some(false)` = Simple (fastest). `None` = preset.
     /// Note: ComplexAll currently disabled by default for stills (zenrav1e#5).
@@ -338,6 +342,8 @@ pub struct Encoder<'exif_slice> {
     /// better; on (fast) reduces blocking artifacts faster.
     #[cfg(feature = "imazen")]
     override_fast_deblock: Option<bool>,
+    #[cfg(feature = "imazen")]
+    palette: Option<PaletteMode>,
     /// Per-superblock AC quantizer scale map for the color encode
     /// (closed-loop second pass; see `expert::InternalParams::sb_q_scale`).
     #[cfg(feature = "imazen")]
@@ -413,12 +419,18 @@ impl<'exif_slice> Default for Encoder<'exif_slice> {
             override_encode_bottomup: None,
             #[cfg(feature = "imazen")]
             override_partition_range: None,
+            #[cfg(feature = "__expert")]
+            fast_tier_tx: None,
+            #[cfg(feature = "__expert")]
+            fast_tier_max32: false,
             #[cfg(feature = "imazen")]
             override_complex_prediction_modes: None,
             #[cfg(feature = "imazen")]
             override_lrf: None,
             #[cfg(feature = "imazen")]
             override_fast_deblock: None,
+            #[cfg(feature = "imazen")]
+            palette: None,
             #[cfg(feature = "imazen")]
             override_sb_q_scale: None,
             #[cfg(feature = "imazen")]
@@ -629,6 +641,23 @@ impl<'exif_slice> Encoder<'exif_slice> {
     /// The data can be `Vec<u8>`, or `&[u8]` if the encoder instance doesn't leave its scope.
     pub fn set_exif(&mut self, exif_data: impl Into<Cow<'exif_slice, [u8]>>) {
         self.exif = Some(exif_data.into());
+    }
+
+    /// Sets the AV1 palette search mode for the primary still image.
+    #[cfg(feature = "imazen")]
+    pub fn with_palette(mut self, mode: PaletteMode) -> Self {
+        self.palette = Some(mode);
+        self
+    }
+
+    pub(crate) fn check_animation_palette(&self) -> Result<()> {
+        #[cfg(feature = "imazen")]
+        if matches!(self.palette, Some(PaletteMode::Auto | PaletteMode::Always)) {
+            return Err(at!(Error::Unsupported(
+                "palette search requires a still picture"
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn animation_speed(
@@ -1095,6 +1124,8 @@ impl<'exif_slice> Encoder<'exif_slice> {
     #[must_use]
     pub fn with_internal_params(mut self, params: crate::expert::InternalParams) -> Self {
         self.override_partition_range = params.partition_range;
+        self.fast_tier_tx = params.fast_tier_tx;
+        self.fast_tier_max32 = params.fast_tier_max32;
         self.override_complex_prediction_modes = params.complex_prediction_modes;
         self.override_lrf = params.lrf;
         self.override_fast_deblock = params.fast_deblock;
@@ -1304,10 +1335,17 @@ impl Encoder<'_> {
             ColorModel::RGB => MatrixCoefficients::Identity,
         };
         let pixel_range = self.pixel_range.unwrap_or(PixelRange::Full);
+        if self.color_model == ColorModel::RGB && pixel_range == PixelRange::Limited {
+            return Err(at!(Error::Unsupported(
+                "RGB identity requires full pixel range"
+            )));
+        }
         match self.output_depth {
             BitDepth::Eight => {
                 let planes = buffer.pixels().map(|px| match self.color_model {
-                    ColorModel::YCbCr => rgb_to_8_bit_ycbcr(px.rgb(), BT601).into(),
+                    ColorModel::YCbCr => {
+                        rgb_to_8_bit_ycbcr_range(px.rgb(), BT601, pixel_range).into()
+                    }
                     ColorModel::RGB => rgb_to_8_bit_gbr(px.rgb()).into(),
                 });
                 let alpha = buffer.pixels().map(|px| px.a);
@@ -1323,7 +1361,9 @@ impl Encoder<'_> {
             }
             BitDepth::Ten | BitDepth::Auto => {
                 let planes = buffer.pixels().map(|px| match self.color_model {
-                    ColorModel::YCbCr => rgb_to_10_bit_ycbcr(px.rgb(), BT601).into(),
+                    ColorModel::YCbCr => {
+                        rgb_to_10_bit_ycbcr_range(px.rgb(), BT601, pixel_range).into()
+                    }
                     ColorModel::RGB => rgb_to_10_bit_gbr(px.rgb()).into(),
                 });
                 let alpha = buffer.pixels().map(|px| to_ten(px.a));
@@ -1339,7 +1379,9 @@ impl Encoder<'_> {
             }
             BitDepth::Twelve => {
                 let planes = buffer.pixels().map(|px| match self.color_model {
-                    ColorModel::YCbCr => rgb_to_12_bit_ycbcr(px.rgb(), BT601).into(),
+                    ColorModel::YCbCr => {
+                        rgb_to_12_bit_ycbcr_range(px.rgb(), BT601, pixel_range).into()
+                    }
                     ColorModel::RGB => rgb_to_12_bit_gbr(px.rgb()).into(),
                 });
                 let alpha = buffer.pixels().map(|px| to_twelve(px.a));
@@ -1473,11 +1515,16 @@ impl Encoder<'_> {
         };
 
         let pixel_range = self.pixel_range.unwrap_or(PixelRange::Full);
+        if self.color_model == ColorModel::RGB && pixel_range == PixelRange::Limited {
+            return Err(at!(Error::Unsupported(
+                "RGB identity requires full pixel range"
+            )));
+        }
         match self.output_depth {
             BitDepth::Eight => {
                 let planes = pixels.map(|px| {
                     let (y, u, v) = match self.color_model {
-                        ColorModel::YCbCr => rgb_to_8_bit_ycbcr(px, BT601),
+                        ColorModel::YCbCr => rgb_to_8_bit_ycbcr_range(px, BT601, pixel_range),
                         ColorModel::RGB => rgb_to_8_bit_gbr(px),
                     };
                     [y, u, v]
@@ -1494,7 +1541,7 @@ impl Encoder<'_> {
             BitDepth::Ten | BitDepth::Auto => {
                 let planes = pixels.map(|px| {
                     let (y, u, v) = match self.color_model {
-                        ColorModel::YCbCr => rgb_to_10_bit_ycbcr(px, BT601),
+                        ColorModel::YCbCr => rgb_to_10_bit_ycbcr_range(px, BT601, pixel_range),
                         ColorModel::RGB => rgb_to_10_bit_gbr(px),
                     };
                     [y, u, v]
@@ -1511,7 +1558,7 @@ impl Encoder<'_> {
             BitDepth::Twelve => {
                 let planes = pixels.map(|px| {
                     let (y, u, v) = match self.color_model {
-                        ColorModel::YCbCr => rgb_to_12_bit_ycbcr(px, BT601),
+                        ColorModel::YCbCr => rgb_to_12_bit_ycbcr_range(px, BT601, pixel_range),
                         ColorModel::RGB => rgb_to_12_bit_gbr(px),
                     };
                     [y, u, v]
@@ -1549,18 +1596,47 @@ impl Encoder<'_> {
         self.check_pixel_limit(buffer.width(), buffer.height())
             .at()?;
         let (width, height) = (buffer.width(), buffer.height());
+        let limited = self.pixel_range == Some(PixelRange::Limited);
         match self.output_depth {
             BitDepth::Eight => self
-                .encode_gray_planes_internal::<u8>(width, height, buffer.pixels(), 8)
+                .encode_gray_planes_internal::<u8>(
+                    width,
+                    height,
+                    buffer.pixels().map(|v| {
+                        if limited {
+                            gray8_to_limited(v, 8) as u8
+                        } else {
+                            v
+                        }
+                    }),
+                    8,
+                )
                 .at(),
             BitDepth::Ten | BitDepth::Auto => self
-                .encode_gray_planes_internal::<u16>(width, height, buffer.pixels().map(to_ten), 10)
+                .encode_gray_planes_internal::<u16>(
+                    width,
+                    height,
+                    buffer.pixels().map(|v| {
+                        if limited {
+                            gray8_to_limited(v, 10)
+                        } else {
+                            to_ten(v)
+                        }
+                    }),
+                    10,
+                )
                 .at(),
             BitDepth::Twelve => self
                 .encode_gray_planes_internal::<u16>(
                     width,
                     height,
-                    buffer.pixels().map(to_twelve),
+                    buffer.pixels().map(|v| {
+                        if limited {
+                            gray8_to_limited(v, 12)
+                        } else {
+                            to_twelve(v)
+                        }
+                    }),
                     12,
                 )
                 .at(),
@@ -1625,6 +1701,9 @@ impl Encoder<'_> {
         let mut speed = SpeedTweaks::from_my_preset(self.speed, self.quantizer, width.max(height));
         #[cfg(feature = "imazen")]
         {
+            speed.palette = self.palette;
+            #[cfg(feature = "__expert")]
+            speed.apply_fast_tier(self.fast_tier_tx, self.fast_tier_max32);
             if let Some(v) = self.override_cdef {
                 speed.cdef = Some(v);
             }
@@ -1769,13 +1848,15 @@ impl Encoder<'_> {
         }
         self.set_still_properties(&mut serializer_config)?;
 
-        let avif_file = serializer_config.to_vec(
-            &color,
-            None,
-            width as u32,
-            height as u32,
-            input_pixels_bit_depth,
-        );
+        let avif_file = serializer_config
+            .try_to_vec(
+                &color,
+                None,
+                width as u32,
+                height as u32,
+                input_pixels_bit_depth,
+            )
+            .map_err(|e| at!(Error::SerializationError(e.to_string())))?;
         let color_byte_size = color.len();
 
         Ok(EncodedImage {
@@ -1910,6 +1991,13 @@ impl Encoder<'_> {
                 "4:2:0 chroma subsampling with RGB color model"
             )));
         }
+        if color_pixel_range == PixelRange::Limited
+            && matrix_coefficients == MatrixCoefficients::Identity
+        {
+            return Err(at!(Error::Unsupported(
+                "RGB identity requires full pixel range"
+            )));
+        }
 
         let color_description = Some(ColorDescription {
             transfer_characteristics: self
@@ -1971,6 +2059,9 @@ impl Encoder<'_> {
                 SpeedTweaks::from_my_preset(self.speed, self.quantizer, width.max(height));
             #[cfg(feature = "imazen")]
             {
+                speed.palette = self.palette;
+                #[cfg(feature = "__expert")]
+                speed.apply_fast_tier(self.fast_tier_tx, self.fast_tier_max32);
                 if let Some(v) = override_cdef {
                     speed.cdef = Some(v);
                 }
@@ -2236,13 +2327,15 @@ impl Encoder<'_> {
             serializer_config.set_xmp(xmp.clone());
         }
         self.set_still_properties(&mut serializer_config)?;
-        let avif_file = serializer_config.to_vec(
-            &color,
-            alpha.as_deref(),
-            width as u32,
-            height as u32,
-            input_pixels_bit_depth,
-        );
+        let avif_file = serializer_config
+            .try_to_vec(
+                &color,
+                alpha.as_deref(),
+                width as u32,
+                height as u32,
+                input_pixels_bit_depth,
+            )
+            .map_err(|e| at!(Error::SerializationError(e.to_string())))?;
         let color_byte_size = color.len();
         let alpha_byte_size = alpha.as_ref().map_or(0, |a| a.len());
 
@@ -2333,20 +2426,64 @@ fn rgb_to_ycbcr(px: rgb::RGB<u8>, depth: u8, matrix: [f32; 3]) -> (f32, f32, f32
 }
 
 #[inline(always)]
-fn rgb_to_10_bit_ycbcr(px: rgb::RGB<u8>, matrix: [f32; 3]) -> (u16, u16, u16) {
-    let (y, u, v) = rgb_to_ycbcr(px, 10, matrix);
+fn gray8_to_limited(v: u8, depth: u8) -> u16 {
+    let shift = depth - 8;
+    let scaled = (u32::from(v) * (219u32 << shift) + 127) / 255;
+    (16u16 << shift) + scaled as u16
+}
+
+#[inline(always)]
+fn rgb_to_ycbcr_range(
+    px: rgb::RGB<u8>,
+    depth: u8,
+    matrix: [f32; 3],
+    pixel_range: PixelRange,
+) -> (f32, f32, f32) {
+    if pixel_range == PixelRange::Full {
+        return rgb_to_ycbcr(px, depth, matrix);
+    }
+    let scale = f32::from(1u16 << (depth - 8));
+    let y_scale = 219.0 * scale / 255.0;
+    let c_scale = 224.0 * scale / 255.0;
+    let offset = 16.0 * scale;
+    let mid = f32::from(1u16 << (depth - 1));
+    let rf = f32::from(px.r);
+    let gf = f32::from(px.g);
+    let bf = f32::from(px.b);
+    let luma = matrix[0] * rf + matrix[1] * gf + matrix[2] * bf;
+    let y = offset + y_scale * luma;
+    let cb = mid + c_scale * (bf - luma) * (0.5 / (1.0 - matrix[2]));
+    let cr = mid + c_scale * (rf - luma) * (0.5 / (1.0 - matrix[0]));
+    (y.round(), cb.round(), cr.round())
+}
+
+#[inline(always)]
+fn rgb_to_10_bit_ycbcr_range(
+    px: rgb::RGB<u8>,
+    matrix: [f32; 3],
+    pixel_range: PixelRange,
+) -> (u16, u16, u16) {
+    let (y, u, v) = rgb_to_ycbcr_range(px, 10, matrix, pixel_range);
     (y as u16, u as u16, v as u16)
 }
 
 #[inline(always)]
-fn rgb_to_12_bit_ycbcr(px: rgb::RGB<u8>, matrix: [f32; 3]) -> (u16, u16, u16) {
-    let (y, u, v) = rgb_to_ycbcr(px, 12, matrix);
+fn rgb_to_12_bit_ycbcr_range(
+    px: rgb::RGB<u8>,
+    matrix: [f32; 3],
+    pixel_range: PixelRange,
+) -> (u16, u16, u16) {
+    let (y, u, v) = rgb_to_ycbcr_range(px, 12, matrix, pixel_range);
     (y as u16, u as u16, v as u16)
 }
 
 #[inline(always)]
-fn rgb_to_8_bit_ycbcr(px: rgb::RGB<u8>, matrix: [f32; 3]) -> (u8, u8, u8) {
-    let (y, u, v) = rgb_to_ycbcr(px, 8, matrix);
+fn rgb_to_8_bit_ycbcr_range(
+    px: rgb::RGB<u8>,
+    matrix: [f32; 3],
+    pixel_range: PixelRange,
+) -> (u8, u8, u8) {
+    let (y, u, v) = rgb_to_ycbcr_range(px, 8, matrix, pixel_range);
     (y as u8, u as u8, v as u8)
 }
 
@@ -2365,6 +2502,8 @@ pub(crate) fn quality_to_quantizer(quality: f32) -> u8 {
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct SpeedTweaks {
     pub speed_preset: u8,
+    #[cfg(feature = "imazen")]
+    pub palette: Option<PaletteMode>,
 
     pub fast_deblock: Option<bool>,
     pub reduced_tx_set: Option<bool>,
@@ -2401,6 +2540,8 @@ pub(crate) struct SpeedTweaks {
     /// without re-enabling the tx-TYPE search (DCT-only). The s6-s8 arm of
     /// the FASTWINS P0 decomposition — see `S6_TX_SIZE_RDO_LIVE`.
     pub rdo_tx_size_override: Option<bool>,
+    #[cfg(feature = "__expert")]
+    rdo_tx_type_override: Option<bool>,
     /// Depth cap for the intra tx-size RDO walk (zenrav1e
     /// `rdo_tx_size_depth`): 1 = largest + one split level, the measured
     /// sweet spot of the P0 decomposition (depth 2 adds ~-0.7% median BD
@@ -2783,6 +2924,8 @@ impl SpeedTweaks {
             } else {
                 None
             },
+            #[cfg(feature = "__expert")]
+            rdo_tx_type_override: None,
             rdo_tx_size_depth: if (Self::S6_TX_SIZE_RDO_LIVE && (6..=8).contains(&speed))
                 || (Self::S10_RETIER_LIVE && speed == 9)
             {
@@ -2822,6 +2965,8 @@ impl SpeedTweaks {
             // independently live. The backend's explicit mode-budget knob and
             // its application below are retained.
             num_modes_rdo_override: None,
+            #[cfg(feature = "imazen")]
+            palette: None,
             min_tile_size: match speed {
                 0 => 4096,
                 1 => 2048,
@@ -2833,8 +2978,33 @@ impl SpeedTweaks {
         }
     }
 
+    #[cfg(feature = "__expert")]
+    fn apply_fast_tier(&mut self, tx: Option<crate::expert::FastTierTx>, max32: bool) {
+        use crate::expert::FastTierTx;
+        match tx {
+            Some(FastTierTx::Largest) => self.rdo_tx_size_override = Some(false),
+            Some(FastTierTx::Min) => {
+                self.rdo_tx_size_override = Some(true);
+                self.rdo_tx_size_depth = Some(1);
+                self.rdo_tx_type_override = Some(true);
+                self.reduced_tx_set = Some(true);
+            }
+            None => {}
+        }
+        if max32 {
+            let min = self.partition_range.map_or(8, |(min, _)| min);
+            self.partition_range = Some((min, 32));
+            self.non_square_partition_max_threshold = Some(BlockSize::BLOCK_16X16);
+            self.prune_four_way_margin = None;
+        }
+    }
+
     pub(crate) fn speed_settings(&self) -> SpeedSettings {
         let mut speed_settings = SpeedSettings::from_preset(self.speed_preset);
+        #[cfg(feature = "imazen")]
+        if let Some(mode) = self.palette {
+            speed_settings.prediction.palette = mode;
+        }
 
         speed_settings.multiref = false;
         speed_settings.rdo_lookahead_frames = 1;
@@ -2928,6 +3098,10 @@ impl SpeedTweaks {
         // See S6_TX_SIZE_RDO_LIVE (and the s9 row of S10_RETIER_LIVE):
         if let Some(v) = self.rdo_tx_size_override {
             speed_settings.transform.rdo_tx_size_override = Some(v);
+        }
+        #[cfg(feature = "__expert")]
+        if let Some(v) = self.rdo_tx_type_override {
+            speed_settings.transform.rdo_tx_type_override = Some(v);
         }
         if let Some(v) = self.rdo_tx_size_depth {
             speed_settings.transform.rdo_tx_size_depth = Some(v);

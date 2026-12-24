@@ -404,7 +404,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn rav1d_animation_relays_non_shareable_frame_pulse_deterministically() {
         use super::{Arc, AvifDecoderConfig};

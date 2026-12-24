@@ -6,7 +6,7 @@ use crate::codec::encode_config::AvifEncoderConfig;
 use std::borrow::Cow;
 use zencodec::Metadata;
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoding_rgbx8() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -33,7 +33,7 @@ fn encoding_rgbx8() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoding_bgrx8() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -60,7 +60,7 @@ fn encoding_bgrx8() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encode_rgbx8_matches_rgb8() {
     // RGBX8 should produce the same bitstream as an equivalent RGB8 encode
@@ -113,7 +113,7 @@ fn encode_rgbx8_matches_rgb8() {
     );
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn f32_roundtrip_all_simd_tiers() {
     use archmage::testing::{CompileTimePolicy, for_each_token_permutation};
@@ -160,7 +160,7 @@ fn f32_roundtrip_all_simd_tiers() {
     assert!(report.permutations_run >= 1);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn f32_rgba_roundtrip() {
     let pixels: Vec<Rgba<f32>> = (0..16 * 16)
@@ -207,7 +207,7 @@ fn f32_rgba_roundtrip() {
     }
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn f32_gray_roundtrip() {
     use rgb::Gray;
@@ -237,7 +237,7 @@ fn f32_gray_roundtrip() {
 
 // ── Encoder trait roundtrip tests ──────────────────────────────────────
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgb8() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -259,7 +259,7 @@ fn encoder_trait_rgb8() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgba8() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -282,7 +282,7 @@ fn encoder_trait_rgba8() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_gray8() {
     use rgb::Gray;
@@ -299,7 +299,7 @@ fn encoder_trait_gray8() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgb_f32() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -324,7 +324,7 @@ fn encoder_trait_rgb_f32() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgba_f32() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -350,7 +350,7 @@ fn encoder_trait_rgba_f32() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_gray_f32() {
     use rgb::Gray;
@@ -367,7 +367,7 @@ fn encoder_trait_gray_f32() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_dyn_encoder() {
     use zencodec::encode::{EncodeJob, EncoderConfig};
@@ -392,7 +392,7 @@ fn encoder_trait_dyn_encoder() {
 
 // ── HDR / 16-bit encoder tests ──────────────────────────────────────
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgb16_srgb() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -417,7 +417,7 @@ fn encoder_trait_rgb16_srgb() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgba16_srgb() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -443,7 +443,7 @@ fn encoder_trait_rgba16_srgb() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgb16_pq_bt2020() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -473,7 +473,7 @@ fn encoder_trait_rgb16_pq_bt2020() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgba16_pq_bt2020() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -504,7 +504,7 @@ fn encoder_trait_rgba16_pq_bt2020() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgb16_hlg_bt2020() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -534,7 +534,7 @@ fn encoder_trait_rgb16_hlg_bt2020() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgba16_hlg_bt2020() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -565,7 +565,7 @@ fn encoder_trait_rgba16_hlg_bt2020() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgb16_display_p3() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -590,7 +590,7 @@ fn encoder_trait_rgb16_display_p3() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgba16_display_p3() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -616,7 +616,7 @@ fn encoder_trait_rgba16_display_p3() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_pq_bt2020_roundtrip() {
     use zencodec::decode::{Decode as _, DecodeJob as _, DecoderConfig as _};
@@ -663,7 +663,7 @@ fn encoder_trait_pq_bt2020_roundtrip() {
 /// descriptor reads sRGB / BT.709 (primaries=1) but set
 /// `Metadata.cicp = DISPLAY_P3` (primaries=12); the decoded nclx must report
 /// Display-P3, not the descriptor's BT.709.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn caller_cicp_wins_over_descriptor_color() {
     use zencodec::Cicp;
@@ -735,7 +735,7 @@ fn caller_cicp_wins_over_descriptor_color() {
 /// The descriptor still drives CICP when the caller supplies none — the
 /// fallback the bug fix must preserve. sRGB/BT.709 descriptor with no
 /// Metadata CICP ⇒ nclx reports BT.709 primaries with a consistent matrix.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn descriptor_drives_cicp_without_caller_cicp() {
     use zencodec::decode::{Decode as _, DecodeJob as _, DecoderConfig as _};
@@ -785,7 +785,7 @@ fn descriptor_drives_cicp_without_caller_cicp() {
     );
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_pq_bt2020_narrow_range() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -818,7 +818,7 @@ fn encoder_trait_pq_bt2020_narrow_range() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgb_f32_pq_bt2020() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -849,7 +849,7 @@ fn encoder_trait_rgb_f32_pq_bt2020() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_rgba_f32_hlg_bt2020() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -881,7 +881,7 @@ fn encoder_trait_rgba_f32_hlg_bt2020() {
     assert_eq!(output.format(), ImageFormat::Avif);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encoder_trait_f32_pq_roundtrip_preserves_hdr() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -916,7 +916,7 @@ fn encoder_trait_f32_pq_roundtrip_preserves_hdr() {
     assert!(decoded.info().source_color.bit_depth.unwrap_or(8) >= 10);
 }
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encode_max_output_bytes_rejects() {
     use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
@@ -953,7 +953,7 @@ fn encode_max_output_bytes_rejects() {
 /// raw input = 768 KiB, calibrated single-thread conservative peak
 /// ≈ 24 MB; a 4 MB cap passes the former and must fail the latter,
 /// BEFORE any encoding work happens (the test is instant).
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encode_max_memory_calibrated_rejects() {
     use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
@@ -999,7 +999,7 @@ fn encode_max_memory_calibrated_rejects() {
 /// A moderate explicit cap — above the calibrated worst-case peak at
 /// every thread count (the tile bound caps the per-thread term) — must
 /// let the encode run, with no thread pin and no reduction note.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encode_moderate_max_memory_succeeds() {
     use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
@@ -1046,14 +1046,25 @@ fn encode_moderate_max_memory_succeeds() {
 /// (reductions are never silent). Deterministic on any machine: the
 /// start is the explicit request, and 512²'s tile bound (4) caps the
 /// per-thread term independent of core count.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 #[test]
 fn encode_thread_reduction_is_recorded() {
     use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
 
     let (w, h) = (512usize, 512usize);
+    let mut config = AvifEncoderConfig::new().with_effort_u32(10);
+    let inner = config.inner().clone().threads(Some(8));
+    *config.inner_mut() = inner;
+    let resolved = crate::backend_router::resolve_still_backend(
+        config.inner(),
+        crate::backend_router::StillInput::Rgb8 {
+            width: w as u32,
+            height: h as u32,
+        },
+    );
+    let arm = crate::heuristics::EstimateArm::for_config(&resolved);
     let est = |threads: usize| {
-        crate::heuristics::estimate_encode_threaded(w as u32, h as u32, 3, 10, threads)
+        crate::heuristics::estimate_encode_threaded_for(w as u32, h as u32, 3, 10, threads, arm)
             .unwrap()
             .peak_memory_bytes_max
     };
@@ -1064,10 +1075,6 @@ fn encode_thread_reduction_is_recorded() {
         est(3) > cap && est(1) < cap,
         "precondition: cap isolates 2 threads"
     );
-
-    let mut config = AvifEncoderConfig::new().with_effort_u32(10);
-    let inner = config.inner().clone().threads(Some(8));
-    *config.inner_mut() = inner;
 
     let pixels: Vec<Rgb<u8>> = vec![
         Rgb {

@@ -108,18 +108,33 @@ mod zencodec_adapter {
         config
     }
 
-    /// Sol P1 #3: a receipt never admits an animation the encoder refuses.
+    /// Animation receipts follow the SVT chroma and depth limits.
     #[test]
-    fn svt_444_animation_is_refused_at_the_receipt() {
+    fn svt_animation_receipts_admit_444_and_refuse_12_bit() {
+        use EncodeChromaSubsampling::{Yuv420, Yuv422, Yuv444};
+        use zenavif::EncodeBitDepth::{Eight, Ten, Twelve};
+
         let image = ImageCharacteristics::new(32, 32, PixelFormat::RGB8_SRGB).with_frame_count(3);
-        assert!(
-            svt(EncodeChromaSubsampling::Yuv444)
-                .try_resolve_operating_point(&image)
-                .is_err()
-        );
-        svt(EncodeChromaSubsampling::Yuv420)
-            .try_resolve_operating_point(&image)
-            .unwrap();
+        let resolve = |chroma, depth| {
+            let mut config = svt(chroma);
+            *config.inner_mut() = config.inner().clone().bit_depth(depth);
+            config.try_resolve_operating_point(&image)
+        };
+        for depth in [Eight, Ten] {
+            let point420 = resolve(Yuv420, depth).unwrap();
+            let point444 = resolve(Yuv444, depth).unwrap();
+            assert_ne!(
+                point420.resolved_fingerprint(),
+                point444.resolved_fingerprint()
+            );
+            assert!(resolve(Yuv422, depth).is_err());
+        }
+        for chroma in [Yuv420, Yuv444] {
+            let Err(err) = resolve(chroma, Twelve) else {
+                panic!("SVT admitted 12-bit animation with {chroma:?}");
+            };
+            assert!(err.to_string().contains("12-bit"), "{err}");
+        }
     }
 
     /// Sol P1 #4: native presets without a wrapper-speed spelling (M8) resolve.

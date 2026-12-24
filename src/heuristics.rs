@@ -157,15 +157,17 @@ impl EstimateArm {
     ///
     /// Encode-gated because `Av1Backend` / `EncodeChromaSubsampling` are — a
     /// decode-only build still gets the rest of this module.
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     pub fn for_config(config: &crate::EncoderConfig) -> Self {
-        #[cfg(feature = "zenav1-svt")]
+        #[cfg(feature = "encode-svt-only")]
         if config.backend == crate::Av1Backend::Zenav1Svt {
             // Zenav1Svt is 4:2:0-only; validate() rejects anything else.
             return EstimateArm::Zenav1Svt420;
         }
         match config.chroma_subsampling {
-            crate::EncodeChromaSubsampling::Yuv444 => EstimateArm::Zenravif444,
+            crate::EncodeChromaSubsampling::Yuv444 | crate::EncodeChromaSubsampling::Yuv422 => {
+                EstimateArm::Zenravif444
+            }
             crate::EncodeChromaSubsampling::Yuv420 => EstimateArm::Zenravif420,
         }
     }
@@ -297,7 +299,7 @@ pub fn estimate_encode_for(
     let pixels = (width as u64).checked_mul(height as u64)?;
     let input = pixels.checked_mul(input_bpp as u64)?;
     let has_alpha = input_bpp == 4 || input_bpp == 8;
-    let high_depth = input_bpp >= 6;
+    let high_depth = input_bpp == 2 || input_bpp >= 6;
 
     let mut bpp = ENCODE_BPP * backend_subsampling_mem_factor(arm);
     if high_depth {
@@ -470,7 +472,7 @@ pub fn estimate_encode_threaded_for(
 /// `std::thread::available_parallelism()` (1 when unknown). An explicit
 /// `Some(n > 0)` request wins; `Some(0)` means "auto" (matches the native
 /// `EncoderConfig::threads` semantics where `None` = default pool).
-#[cfg(any(test, feature = "encode"))]
+#[cfg(any(test, any(feature = "encode-svt-only", feature = "encode-ravif")))]
 pub(crate) fn requested_or_default_threads(requested: Option<usize>) -> usize {
     match requested {
         Some(n) if n > 0 => n,
@@ -489,7 +491,10 @@ pub(crate) fn requested_or_default_threads(requested: Option<usize>) -> usize {
 // /proc/meminfo), so on macOS/Windows a `cargo clippy` lib-test build compiled
 // these and then failed `-D dead_code` on them. Gate on the conditions that
 // actually have a caller.
-#[cfg(any(feature = "encode", all(test, target_os = "linux")))]
+#[cfg(any(
+    any(feature = "encode-svt-only", feature = "encode-ravif"),
+    all(test, target_os = "linux")
+))]
 pub(crate) fn implicit_memory_budget() -> Option<u64> {
     detected_available_ram().map(|bytes| (bytes as f64 * 0.8) as u64)
 }
@@ -497,7 +502,10 @@ pub(crate) fn implicit_memory_budget() -> Option<u64> {
 /// Available RAM in bytes: Linux `MemAvailable` (kernel's estimate of memory
 /// usable without swapping). `None` elsewhere — macOS/Windows have no
 /// equally cheap equivalent, and a wrong guess is worse than no cap.
-#[cfg(any(feature = "encode", all(test, target_os = "linux")))]
+#[cfg(any(
+    any(feature = "encode-svt-only", feature = "encode-ravif"),
+    all(test, target_os = "linux")
+))]
 fn detected_available_ram() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -537,7 +545,7 @@ fn detected_available_ram() -> Option<u64> {
 ///   default.
 /// * `note` — human-readable record of any reduction (reductions are never
 ///   silent).
-#[cfg(any(test, feature = "encode"))]
+#[cfg(test)]
 pub(crate) fn fit_threads_to_budget(
     width: u32,
     height: u32,
@@ -545,6 +553,29 @@ pub(crate) fn fit_threads_to_budget(
     speed: u8,
     requested: Option<usize>,
     budget: Option<u64>,
+) -> (Option<usize>, Option<String>) {
+    fit_threads_to_budget_for(
+        width,
+        height,
+        input_bpp,
+        speed,
+        requested,
+        budget,
+        EstimateArm::default(),
+    )
+}
+
+/// Arm-aware [`fit_threads_to_budget`]: sizes the concurrency fit against the
+/// selected backend and subsampling arm (matching `estimate_encode_threaded_for`).
+#[cfg(any(test, any(feature = "encode-svt-only", feature = "encode-ravif")))]
+pub(crate) fn fit_threads_to_budget_for(
+    width: u32,
+    height: u32,
+    input_bpp: u8,
+    speed: u8,
+    requested: Option<usize>,
+    budget: Option<u64>,
+    arm: EstimateArm,
 ) -> (Option<usize>, Option<String>) {
     let Some(budget) = budget else {
         return (None, None);
@@ -555,7 +586,7 @@ pub(crate) fn fit_threads_to_budget(
     // and only begins moving once `n` drops below the tile bound.
     let mut n = start;
     loop {
-        match estimate_encode_threaded(width, height, input_bpp, speed, n) {
+        match estimate_encode_threaded_for(width, height, input_bpp, speed, n, arm) {
             // Dimension overflow: nothing to fit (the caller's own estimate
             // check sees the same `None` and skips; dimension caps handle it).
             None => return (None, None),
@@ -570,7 +601,7 @@ pub(crate) fn fit_threads_to_budget(
     if n == start {
         return (None, None);
     }
-    let over = estimate_encode_threaded(width, height, input_bpp, speed, n)
+    let over = estimate_encode_threaded_for(width, height, input_bpp, speed, n, arm)
         .is_some_and(|e| e.peak_memory_bytes_max > budget);
     let note = if over {
         format!(

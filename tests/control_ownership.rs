@@ -37,6 +37,9 @@ type Control = (&'static str, fn(EncoderConfig) -> EncoderConfig);
 /// Controls only zenravif implements.
 fn zenravif_controls() -> Vec<Control> {
     let v: Vec<Control> = vec![
+        ("with_palette_preference", |c| {
+            c.with_palette_preference(Some(zenavif::palette_gate::PalettePreference::Always))
+        }),
         ("with_qm(false)", |c| c.with_qm(false)),
         ("with_vaq", |c| c.with_vaq(true, 1.5)),
         ("with_still_image_tuning", |c| {
@@ -158,23 +161,57 @@ fn every_foreign_backend_refuses_owned_controls_on_every_entry_point() {
     );
 }
 
-/// Stored-but-unwired zenravif preferences are refused everywhere instead of
-/// being presented as enabled tools.
 #[test]
-fn unwired_preferences_are_refused_by_every_backend() {
+fn fast_tier_budgets_are_owned_by_zenravif_stills() {
     let pref = |c: EncoderConfig| {
-        c.with_palette_preference(Some(zenavif::palette_gate::PalettePreference::Always))
+        c.with_fast_tier_budgets(Some(zenavif::fast_heads::FastTierBudgets::default()))
     };
-    for backend in foreign_backends(Av1Backend::Zenav1Aom)
-        .into_iter()
-        .chain(cfg!(feature = "zenav1-aom-encode").then_some(Av1Backend::Zenav1Aom))
-    {
+    for backend in foreign_backends(Av1Backend::Zenravif) {
         let config = pref(base().backend(backend));
         assert!(!still(&config), "{backend:?} still");
-        if backend != Av1Backend::Zenav1Aom {
-            assert!(!animation(&config), "{backend:?} animation");
-        }
     }
-    assert!(!still(&pref(base())), "automatic still");
+    assert!(
+        still(&pref(base().backend(Av1Backend::Zenravif))),
+        "explicit still"
+    );
+    assert!(still(&pref(base())), "automatic still");
     assert!(!animation(&pref(base())), "automatic animation");
+}
+
+#[test]
+fn zenravif_palette_modes_change_the_primary_still_and_refuse_animation() {
+    use zenavif::palette_gate::PalettePreference;
+
+    let pixels = Img::new(
+        (0..96 * 96)
+            .map(|i| {
+                let value = [0, 90, 180, 255][((i * 37) ^ (i / 13) ^ (i / 96)) % 4];
+                Rgb::new(value, value, value)
+            })
+            .collect::<Vec<_>>(),
+        96,
+        96,
+    );
+    let config = base().backend(Av1Backend::Zenravif).threads(Some(1));
+    let still = |config: &EncoderConfig| {
+        zenavif::encode_rgb8(pixels.as_ref(), config, stop())
+            .unwrap()
+            .avif_file
+    };
+    let off = config
+        .clone()
+        .with_palette_preference(Some(PalettePreference::Off));
+    let always = config
+        .clone()
+        .with_palette_preference(Some(PalettePreference::Always));
+    assert!(still(&config) == still(&off));
+    assert!(animation(&off));
+    assert!(!animation(&always));
+    let still_with_palette = still(&always);
+    assert!(still_with_palette != still(&off));
+    if let Some(dir) = std::env::var_os("ZENAVIF_OPERATING_POINT_WITNESSES") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rav-palette-still.avif"), still_with_palette).unwrap();
+    }
 }

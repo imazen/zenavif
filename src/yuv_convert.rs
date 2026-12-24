@@ -19,7 +19,7 @@
 
 use archmage::prelude::*;
 use imgref::ImgVec;
-use rgb::{RGB8, Rgba};
+use rgb::{RGB8, Rgb, Rgba};
 
 /// Floor of a value that is already known to be **non-negative and finite**,
 /// returned as the integer pixel index plus the f32 fractional remainder.
@@ -1840,6 +1840,20 @@ pub(crate) trait ForwardPixel: Copy {
     /// recipe normalizes by it before projecting to the output depth.
     const MAX: f32;
     fn rgb_f32(self) -> (f32, f32, f32);
+    /// Exact integer RGB samples in 0..=255 (identity for 8-bit inputs,
+    /// nearest `(v + 128) / 257` for full-range 16-bit inputs).
+    #[cfg(feature = "encode-svt-only")]
+    fn rgb_u8_exact(self) -> (u8, u8, u8);
+    /// Exact integer RGB samples scaled to `bit_depth` (10 or 12 bits).
+    #[cfg(feature = "encode-svt-only")]
+    fn rgb_u16_scaled(self, bit_depth: u8) -> (u16, u16, u16);
+}
+
+#[cfg(feature = "encode-svt-only")]
+#[inline(always)]
+fn widen_u8_to_depth(v: u8, bit_depth: u8) -> u16 {
+    let max = (1u32 << bit_depth) - 1;
+    ((u32::from(v) * max + 127) / 255) as u16
 }
 
 impl ForwardPixel for RGB8 {
@@ -1847,6 +1861,20 @@ impl ForwardPixel for RGB8 {
     #[inline(always)]
     fn rgb_f32(self) -> (f32, f32, f32) {
         (self.r as f32, self.g as f32, self.b as f32)
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u8_exact(self) -> (u8, u8, u8) {
+        (self.r, self.g, self.b)
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u16_scaled(self, bit_depth: u8) -> (u16, u16, u16) {
+        (
+            widen_u8_to_depth(self.r, bit_depth),
+            widen_u8_to_depth(self.g, bit_depth),
+            widen_u8_to_depth(self.b, bit_depth),
+        )
     }
 }
 
@@ -1856,6 +1884,20 @@ impl ForwardPixel for Rgba<u8> {
     fn rgb_f32(self) -> (f32, f32, f32) {
         (self.r as f32, self.g as f32, self.b as f32)
     }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u8_exact(self) -> (u8, u8, u8) {
+        (self.r, self.g, self.b)
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u16_scaled(self, bit_depth: u8) -> (u16, u16, u16) {
+        (
+            widen_u8_to_depth(self.r, bit_depth),
+            widen_u8_to_depth(self.g, bit_depth),
+            widen_u8_to_depth(self.b, bit_depth),
+        )
+    }
 }
 
 impl ForwardPixel for rgb::Rgb<u16> {
@@ -1864,6 +1906,24 @@ impl ForwardPixel for rgb::Rgb<u16> {
     fn rgb_f32(self) -> (f32, f32, f32) {
         (self.r as f32, self.g as f32, self.b as f32)
     }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u8_exact(self) -> (u8, u8, u8) {
+        (
+            crate::convert::nearest_u8(self.r),
+            crate::convert::nearest_u8(self.g),
+            crate::convert::nearest_u8(self.b),
+        )
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u16_scaled(self, bit_depth: u8) -> (u16, u16, u16) {
+        (
+            crate::convert::scale_from_u16(self.r, bit_depth),
+            crate::convert::scale_from_u16(self.g, bit_depth),
+            crate::convert::scale_from_u16(self.b, bit_depth),
+        )
+    }
 }
 
 impl ForwardPixel for Rgba<u16> {
@@ -1871,6 +1931,24 @@ impl ForwardPixel for Rgba<u16> {
     #[inline(always)]
     fn rgb_f32(self) -> (f32, f32, f32) {
         (self.r as f32, self.g as f32, self.b as f32)
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u8_exact(self) -> (u8, u8, u8) {
+        (
+            crate::convert::nearest_u8(self.r),
+            crate::convert::nearest_u8(self.g),
+            crate::convert::nearest_u8(self.b),
+        )
+    }
+    #[cfg(feature = "encode-svt-only")]
+    #[inline(always)]
+    fn rgb_u16_scaled(self, bit_depth: u8) -> (u16, u16, u16) {
+        (
+            crate::convert::scale_from_u16(self.r, bit_depth),
+            crate::convert::scale_from_u16(self.g, bit_depth),
+            crate::convert::scale_from_u16(self.b, bit_depth),
+        )
     }
 }
 
@@ -1920,9 +1998,31 @@ impl FwdConsts {
             uv_span,
         }
     }
+
+    #[inline(always)]
+    fn color_codes(self, rgb: (f32, f32, f32), inv_max: f32, max: f32, center: f32) -> [u16; 3] {
+        let (r, g, b) = rgb;
+        let (r, g, b) = (r * inv_max, g * inv_max, b * inv_max);
+        let luma = self.kb.mul_add(b, self.kr.mul_add(r, self.kg * g));
+        let quantize = |v: f32| v.clamp(0.0, max).round_ties_even() as u16;
+        [
+            quantize(luma.mul_add(self.y_span, self.y_off)),
+            quantize(((b - luma) * self.inv_ub).mul_add(self.uv_span, center)),
+            quantize(((r - luma) * self.inv_vr).mul_add(self.uv_span, center)),
+        ]
+    }
 }
 
-/// Convert RGB(A)8 rows to YUV 4:2:0 planes (8-bit). `rgb` is
+/// Project full-range RGB16 to limited BT.601 codes for the packed raw-plane
+/// encoder. The caller owns any chroma subsampling.
+pub(crate) fn rgb16_to_limited_yuv(depth: u8) -> impl Fn(Rgb<u16>) -> [u16; 3] {
+    let c = FwdConsts::for_depth(YuvMatrix::Bt601, YuvRange::Limited, depth);
+    let max = ((1u32 << depth) - 1) as f32;
+    let center = (1u32 << (depth - 1)) as f32;
+    move |pixel| c.color_codes(pixel.rgb_f32(), 1.0 / 65535.0, max, center)
+}
+
+/// Convert RGB(A) rows to YUV 4:2:0 planes (8-bit). `rgb` is
 /// `rgb_stride`-strided in pixels; planes are tight (`width` /
 /// `ceil(width/2)` strides). The luma pass is a plain auto-vectorized
 /// loop; chroma is projected per-pixel in f32, box-averaged 2x2, then
@@ -1943,7 +2043,7 @@ fn rgbx_to_yuv420_kernel<P: ForwardPixel>(
     let _ = token;
     let c = FwdConsts::new(matrix, range);
     let cw = width.div_ceil(2);
-    let inv255 = 1.0 / 255.0;
+    let inv_max = 1.0 / P::MAX;
 
     // Per-pixel chroma rows for the current luma row pair (f32, pre-average).
     let mut u_rows = vec![0f32; 2 * width];
@@ -1959,9 +2059,9 @@ fn rgbx_to_yuv420_kernel<P: ForwardPixel>(
             let v_row = &mut v_rows[ri * width..][..width];
             for x in 0..width {
                 let (r, g, b) = src[x].rgb_f32();
-                let rn = r * inv255;
-                let gn = g * inv255;
-                let bn = b * inv255;
+                let rn = r * inv_max;
+                let gn = g * inv_max;
+                let bn = b * inv_max;
                 let yl = c.kb.mul_add(bn, c.kr.mul_add(rn, c.kg * gn));
                 y_out[x] = yl
                     .mul_add(c.y_span, c.y_off)
@@ -2000,13 +2100,14 @@ fn rgbx_to_yuv420_kernel<P: ForwardPixel>(
 /// quantize-then-widen would drop. Layout as the 8-bit kernel: `rgb` is
 /// `rgb_stride`-strided in pixels; planes are tight.
 #[magetypes(v4x, v4, v3, neon, wasm128, scalar)]
-fn rgbx_to_yuv420_u16_kernel<P: ForwardPixel>(
+fn rgbx_to_yuv_subsampled_u16_kernel<P: ForwardPixel>(
     token: Token,
     rgb: &[P],
     rgb_stride: usize,
     width: usize,
     height: usize,
     out_depth: u8,
+    row_step: usize,
     range: YuvRange,
     matrix: YuvMatrix,
     y_plane: &mut [u16],
@@ -2020,13 +2121,12 @@ fn rgbx_to_yuv420_u16_kernel<P: ForwardPixel>(
     let out_max = ((1u32 << out_depth) - 1) as f32;
     let uv_center = (1u32 << (out_depth - 1)) as f32;
 
-    let mut u_rows = vec![0f32; 2 * width];
-    let mut v_rows = vec![0f32; 2 * width];
+    let mut u_rows = vec![0f32; row_step * width];
+    let mut v_rows = vec![0f32; row_step * width];
 
-    for cy in 0..height.div_ceil(2) {
-        let y0 = 2 * cy;
-        let y1 = (y0 + 1).min(height - 1);
-        for (ri, y_pos) in [y0, y1].into_iter().enumerate() {
+    for cy in 0..height.div_ceil(row_step) {
+        for ri in 0..row_step {
+            let y_pos = (row_step * cy + ri).min(height - 1);
             let src = &rgb[y_pos * rgb_stride..][..width];
             let y_out = &mut y_plane[y_pos.min(height - 1) * width..][..width];
             let u_row = &mut u_rows[ri * width..][..width];
@@ -2050,8 +2150,15 @@ fn rgbx_to_yuv420_u16_kernel<P: ForwardPixel>(
         for k in 0..cw {
             let x0 = 2 * k;
             let x1 = (x0 + 1).min(width - 1);
-            let ua = 0.25 * (u_rows[x0] + u_rows[x1] + u_rows[width + x0] + u_rows[width + x1]);
-            let va = 0.25 * (v_rows[x0] + v_rows[x1] + v_rows[width + x0] + v_rows[width + x1]);
+            let average = |rows: &[f32]| {
+                if row_step == 2 {
+                    0.25 * (rows[x0] + rows[x1] + rows[width + x0] + rows[width + x1])
+                } else {
+                    0.5 * (rows[x0] + rows[x1])
+                }
+            };
+            let ua = average(&u_rows);
+            let va = average(&v_rows);
             u_out[k] = ua
                 .mul_add(c.uv_span, uv_center)
                 .clamp(0.0, out_max)
@@ -2065,7 +2172,7 @@ fn rgbx_to_yuv420_u16_kernel<P: ForwardPixel>(
 }
 
 /// RGB(A) of any source depth -> YUV 4:2:0 at `out_depth` bits (`u16`
-/// tight planes; see [`rgbx_to_yuv420_u16_kernel`]).
+/// tight planes; see [`rgbx_to_yuv_subsampled_u16_kernel`]).
 #[expect(clippy::too_many_arguments, reason = "plane-conversion entry point")]
 pub(crate) fn rgbx_to_yuv420_u16<P: ForwardPixel>(
     rgb: &[P],
@@ -2080,16 +2187,39 @@ pub(crate) fn rgbx_to_yuv420_u16<P: ForwardPixel>(
     v_plane: &mut [u16],
 ) {
     incant!(
-        rgbx_to_yuv420_u16_kernel::<P>(
-            rgb, rgb_stride, width, height, out_depth, range, matrix, y_plane, u_plane, v_plane
+        rgbx_to_yuv_subsampled_u16_kernel::<P>(
+            rgb, rgb_stride, width, height, out_depth, 2, range, matrix, y_plane, u_plane, v_plane
         ),
         [v4x, v4, v3, neon, wasm128, scalar]
     )
 }
 
-/// RGB8 -> YUV 4:2:0 (tight planes; see the kernel docs).
-pub(crate) fn rgb8_to_yuv420(
-    rgb: &[RGB8],
+/// RGB(A) to half-width, full-height chroma with one horizontal box per pair.
+#[cfg(feature = "zenav1-aom-encode")]
+#[expect(clippy::too_many_arguments, reason = "plane-conversion entry point")]
+pub(crate) fn rgbx_to_yuv422_u16<P: ForwardPixel>(
+    rgb: &[P],
+    rgb_stride: usize,
+    width: usize,
+    height: usize,
+    out_depth: u8,
+    range: YuvRange,
+    matrix: YuvMatrix,
+    y: &mut [u16],
+    u: &mut [u16],
+    v: &mut [u16],
+) {
+    archmage::incant!(
+        rgbx_to_yuv_subsampled_u16_kernel::<P>(
+            rgb, rgb_stride, width, height, out_depth, 1, range, matrix, y, u, v
+        ),
+        [v4, v3, neon, wasm128, scalar]
+    );
+}
+
+/// RGB(A) to 8-bit YUV 4:2:0 (tight planes; see the kernel docs).
+pub(crate) fn rgbx_to_yuv420<P: ForwardPixel>(
+    rgb: &[P],
     rgb_stride: usize,
     width: usize,
     height: usize,
@@ -2100,27 +2230,7 @@ pub(crate) fn rgb8_to_yuv420(
     v_plane: &mut [u8],
 ) {
     incant!(
-        rgbx_to_yuv420_kernel::<RGB8>(
-            rgb, rgb_stride, width, height, range, matrix, y_plane, u_plane, v_plane
-        ),
-        [v4x, v4, v3, neon, wasm128, scalar]
-    )
-}
-
-/// RGBA8 -> YUV 4:2:0 (alpha ignored; encode it as its own Cs400 plane).
-pub(crate) fn rgba8_to_yuv420(
-    rgb: &[Rgba<u8>],
-    rgb_stride: usize,
-    width: usize,
-    height: usize,
-    range: YuvRange,
-    matrix: YuvMatrix,
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
-) {
-    incant!(
-        rgbx_to_yuv420_kernel::<Rgba<u8>>(
+        rgbx_to_yuv420_kernel::<P>(
             rgb, rgb_stride, width, height, range, matrix, y_plane, u_plane, v_plane
         ),
         [v4x, v4, v3, neon, wasm128, scalar]
@@ -2157,36 +2267,22 @@ fn rgbx_to_yuv444_kernel<P: ForwardPixel>(
 ) {
     let _ = token;
     let c = FwdConsts::new(matrix, range);
-    let inv255 = 1.0 / 255.0;
+    let inv_max = 1.0 / P::MAX;
     for y_pos in 0..height {
         let src = &rgb[y_pos * rgb_stride..][..width];
         let y_out = &mut y_plane[y_pos * width..][..width];
         let u_out = &mut u_plane[y_pos * width..][..width];
         let v_out = &mut v_plane[y_pos * width..][..width];
         for x in 0..width {
-            let (r, g, b) = src[x].rgb_f32();
-            let rn = r * inv255;
-            let gn = g * inv255;
-            let bn = b * inv255;
-            let yl = c.kb.mul_add(bn, c.kr.mul_add(rn, c.kg * gn));
-            y_out[x] = yl
-                .mul_add(c.y_span, c.y_off)
-                .clamp(0.0, 255.0)
-                .round_ties_even() as u8;
-            u_out[x] = ((bn - yl) * c.inv_ub)
-                .mul_add(c.uv_span, 128.0)
-                .clamp(0.0, 255.0)
-                .round_ties_even() as u8;
-            v_out[x] = ((rn - yl) * c.inv_vr)
-                .mul_add(c.uv_span, 128.0)
-                .clamp(0.0, 255.0)
-                .round_ties_even() as u8;
+            [y_out[x], u_out[x], v_out[x]] = c
+                .color_codes(src[x].rgb_f32(), inv_max, 255.0, 128.0)
+                .map(|code| code as u8);
         }
     }
 }
 
 /// High-bit-depth twin of [`rgbx_to_yuv444_kernel`] (`u16`, `out_depth` 10 or
-/// 12). Mirrors [`rgbx_to_yuv420_u16_kernel`]'s depth handling: the source is
+/// 12). Mirrors [`rgbx_to_yuv_subsampled_u16_kernel`]'s depth handling: the source is
 /// normalized by its own full scale and quantized at the OUTPUT depth.
 #[magetypes(v4x, v4, v3, neon, wasm128, scalar)]
 fn rgbx_to_yuv444_u16_kernel<P: ForwardPixel>(
@@ -2213,23 +2309,8 @@ fn rgbx_to_yuv444_u16_kernel<P: ForwardPixel>(
         let u_out = &mut u_plane[y_pos * width..][..width];
         let v_out = &mut v_plane[y_pos * width..][..width];
         for x in 0..width {
-            let (r, g, b) = src[x].rgb_f32();
-            let rn = r * inv_max;
-            let gn = g * inv_max;
-            let bn = b * inv_max;
-            let yl = c.kb.mul_add(bn, c.kr.mul_add(rn, c.kg * gn));
-            y_out[x] = yl
-                .mul_add(c.y_span, c.y_off)
-                .clamp(0.0, out_max)
-                .round_ties_even() as u16;
-            u_out[x] = ((bn - yl) * c.inv_ub)
-                .mul_add(c.uv_span, uv_center)
-                .clamp(0.0, out_max)
-                .round_ties_even() as u16;
-            v_out[x] = ((rn - yl) * c.inv_vr)
-                .mul_add(c.uv_span, uv_center)
-                .clamp(0.0, out_max)
-                .round_ties_even() as u16;
+            [y_out[x], u_out[x], v_out[x]] =
+                c.color_codes(src[x].rgb_f32(), inv_max, out_max, uv_center);
         }
     }
 }
@@ -2279,6 +2360,62 @@ pub(crate) fn rgbx_to_yuv444_u16<P: ForwardPixel>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb16_to_eight_bit_444_preserves_midtones_and_studio_range() {
+        let pixels = [Rgb::new(32768u16, 32768, 32768), Rgb::new(65535, 0, 0)];
+        let (mut y, mut u, mut v) = ([0; 2], [0; 2], [0; 2]);
+        rgbx_to_yuv444(
+            &pixels,
+            2,
+            2,
+            1,
+            YuvRange::Limited,
+            YuvMatrix::Bt601,
+            &mut y,
+            &mut u,
+            &mut v,
+        );
+        assert_eq!(y, [126, 81]);
+        assert_eq!(u, [128, 90]);
+        assert_eq!(v, [128, 240]);
+    }
+
+    #[test]
+    fn limited_rgb16_matches_bt601_codes_in_packed_and_planar_paths() {
+        let pixels = [
+            Rgb::new(0u16, 0, 0),
+            Rgb::new(65535, 65535, 65535),
+            Rgb::new(65535, 0, 0),
+        ];
+        for depth in [8, 10, 12] {
+            let scale = 1 << (depth - 8);
+            let convert = rgb16_to_limited_yuv(depth);
+            let mut y = [0; 3];
+            let mut u = [0; 3];
+            let mut v = [0; 3];
+            rgbx_to_yuv444_u16(
+                &pixels,
+                3,
+                3,
+                1,
+                depth,
+                YuvRange::Limited,
+                YuvMatrix::Bt601,
+                &mut y,
+                &mut u,
+                &mut v,
+            );
+            assert_eq!(y[..2], [16 * scale, 235 * scale]);
+            assert_eq!(u[..2], [128 * scale; 2]);
+            assert_eq!(v, [128 * scale, 128 * scale, 240 * scale]);
+            assert_eq!(y[2], (81.481 * f64::from(scale)).round() as u16);
+            assert_eq!(u[2], (90.203 * f64::from(scale)).round() as u16);
+            for (idx, pixel) in pixels.into_iter().enumerate() {
+                assert_eq!(convert(pixel), [y[idx], u[idx], v[idx]]);
+            }
+        }
+    }
 
     /// `floor_nonneg_idx` must equal `(x.floor() as usize, x - x.floor())` for
     /// every non-negative finite input, including exact-integer boundaries.
@@ -2918,7 +3055,7 @@ mod tests {
             let mut yp = vec![0u8; w * h];
             let mut up = vec![0u8; cw * ch];
             let mut vp = vec![0u8; cw * ch];
-            rgb8_to_yuv420(&img, w, w, h, range, matrix, &mut yp, &mut up, &mut vp);
+            rgbx_to_yuv420(&img, w, w, h, range, matrix, &mut yp, &mut up, &mut vp);
 
             // Reference: same recipe, straight-line.
             let c = FwdConsts::new(matrix, range);
@@ -2987,7 +3124,7 @@ mod tests {
         let mut yp = vec![0u8; w * h];
         let mut up = vec![0u8; cw * ch];
         let mut vp = vec![0u8; cw * ch];
-        rgb8_to_yuv420(
+        rgbx_to_yuv420(
             &gray,
             w,
             w,
@@ -3366,7 +3503,7 @@ mod tests {
                     .collect();
                 let (mut yp, mut up, mut vp) =
                     (vec![0u8; w * h], vec![0u8; cw * ch], vec![0u8; cw * ch]);
-                rgb8_to_yuv420(
+                rgbx_to_yuv420(
                     &img,
                     w,
                     w,
@@ -3389,7 +3526,7 @@ mod tests {
                         a: 255,
                     })
                     .collect();
-                rgba8_to_yuv420(
+                rgbx_to_yuv420(
                     &imga,
                     w,
                     w,
@@ -3765,7 +3902,7 @@ mod tests {
             let matrix = YuvMatrix::Bt709;
             let (mut y8, mut u8p, mut v8p) =
                 (vec![0u8; w * h], vec![0u8; cw * ch], vec![0u8; cw * ch]);
-            rgb8_to_yuv420(&img8, w, w, h, range, matrix, &mut y8, &mut u8p, &mut v8p);
+            rgbx_to_yuv420(&img8, w, w, h, range, matrix, &mut y8, &mut u8p, &mut v8p);
             let (mut ya, mut ua, mut va) =
                 (vec![0u16; w * h], vec![0u16; cw * ch], vec![0u16; cw * ch]);
             rgbx_to_yuv420_u16(&img8, w, w, h, 10, range, matrix, &mut ya, &mut ua, &mut va);

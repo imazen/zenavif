@@ -5,14 +5,14 @@ The execution router selects and runs a supported backend. It currently has
 preferred backend, otherwise uses a deterministic capability fallback: the
 first of zenav1-svt, zenav1-aom, zenravif that supports the request. That
 order comes from an exploratory probe, `benchmarks/backend_probe_2026-10-15.md`.
-zenav1-svt and zenav1-aom tie on bytes, and zenravif needs 14–18% more. A
-12-bit request therefore falls from zenav1-svt to zenav1-aom. Explicit
-selection and `SvtParity` never fall back after a refusal or encoder error.
+A 12-bit still can use zenav1-svt under the Zen policy. A 4:2:2 request
+requires zenav1-aom. Explicit selection and `SvtParity` never fall back
+after a refusal or encoder error.
 
 ## Inputs and settings
 
-`backend_router::StillInput` distinguishes RGB8, RGBA8, RGB16, RGBA16 and Gray8.
-Gray8 requires `encode-mono`; there is no Gray16 pixel entry point. Legacy
+`backend_router::StillInput` distinguishes RGB8, RGBA8, RGB16, RGBA16,
+Gray8 and Gray16. The grayscale entry points require `encode-mono`. Legacy
 `PlanInput` converts to its corresponding RGB/RGBA kind without a breaking
 field addition. `query_still_backends`, `validate_still_input` and
 `resolve_route` accept either type. `ResolvedRoute::input_kind` retains the
@@ -35,29 +35,49 @@ let route = EncoderConfig::new()
 # Ok::<(), zenavif::backend_router::RouteError>(())
 ```
 
-Effort is checked and currently maps to native buckets, including SVT -1. It is
-not fractional adaptive search or a portable time budget. Explicit SVT tools
-and grain cannot move to another backend. Primary grayscale honors its selected
-native preset; auxiliary alpha retains the documented wrapper speed mapping.
+Normalized route effort selects a preset bucket. To name an exact preset,
+apply `zencodec::encode::Effort::codec_specific(preset)` through
+`AvifEncoderConfig` or `EncodeParams`. The exact SVT dial is -3 through 9.
+Mainline parity starts at -1. Discover both wrapper and exact native efforts
+through `supported_efforts()`. SVT -3 and -2 select Ratchet under Zen policy.
+Primary grayscale honors the signed native preset. Auxiliary alpha uses
+the wrapper speed. Exact requests choose the nearest wrapper preset with
+ties toward slower effort.
 
-`EncoderConfig::with_svt_film_grain(SvtFilmGrainConfig)` exposes the translated
-C model/denoiser or supplied `SvtFilmGrainTable`. Grain applies to the primary
-4:2:0 color stream, including 10-bit color, while alpha remains ungrained.
-Validation checks parameter bounds before allocating or encoding. Monochrome
-refuses grain. Mainline parity permits C grain on its supported color path. The legacy
-`SvtParams::tune` slot 5 means FilmGrain in this adapter, while C slot 5 means
-VMAF and rejects all-intra. `SvtParity` refuses that collision; it does not
-silently reinterpret the tune number.
+Resolve an operating point for the actual pixel layout and dimensions before
+ranking or encoding. `AvifCustomParams` carries the backend, coded format,
+SVT tuning and Zenravif palette choice. A receipt can reapply its parameters
+to its encoder template and retain both SVT speed controls.
+`ResolvedRoute::resolved_fingerprint` and the shared operating point use
+the same input-specific alias rules. Compare them within one build and image.
+Use the portable replay key below for persisted cache identity.
+
+The `auto-tune` bake consumer accepts `native=-3` or other exact native
+efforts in cell labels. Use `palette=off`, `palette=auto` or `palette=always`
+on Zenravif still cells. The consumer checks the actual input against the
+resolved settings and collapses equivalent candidates. Native cells with
+a time budget need a time prediction. The existing bake contract uses
+Zensim targets. SSIMULACRA2 alignment and a wall-time deadline require
+training and live verification for that metric and machine.
+
+`EncoderConfig::with_svt_film_grain(SvtFilmGrainConfig)` exposes the C
+model and denoiser or a supplied `SvtFilmGrainTable` on supported 8/10-bit
+4:2:0 primary color. The auxiliary alpha image retains independent coding.
+`SvtTune` exposes VQ, PSNR, SSIM, StillImage (IQ), MS-SSIM, VMAF and Ratchet
+FilmGrain. VMAF is tune 5, which C parity refuses for all-intra stills.
+Tune 6 selects Ratchet's FilmGrain rate-distortion mode. Grain signaling
+uses the separate film-grain configuration.
 
 ## Portable replay and cache keys
 
 Enable `routing-replay`. A route provides:
 
-- `to_replay_json(implementation_id)` — complete version-1 record of config,
+- `to_replay_json(implementation_id)` — complete schema-3 record of config,
   metadata/gain-map bytes, input kind/dimensions, policy, selection, effort,
   reference, native preset, enhancements and grain parameters.
 - `ResolvedRoute::from_replay_json(json, implementation_id)` — restores the
   stored backend/configuration and revalidates support without rerouting.
+  Schema-2 records use defaults for the new fields.
 - `cache_key(implementation_id, pixel_digest)` — SHA-256 of the canonical
   record and caller-supplied SHA-256 of logical pixel samples. Exclude row
   padding from the pixel digest; include all channels and precision bits.
@@ -86,6 +106,22 @@ same bytes; the existing sweep fingerprint remains a separate alias reducer.
 
 This table describes wrapper support, not everything the raw codecs can do.
 
+### AOM still controls
+
+`EncoderConfig::with_aom_tuning` and `AvifCustomParams::with_aom_tuning`
+accept an `AomStillTuning` bundle. The PSNR default, IQ and SSIMULACRA2
+are selectable. Palette and intra-block copy are independent switches.
+The optional screen trial can use AOM's detector margin or a nomination
+from the caller. It adds search work. Candidate selection should charge
+that work to the same encode budget.
+
+The AOM still path accepts 4:2:2 YCbCr at 8, 10 and 12 bits. RGB identity
+uses 4:4:4. Fixed-denominator superres requires lossy PSNR tuning and
+disables restoration on the color item. A supplied `AomFilmGrainTable`
+applies to the primary item. Auxiliary alpha keeps its own settings.
+Premultiplied output associates color before coding and signals that
+association. Source-exact RGBA uses unassociated alpha.
+
 **The zenav1-aom column is asserted, not maintained by hand.** Its rows are the
 capabilities `tests/aom_roundtrip_loss.rs` sweeps: `the_support_query_agrees
 _with_the_encode_path` (72 config x input pairs) and `the_router_query_agrees
@@ -100,31 +136,43 @@ configuration whose `colr` box it fills with it.
 
 | Requirement | zenravif | zenav1-svt | zenav1-aom |
 |---|---|---|---|
-| RGB8 / RGB16 | Yes; deep input uses identity RGB/4:4:4 | Yes, 4:2:0 | Yes, 4:4:4 or 4:2:0 |
+| RGB8 / RGB16 | Yes, according to input and coded format | Yes, 4:2:0 or 4:4:4 | Yes, 4:4:4, 4:2:2 or 4:2:0 |
 | RGBA8 / RGBA16 | Yes | Yes | Yes; auxiliary Cs400 full-range alpha item referenced by `auxl` |
-| Gray8 | Yes | Yes, including selected native -1 | Yes; full-range input now converted to the coded studio range |
-| Coded depth | 8/10 through this adapter | 8/10 | 8/10/12 color; 8 mono |
-| Color subsampling | 4:4:4 / 4:2:0 where input/model permit | 4:2:0 | 4:4:4 / 4:2:0; raw codec also has 4:2:2 |
-| Pixel range | Existing zenravif model/range validation | Full | Full or limited; identity and lossless force full |
-| Explicit conversion matrix | Existing zenravif path | BT.601 color; unspecified mono | BT.601 color; identity (CICP 0) under the RGB model at 4:4:4; unspecified mono |
+| Gray8 / Gray16 | Yes | Yes, including native -3 and -2 with default monochrome tools | Yes, with luma mapped to coded range |
+| Coded depth | 8/10/12 where input/model permit | 8/10/12 under Zen policy, subject to preset and tool support | 8/10/12 color and mono |
+| Color subsampling | 4:4:4 / 4:2:0 where input/model permit | 4:4:4 / 4:2:0, with policy and preset constraints | 4:4:4 / 4:2:2 / 4:2:0 |
+| Pixel range | Existing zenravif model/range validation | Full or limited YCbCr | Full or limited; identity and lossless force full |
+| Explicit conversion matrix | Existing zenravif path | BT.601 color, full-range RGB identity at 4:4:4, unspecified mono | BT.601 color; identity (CICP 0) under the RGB model at 4:4:4; unspecified mono |
 | ICC + explicit nclx | Owner muxer behavior | Both retained independently | Both retained independently |
 | Transfer codes represented by shared muxer | Owner mapping | Full represented set 1/2/4–18 | Full represented set 1/2/4–18 |
 | Exif/XMP, rotation/mirror, CLLI/mastering display | Existing paths | Existing paths, replayed | Existing paths, replayed |
-| Source-lossless / gain map | Existing supported formats | Source-lossless refused by RGB adapter; gain-map still-image byte carry supported | Lossless: yes, at 4:4:4 + RGB/identity + full range (measured bit-exact round trip); gain map: still-image byte carry |
-| C film-grain model or table | No exposed route requirement | Wired for primary color | No exposed wrapper control |
+| Source-lossless / gain map | Existing supported formats | Exact at coded precision for full-range 4:4:4 RGB identity or grayscale with unassociated alpha. Still gain-map byte carry supported | Lossless: yes, at 4:4:4 + RGB/identity + full range (measured bit-exact round trip); gain map: still-image byte carry |
+| C film-grain model or table | No exposed route requirement | Wired for primary color | Supplied primary table |
 | SvtParity / named C reference | Refused | Supported policy, subject to tracked parity divergences | Refused |
-| Explicit Zen SVT enhancements | Refused | Opt-in, research tip only | Refused |
-| Palette / fast-tier recommendation overrides | Not forwarded by pinned owner; explicitly refused | Refused | Refused |
+| Explicit Zen SVT enhancements | Refused | Opt-in, validated for policy, depth and subsampling | Refused |
+| Zenravif palette override | Off, Auto or Always for stills | Refused | Refused |
+| Zenravif fast-tier budgets | Primary lossy stills | Refused | Refused |
 | Portable replay/cache identity | Yes with pinned build/threads | Yes, including native/reference/grain | Yes with pinned build/threads |
 | Measured optimality report | Not exposed | Uncalibrated | Not exposed |
 
-Unsupported matrices/primaries and foreign backend controls now fail explicitly,
-rather than being accepted and ignored. The existing automatic picker now
-attaches only its live quality/speed controls. Palette/fast-tier recommendation
-helpers, models and research remain available; enabling their output requires
-owner passthrough and measured wiring, not merely storing the enum values.
+Unsupported matrices, primaries and foreign backend controls fail explicitly.
+The existing automatic picker attaches its live quality and speed controls.
+Palette recommendations can be applied explicitly to Zenravif stills.
+Qualify each recommendation against the intended metric and time budget
+before enabling it in a deployment bake.
 
 ## Corrections and verification
+
+For packed integer still input, the source descriptor's narrow range controls
+sample normalization before encoding. An explicit `EncodePixelRange` controls
+the coded range. When no output range is specified, narrow input defaults to
+limited coded range. The adapter retains full-range alpha. Zenravif's wide
+limited-range path codes YCbCr, and its wide full-range path codes GBR.
+
+The model-backed tuner checks input support and the requested time budget
+before collapsing equivalent operating points. For aliases that fit, it
+uses the lowest estimated runtime. An unmeasured cell cannot satisfy a
+time budget. These estimates do not guarantee a deadline.
 
 The AOM Gray8 regression was reproduced before correction: input 16 displayed
 as 0. The adapter now maps full-range Gray8 to 16..235 luma, matching the stream's
@@ -156,10 +204,11 @@ cargo test --features routing-replay --test resolved_routing
 cargo test -p zenavif-serialize --lib
 ```
 
-Remaining backend functionality is explicit: Gray16, wider AOM wrapper formats,
-AOM alpha/gain-map/lossless controls, the full SVT HDR-fork/superres/video wrapper
-surface, palette/fast-tier owner passthrough, and corpus-calibrated adaptive
-search/routing. The SVT source audit and native10 deferred-cell manifest live in
+`SvtTuning::superres` exposes the native horizontal scaler for lossy 4:2:0.
+The port constrains loop restoration and 10-bit denoising combinations.
+The wider HDR-fork and video surface, and rate and runtime calibration, are
+tracked separately.
+The SVT source audit and native10 deferred-cell manifest live in
 `zenav1-svt/rust/docs/API-SUPPORT-AUDIT-2026-09-08.md` and
 `deferred-native10-parity.json`. AOM implementation work remains coordinated in
 [zenav1-aom #16](https://github.com/imazen/zenav1-aom/issues/16).

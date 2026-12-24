@@ -1,4 +1,4 @@
-//! Wire format v1. Configuration fields are exhaustive: adding an EncoderConfig
+//! Wire format v3. Configuration fields are exhaustive: adding an EncoderConfig
 //! field without adding it here fails compilation, rather than losing it on replay.
 use super::*;
 use crate::encoder::*;
@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 macro_rules! stored_config {
-    ($( $(#[$cfg:meta])* $name:ident: $ty:ty $(=> $adapter:literal)?, )*) => {
+    ($( $(#[$cfg:meta])* $name:ident: $ty:ty $(=> $adapter:literal)? $(; $default:ident)?, )*) => {
         #[derive(Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct StoredConfig { $( $(#[$cfg])* $(#[serde(with = $adapter)])? $name: $ty, )* }
+        struct StoredConfig { $( $(#[$cfg])* $(#[serde(with = $adapter)])? $(#[serde($default)])? $name: $ty, )* }
         impl From<EncoderConfig> for StoredConfig {
             fn from(value: EncoderConfig) -> Self {
                 // A stored route has a resolved backend; replay keeps it strict.
@@ -27,20 +27,26 @@ macro_rules! stored_config {
 }
 stored_config! {
     backend: Av1Backend,
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     svt_route_policy: Option<svtav1::avif::EncodingPolicy> => "svt_policy",
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     svt_route_preset: Option<svtav1::avif::NativePreset> => "svt_preset",
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     svt_route_enhancements: svtav1::avif::ZenEnhancements => "svt_enhancements",
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     svt_film_grain: SvtFilmGrainConfig => "svt_grain",
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     svt_fast_decode: svtav1::avif::FastDecode => "svt_fast_decode",
     quality: f32,
     speed: u8,
     #[cfg(feature = "zenav1-aom-encode")]
     aom_disable_restoration: Option<bool>,
+    #[cfg(feature = "zenav1-aom-encode")]
+    aom_tuning: crate::AomStillTuning; default,
+    #[cfg(feature = "zenav1-aom-encode")]
+    aom_disable_cdef: bool; default,
+    #[cfg(feature = "zenav1-aom-encode")]
+    aom_film_grain: Option<Box<SvtFilmGrainTable>> => "aom_grain"; default,
     alpha_quality: Option<f32>,
     bit_depth: EncodeBitDepth,
     color_model: EncodeColorModel,
@@ -101,7 +107,7 @@ stored_config! {
     fast_tier_budgets: Option<crate::fast_heads::FastTierBudgets>,
     #[cfg(any(feature = "two-pass-butteraugli", feature = "two-pass-zensim"))]
     sb_q_scale: Option<Box<[f32]>>,
-    #[cfg(any(feature = "zenav1-svt", feature = "__expert"))]
+    #[cfg(any(feature = "encode-svt-only", feature = "__expert"))]
     svt: crate::svt_params::SvtParams,
 }
 #[derive(Serialize, Deserialize)]
@@ -122,7 +128,7 @@ fn features() -> Vec<String> {
     [
         ("encode-imazen", cfg!(feature = "encode-imazen")),
         ("encode-mono", cfg!(feature = "encode-mono")),
-        ("zenav1-svt", cfg!(feature = "zenav1-svt")),
+        ("zenav1-svt", cfg!(feature = "encode-svt-only")),
         ("zenav1-aom-encode", cfg!(feature = "zenav1-aom-encode")),
         ("__expert", cfg!(feature = "__expert")),
         (
@@ -155,7 +161,7 @@ fn validate_portable(config: &EncoderConfig, id: &str) -> Result<(), RouteError>
     if !config.vaq_strength.is_finite() || config.seg_boost.is_some_and(|v| !v.is_finite()) {
         return Err(error("non-finite encoder controls cannot be replayed"));
     }
-    #[cfg(any(feature = "zenav1-svt", feature = "__expert"))]
+    #[cfg(any(feature = "encode-svt-only", feature = "__expert"))]
     if !config.svt.ac_bias.is_finite() {
         return Err(error("non-finite SVT bias cannot be replayed"));
     }
@@ -184,12 +190,12 @@ impl ResolvedRoute {
     pub fn to_replay_json(&self, implementation_id: &str) -> Result<String, RouteError> {
         validate_portable(&self.config, implementation_id)?;
         self.config.validate_still_input(self.source)?;
-        #[cfg(not(all(feature = "zenav1-svt", feature = "__expert")))]
+        #[cfg(not(all(feature = "encode-svt-only", feature = "__expert")))]
         let requested_enhancements = 0;
-        #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
+        #[cfg(all(feature = "encode-svt-only", feature = "__expert"))]
         let requested_enhancements = enhancement_bits(self.request.svt_enhancements);
         serde_json::to_string(&Replay {
-            schema: 2,
+            schema: 3,
             implementation_id: implementation_id.into(),
             features: features(),
             config: self.config.clone().into(),
@@ -205,7 +211,7 @@ impl ResolvedRoute {
     /// Restore and revalidate the stored backend; never resolve a new selection.
     pub fn from_replay_json(json: &str, implementation_id: &str) -> Result<Self, RouteError> {
         let record: Replay = serde_json::from_str(json).map_err(error)?;
-        if record.schema != 2 {
+        if !matches!(record.schema, 2 | 3) {
             return Err(error("unsupported route replay schema"));
         }
         if record.implementation_id != implementation_id || record.features != features() {
@@ -219,16 +225,16 @@ impl ResolvedRoute {
             .with_policy(record.policy)
             .with_backend(record.selection);
         request.effort = record.effort.map(Effort::new).transpose()?;
-        #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
+        #[cfg(all(feature = "encode-svt-only", feature = "__expert"))]
         {
             request.svt_enhancements = enhancements_from_bits(record.requested_enhancements)?;
         }
-        #[cfg(not(all(feature = "zenav1-svt", feature = "__expert")))]
+        #[cfg(not(all(feature = "encode-svt-only", feature = "__expert")))]
         {
             if record.requested_enhancements != 0 {
                 return Err(error("SVT enhancements unavailable"));
             }
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(feature = "encode-svt-only")]
             if enhancement_bits(config.svt_route_enhancements) != 0 {
                 return Err(error("SVT enhancements unavailable"));
             }
@@ -244,13 +250,13 @@ impl ResolvedRoute {
                 {
                     return Err(error("stored route violates strict SVT parity policy"));
                 }
-                #[cfg(feature = "zenav1-svt")]
+                #[cfg(feature = "encode-svt-only")]
                 if config.svt_route_policy
                     != Some(svtav1::avif::EncodingPolicy::SvtParity(reference.svt()))
                 {
                     return Err(error("stored route reference conflicts with policy"));
                 }
-                #[cfg(not(feature = "zenav1-svt"))]
+                #[cfg(not(feature = "encode-svt-only"))]
                 {
                     let _ = reference;
                     return Err(error("SVT parity unavailable"));
@@ -258,7 +264,7 @@ impl ResolvedRoute {
             }
             StillPolicy::Zen =>
             {
-                #[cfg(feature = "zenav1-svt")]
+                #[cfg(feature = "encode-svt-only")]
                 if config.svt_route_policy.is_some() {
                     return Err(error("stored route policy conflicts with configuration"));
                 }
@@ -268,7 +274,7 @@ impl ResolvedRoute {
             if config.speed != 10 - (effort.value() * 9.0).floor() as u8 {
                 return Err(error("stored speed conflicts with requested effort"));
             }
-            #[cfg(feature = "zenav1-svt")]
+            #[cfg(feature = "encode-svt-only")]
             if config.svt_route_preset
                 != Some(
                     svtav1::avif::Effort::new(effort.value())
@@ -281,7 +287,7 @@ impl ResolvedRoute {
                 ));
             }
         }
-        #[cfg(all(feature = "zenav1-svt", feature = "__expert"))]
+        #[cfg(all(feature = "encode-svt-only", feature = "__expert"))]
         if enhancement_bits(request.svt_enhancements)
             & !enhancement_bits(config.svt_route_enhancements)
             != 0
@@ -328,13 +334,13 @@ impl ResolvedRoute {
         Ok(hash.finalize().into())
     }
 }
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 fn enhancement_bits(set: svtav1::avif::ZenEnhancements) -> u8 {
     use svtav1::avif::ZenEnhancement;
     u8::from(set.contains(ZenEnhancement::AomScreenTools))
         | (u8::from(set.contains(ZenEnhancement::DeepSearch)) << 1)
 }
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 fn enhancements_from_bits(bits: u8) -> Result<svtav1::avif::ZenEnhancements, RouteError> {
     use svtav1::avif::ZenEnhancement;
     if bits & !3 != 0 {
@@ -349,7 +355,7 @@ fn enhancements_from_bits(bits: u8) -> Result<svtav1::avif::ZenEnhancements, Rou
     }
     Ok(set)
 }
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 mod svt_enhancements {
     use super::*;
     pub fn serialize<S: serde::Serializer>(
@@ -364,7 +370,7 @@ mod svt_enhancements {
         enhancements_from_bits(u8::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 mod svt_fast_decode {
     use super::*;
     pub fn serialize<S: serde::Serializer>(
@@ -390,7 +396,7 @@ mod svt_fast_decode {
         }
     }
 }
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 mod svt_preset {
     use super::*;
     pub fn serialize<S: serde::Serializer>(
@@ -410,7 +416,7 @@ mod svt_preset {
             .transpose()
     }
 }
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 mod svt_policy {
     use super::*;
     pub fn serialize<S: serde::Serializer>(
@@ -451,14 +457,14 @@ mod svt_policy {
     }
 }
 
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 mod svt_grain {
     use super::*;
     macro_rules! table {
         ($( $field:ident: $ty:ty, )*) => {
             #[derive(Serialize, Deserialize)]
             #[serde(deny_unknown_fields)]
-            struct Table { $( $field: $ty, )* }
+            pub(super) struct Table { $( $field: $ty, )* }
             impl From<SvtFilmGrainTable> for Table {
                 fn from(value: SvtFilmGrainTable) -> Self {
                     let SvtFilmGrainTable { $( $field, )* } = value;
@@ -544,5 +550,25 @@ mod svt_grain {
             .validate_configuration()
             .map_err(serde::de::Error::custom)?;
         Ok(config)
+    }
+}
+
+#[cfg(feature = "zenav1-aom-encode")]
+mod aom_grain {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(
+        value: &Option<Box<SvtFilmGrainTable>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .as_deref()
+            .cloned()
+            .map(svt_grain::Table::from)
+            .serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Box<SvtFilmGrainTable>>, D::Error> {
+        Ok(Option::<svt_grain::Table>::deserialize(d)?.map(|table| Box::new(table.into())))
     }
 }

@@ -65,12 +65,18 @@ pub use auto_tune::{AutoTuneError, AutoTuneOptions, QualityTarget};
 /// measured-default implementation a consumer can integrate against
 /// before a bake exists.
 /// Backend-owned configuration support and still-image routing.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub mod backend_router;
 
-#[cfg(all(feature = "auto-tune", feature = "encode"))]
+#[cfg(all(
+    feature = "auto-tune",
+    any(feature = "encode-svt-only", feature = "encode-ravif")
+))]
 pub mod backend_tuner;
-#[cfg(all(feature = "auto-tune", feature = "encode"))]
+#[cfg(all(
+    feature = "auto-tune",
+    any(feature = "encode-svt-only", feature = "encode-ravif")
+))]
 pub use backend_tuner::{
     AllowedBackends, AvifTune, AvifTuner, AvifTuning, StubTuner, TuneRequest, TuneSource,
 };
@@ -86,34 +92,34 @@ mod decoder;
 mod decoder_managed;
 /// AVIF quality estimation and re-encoding recommendations.
 pub mod detect;
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 mod encode_fingerprint;
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 mod encode_plan;
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 mod encoder;
 #[cfg(feature = "zenav1-aom-encode")]
 mod encoder_aom;
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 mod encoder_svt_rs;
 mod error;
 #[cfg(feature = "media")]
 pub mod media;
 /// Deterministic zenanalyze palette gate (FEATURE_HINTS §E rule 1).
 #[doc(hidden)]
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub mod palette_gate;
 mod pixel;
 #[doc(hidden)]
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub use palette_gate::PalettePreference;
 /// Per-image fast-tier budget heads (FEATURE_HINTS §E heads 2+3 — the
 /// FAST_TIER_PARITY P2 tx/partition budget rules).
 #[doc(hidden)]
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub mod fast_heads;
 #[doc(hidden)]
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub use fast_heads::{FastTierBudgets, PartitionBudget, TxBudget};
 #[cfg(feature = "__expert")]
 pub mod expert;
@@ -136,7 +142,7 @@ mod strip_convert;
 /// re-exported as `expert::SvtParams` behind `__expert`. Gated on
 /// the two features that consume it: the svt-rs encode seam and the
 /// `__expert` sweep planner. Both imply `encode`.
-#[cfg(any(feature = "zenav1-svt", feature = "__expert"))]
+#[cfg(any(feature = "encode-svt-only", feature = "__expert"))]
 mod svt_params;
 /// Budgeted sweep-plan construction over the encoder knob space
 /// (calibration tooling; unstable like everything behind `__expert`).
@@ -201,17 +207,17 @@ pub(crate) mod yuv_convert_libyuv_simd;
 // #[cfg(feature = "zennode")]
 // pub mod zennode_defs;
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 use crate::pixel::PixelBufExt as _;
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 use crate::pixel::PixelFormatExt as _;
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 use whereat::at;
 
 pub use codec::{
     AvifAnimationFrameDecoder, AvifDecodeJob, AvifDecoder as AvifZenDecoder, AvifDecoderConfig,
 };
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub use codec::{
     AvifAnimationFrameEncoder, AvifCustomParams, AvifEncodeJob, AvifEncoder, AvifEncoderConfig,
     AvifRowEncoder,
@@ -221,19 +227,17 @@ pub use decode_av1::decode_av1_obu;
 // DECODE-BENCH FORK: raw-OBU decode-to-YUV seam + second backend (zenav1-aom).
 /// The owned cancellation token the encode entry points take
 /// (`StopToken::new(Unstoppable)` when not needed).
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub use almost_enough::StopToken;
 pub use decode_av1::{DecodeBackend, DecodedYuv, decode_av1_obu_yuv, decode_av1_obu_yuv_with};
 #[cfg(feature = "unsafe-asm")]
 pub use decoder::AvifDecoder;
 pub use decoder_managed::{AnimationDecoder, ManagedAvifDecoder};
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub use encode_plan::{
     EncodePlan, PlanInput, SpeedDerived, TilesResolution, quality_for_quantizer,
 };
-#[cfg(feature = "encode-mono")]
-pub use encoder::encode_gray8;
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub use encoder::{
     AnimationFrame, AnimationFrame16, AnimationFrameRgba, AnimationFrameRgba16, Av1Backend,
     EncodeAlphaMode, EncodeBitDepth, EncodeChromaSubsampling, EncodeColorModel, EncodePixelRange,
@@ -243,6 +247,8 @@ pub use encoder::{
     encode_animation_rgba8_timed, encode_animation_rgba16, encode_animation_rgba16_timed,
     encode_rgb8, encode_rgb16, encode_rgba8, encode_rgba16,
 };
+#[cfg(feature = "encode-mono")]
+pub use encoder::{encode_gray8, encode_gray16};
 pub use enough::{Stop, StopReason, Unstoppable};
 pub use error::{Error, Result};
 pub use image::{
@@ -252,8 +258,15 @@ pub use image::{
     ImageInfo, ImageMirror, ImageRotation, MasteringDisplayColourVolume, MatrixCoefficients,
     PixelAspectRatio, TransferCharacteristics,
 };
-#[cfg(feature = "zenav1-svt")]
+#[cfg(feature = "encode-svt-only")]
 pub use svt_params::{SvtTune, SvtTuning};
+#[cfg(feature = "zenav1-aom-encode")]
+mod aom_tuning;
+#[cfg(feature = "zenav1-aom-encode")]
+pub use aom_tuning::{AomScreenTrial, AomStillTuning, AomTune};
+/// Supplied AV1 film-grain parameters for the AOM primary image item.
+#[cfg(feature = "zenav1-aom-encode")]
+pub use backend_router::SvtFilmGrainTable as AomFilmGrainTable;
 pub use validation::ValidationError;
 pub use zenpixels::PixelBuf;
 
@@ -352,7 +365,7 @@ pub fn decode_animation_with(
 /// let encoded = zenavif::encode(&image).unwrap();
 /// std::fs::write("output.avif", &encoded.avif_file).unwrap();
 /// ```
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub fn encode(image: &PixelBuf) -> Result<EncodedImage> {
     encode_with(
         image,
@@ -366,7 +379,7 @@ pub fn encode(image: &PixelBuf) -> Result<EncodedImage> {
 /// Supports Rgb8, Rgba8, Rgb16, and Rgba16 pixel formats. Returns
 /// [`Error::UnsupportedOperation`] (with [`zencodec::UnsupportedOperation::PixelFormat`])
 /// for grayscale (and any other unhandled) inputs.
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub fn encode_with(
     image: &PixelBuf,
     config: &EncoderConfig,

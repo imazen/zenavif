@@ -1243,6 +1243,7 @@ impl SweepCell {
             match plan.chroma_subsampling {
                 EncodeChromaSubsampling::Yuv444 => 0.0,
                 EncodeChromaSubsampling::Yuv420 => 1.0,
+                EncodeChromaSubsampling::Yuv422 => 2.0,
             },
             match plan.pixel_range {
                 EncodePixelRange::Full => 0.0,
@@ -2327,7 +2328,7 @@ mod tests {
     /// all land on preset 9 (C remaps all-intra presets above M9 down to
     /// M9). MEASURED byte-identical, not merely asserted: zenmetrics
     /// `benchmarks/avif_sweep_permutation_retrofit_2026-09-01.md` §3.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn svt_speed_dial_merges_the_m9_class() {
         let plan = SweepBuilder::new(
@@ -2364,7 +2365,7 @@ mod tests {
     /// the lossy dial away from QP 0 / lossless), so they are ONE encode.
     /// MEASURED in the live sweep ledger: 28 identical-`output_sha`
     /// groups, every one of them exactly {98, 100} at a fixed speed.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn svt_quality_98_and_100_are_one_cell() {
         let mut axes = SweepAxes::svt_speed_dense();
@@ -2382,7 +2383,7 @@ mod tests {
 
     /// A zenravif cell and an svt-rs cell at the same (speed, q) must
     /// NEVER merge: their bitstreams share nothing.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn svt_and_zenravif_never_merge() {
         let a = config_from_cell_id("s4-420", 50.0).unwrap();
@@ -2393,7 +2394,7 @@ mod tests {
     /// Without the feature there is no svt-rs encode, so the planner must
     /// REPORT every svt stratum as invalid rather than emit a cell that
     /// cannot be executed.
-    #[cfg(not(feature = "zenav1-svt"))]
+    #[cfg(not(feature = "encode-svt-only"))]
     #[test]
     fn svt_strata_are_reported_invalid_without_the_feature() {
         let plan = SweepBuilder::new(
@@ -2415,7 +2416,7 @@ mod tests {
     /// The default knob set must be inert: an svt-rs cell that carries it
     /// fingerprints exactly as it did before the axis existed, because the
     /// fingerprint hashes the knobs only when they deviate.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn default_svt_knobs_do_not_move_svt_fingerprints() {
         let plain = config_from_cell_id("s4-svt-420", 50.0).unwrap();
@@ -2430,7 +2431,7 @@ mod tests {
     /// there must fingerprint apart (else the planner and zenmetrics' dedup
     /// merge distinct encodes), and its `-cq<u>.<v>` token must round-trip,
     /// negative values included.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn chroma_q_fingerprints_apart_and_roundtrips() {
         let base = config_from_cell_id("s4-svt-420", 50.0).unwrap();
@@ -2602,7 +2603,7 @@ mod tests {
     // `SvtParams` is #[non_exhaustive], so Default + field assignment is the
     // only spelling available — same reason `KnobProbe::apply` carries this.
     #[allow(clippy::field_reassign_with_default)]
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn tune_iq_absorbs_the_knobs_it_forces() {
         let mut iq = crate::expert::SvtParams::default();
@@ -2633,7 +2634,7 @@ mod tests {
     // `SvtParams` is #[non_exhaustive], so Default + field assignment is the
     // only spelling available — same reason `KnobProbe::apply` carries this.
     #[allow(clippy::field_reassign_with_default)]
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn variance_boost_strength_saturates_and_clamps() {
         let base = config_from_cell_id("s4-svt-420", 50.0).unwrap();
@@ -2704,7 +2705,7 @@ mod tests {
     /// Every DOE cell id must round-trip through the parser to the same
     /// resolved config — the grammar contract `zenmetrics jobexec` relies
     /// on when it re-resolves a stored cell and re-checks its fingerprint.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn svt_doe_cell_ids_roundtrip() {
         let plan = SweepBuilder::new(
@@ -2732,7 +2733,7 @@ mod tests {
     /// The main-effects plan at `max_deviations = 1` must contain exactly
     /// the default cell plus one cell per knob arm per speed — no
     /// interactions leak in.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn svt_doe_main_at_one_deviation_is_isolated_main_effects() {
         let plan = SweepBuilder::new(SweepAxes::svt_doe_main(), QualityGrid::Explicit(vec![45.0]))
@@ -2750,7 +2751,7 @@ mod tests {
     /// B-6 is the two FAIL-T1 knobs at native, as two 5-level grids that
     /// share one control — and it must stay main-effects-only even though
     /// it runs at `max_deviations = 2`.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn svt_doe_b6_is_two_dense_grids_sharing_one_control() {
         use crate::expert::SvtParams;
@@ -2860,7 +2861,7 @@ mod tests {
     /// at ≤2 deviations — the same arithmetic shape as `svt_doe_b6`'s own
     /// 9×3=27, and the knob values must be pulled from `svt_doe_knob_sets`
     /// verbatim (byte-for-byte `SvtParams` equality), never re-derived.
-    #[cfg(feature = "zenav1-svt")]
+    #[cfg(feature = "encode-svt-only")]
     #[test]
     fn svt_doe_era_delta_r1_is_ten_knobs_by_three_speeds_from_the_owner_values() {
         use crate::expert::SvtParams;

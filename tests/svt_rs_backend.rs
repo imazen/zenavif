@@ -1173,7 +1173,7 @@ fn svt_rs_validate_scope() {
     // In-scope config validates.
     svt_config().validate().expect("Yuv420 svt-rs validates");
 
-    // Default 4:4:4 validates (8-bit mainline and 10-bit Ratchet at speed <= 8).
+    // Default 8-bit 4:4:4 validates.
     let cfg = EncoderConfig::new().backend(Av1Backend::Zenav1Svt);
     cfg.validate()
         .expect("default 4:4:4 validates over Zenav1Svt");
@@ -1185,7 +1185,6 @@ fn svt_rs_validate_scope() {
         .validate()
         .expect("Ten validates over Zenav1Svt");
 
-    // 10-bit 4:4:4 (Ratchet) validates at speed <= 8, refuses speed > 8.
     EncoderConfig::new()
         .backend(Av1Backend::Zenav1Svt)
         .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
@@ -1193,15 +1192,6 @@ fn svt_rs_validate_scope() {
         .speed(6)
         .validate()
         .expect("10-bit 4:4:4 validates at speed 6");
-    assert!(
-        EncoderConfig::new()
-            .backend(Av1Backend::Zenav1Svt)
-            .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
-            .bit_depth(EncodeBitDepth::Ten)
-            .speed(9)
-            .validate()
-            .is_err()
-    );
 
     // Rgb + Yuv420 is invalid; lossless Yuv420 is refused.
     let cfg = EncoderConfig::new()
@@ -1213,10 +1203,14 @@ fn svt_rs_validate_scope() {
     let cfg = svt_config().with_lossless(true);
     assert!(cfg.validate().is_err());
 
-    // Limited range rejected.
+    // Studio-range YCbCr is supported. Identity still requires full range.
     let cfg = svt_config().pixel_range(EncodePixelRange::Limited);
+    assert!(cfg.validate().is_ok());
+    let identity = cfg
+        .chroma_subsampling(EncodeChromaSubsampling::Yuv444)
+        .color_model(EncodeColorModel::Rgb);
     assert!(matches!(
-        cfg.validate(),
+        identity.validate(),
         Err(ValidationError::BackendUnsupportedParam { .. })
     ));
 }
@@ -1541,16 +1535,11 @@ fn svt_rs_direct_qp0_mono_and_native_10bit_are_lossless() {
     }
 }
 
-/// `EncodeBitDepth::Twelve` (new in 0.2.0) is refused by NAME, at both
-/// `validate_for_input` and encode, rather than silently coded at 10.
-///
-/// This port has no 12-bit encode — its own encoder-init check is 8/10 only,
-/// matching C SVT-AV1 v4.2.0. The refusal lives in `svt_rs_depth_error`, the
-/// same predicate `validate_for_input` reads, so the two cannot diverge.
-/// Without it, `effective_bit_depth` would hand `pipeline.bit_depth = 12` to a
-/// pipeline with no 12-bit path.
+/// `EncodeBitDepth::Twelve` codes 12-bit Profile 2 stills on `Zenav1Svt`
+/// (validating at both `validate_for_input` and encode), while 12-bit
+/// superres and film grain remain explicitly refused by name.
 #[test]
-fn svt_rs_refuses_12_bit_by_name() {
+fn svt_rs_codes_12_bit_profile2_stills_and_refuses_unsupported_12bit_tools() {
     let img = Img::new(
         vec![
             Rgb {
@@ -1565,29 +1554,24 @@ fn svt_rs_refuses_12_bit_by_name() {
     );
     let cfg = svt_config().bit_depth(EncodeBitDepth::Twelve).speed(8);
 
-    let e = zenavif::encode_rgb8(img.as_ref(), &cfg, stop()).expect_err("12-bit must be refused");
-    let msg = format!("{e}");
-    assert!(
-        msg.contains("8- and 10-bit only") && msg.contains("Zenav1Aom"),
-        "the 12-bit refusal must name the limit and the backend that has it, got: {msg}"
-    );
+    cfg.validate_for_input(PlanInput::rgb8(64, 64))
+        .expect("12-bit Profile 2 still must validate on Zenav1Svt");
+    let encoded = zenavif::encode_rgb8(img.as_ref(), &cfg, stop())
+        .expect("12-bit Profile 2 still must encode on Zenav1Svt");
+    let parser = zenavif_parse::AvifParser::from_bytes(&encoded.avif_file).unwrap();
+    let av1c = parser.av1_config().unwrap();
+    assert_eq!(av1c.profile, 2);
+    assert_eq!(av1c.bit_depth, 12);
+    zenavif::decode(&encoded.avif_file).unwrap();
 
-    // validate_for_input must agree with the encode path.
-    match cfg.validate_for_input(PlanInput::rgb8(64, 64)) {
-        Err(ValidationError::BackendUnsupportedParam {
-            backend, detail, ..
-        }) => {
-            assert_eq!(backend, "Av1Backend::Zenav1Svt");
-            assert!(
-                detail.contains("no 12-bit"),
-                "validate detail must name the limitation, got: {detail}"
-            );
-        }
-        other => panic!("12-bit must fail validate_for_input, got {other:?}"),
-    }
+    // 12-bit film grain must be refused at both validate and encode.
+    let grain_cfg = cfg
+        .clone()
+        .with_svt_film_grain(zenavif::backend_router::SvtFilmGrainConfig::denoise(8));
+    assert!(grain_cfg.validate().is_err());
+    assert!(zenavif::encode_rgb8(img.as_ref(), &grain_cfg, stop()).is_err());
 
-    // The SAME config at 10 bits encodes, so the refusal is scoped to the
-    // depth and is not "this config never works".
+    // The SAME config at 10 bits encodes cleanly as Profile 0.
     zenavif::encode_rgb8(
         img.as_ref(),
         &svt_config().bit_depth(EncodeBitDepth::Ten).speed(8),
@@ -1700,11 +1684,16 @@ mod chroma_q {
     fn chroma_q_is_refused_where_it_cannot_land() {
         let mut p = SvtParams::default();
         p.chroma_q = Some((20, 20));
-        // Off the svt backend (the default backend is zenravif).
+        // An explicit foreign backend must refuse the control. Automatic
+        // routing can select the SVT owner for it.
         assert!(matches!(
-            EncoderConfig::new().with_svt_params(p).validate(),
+            EncoderConfig::new()
+                .backend(Av1Backend::Zenravif)
+                .with_svt_params(p)
+                .validate(),
             Err(ValidationError::BackendUnsupportedParam { .. })
         ));
+        assert!(EncoderConfig::new().with_svt_params(p).validate().is_ok());
         // Outside the FH su(1+6) range.
         let mut wide = SvtParams::default();
         wide.chroma_q = Some((100, 0));

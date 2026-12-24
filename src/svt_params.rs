@@ -57,10 +57,7 @@
 )]
 #[cfg_attr(feature = "routing-replay", serde(deny_unknown_fields))]
 pub struct SvtParams {
-    /// `--tune`: 0 = VQ, 1 = PSNR (default), 2 = SSIM, 3 = IQ (the only mode
-    /// upstream marks still-image-only), 4 = MS-SSIM. Slot 5 is
-    /// `TUNE_FILM_GRAIN` in this port's fork enum — **not** mainline's VMAF —
-    /// and is not swept.
+    /// Numeric rate-distortion tune. See [`SvtTune`] for codes 0–6.
     pub tune: u8,
     /// `--enable-variance-boost`: per-64×64 delta-q that lowers qindex on
     /// low-variance superblocks. The main perceptual lever that is not the
@@ -106,6 +103,9 @@ pub struct SvtParams {
     pub tile_cols_log2: u8,
     /// `--tile-rows` as log2.
     pub tile_rows_log2: u8,
+    /// Horizontal superres denominator, 9–16. `None` keeps the coded width.
+    #[cfg_attr(feature = "routing-replay", serde(default))]
+    pub superres: Option<u8>,
     /// **Research-only**: fixed per-plane chroma delta-q `(u, v)` in qindex
     /// units, replacing the derived chroma deltas (zenav1-svt's `__expert`
     /// `ChromaQOverride`). Each value must be in `-64..=63` and applies to
@@ -155,6 +155,7 @@ impl Default for SvtParams {
             tile_cols_log2: 0,
             tile_rows_log2: 0,
             chroma_q: None,
+            superres: None,
             explicit: 0,
         }
     }
@@ -289,6 +290,12 @@ pub enum SvtTune {
     /// MS-SSIM (`--tune 4`). Shares the still-image coding-tool overrides
     /// except the transform-size and screen-content choices.
     MsSsim,
+    /// VMAF (`--tune 5`). Zen stills allow this tune. C parity refuses it
+    /// for all-intra coding.
+    Vmaf,
+    /// Ratchet's FilmGrain rate-distortion tune (`--tune 6`).
+    /// Grain synthesis and signaling use a separate configuration.
+    FilmGrain,
 }
 
 impl SvtTune {
@@ -299,6 +306,8 @@ impl SvtTune {
             Self::Ssim => 2,
             Self::StillImage => 3,
             Self::MsSsim => 4,
+            Self::Vmaf => 5,
+            Self::FilmGrain => 6,
         }
     }
 
@@ -309,6 +318,8 @@ impl SvtTune {
             2 => Self::Ssim,
             3 => Self::StillImage,
             4 => Self::MsSsim,
+            5 => Self::Vmaf,
+            6 => Self::FilmGrain,
             _ => return None,
         })
     }
@@ -369,6 +380,12 @@ impl SvtTuning {
     #[must_use]
     pub fn still_image() -> Self {
         Self::new().tune(SvtTune::StillImage)
+    }
+
+    /// Use horizontal AV1 superres on lossy 4:2:0. The displayed width is unchanged.
+    pub fn superres(mut self, denominator: Option<u8>) -> Self {
+        self.params.superres = denominator;
+        self
     }
 
     /// Select the rate-distortion target.
@@ -511,6 +528,7 @@ impl SvtTuning {
         params.sharpness = t.sharpness;
         params.force_screen_content_mode = t.force_screen_content_mode;
         params.ac_bias = t.ac_bias;
+        params.superres = t.superres;
         params.explicit = t.explicit;
     }
 
@@ -532,6 +550,7 @@ impl SvtTuning {
             0.0
         };
         tuning.params.explicit = params.explicit;
+        tuning.params.superres = params.superres;
         tuning
     }
 }

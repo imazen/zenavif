@@ -342,20 +342,20 @@ impl AvifDecoder<'_> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     use super::*;
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     use crate::codec::decode_config::AvifDecoderConfig;
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     use crate::codec::encode_config::AvifEncoderConfig;
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     use imgref::Img;
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     use rgb::Rgb;
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     use zencodec::ImageFormat;
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn decode_roundtrip() {
         let enc = AvifEncoderConfig::new()
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(output.info().format, ImageFormat::Avif);
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn single_thread_encode_decode_roundtrip() {
         use zencodec::decode::{Decode, DecodeJob, DecoderConfig};

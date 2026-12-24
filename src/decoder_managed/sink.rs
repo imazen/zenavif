@@ -1103,7 +1103,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn strip_converter_true_streaming_and_parity_10_and_12bit_color_and_alpha() {
         use rgb::Rgba;
@@ -1125,9 +1125,14 @@ mod tests {
             })
             .collect();
         let img = imgref::Img::new(pixels.as_slice(), 24, 16);
+        let speed_10 = if cfg!(feature = "encode-ravif") {
+            10
+        } else {
+            6
+        };
         let cfg_10 = crate::EncoderConfig::new()
             .quality(85.0)
-            .speed(10)
+            .speed(speed_10)
             .bit_depth(crate::EncodeBitDepth::Ten);
         let enc10 = crate::encode_rgba16(img, &cfg_10, stop.clone())
             .unwrap()
@@ -1182,7 +1187,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "encode")]
+    #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
     #[test]
     fn strip_converter_true_streaming_and_parity_8_and_10bit_gbr_identity() {
         use rgb::{Rgb, Rgba};
@@ -1231,9 +1236,14 @@ mod tests {
             .speed(10)
             .color_model(crate::EncodeColorModel::Rgb)
             .bit_depth(crate::EncodeBitDepth::Eight);
+        let speed_10 = if cfg!(feature = "encode-ravif") {
+            10
+        } else {
+            6
+        };
         let cfg10 = crate::EncoderConfig::new()
             .quality(90.0)
-            .speed(10)
+            .speed(speed_10)
             .color_model(crate::EncodeColorModel::Rgb)
             .bit_depth(crate::EncodeBitDepth::Ten);
 

@@ -44,6 +44,7 @@
 //! bake whose output count does not equal the product is refused.
 
 use crate::auto_tune::AutoTuneError;
+use crate::palette_gate::PalettePreference;
 use crate::{Av1Backend, EncodeBitDepth, EncodeChromaSubsampling};
 
 /// Metadata key: one cell label per output cell.
@@ -158,10 +159,12 @@ impl TuneLayout {
 pub struct TuneCell {
     backend: Av1Backend,
     speed: u8,
+    native_effort: Option<i32>,
     chroma: EncodeChromaSubsampling,
     bit_depth: Option<EncodeBitDepth>,
     enable_qm: Option<bool>,
     tune_still_image: Option<bool>,
+    palette: Option<PalettePreference>,
     svt_tune: Option<u8>,
     svt_qm_window: Option<(u8, u8)>,
     svt_screen_content_mode: Option<u8>,
@@ -194,10 +197,12 @@ impl TuneCell {
             backend,
             // The AV1 still-image default across every seam in this crate.
             speed: 6,
+            native_effort: None,
             chroma: EncodeChromaSubsampling::default(),
             bit_depth: None,
             enable_qm: None,
             tune_still_image: None,
+            palette: None,
             svt_tune: None,
             svt_qm_window: None,
             svt_screen_content_mode: None,
@@ -206,6 +211,7 @@ impl TuneCell {
         };
         let is_svt = backend == Av1Backend::Zenav1Svt;
         let is_rav1e = backend == Av1Backend::Zenravif;
+        let mut has_wrapper_speed = false;
 
         for tok in parts {
             let (key, value) = tok.split_once('=').ok_or_else(|| {
@@ -226,17 +232,35 @@ impl TuneCell {
             };
             match key {
                 "speed" => {
+                    has_wrapper_speed = true;
                     cell.speed = value
                         .parse::<u8>()
                         .ok()
                         .filter(|s| *s <= 10)
                         .ok_or_else(|| bad("expected 0..=10"))?;
                 }
+                "native" => {
+                    let limits = match backend {
+                        Av1Backend::Zenav1Svt => -3..=9,
+                        Av1Backend::Zenav1Aom => 0..=9,
+                        _ => 1..=10,
+                    };
+                    cell.native_effort = Some(
+                        value
+                            .parse()
+                            .ok()
+                            .filter(|v| limits.contains(v))
+                            .ok_or_else(|| {
+                                bad("native effort outside the backend's still range")
+                            })?,
+                    );
+                }
                 "chroma" => {
                     cell.chroma = match value {
                         "420" => EncodeChromaSubsampling::Yuv420,
+                        "422" => EncodeChromaSubsampling::Yuv422,
                         "444" => EncodeChromaSubsampling::Yuv444,
-                        _ => return Err(bad("expected 420 or 444")),
+                        _ => return Err(bad("expected 420, 422 or 444")),
                     };
                 }
                 "depth" => {
@@ -248,6 +272,9 @@ impl TuneCell {
                     });
                 }
                 "qm" => {
+                    if !is_svt && !is_rav1e {
+                        return Err(wrong_backend("zenravif or zenav1-svt"));
+                    }
                     cell.enable_qm = Some(parse_bool(value).ok_or_else(|| bad("expected 0/1"))?)
                 }
                 "tune" => {
@@ -260,11 +287,28 @@ impl TuneCell {
                         _ => return Err(bad("expected still or psycho")),
                     });
                 }
+                "palette" => {
+                    if !is_rav1e {
+                        return Err(wrong_backend("zenravif"));
+                    }
+                    cell.palette = Some(match value {
+                        "auto" => PalettePreference::Auto,
+                        "always" => PalettePreference::Always,
+                        "off" => PalettePreference::Off,
+                        _ => return Err(bad("expected auto, always or off")),
+                    });
+                }
                 "svttune" => {
                     if !is_svt {
                         return Err(wrong_backend("zenav1-svt (rav1e's is `tune`)"));
                     }
-                    cell.svt_tune = Some(value.parse::<u8>().map_err(|_| bad("expected a u8"))?);
+                    cell.svt_tune = Some(
+                        value
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|v| *v <= 6)
+                            .ok_or_else(|| bad("expected 0..=6"))?,
+                    );
                 }
                 "qmmin" | "qmmax" => {
                     if !is_svt {
@@ -292,23 +336,38 @@ impl TuneCell {
                     if !is_svt {
                         return Err(wrong_backend("zenav1-svt"));
                     }
-                    cell.svt_screen_content_mode =
-                        Some(value.parse::<u8>().map_err(|_| bad("expected a u8"))?);
+                    cell.svt_screen_content_mode = Some(
+                        value
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|v| *v <= 3)
+                            .ok_or_else(|| bad("expected 0..=3"))?,
+                    );
                 }
                 "sharp" => {
                     if !is_svt {
                         return Err(wrong_backend("zenav1-svt"));
                     }
-                    cell.svt_sharpness =
-                        Some(value.parse::<i8>().map_err(|_| bad("expected an i8"))?);
+                    cell.svt_sharpness = Some(
+                        value
+                            .parse::<i8>()
+                            .ok()
+                            .filter(|v| (-7..=7).contains(v))
+                            .ok_or_else(|| bad("expected -7..=7"))?,
+                    );
                 }
                 _ => {
                     return Err(AutoTuneError::LutMalformed(format!(
                         "{CELLS_KEY}: cell {label:?} has unknown knob key {key:?} (known: \
-                         speed, chroma, depth, qm, tune, svttune, qmmin, qmmax, scm, sharp)"
+                         speed, native, chroma, depth, qm, tune, palette, svttune, qmmin, qmmax, scm, sharp)"
                     )));
                 }
             }
+        }
+        if has_wrapper_speed && cell.native_effort.is_some() {
+            return Err(AutoTuneError::LutMalformed(format!(
+                "{CELLS_KEY}: cell {label:?} declares both speed and native effort"
+            )));
         }
         Ok(cell)
     }
@@ -321,6 +380,15 @@ impl TuneCell {
     /// The speed preset (0 = slowest / best, 10 = fastest).
     pub fn speed(&self) -> u8 {
         self.speed
+    }
+
+    /// Exact backend-native effort, when the bake uses the native dial.
+    pub fn native_effort(&self) -> Option<i32> {
+        self.native_effort
+    }
+
+    pub(crate) fn palette(&self) -> Option<PalettePreference> {
+        self.palette
     }
 
     /// Chroma subsampling.
@@ -393,10 +461,12 @@ impl TuneCell {
     pub(crate) fn same_config(&self, other: &Self) -> bool {
         self.backend == other.backend
             && self.speed == other.speed
+            && self.native_effort == other.native_effort
             && self.chroma == other.chroma
             && self.bit_depth == other.bit_depth
             && self.enable_qm == other.enable_qm
             && self.tune_still_image == other.tune_still_image
+            && self.palette == other.palette
             && self.svt_tune == other.svt_tune
             && self.svt_qm_window == other.svt_qm_window
             && self.svt_screen_content_mode == other.svt_screen_content_mode
@@ -732,7 +802,7 @@ mod tests {
     #[test]
     fn out_of_range_values_are_refused() {
         assert!(TuneCell::parse("svt,speed=11").is_err());
-        assert!(TuneCell::parse("svt,chroma=422").is_err(), "no 4:2:2 seam");
+        assert!(TuneCell::parse("svt,chroma=411").is_err());
         assert!(TuneCell::parse("svt,depth=16").is_err());
         assert!(TuneCell::parse("svt,qmmin=16").is_err());
         assert!(
@@ -756,5 +826,27 @@ mod tests {
         let b = TuneCell::parse("zenravif,speed=6").expect("parses");
         assert_ne!(a.label(), b.label());
         assert!(a.same_config(&b));
+    }
+
+    #[test]
+    fn cells_keep_native_efforts_and_palette_choices_distinct() {
+        let mrp = TuneCell::parse("svt,native=-2,chroma=420,svttune=6").unwrap();
+        let mr = TuneCell::parse("svt,native=-1,chroma=420,svttune=6").unwrap();
+        assert_eq!(mrp.native_effort(), Some(-2));
+        assert!(!mrp.same_config(&mr));
+        let plain = TuneCell::parse("rav1e,native=1,chroma=444").unwrap();
+        let palette = TuneCell::parse("rav1e,native=1,chroma=444,palette=always").unwrap();
+        assert!(!plain.same_config(&palette));
+        for label in [
+            "svt,native=-4",
+            "svt,native=-3,speed=1",
+            "svt,svttune=7",
+            "svt,scm=4",
+            "svt,sharp=-8",
+            "aom,qm=1",
+            "aom,palette=auto",
+        ] {
+            assert!(TuneCell::parse(label).is_err(), "{label}");
+        }
     }
 }

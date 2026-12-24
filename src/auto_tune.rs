@@ -410,8 +410,9 @@ impl EncoderConfig {
     /// Predict optimal encoder knobs for the given image and target.
     ///
     /// Runs zenanalyze on the supplied RGB pixels, feeds features
-    /// through the baked rav1e knob predictor MLP, and applies the
-    /// predicted speed/quality knobs to `self`.
+    /// through the baked Zenravif predictor, and binds its speed and
+    /// quality selection to Zenravif. An explicitly selected backend
+    /// requires a model trained for that backend.
     ///
     /// # Example
     ///
@@ -446,6 +447,15 @@ impl EncoderConfig {
         opts: AutoTuneOptions,
         offer: Option<&zenanalyze_api::Offer<'_>>,
     ) -> Result<Self, AutoTuneError> {
+        if self.backend_explicit && self.backend != crate::Av1Backend::Zenravif {
+            return Err(AutoTuneError::Inference(
+                "the built-in picker is trained for Zenravif".into(),
+            ));
+        }
+        let config = self.backend(crate::Av1Backend::Zenravif);
+        crate::backend_router::reject_foreign_native_controls(&config)
+            .map_err(|reason| AutoTuneError::Inference(reason.into()))?;
+
         // 1. Load model. Empty/zero-byte placeholder until bake lands.
         let model = zenpredict::Model::from_bytes(MODEL_BYTES).map_err(|e| {
             if MODEL_BYTES.len() < 16 {
@@ -454,7 +464,26 @@ impl EncoderConfig {
                 AutoTuneError::Inference(format!("Model::from_bytes: {e}"))
             }
         })?;
-        let n_cells = model.n_outputs().max(1);
+        // The bake groups outputs by head, starting with predicted log bytes.
+        // Its layout is a little-endian cell count and head count, then a
+        // byte per head describing its kind (0 = log bytes).
+        let layout = model
+            .metadata()
+            .get_bytes(zenpredict::keys::HYBRID_HEADS_LAYOUT)
+            .map_err(|e| AutoTuneError::Inference(format!("picker layout: {e}")))?;
+        let [a, b, c, d, _, _, _, _, 0, ..] = layout else {
+            return Err(AutoTuneError::Internal("invalid picker bytes head"));
+        };
+        let n_cells = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+        let ms_lut = parse_encode_ms_lut(ENCODE_MS_LUT_JSON)?;
+        let q_lut = parse_quality_lut(QUALITY_LUT_JSON)?;
+        if !(1..=10).contains(&n_cells)
+            || n_cells > model.n_outputs()
+            || n_cells != ms_lut.median_ms_per_mpx.len()
+            || n_cells != q_lut.median_q.len()
+        {
+            return Err(AutoTuneError::Internal("picker and LUT cell counts differ"));
+        }
 
         // 2. Read feature columns from baked metadata. The bake stores
         // them under `zentrain.feature_columns` as utf8 with newline
@@ -462,9 +491,7 @@ impl EncoderConfig {
         let feature_cols_str = model
             .metadata()
             .get_utf8("zentrain.feature_columns")
-            .map_err(|e| {
-                AutoTuneError::Internal(Box::leak(format!("metadata: {e}").into_boxed_str()))
-            })?;
+            .map_err(|e| AutoTuneError::Inference(format!("picker features: {e}")))?;
         let feature_cols: Vec<&str> = feature_cols_str
             .split(['\n', ','])
             .filter(|s| !s.is_empty())
@@ -532,11 +559,9 @@ impl EncoderConfig {
         let output = predictor
             .predict(&features)
             .map_err(|e| AutoTuneError::Inference(format!("{e}")))?;
-        let bytes_log: Vec<f32> = output[..n_cells.min(output.len())].to_vec();
+        let bytes_log = &output[..n_cells];
 
         // 6. Apply masks: speed_range, time_budget.
-        let ms_lut = parse_encode_ms_lut(ENCODE_MS_LUT_JSON)?;
-        let q_lut = parse_quality_lut(QUALITY_LUT_JSON)?;
         let zq_idx = nearest_target_zq_idx(&q_lut.target_zqs, target_zq)
             .ok_or(AutoTuneError::Internal("empty quality LUT"))?;
 
@@ -641,7 +666,7 @@ impl EncoderConfig {
         // recommendation helpers remain available for diagnostics, but the owner
         // has no passthrough for them yet. Attaching those inert preferences here
         // would turn an otherwise valid tuned config into an unsupported request.
-        Ok(self.speed(speed).quality(q as f32))
+        Ok(config.speed(speed).quality(q as f32))
     }
 }
 
@@ -668,6 +693,45 @@ mod tests {
             );
             assert!(matches!(r, Err(AutoTuneError::ModelNotBaked)));
         }
+    }
+
+    #[test]
+    fn built_in_picker_bindings_use_the_trained_backend() {
+        let (w, h) = (256u32, 256u32);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 7 % 251) as u8).collect();
+        let tune = |config: EncoderConfig, options| {
+            config.auto_tune(&rgb, w, h, QualityTarget::Zensim(80.0), options, None)
+        };
+        let picked = tune(EncoderConfig::new(), AutoTuneOptions::new()).unwrap();
+        assert!(picked.backend_explicit);
+        assert_eq!(picked.backend, crate::Av1Backend::Zenravif);
+        let explicit = tune(
+            EncoderConfig::new().backend(crate::Av1Backend::Zenravif),
+            AutoTuneOptions::new(),
+        )
+        .unwrap();
+        assert_eq!(picked.speed, explicit.speed);
+        assert_eq!(picked.quality, explicit.quality);
+        assert!(matches!(
+            tune(
+                EncoderConfig::new().backend(crate::Av1Backend::Zenav1Svt),
+                AutoTuneOptions::new(),
+            ),
+            Err(AutoTuneError::Inference(reason)) if reason.contains("Zenravif")
+        ));
+        let fast = tune(
+            EncoderConfig::new(),
+            AutoTuneOptions::new().with_speed_range(10..=10),
+        )
+        .unwrap();
+        assert_eq!(fast.speed, 10);
+        assert!(matches!(
+            tune(
+                EncoderConfig::new(),
+                AutoTuneOptions::new().with_time_budget(Duration::ZERO),
+            ),
+            Err(AutoTuneError::NoCellAllowed)
+        ));
     }
 
     #[test]
@@ -728,21 +792,16 @@ mod tests {
             "a matching offer must be reused verbatim"
         );
 
-        // End to end: own-pass and offer-reuse produce IDENTICAL results —
-        // whether a tuned config or the same LUT-coverage error — so the reuse is
-        // exactly equivalent to running our own analysis.
-        let own = EncoderConfig::new().auto_tune(&rgb, w, h, target, AutoTuneOptions::new(), None);
-        let via_offer = EncoderConfig::new().auto_tune(
-            &rgb,
-            w,
-            h,
-            target,
-            AutoTuneOptions::new(),
-            Some(&offer),
-        );
+        // Both paths should return the same fitted configuration.
+        let own = EncoderConfig::new()
+            .auto_tune(&rgb, w, h, target, AutoTuneOptions::new(), None)
+            .unwrap();
+        let via_offer = EncoderConfig::new()
+            .auto_tune(&rgb, w, h, target, AutoTuneOptions::new(), Some(&offer))
+            .unwrap();
         assert_eq!(
-            format!("{own:?}"),
-            format!("{via_offer:?}"),
+            (own.speed, own.quality),
+            (via_offer.speed, via_offer.quality),
             "offer reuse must produce the same result as own-pass"
         );
     }

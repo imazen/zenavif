@@ -1102,8 +1102,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "zenav1-svt"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0f8c7c009676445495f0369b772bfc36b933736b55fd5670ad8375c315e5186"
+source = "git+https://github.com/imazen/zenav1-svt?rev=86cea96e25973702113c8ebe101d78f2d5567093#86cea96e25973702113c8ebe101d78f2d5567093"
 dependencies = [
  "almost-enough",
  "enough",
@@ -1118,8 +1117,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-dsp"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29783b03ce03a38844bed7f753999f7d831fe8d25498f771ef86fb5437e66e1b"
+source = "git+https://github.com/imazen/zenav1-svt?rev=86cea96e25973702113c8ebe101d78f2d5567093#86cea96e25973702113c8ebe101d78f2d5567093"
 dependencies = [
  "archmage",
  "magetypes",
@@ -1129,8 +1127,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-encoder"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59117d110c98e13ef85df1007672ed777037204a85da0a88441ffde2bbdca40d"
+source = "git+https://github.com/imazen/zenav1-svt?rev=86cea96e25973702113c8ebe101d78f2d5567093#86cea96e25973702113c8ebe101d78f2d5567093"
 dependencies = [
  "almost-enough",
  "archmage",
@@ -1147,8 +1144,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-types"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf3284bc8037ebaa3b968bca7eda9155e0653911b071878a5bcb7d49d5c89c23"
+source = "git+https://github.com/imazen/zenav1-svt?rev=86cea96e25973702113c8ebe101d78f2d5567093#86cea96e25973702113c8ebe101d78f2d5567093"
 dependencies = [
  "enough",
  "whereat",

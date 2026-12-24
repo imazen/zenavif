@@ -52,7 +52,7 @@
 
 use super::contract::TuneCell;
 use super::{
-    AllowedBackends, AvifTune, AvifTuning, TuneRequest, TuneSource, cell_is_viable, config_for_cell,
+    AllowedBackends, AvifTune, AvifTuning, TuneRequest, TuneSource, config_for_cell, tune_input,
 };
 use crate::Av1Backend;
 use crate::auto_tune::AutoTuneError;
@@ -116,6 +116,9 @@ impl WallTimeModel {
 /// cell, and the tune reports `expected_wall_ms: None`. It never means
 /// "free".
 pub fn estimated_wall_ms(cell: &TuneCell, megapixels: f32) -> Option<f32> {
+    if cell.native_effort().is_some() {
+        return None;
+    }
     wall_time_model(cell.backend(), cell.speed()).map(|m| m.estimate_ms(megapixels))
 }
 
@@ -321,14 +324,15 @@ impl AvifTuning for StubTuner {
         let mpx = request.megapixels();
 
         // Candidates: the measured default cell for each allowed backend
-        // that survives the alpha mask, in production order.
+        // that passes the still support query, in production order.
         let mut candidates: Vec<(TuneCell, Option<f32>)> = Vec::new();
         for backend in PRODUCTION_ORDER {
             if !allowed.contains(backend) {
                 continue;
             }
             let cell = default_cell(backend)?;
-            if !cell_is_viable(&cell, allowed, request.has_alpha) {
+            let config = config_for_cell(&cell, request.target_value())?;
+            if config.validate_still_input(tune_input(request)).is_err() {
                 continue;
             }
             let ms = estimated_wall_ms(&cell, mpx);

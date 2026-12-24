@@ -2,12 +2,12 @@
 //! [`zencodec::ThreadingPolicy`] to a concrete count, and fitting the encoder
 //! thread count to the memory budget.
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 use whereat::{At, at};
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 use zencodec::ResourceLimits;
 
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 use crate::error::Error;
 
 /// Convert a [`zencodec::ThreadingPolicy`] to a concrete thread count.
@@ -48,7 +48,7 @@ pub(super) fn policy_to_threads(policy: zencodec::ThreadingPolicy) -> u32 {
 /// 8-bit re-encode, i.e. conservative in the safe direction. The gray path
 /// passes 1, a slight under-estimate of its RGB expansion (working-set term
 /// dominates; the 2 B/px difference is ~5 %).
-#[cfg(feature = "encode")]
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
 pub(super) fn fit_encode_threads_to_memory(
     limits: &ResourceLimits,
     config: &crate::EncoderConfig,
@@ -61,11 +61,12 @@ pub(super) fn fit_encode_threads_to_memory(
     let requested = config.threads;
     let explicit = limits.max_memory_bytes;
     let budget = explicit.or_else(hx::implicit_memory_budget);
-    let (pin, note) = hx::fit_threads_to_budget(w, h, bpp, speed, requested, budget);
+    let arm = hx::EstimateArm::for_config(config);
+    let (pin, note) = hx::fit_threads_to_budget_for(w, h, bpp, speed, requested, budget, arm);
     let chosen = pin.unwrap_or_else(|| hx::requested_or_default_threads(requested));
     if let (Some(budget_bytes), Some(est)) = (
         budget,
-        hx::estimate_encode_threaded(w, h, bpp, speed, chosen),
+        hx::estimate_encode_threaded_for(w, h, bpp, speed, chosen, arm),
     ) && est.peak_memory_bytes_max > budget_bytes
     {
         // The fit already walked to the floor: `chosen` is 1 (or the
