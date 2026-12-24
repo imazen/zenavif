@@ -36,6 +36,8 @@ pub struct AvifEncoder {
     /// leaves *unspecified*, so a caller's CICP is never clobbered.
     pub(super) caller_cicp: Option<zencodec::Cicp>,
     pub(super) required_metadata: Option<zencodec::Metadata>,
+    pub(super) discard_icc: bool,
+    pub(super) discard_cicp: bool,
     /// Record of a memory-budget thread reduction made by `checked_config`
     /// (reductions are never silent). Attached to the [`EncodeOutput`] as a
     /// `String` extra in `make_output`.
@@ -197,6 +199,11 @@ impl AvifEncoder {
 
         let transfer = desc.transfer().unwrap_or(zenpixels::Transfer::Unknown);
         let primaries = desc.primaries().unwrap_or(zenpixels::Primaries::Unknown);
+        let active_icc = match &desc.color() {
+            zenpixels::ColorSpace::Icc { profile, .. } => Some(profile.as_ref()),
+            _ => None,
+        };
+        let derived_from_active_icc = active_icc.and_then(super::color::derived_cicp_from_icc);
 
         // f32 input that isn't PQ/HLG is stored as 8-bit sRGB
         // (`linear_to_srgb_u8`), so the file's transfer is sRGB whatever the
@@ -209,6 +216,35 @@ impl AvifEncoder {
                     zencodec::UnsupportedOperation::MetadataRetention
                 ))
             };
+            // Checked discard policies must never silently relabel unconverted
+            // wide-gamut / HDR / non-sRGB ICC pixels as sRGB (primaries=1) or
+            // re-emit a discarded ICC profile.
+            let is_default_srgb_cicp = |c: zencodec::Cicp| {
+                c.color_primaries == 1 && (c.transfer_characteristics == 13 || stored_srgb)
+            };
+            if let Some(icc) = active_icc {
+                if self.discard_icc {
+                    match derived_from_active_icc {
+                        Some(c) if is_default_srgb_cicp(c) => {}
+                        Some(_) if !self.discard_cicp => {}
+                        _ => {
+                            let _ = icc;
+                            return Err(refusal());
+                        }
+                    }
+                }
+            } else if self.discard_cicp {
+                let non_srgb_primaries =
+                    !matches!(primaries, Primaries::Bt709 | Primaries::Unknown);
+                let non_srgb_transfer = !stored_srgb
+                    && !matches!(
+                        transfer,
+                        Transfer::Srgb | Transfer::Linear | Transfer::Unknown
+                    );
+                if (non_srgb_primaries || non_srgb_transfer) && self.icc_profile.is_none() {
+                    return Err(refusal());
+                }
+            }
             let stored = desc.color().to_cicp_lossy().map(|c| {
                 let tc = if stored_srgb {
                     13
@@ -248,7 +284,7 @@ impl AvifEncoder {
             Transfer::Bt709 => Some(1),
             Transfer::Srgb => Some(13),
             Transfer::Linear => Some(8),
-            _ => None,
+            _ => derived_from_active_icc.map(|c| c.transfer_characteristics),
         };
 
         // Map color primaries to CICP color_primaries
@@ -256,7 +292,7 @@ impl AvifEncoder {
             Primaries::Bt2020 => Some(9u8),
             Primaries::DisplayP3 => Some(12),
             Primaries::Bt709 => Some(1),
-            _ => None,
+            _ => derived_from_active_icc.map(|c| c.color_primaries),
         };
 
         // Which axes did the caller's CICP already pin? An axis is "specified"

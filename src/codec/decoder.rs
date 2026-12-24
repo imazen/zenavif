@@ -16,7 +16,7 @@ use super::gain_map::{
     convert_gain_map_info, decode_gain_map_pixels, estimate_gain_map_decode,
     prepare_gain_map_config, reconstruct_hdr_pixels,
 };
-use super::info::{apply_decode_policy, convert_native_info};
+use super::info::{apply_decode_policy, apply_decode_policy_to_native, convert_native_info};
 use super::negotiate::{negotiate_format, wants_gray_output};
 use super::orientation::{apply_reported_orientation, bake_orientation};
 use crate::error::Error;
@@ -131,7 +131,8 @@ impl AvifDecoder<'_> {
             None => &enough::Unstoppable,
         };
         let mut decoder = crate::ManagedAvifDecoder::new(&self.data, &self.config)?;
-        let native_info = decoder.probe_info()?;
+        let mut native_info = decoder.probe_info()?;
+        apply_decode_policy_to_native(&mut native_info, self.policy.as_ref());
 
         // Check dimensions and memory limits before the expensive pixel decode.
         self.limits
@@ -203,8 +204,9 @@ impl AvifDecoder<'_> {
             decoder.set_native_gray(true);
         }
 
-        let (pixels, native_info) =
+        let (pixels, mut native_info) =
             decoder.decode_full_with_pulse(self.pulse.as_ref(), &enough::Unstoppable)?;
+        apply_decode_policy_to_native(&mut native_info, self.policy.as_ref());
 
         // Set transfer function and primaries from CICP on the pixel descriptor.
         let pixels = set_cicp_on_pixels(pixels, &native_info);

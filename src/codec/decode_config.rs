@@ -17,6 +17,8 @@ use super::decode_job::AvifDecodeJob;
 #[derive(Clone, Debug)]
 pub struct AvifDecoderConfig {
     pub(super) inner: crate::DecoderConfig,
+    /// Resource limits carried onto jobs created by [`DecoderConfig::job`].
+    pub(super) limits: ResourceLimits,
     /// When true, gain map and depth map data will be attached to
     /// `DecodeOutput` extras. Default: false.
     extract_gain_map: bool,
@@ -41,6 +43,7 @@ impl AvifDecoderConfig {
     pub fn new() -> Self {
         Self {
             inner: crate::DecoderConfig::new(),
+            limits: ResourceLimits::none(),
             extract_gain_map: false,
             orientation: zencodec::OrientationHint::Preserve,
         }
@@ -58,6 +61,7 @@ impl AvifDecoderConfig {
     /// Set resource limits.
     #[must_use]
     pub fn with_limits(mut self, limits: ResourceLimits) -> Self {
+        self.limits = limits;
         if let Some(max_pixels) = limits.max_pixels {
             self.inner = self
                 .inner
@@ -454,10 +458,11 @@ impl zencodec::decode::DecoderConfig for AvifDecoderConfig {
     fn job<'a>(self) -> Self::Job<'a> {
         let extract_gain_map = self.extract_gain_map;
         let orientation = self.orientation;
+        let limits = self.limits;
         AvifDecodeJob {
             config: self,
             pulse: None,
-            limits: ResourceLimits::none(),
+            limits,
             start_frame_index: 0,
             crop_hint: None,
             policy: None,

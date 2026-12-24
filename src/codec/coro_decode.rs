@@ -1838,7 +1838,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         None
     };
 
-    let probe_native = build_probe_native_info(
+    let mut probe_native = build_probe_native_info(
         &meta,
         av1_meta.as_ref(),
         cfg.apply_clean_aperture,
@@ -1847,6 +1847,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         None,
         None,
     )?;
+    super::info::apply_decode_policy_to_native(&mut probe_native, job.policy.as_ref());
     let plan = build_decode_plan(&job, &meta, &probe_native, &preferred, stop)?;
 
     if S::CONTROLLED {
@@ -2565,7 +2566,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         None
     };
 
-    let (mut converter, frame_info) = sparse_frame_to_strip_converter(
+    let (mut converter, mut frame_info) = sparse_frame_to_strip_converter(
         &meta,
         primary_frame,
         alpha_frame,
@@ -2577,6 +2578,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         },
         stop,
     )?;
+    super::info::apply_decode_policy_to_native(&mut frame_info, job.policy.as_ref());
     let source_color = native_source_color(&frame_info);
     let native_desc = spec_for_source(converter.descriptor(), &source_color);
     let strip_target = super::negotiate::negotiate_strip_descriptor(&native_desc, &preferred);

@@ -19,7 +19,7 @@ use super::color::{
 use super::decode_config::AvifDecoderConfig;
 use super::decoder::AvifDecoder;
 use super::gain_map::{estimate_gain_map_decode, prepare_gain_map_config, reconstruct_hdr_pixels};
-use super::info::{apply_decode_policy, convert_native_info};
+use super::info::{apply_decode_policy, apply_decode_policy_to_native, convert_native_info};
 use super::negotiate::{
     apply_strip_reduction, negotiate_format, negotiate_strip_descriptor, wants_gray_output,
 };
@@ -256,7 +256,13 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
     }
 
     fn probe(&self, data: &[u8]) -> Result<ImageInfo, At<CodecError>> {
-        self.probe_inner(data).map_err(zencodec::CodecError::of)
+        self.probe_inner_with(data, false)
+            .map_err(zencodec::CodecError::of)
+    }
+
+    fn probe_full(&self, data: &[u8]) -> Result<ImageInfo, At<CodecError>> {
+        self.probe_inner_with(data, true)
+            .map_err(zencodec::CodecError::of)
     }
 
     fn output_info(&self, data: &[u8]) -> Result<zencodec::decode::OutputInfo, At<CodecError>> {
@@ -382,6 +388,26 @@ impl<'a> zencodec::decode::DecodeJob<'a> for AvifDecodeJob {
 }
 
 impl AvifDecodeJob {
+    /// Build a discovery-first parser config for probing (Model A):
+    /// drops decode-stage geometry and raster memory limits while retaining
+    /// container-parse options, `max_input_bytes`, and (for `probe_full`)
+    /// `max_frames` scan bounds.
+    fn probe_config(&self, enforce_max_frames: bool) -> crate::DecoderConfig {
+        let mut cfg = self.config.inner.clone();
+        cfg = cfg.frame_size_limit(0);
+        cfg.parser_peak_memory_limit = None;
+        cfg.max_memory_bytes = None;
+        cfg.parser_total_megapixels_limit = None;
+        cfg.parser_max_animation_frames = if enforce_max_frames {
+            self.limits.max_frames
+        } else {
+            None
+        };
+        cfg.alloc_pref = self.limits.prefer_fallible_allocations.into();
+        cfg.max_input_bytes = self.limits.max_input_bytes;
+        cfg
+    }
+
     /// `probe`/`probe_full` report metadata for the same entity the probe
     /// describes: an animated file (poster + sequence) reports the colour
     /// **track's** EXIF/XMP/colour/HDR, matching `animation_frame_decoder`,
@@ -389,19 +415,34 @@ impl AvifDecodeJob {
     /// That split is deliberate: the probe describes the sequence, the
     /// still decode describes the poster (imazen/zenavif#64).
     ///
-    /// The job's [`ResourceLimits`] apply here exactly as they do to the
-    /// decoders (frame-size, peak-memory and frame-count limits reach the
-    /// container parser), so a file that fails its limits fails at probe
-    /// too rather than surfacing metadata a decode would refuse
-    /// (imazen/zenavif#65).
-    fn probe_inner(&self, data: &[u8]) -> Result<ImageInfo, At<Error>> {
+    /// Discovery-first (Model A): honors caller cancellation (`Stop`),
+    /// `max_input_bytes`, `DecodePolicy` metadata suppression, and (for
+    /// `probe_full`) `max_frames` scan bounds without rejecting valid
+    /// oversized image dimensions or future decode-buffer memory caps.
+    fn probe_inner_with(
+        &self,
+        data: &[u8],
+        enforce_max_frames: bool,
+    ) -> Result<ImageInfo, At<Error>> {
+        if let Some(ref pulse) = self.pulse {
+            enough::Stop::check(pulse).map_err(|e| at!(Error::Cancelled(e)))?;
+        }
         self.check_input_size(data)?;
-        let decoder = crate::ManagedAvifDecoder::new_for_animation(data, &self.effective_config())?;
+        let decoder = crate::ManagedAvifDecoder::new_for_animation(
+            data,
+            &self.probe_config(enforce_max_frames),
+        )?;
+        if enforce_max_frames && let Some(anim) = decoder.animation_info() {
+            self.limits
+                .check_frames(u32::try_from(anim.frame_count).unwrap_or(u32::MAX))
+                .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))?;
+        }
         let mut native_info = if decoder.animation_info().is_some() {
             decoder.probe_animation_info()?
         } else {
             decoder.probe_info()?
         };
+        apply_decode_policy_to_native(&mut native_info, self.policy.as_ref());
         if decoder.animation_info().is_some() && self.config.inner.apply_clean_aperture {
             super::animation_spatial::AnimationCrop::resolve(&mut native_info)?;
         }
@@ -622,8 +663,9 @@ impl AvifDecodeJob {
                     &cfg,
                 )?;
             }
-            let (pixels, native_info) =
+            let (pixels, mut native_info) =
                 decoder.decode_full_with_pulse(Some(&pulse), &enough::Unstoppable)?;
+            apply_decode_policy_to_native(&mut native_info, self.policy.as_ref());
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
             let will_bake_orientation = super::orientation::will_auto_orient(self.orientation)
@@ -692,8 +734,9 @@ impl AvifDecodeJob {
             || decoder.is_overlay()
             || !decoder.pre_transforms().is_empty()
         {
-            let (pixels, native_info) =
+            let (pixels, mut native_info) =
                 decoder.decode_full_with_pulse(Some(&pulse), &enough::Unstoppable)?;
+            apply_decode_policy_to_native(&mut native_info, self.policy.as_ref());
             let pixels = set_cicp_on_pixels(pixels, &native_info);
             let pixels = attach_source_color_context(pixels, &native_info);
             let mono_source = native_info.monochrome && !native_info.has_alpha;
@@ -797,6 +840,8 @@ impl AvifDecodeJob {
 
             // Apply CICP metadata to descriptor. No format negotiation for
             // the grid path — tiles produce native format and we stitch raw bytes.
+            let mut native_info = native_info;
+            apply_decode_policy_to_native(&mut native_info, self.policy.as_ref());
             let strip_descriptor = spec_for_source(base_desc, &native_source_color(&native_info));
 
             return Ok(AvifStreamingDecoder {
@@ -833,8 +878,9 @@ impl AvifDecodeJob {
         // Use the frame-era info the converter returns (not the probe-era
         // one): the buffered path attaches its context from decode_full's
         // info, and strips must describe pixels identically.
-        let (converter, frame_native) =
+        let (converter, mut frame_native) =
             decoder.decode_to_strip_converter_with_pulse(Some(&pulse), &enough::Unstoppable)?;
+        apply_decode_policy_to_native(&mut frame_native, self.policy.as_ref());
         // Already carries the container's CICP: `decode_to_strip_converter`
         // stamps the descriptor it mints (zenavif#37). Re-deriving it here
         // from probe-era info would be wrong — the comment below on
@@ -1010,7 +1056,8 @@ impl AvifDecodeJob {
         self.check_input_size(&data)?;
         let cfg = self.effective_config();
         let mut decoder = crate::ManagedAvifDecoder::new(&data, &cfg)?;
-        let probe_info = decoder.probe_info()?;
+        let mut probe_info = decoder.probe_info()?;
+        apply_decode_policy_to_native(&mut probe_info, self.policy.as_ref());
         let reconstructing = matches!(
             self.gain_map_render,
             zencodec::decode::GainMapRender::ReconstructHdr { .. }
@@ -1067,12 +1114,15 @@ impl AvifDecodeJob {
             pending: None,
             budget_err: None,
         };
+        let policy = self.policy;
         let res = decoder.decode_to_sink_with_frame_info_pulse(
             self.pulse.as_ref(),
             &enough::Unstoppable,
             &mut recorder,
             |rec, info, direct_grid_sink, retained_raster_bytes| {
-                rec.source_color = native_source_color(info);
+                let mut filtered = info.clone();
+                apply_decode_policy_to_native(&mut filtered, policy.as_ref());
+                rec.source_color = native_source_color(&filtered);
                 rec.direct_grid_sink = direct_grid_sink;
                 rec.retained_raster_bytes = retained_raster_bytes;
             },
@@ -1764,5 +1814,201 @@ mod tests {
             Err(UnsupportedOperation::DecodePolicy)
         );
         assert_eq!(job.policy, retained, "rejected policy must not mutate job");
+    }
+
+    #[cfg(feature = "encode")]
+    #[test]
+    fn issue_123_allow_icc_discard_all_and_model_a_probes() {
+        use super::AvifDecoderConfig;
+        use crate::AvifEncoderConfig;
+        use std::sync::Arc;
+        use zencodec::decode::{
+            Decode as _, DecodeJob as _, DecodePolicy, DecoderConfig as _, StreamingDecode as _,
+        };
+        use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
+        use zencodec::{
+            CodecErrorExt as _, ErrorCategory, Metadata, MetadataPolicy, UnsupportedOperation,
+        };
+        use zenpixels::{
+            AlphaMode, ColorSpace, PixelFormat, PixelView, RenderingIntent, SampleLayout,
+        };
+
+        let p3_icc = zenpixels_convert::icc_profiles::DISPLAY_P3_V4;
+        let pixels = vec![180u8; 32 * 24 * 3];
+
+        // Encode a 32x24 Display P3 AVIF carrying an explicit P3 ICC profile.
+        let p3_spec = PixelFormat::new(
+            SampleLayout::RGB8,
+            ColorSpace::icc(
+                Arc::from(p3_icc),
+                3,
+                AlphaMode::None,
+                RenderingIntent::default(),
+            ),
+        )
+        .unwrap();
+        let p3_view = PixelView::from_bytes(&pixels, 32, 24, &p3_spec).unwrap();
+        let p3_avif = AvifEncoderConfig::new()
+            .with_quality(80.0)
+            .job()
+            .with_unfiltered_metadata(Metadata::none().with_icc(p3_icc.to_vec()))
+            .encoder()
+            .unwrap()
+            .encode(p3_view.clone())
+            .unwrap()
+            .into_vec();
+
+        // 1. allow_icc=false and untrusted_minimal() must NOT expose ICC bytes on
+        //    ImageInfo OR on the active pixel descriptor (decode + streaming).
+        for policy in [
+            DecodePolicy::none().with_allow_icc(false),
+            DecodePolicy::untrusted_minimal(),
+        ] {
+            let decoded = AvifDecoderConfig::new()
+                .job()
+                .try_with_policy(policy)
+                .unwrap()
+                .decoder(Cow::Borrowed(&p3_avif), &[])
+                .unwrap()
+                .decode()
+                .unwrap();
+            assert!(
+                decoded.info().source_color.icc_profile.is_none(),
+                "ImageInfo must drop ICC under {policy:?}"
+            );
+            assert!(
+                !matches!(decoded.pixels().format().color(), ColorSpace::Icc { .. }),
+                "active pixel descriptor must not leak ICC under {policy:?}: {:?}",
+                decoded.pixels().format().color()
+            );
+
+            let mut stream = AvifDecoderConfig::new()
+                .job()
+                .try_with_policy(policy)
+                .unwrap()
+                .streaming_decoder(Cow::Borrowed(&p3_avif), &[])
+                .unwrap();
+            let (_y, batch) = stream.next_batch().unwrap().expect("first strip");
+            assert!(
+                !matches!(batch.format().color(), ColorSpace::Icc { .. }),
+                "streaming strip descriptor must not leak ICC under {policy:?}: {:?}",
+                batch.format().color()
+            );
+        }
+
+        // 2. Checked DISCARD_ALL must fail closed on unconverted Display P3 samples
+        //    (both ColorSpace::Icc(P3) and ColorSpace::DISPLAY_P3) instead of
+        //    silently relabeling them as sRGB primaries=1.
+        let discard = MetadataPolicy::Custom(zencodec::advanced::MetadataFields::DISCARD_ALL);
+        for spec in [
+            p3_spec,
+            PixelFormat::new(SampleLayout::RGB8, ColorSpace::DISPLAY_P3).unwrap(),
+        ] {
+            let view = PixelView::from_bytes(&pixels, 32, 24, &spec).unwrap();
+            let job = AvifEncoderConfig::new()
+                .with_quality(80.0)
+                .job()
+                .try_with_metadata_policy(Metadata::none().with_icc(p3_icc.to_vec()), discard)
+                .unwrap();
+            let err = job
+                .encoder()
+                .unwrap()
+                .encode(view)
+                .expect_err("checked DISCARD_ALL must refuse relabeling Display P3 as sRGB");
+            assert_eq!(
+                err.unsupported_operation(),
+                Some(&UnsupportedOperation::MetadataRetention),
+                "expected MetadataRetention refusal, got: {err}"
+            );
+        }
+
+        // sRGB pixels under checked DISCARD_ALL succeed cleanly without ICC.
+        let srgb_fmt = PixelFormat::RGB8_SRGB;
+        let srgb_view = PixelView::from_bytes(&pixels, 32, 24, &srgb_fmt).unwrap();
+        let srgb_discard = AvifEncoderConfig::new()
+            .with_quality(80.0)
+            .job()
+            .try_with_metadata_policy(Metadata::none().with_icc(p3_icc.to_vec()), discard)
+            .unwrap()
+            .encoder()
+            .unwrap()
+            .encode(srgb_view)
+            .expect("sRGB under DISCARD_ALL must succeed")
+            .into_vec();
+        let probed_srgb = AvifDecoderConfig::new()
+            .probe_header(&srgb_discard)
+            .unwrap();
+        assert!(probed_srgb.source_color.icc_profile.is_none());
+
+        // 3. Inherent AvifDecoderConfig::with_limits preserves standalone limits.
+        for lim in [
+            ResourceLimits::none().with_max_width(16),
+            ResourceLimits::none().with_max_height(16),
+            ResourceLimits::none().with_max_input_bytes(16),
+            ResourceLimits::none().with_max_memory(1),
+        ] {
+            assert!(
+                AvifDecoderConfig::new()
+                    .with_limits(lim)
+                    .decode(&p3_avif)
+                    .is_err(),
+                "AvifDecoderConfig::with_limits({lim:?}).decode must reject"
+            );
+        }
+
+        // 4. Model A probes: fail on Stop and max_input_bytes, succeed over
+        //    declared decode geometry and decode-buffer max_memory.
+        struct PreCancelled;
+        impl enough::Stop for PreCancelled {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                Err(enough::StopReason::Cancelled)
+            }
+        }
+        let cancelled = zencodec::SharedPulse::new(zencodec::how_far::StopOnly::new(PreCancelled));
+        let stop_err = AvifDecoderConfig::new()
+            .job()
+            .with_pulse(cancelled.clone())
+            .probe(&p3_avif)
+            .expect_err("pre-cancelled probe must fail");
+        assert_eq!(
+            stop_err.error().category(),
+            ErrorCategory::Stopped(enough::StopReason::Cancelled),
+        );
+        let stop_full_err = AvifDecoderConfig::new()
+            .job()
+            .with_pulse(cancelled)
+            .probe_full(&p3_avif)
+            .expect_err("pre-cancelled probe_full must fail");
+        assert_eq!(
+            stop_full_err.error().category(),
+            ErrorCategory::Stopped(enough::StopReason::Cancelled),
+        );
+
+        assert!(
+            AvifDecoderConfig::new()
+                .job()
+                .with_limits(ResourceLimits::none().with_max_input_bytes(16))
+                .probe(&p3_avif)
+                .is_err(),
+            "probe must enforce max_input_bytes"
+        );
+
+        let tight_decode = ResourceLimits::none()
+            .with_max_width(8)
+            .with_max_height(8)
+            .with_max_pixels(16)
+            .with_max_memory(1);
+        let discovered = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_decode)
+            .probe(&p3_avif)
+            .expect("Model A probe must succeed over decode geometry/raster limits");
+        assert_eq!((discovered.width, discovered.height), (32, 24));
+        let discovered_full = AvifDecoderConfig::new()
+            .job()
+            .with_limits(tight_decode)
+            .probe_full(&p3_avif)
+            .expect("Model A probe_full must succeed over decode geometry/raster limits");
+        assert_eq!((discovered_full.width, discovered_full.height), (32, 24));
     }
 }

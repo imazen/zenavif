@@ -741,6 +741,8 @@ impl zencodec::encode::EncoderConfig for AvifEncoderConfig {
             orientation_mode: None,
             policy: None,
             required_metadata: None,
+            discard_icc: false,
+            discard_cicp: false,
             canvas_size: None,
             gain_map: None,
             square_pixels: false,

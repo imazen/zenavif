@@ -81,12 +81,37 @@ pub(super) fn convert_native_info(native: &crate::image::ImageInfo) -> ImageInfo
 pub(super) fn apply_decode_policy(info: &mut ImageInfo, policy: &zencodec::decode::DecodePolicy) {
     if !policy.resolve_icc(true) {
         info.source_color.icc_profile = None;
+        info.source_color.color_authority = zencodec::color::ColorAuthority::Cicp;
     }
     if !policy.resolve_exif(true) {
         info.embedded_metadata.exif = None;
     }
     if !policy.resolve_xmp(true) {
         info.embedded_metadata.xmp = None;
+    }
+}
+
+/// Strip policy-disallowed metadata from native [`crate::image::ImageInfo`]
+/// before attaching color provenance onto decoded pixel descriptors.
+///
+/// Clearing `native.icc_profile` before pixel tagging ensures `allow_icc = false`
+/// (and `DecodePolicy::untrusted_minimal()`) never exposes source ICC bytes on
+/// the active pixel descriptor.
+pub(super) fn apply_decode_policy_to_native(
+    native: &mut crate::image::ImageInfo,
+    policy: Option<&zencodec::decode::DecodePolicy>,
+) {
+    let Some(policy) = policy else {
+        return;
+    };
+    if !policy.resolve_icc(true) {
+        native.icc_profile = None;
+    }
+    if !policy.resolve_exif(true) {
+        native.exif = None;
+    }
+    if !policy.resolve_xmp(true) {
+        native.xmp = None;
     }
 }
 
