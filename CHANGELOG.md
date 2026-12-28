@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Bumped optional `zenpsy-api` dependency from `0.1.0` to `0.1.3`.
+- Updated the `zenav1-svt` git revision on `imazen/zenav1-svt` `main` (picking up opt-in `zenpsy` perceptual RDO against `zenpsy-api 0.1.3` with `EncodePipeline: Send` preserved) and moved optional `zenav1-aom-encode` from registry `0.2.0` to an `imazen/zenav1-aom` `main` git revision (picking up IntraBC/HBD speedups and opt-in `zenpsy` perceptual RDO with Tier-2+3 pass fusion). Backend `zenpsy` RDO features are not yet forwarded or exposed through `zenavif`'s own public API.
+
 ## [0.2.0] - 2026-12-14
 
 ### Breaking and behavior changes
