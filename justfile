@@ -96,23 +96,6 @@ test-media:
 media-corpus dir="/mnt/v/input/zenavif/av1-media-corpus-2026-10-15":
     ZENAVIF_AV1_MEDIA_CORPUS={{dir}} cargo test --features media --test media_corpus -- --ignored
 
-# Compile the MP4 byte-window fuzzer without running a fuzz campaign.
-check-mp4-fuzz:
-    cargo check --locked --manifest-path zenmp4/fuzz/Cargo.toml --bins
-
-# MP4 container contracts and timing regressions.
-test-mp4:
-    cargo test --locked -p zenmp4
-
-qualify-mp4-timing:
-    just test-mp4
-    cargo clippy --locked -p zenmp4 --all-targets -- -D warnings
-    RUSTDOCFLAGS="-D warnings" cargo doc --locked -p zenmp4 --no-deps
-
-# zenmp4's demuxer against ffprobe on FFmpeg-written MP4s.
-mp4-ffmpeg-oracle:
-    zenmp4/scripts/ffmpeg-oracle.sh
-
 # Differential check of the media sessions against FFmpeg (libdav1d, libaom).
 media-ffmpeg-oracle work_dir="target/media-ffmpeg-oracle":
     scripts/media-ffmpeg-oracle.sh "{{work_dir}}"
@@ -127,7 +110,7 @@ clippy:
 # Package-scoped fmt: `--all` would also reformat the ../ravif and
 # ../zenanalyze path-deps (sibling repos).
 fmt:
-    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 -p zenravif
+    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenravif
     cargo test --manifest-path apidoc/Cargo.toml
     cargo test --manifest-path zenavif-parse/apidoc/Cargo.toml
     cargo test --manifest-path zenavif-serialize/apidoc/Cargo.toml
@@ -146,8 +129,7 @@ api-doc-check:
 
 # Format check (same package scoping as fmt)
 fmt-check:
-    cargo fmt --manifest-path zenmp4/fuzz/Cargo.toml -- --check
-    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 -p zenravif --check
+    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenravif --check
 
 # Build with encode feature
 build-encode:
@@ -472,20 +454,6 @@ ci-run id:
 fmt-media-queue:
     rustfmt --edition 2024 --check dev/downstream-probe/src/bin/queue_audit.rs
 
-# Refuse dimensions the MP4 fixed-point track header cannot represent.
-test-mp4-display-bounds:
-    cargo test --locked -p zenmp4 mux_display_dimensions
-
-# Focused MP4 member gate, including its integration tests.
-verify-mp4:
-    cargo test --locked -p zenmp4
-    cargo clippy --locked -p zenmp4 --all-targets -- -D warnings
-    cargo fmt -p zenmp4 --check
-
-# Movie-header duration rounding and numeric boundaries.
-test-mp4-movie-clock:
-    cargo test --locked -p zenmp4 --no-fail-fast movie_clock
-
 # Validate stable compatibility while tool builds select the current SIMD beta.
 beta-cohort-check:
     cargo fmt --check
@@ -523,10 +491,9 @@ sibling-doc-check:
     cargo test --workspace --doc --features encode,inventory,media-encode,two-pass-butteraugli,two-pass-zensim,auto-tune,encode-mono
 
 sibling-standalone-check:
-    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenmp4 -p zenravif --check
+    cargo fmt -p zenavif -p zenavif-parse -p zenavif-serialize -p zenravif --check
     cargo check --manifest-path fuzz/Cargo.toml --bins
     cargo check --manifest-path zenavif-parse/fuzz/Cargo.toml --bins
-    cargo check --manifest-path zenmp4/fuzz/Cargo.toml --bins
     cargo check --manifest-path dev/downstream-probe/Cargo.toml --all-targets --features queue-audit
 
 # Decoder drops malformed EXIF while parser errors and other sidecars remain visible.

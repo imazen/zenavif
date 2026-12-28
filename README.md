@@ -49,7 +49,7 @@ println!("{}x{}", image.width(), image.height());
 - Decodes gain maps (ISO 21496-1) and depth auxiliary images from AVIF containers
 - Encodes AVIF with optional gain map embedding via `GainMapConfig` (requires `encode` feature)
 - Encodes AVIF with [zenravif](https://lib.rs/crates/zenravif) or the pure-Rust SVT-AV1 port [zenav1-svt](https://github.com/imazen/zenav1-svt) (optional `encode` feature)
-- `#![forbid(unsafe_code)]` by default in `zenavif`, `zenavif-parse`, `zenavif-serialize`, and `zenmp4`, with pure-Rust defaults across the AV1 codec backends (transitive dependencies may still use `unsafe`; assembly / C FFI paths remain opt-in behind `unsafe-asm` and `encode-asm`).
+- `#![forbid(unsafe_code)]` by default in `zenavif`, `zenavif-parse`, and `zenavif-serialize`, with pure-Rust defaults across the AV1 codec backends (transitive dependencies may still use `unsafe`; assembly / C FFI paths remain opt-in behind `unsafe-asm` and `encode-asm`).
 - Cooperative cancellation and progress reporting via the [`enough`](https://crates.io/crates/enough) and [`how-far`](https://crates.io/crates/how-far) crates (`zencodec` `Pulse` / `SharedPulse`)
 
 Container inventory is opt-in with `inventory`; see the [metadata integration report](docs/METADATA_INTEGRATION.md) for the feature boundary and validation.
@@ -493,7 +493,7 @@ The crates a production build pulls in, by feature. The `*-asm` features additio
 
 ## Workspace & release tags
 
-This repository is a Cargo workspace hosting [zenavif](https://crates.io/crates/zenavif) (repo root), [zenravif](https://crates.io/crates/zenravif) (`crates/zenravif/`), [zenavif-parse](https://crates.io/crates/zenavif-parse) (`zenavif-parse/`), [zenavif-serialize](https://crates.io/crates/zenavif-serialize) (`zenavif-serialize/`), and `zenmp4` (`zenmp4/`). The container crates were absorbed with full histories on 2026-07-16; release tags are crate-prefixed (`zenavif-vX.Y.Z`, `zenavif-parse-vX.Y.Z`, `zenavif-serialize-vX.Y.Z`), and historical tags retain their `avif-parse-v*` / `mp4parse-v*` lineage prefixes. Run `git submodule update --init` once per checkout for `zenavif-parse`'s corpus tests.
+This repository is a Cargo workspace hosting [zenavif](https://crates.io/crates/zenavif) (repo root), [zenravif](https://crates.io/crates/zenravif) (`crates/zenravif/`), [zenavif-parse](https://crates.io/crates/zenavif-parse) (`zenavif-parse/`), and [zenavif-serialize](https://crates.io/crates/zenavif-serialize) (`zenavif-serialize/`). The AVIF container crates were absorbed with full histories on 2026-07-16; release tags are crate-prefixed (`zenavif-vX.Y.Z`, `zenavif-parse-vX.Y.Z`, `zenavif-serialize-vX.Y.Z`), and historical tags retain their `avif-parse-v*` / `mp4parse-v*` lineage prefixes. Run `git submodule update --init` once per checkout for `zenavif-parse`'s corpus tests. `zenmp4` moved with full history to [imazen/zenvideo](https://github.com/imazen/zenvideo).
 
 ## Credits
 
