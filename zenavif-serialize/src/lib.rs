@@ -888,8 +888,8 @@ impl Aviffy {
         // emit `twelve_bit` under profile 0 or 1.
         let seq_profile = fallback_profile.max(if color_depth_bits >= 12 { 2 } else { 0 });
         let fallback_mono = self.monochrome && seq_profile != 1;
-        let av1c_color = parsed.map_or_else(
-            || Av1CBox {
+        let av1c_color = parsed.map_or(
+            Av1CBox {
                 seq_profile,
                 seq_level_idx_0: 31,
                 seq_tier_0: false,
