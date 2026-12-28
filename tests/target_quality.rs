@@ -442,6 +442,79 @@ fn rgb16_target_scores_native_precision_with_revision7_a() {
     );
 }
 
+#[test]
+fn target_quality_outer_loop_runs_on_svt_and_aom_backends_with_zenpsy_013() {
+    let img = test_image(64, 64);
+    let opts = TargetOptions {
+        max_encodes: 2,
+        ..Default::default()
+    };
+    let mut metric = zensim::zenpsy::ZenpsyMetric::new(zensim::ZensimProfile::A);
+
+    let svt_cfg = EncoderConfig::new()
+        .backend(zenavif::Av1Backend::Zenav1Svt)
+        .speed(8)
+        .threads(Some(1));
+    let svt_out =
+        zenavif::encode_rgb8_with_metric(img.as_ref(), &svt_cfg, &mut metric, 75.0, &opts, stop())
+            .expect("Zenav1Svt target-quality encode with zenpsy-api 0.1.3");
+    assert!(!svt_out.encoded.avif_file.is_empty());
+    assert!(
+        (1..=2).contains(&svt_out.encodes),
+        "encodes={}",
+        svt_out.encodes
+    );
+    assert!(
+        svt_out.score.is_finite() && (20.0..=100.0).contains(&svt_out.score),
+        "unexpected Zenav1Svt score: {}",
+        svt_out.score
+    );
+    let svt_dec = zenavif::decode_with(
+        &svt_out.encoded.avif_file,
+        &zenavif::DecoderConfig::new().prefer_8bit(true),
+        &stop(),
+    )
+    .expect("decode Zenav1Svt output");
+    assert_eq!((svt_dec.width(), svt_dec.height()), (64, 64));
+    retain_target_witness("svt_zenpsy013.avif", &svt_out.encoded.avif_file);
+
+    #[cfg(feature = "zenav1-aom-encode")]
+    {
+        let aom_cfg = EncoderConfig::new()
+            .backend(zenavif::Av1Backend::Zenav1Aom)
+            .speed(8)
+            .threads(Some(1));
+        let aom_out = zenavif::encode_rgb8_with_metric(
+            img.as_ref(),
+            &aom_cfg,
+            &mut metric,
+            75.0,
+            &opts,
+            stop(),
+        )
+        .expect("Zenav1Aom target-quality encode with zenpsy-api 0.1.3");
+        assert!(!aom_out.encoded.avif_file.is_empty());
+        assert!(
+            (1..=2).contains(&aom_out.encodes),
+            "encodes={}",
+            aom_out.encodes
+        );
+        assert!(
+            aom_out.score.is_finite() && (20.0..=100.0).contains(&aom_out.score),
+            "unexpected Zenav1Aom score: {}",
+            aom_out.score
+        );
+        let aom_dec = zenavif::decode_with(
+            &aom_out.encoded.avif_file,
+            &zenavif::DecoderConfig::new().prefer_8bit(true),
+            &stop(),
+        )
+        .expect("decode Zenav1Aom output");
+        assert_eq!((aom_dec.width(), aom_dec.height()), (64, 64));
+        retain_target_witness("aom_zenpsy013.avif", &aom_out.encoded.avif_file);
+    }
+}
+
 fn retain_target_witness(name: &str, bytes: &[u8]) {
     if let Some(directory) = std::env::var_os("TARGET_QUALITY_ORACLE_OUT") {
         use std::io::Write;
