@@ -688,6 +688,10 @@ encode-mono = ["encode"]
 # Also forwards zenav1-svt's `__expert` when the svt backend is built, so
 # `SvtParams::chroma_q` (per-plane chroma delta-q) can reach its pipeline.
 __expert = ["encode-imazen", "ravif/__expert", "svtav1/__expert"]
+# Content-aware AV1 still-encoding branching from live zenanalyze Tier-1
+# features or a caller-supplied zenanalyze_api::Offer. Ships zero bundled
+# picker weights and stays independent of `auto-tune`.
+content-analysis = ["dep:zenanalyze", "dep:zenanalyze-api"]
 # Auto-tune via the rav1e knob predictor MLP. Includes a baked ZNPR
 # model + zenanalyze feature extractor; adds ~30 KB to the binary.
 # See docs/RAV1E_PICKER_PLAN.md for the training pipeline.

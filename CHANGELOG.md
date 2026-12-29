@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Zero-blob content-aware still branching (`content-analysis` feature):**
+  - Added `zenavif::content_branching` (`ContentClass`, `ContentFeatures`, `ContentBranchingPlan`, `ChromaBranching`, `required_feature_names`) using live `zenanalyze 0.2.0` Tier-1 features or version-pinned `zenanalyze_api::Offer` reuse without shipping trained picker blobs and independently of `auto-tune`.
+  - Added `EncoderConfig::chroma_subsampling_value(&self)` for inspecting configured chroma subsampling.
+
 ### Changed
 
 - Bumped optional `zenpsy-api` dependency from `0.1.0` to `0.1.3`.

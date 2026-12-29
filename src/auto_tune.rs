@@ -277,23 +277,7 @@ fn nearest_target_zq_idx(target_zqs: &[u32], target: f32) -> Option<usize> {
 /// doesn't carry every want at the wanted version).
 #[cfg(feature = "auto-tune")]
 pub(crate) fn reuse_pinned(offer: &zenanalyze_api::Offer<'_>, names: &[&str]) -> Option<Vec<f32>> {
-    let qualified: Vec<String> = names
-        .iter()
-        .map(|n| {
-            let full = zenanalyze::versioning::feature_version_hash_by_name(n)?;
-            Some(zenanalyze_api::NamedFeature::qualified_for(
-                n,
-                zenanalyze_api::NamedFeature::fold_hash(full),
-            ))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let wants: Vec<zenanalyze_api::NamedFeature<'_>> = qualified
-        .iter()
-        .map(|q| zenanalyze_api::NamedFeature::from_qualified(q))
-        .collect();
-    offer.reuse_for(&zenanalyze_api::Request::new(
-        zenanalyze_api::Select::Features(&wants),
-    ))
+    crate::offer_reuse::reuse_pinned(offer, names)
 }
 
 /// Build the [`zenanalyze_api::OwnedOffer`] an orchestrator running THIS build

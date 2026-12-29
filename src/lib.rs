@@ -84,6 +84,12 @@ pub use backend_tuner::{
 mod cicp_resolve;
 pub(crate) mod clap;
 mod codec;
+#[cfg(feature = "content-analysis")]
+pub mod content_branching;
+#[cfg(any(feature = "auto-tune", feature = "content-analysis"))]
+mod offer_reuse;
+#[cfg(feature = "content-analysis")]
+pub use content_branching::{ChromaBranching, ContentBranchingPlan, ContentClass, ContentFeatures};
 mod config;
 mod convert;
 mod decode_av1;
