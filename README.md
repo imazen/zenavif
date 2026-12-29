@@ -385,6 +385,26 @@ gh workflow run ci.yml --repo imazen/zenavif --ref <branch>
 gh workflow run ci.yml --repo imazen/zenavif --ref <branch> -f all_platforms=true
 ```
 
+## Content-aware preset branching (`content-analysis`, off by default)
+
+For zero-model, rule-based content classification without bundled weights or
+trained tables, enable `content-analysis`. It classifies an image into
+`Photo`, `FlatIllustration`, `ScreenUiText`, or `Hybrid` from seven live
+`zenanalyze` Tier-1 features (or reuses a caller-supplied
+`zenanalyze_api::Offer` without re-reading pixels) and applies backend-scoped
+coding-tool presets (`EncoderConfig` keeps caller chroma and tuning outside
+the explicit target backend, and never touches lossless configs):
+
+```rust,ignore
+use zenavif::{Av1Backend, ChromaBranching, ContentBranchingPlan, EncoderConfig};
+
+let plan = ContentBranchingPlan::for_rgb8(&rgb8, width, height, None);
+let config = plan.apply_to_config(
+    EncoderConfig::new().backend(Av1Backend::Zenav1Aom).quality(80.0),
+    ChromaBranching::AutoAom444,
+);
+```
+
 ## Backend + knob auto-tuning (`auto-tune`, off by default)
 
 Given one image, a quality target and an optional time budget, choose the
@@ -469,6 +489,7 @@ The crates a production build pulls in, by feature. The `*-asm` features additio
 | `zenav1-svt`, `zenravif`, `zenavif-serialize`, `zenmeta` | `encode` | Imazen: the two AV1 encoders, AVIF writing, metadata |
 | `zencodec-media` | `media` / `media-encode` | Imazen: AV1 video decoder/encoder session traits (`Av1VideoDecoder`, `Av1VideoEncoder`) |
 | `zenav1-aom` | `zenav1-aom*` | Imazen: experimental AOM decode/encode backend |
+| `zenanalyze`, `zenanalyze-api` | `content-analysis` / `auto-tune` | Imazen: live Tier-1 image feature extraction and offer reuse |
 
 ## Workspace & release tags
 

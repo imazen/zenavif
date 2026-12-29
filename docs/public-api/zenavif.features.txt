@@ -1,5 +1,5 @@
 # zenavif public API — additions from non-default features
-# features: aom-backend,auto-tune,avx512,encode,encode-asm,encode-imazen,encode-mono,encode-ravif,encode-svt-only,encode-svt-rs,encode-threading,inventory,media,media-encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,unsafe-asm,zenav1-aom,zenav1-aom-decode,zenav1-aom-encode,zenav1-svt
+# features: aom-backend,auto-tune,avx512,content-analysis,encode,encode-asm,encode-imazen,encode-mono,encode-ravif,encode-svt-only,encode-svt-rs,encode-threading,inventory,media,media-encode,routing-replay,target-quality,two-pass-butteraugli,two-pass-zensim,unsafe-asm,zenav1-aom,zenav1-aom-decode,zenav1-aom-encode,zenav1-svt
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,29 +9,30 @@
 
 ## summary
 #
-#   pub modules                                 7
-#   pub types (struct/enum/trait/alias)        97
-#   pub consts/statics                         43
+#   pub modules                                 8
+#   pub types (struct/enum/trait/alias)       105
+#   pub consts/statics                         69
 #   free functions                             33
-#   inherent methods                          271
+#   inherent methods                          289
 #   struct fields                             240
-#   enum variants                              93
+#   enum variants                             105
 #   re-exports                                  3
-#   trait roster entries (type × trait)       319
+#   trait roster entries (type × trait)       341
 #   conditional trait impls (verbatim)          1
-#   auto-trait-complete types                  69
+#   auto-trait-complete types                  73
 #   auto-trait exceptions                       8
 #
 # per-module pub lines:
-#   (root)                          447
+#   (root)                          484
 #   backend_router                   81
 #   backend_tuner                   134
+#   content_branching                28
 #   heuristics                        1
 #   media                            50
 #   two_pass                         22
 #   two_pass_zensim                  52
 
-## items (760 lines)
+## items (809 lines)
 
 pub use StopToken
 pub use zenpsy_api
@@ -226,6 +227,35 @@ pub fn backend_tuner::TuneRequest::with_allowed_backends(self, backend_tuner::Al
 pub fn backend_tuner::TuneRequest::with_alpha(self, bool) -> Self
 pub fn backend_tuner::TuneRequest::with_time_budget_ms(self, f32) -> Self
 pub fn backend_tuner::AvifTuning::tune(&self, &[u8], core::option::Option<&zenanalyze_api::Offer<'_>>, &backend_tuner::TuneRequest) -> core::result::Result<backend_tuner::AvifTune, AutoTuneError>
+pub mod content_branching
+pub content_branching::ChromaBranching::AutoAom444
+pub content_branching::ChromaBranching::Preserve
+pub content_branching::ContentClass::FlatIllustration
+pub content_branching::ContentClass::Hybrid
+pub content_branching::ContentClass::Photo
+pub content_branching::ContentClass::ScreenUiText
+pub fn content_branching::ContentBranchingPlan::apply_aom_tuning(&self, AomStillTuning) -> AomStillTuning
+pub fn content_branching::ContentBranchingPlan::apply_svt_tuning(&self, SvtTuning) -> SvtTuning
+pub fn content_branching::ContentBranchingPlan::apply_to_config(&self, EncoderConfig, content_branching::ChromaBranching) -> EncoderConfig
+pub const fn content_branching::ContentBranchingPlan::content_class(&self) -> content_branching::ContentClass [also: (root)]
+pub const fn content_branching::ContentBranchingPlan::features(&self) -> core::option::Option<&content_branching::ContentFeatures> [also: (root)]
+pub fn content_branching::ContentBranchingPlan::for_offer(&zenanalyze_api::Offer<'_>) -> core::option::Option<Self>
+pub fn content_branching::ContentBranchingPlan::for_rgb8(&[u8], u32, u32, core::option::Option<&zenanalyze_api::Offer<'_>>) -> Self
+pub fn content_branching::ContentBranchingPlan::from_features(&content_branching::ContentFeatures) -> Self
+pub const fn content_branching::ContentBranchingPlan::palette_preference(&self) -> palette_gate::PalettePreference [also: (root)]
+pub const fn content_branching::ContentBranchingPlan::prefer_444_for_aom(&self) -> bool [also: (root)]
+pub const fn content_branching::ContentBranchingPlan::recommended_chroma(&self, Av1Backend) -> core::option::Option<EncodeChromaSubsampling> [also: (root)]
+pub const fn content_branching::ContentFeatures::cb_peak_sharpness(&self) -> f32 [also: (root)]
+pub const fn content_branching::ContentFeatures::cr_peak_sharpness(&self) -> f32 [also: (root)]
+pub const fn content_branching::ContentFeatures::distinct_color_bins(&self) -> u32 [also: (root)]
+pub const fn content_branching::ContentFeatures::edge_slope_stdev(&self) -> f32 [also: (root)]
+pub fn content_branching::ContentFeatures::extract_rgb8(&[u8], u32, u32) -> core::option::Option<Self>
+pub const fn content_branching::ContentFeatures::flat_color_block_ratio(&self) -> f32 [also: (root)]
+pub fn content_branching::ContentFeatures::from_offer(&zenanalyze_api::Offer<'_>) -> core::option::Option<Self>
+pub fn content_branching::ContentFeatures::from_offer_or_rgb8(&[u8], u32, u32, core::option::Option<&zenanalyze_api::Offer<'_>>) -> core::option::Option<Self>
+pub const fn content_branching::ContentFeatures::palette_fits_in_256(&self) -> bool [also: (root)]
+pub const fn content_branching::ContentFeatures::patch_fraction_fast(&self) -> f32 [also: (root)]
+pub const fn content_branching::required_feature_names() -> &'static [&'static str]
 pub fn heuristics::EstimateArm::for_config(&EncoderConfig) -> Self
 pub mod media
 #[non_exhaustive] pub enum media::Av1SessionError
@@ -369,6 +399,14 @@ pub AutoTuneError::TargetOutOfRange(f32)
 pub Av1Backend::Zenav1Aom
 pub Av1Backend::Zenav1Svt
 pub Av1Backend::Zenravif
+#[non_exhaustive] pub enum ChromaBranching [also: content_branching]
+pub ChromaBranching::AutoAom444
+pub ChromaBranching::Preserve
+#[non_exhaustive] pub enum ContentClass [also: content_branching]
+pub ContentClass::FlatIllustration
+pub ContentClass::Hybrid
+pub ContentClass::Photo
+pub ContentClass::ScreenUiText
 pub DecodeBackend::Rav1dFfi
 pub DecodeBackend::Zenav1Aom
 pub const DecodeBackend::AomRs: Self
@@ -536,6 +574,17 @@ pub fn backend_tuner::AvifTuner::contract(&self) -> &backend_tuner::contract::Tu
 pub fn backend_tuner::AvifTuner::from_bytes(&[u8]) -> core::result::Result<Self, AutoTuneError>
 pub fn backend_tuner::AvifTuner::from_bytes_with_schema(&[u8], u64) -> core::result::Result<Self, AutoTuneError>
 pub fn backend_tuner::AvifTuner::model(&self) -> &zenpredict::model::Model
+#[non_exhaustive] pub struct ContentBranchingPlan [also: content_branching]
+pub fn content_branching::ContentBranchingPlan::apply_aom_tuning(&self, AomStillTuning) -> AomStillTuning
+pub fn content_branching::ContentBranchingPlan::apply_svt_tuning(&self, SvtTuning) -> SvtTuning
+pub fn content_branching::ContentBranchingPlan::apply_to_config(&self, EncoderConfig, content_branching::ChromaBranching) -> EncoderConfig
+pub fn content_branching::ContentBranchingPlan::for_offer(&zenanalyze_api::Offer<'_>) -> core::option::Option<Self>
+pub fn content_branching::ContentBranchingPlan::for_rgb8(&[u8], u32, u32, core::option::Option<&zenanalyze_api::Offer<'_>>) -> Self
+pub fn content_branching::ContentBranchingPlan::from_features(&content_branching::ContentFeatures) -> Self
+#[non_exhaustive] pub struct ContentFeatures [also: content_branching]
+pub fn content_branching::ContentFeatures::extract_rgb8(&[u8], u32, u32) -> core::option::Option<Self>
+pub fn content_branching::ContentFeatures::from_offer(&zenanalyze_api::Offer<'_>) -> core::option::Option<Self>
+pub fn content_branching::ContentFeatures::from_offer_or_rgb8(&[u8], u32, u32, core::option::Option<&zenanalyze_api::Offer<'_>>) -> core::option::Option<Self>
 #[non_exhaustive] pub struct EncodePlan
 pub EncodePlan::alpha_color_mode: EncodeAlphaMode
 pub EncodePlan::alpha_quantizer: core::option::Option<u8>
@@ -579,6 +628,7 @@ pub fn EncoderConfig::backend(self, Av1Backend) -> Self
 pub fn EncoderConfig::backend_is_automatic(&self) -> bool
 pub fn EncoderConfig::bit_depth(self, EncodeBitDepth) -> Self
 pub fn EncoderConfig::chroma_subsampling(self, EncodeChromaSubsampling) -> Self
+pub const fn EncoderConfig::chroma_subsampling_value(&self) -> EncodeChromaSubsampling
 pub fn EncoderConfig::color_model(self, EncodeColorModel) -> Self
 pub fn EncoderConfig::color_primaries(self, u8) -> Self
 pub fn EncoderConfig::content_light_level(self, u16, u16) -> Self
@@ -794,7 +844,7 @@ pub fn encode_rgba8_with_target(imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>
 pub fn encode_with(&zenpixels::pixel::buf::PixelBuf, &EncoderConfig, almost_enough::stop_token::StopToken) -> Result<EncodedImage>
 pub fn quality_for_quantizer(u8) -> f32
 
-## trait impls (76 types)
+## trait impls (80 types)
 
 AnimationFrame: Clone
 AnimationFrame16: Clone
@@ -857,6 +907,10 @@ backend_tuner::contract::TuneHead: Clone, Copy, Debug, Eq, PartialEq
 backend_tuner::contract::TuneLayout: Clone, Copy, Debug, Default, Eq, PartialEq
 backend_tuner::stub::StubTuner: Clone, Copy, Debug, Default, backend_tuner::AvifTuning
 backend_tuner::stub::WallTimeModel: Clone, Copy, Debug, PartialEq
+content_branching::ChromaBranching: Clone, Copy, Debug, Default, Eq, Hash, PartialEq
+content_branching::ContentBranchingPlan: Clone, Copy, Debug, Default, PartialEq
+content_branching::ContentClass: Clone, Copy, Debug, Eq, Hash, PartialEq
+content_branching::ContentFeatures: Clone, Copy, Debug, PartialEq
 media::Av1DecodeFactory: Clone, Debug, Default, zencodec_media::registry::VideoDecodeFactory
 media::Av1EncodeFactory: Clone, Debug, Default, zencodec_media::registry::VideoEncodeFactory
 media::Av1EncodeSettings: Clone, Debug
@@ -876,7 +930,7 @@ impl<'de> serde_core::de::Deserialize<'de> for AomStillTuning where AomStillTuni
 
 ## auto traits
 
-69 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+73 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 AvifAnimationFrameEncoder: !RefUnwindSafe !UnwindSafe
 AvifEncodeJob: !RefUnwindSafe !UnwindSafe
 AvifEncoder: !RefUnwindSafe !UnwindSafe

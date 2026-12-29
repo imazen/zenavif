@@ -80,7 +80,7 @@ jobs:
       matrix:
         os: ${{ fromJSON((github.ref_type == 'tag' || inputs.all_platforms) && '["ubuntu-latest","ubuntu-24.04-arm","macos-latest","windows-latest","windows-11-arm"]' || '["ubuntu-latest"]') }}
     env:
-      SEAM_FEATURES: inventory,zenav1-aom,zenav1-aom-encode,encode,encode-imazen,zenav1-svt,target-quality,encode-mono
+      SEAM_FEATURES: inventory,zenav1-aom,zenav1-aom-encode,encode,encode-imazen,zenav1-svt,target-quality,encode-mono,content-analysis
       DIFFMAP_FEATURES: two-pass-butteraugli,two-pass-zensim,auto-tune,encode-mono
       EXPERT_FEATURES: __expert,encode,encode-imazen,zenav1-svt,zenav1-aom,zenav1-aom-encode
     steps:

@@ -11,17 +11,17 @@
 #
 #   pub modules                                 5
 #   pub types (struct/enum/trait/alias)        17
-#   pub consts/statics                         21
+#   pub consts/statics                         22
 #   free functions                             20
 #   inherent methods                          113
 #   struct fields                              49
 #   enum variants                              36
 #   re-exports                                  7
-#   trait roster entries (type × trait)       113
+#   trait roster entries (type × trait)       117
 #   auto-trait-complete types                  13
 #
 # per-module pub lines:
-#   (root)                           49
+#   (root)                           50
 #   backend_router                    9
 #   backend_tuner                     1
 #   expert                           35
@@ -33,13 +33,14 @@
 #   two_pass                          1
 #   two_pass_zensim                   4
 
-## items (261 lines)
+## items (262 lines)
 
 #[non_exhaustive] pub enum sweep::KnobProbe
 #[non_exhaustive] pub struct expert::InternalParams
 #[non_exhaustive] pub struct expert::SvtParams
 pub const fn AvifCustomParams::fast_tier_budgets(&self) -> core::option::Option<fast_heads::FastTierBudgets>
 pub const fn AvifCustomParams::palette(&self) -> core::option::Option<palette_gate::PalettePreference>
+pub const fn content_branching::ContentBranchingPlan::palette_preference(&self) -> palette_gate::PalettePreference
 pub const Av1Backend::SvtRs: Self
 pub const fast_heads::MONOTONE_GATE_GRADIENT_SMOOTH_MAX: f32
 pub const fast_heads::MONOTONE_GATE_LIVE: bool
@@ -297,7 +298,7 @@ pub sweep::SweepPlan::invalid_skipped: alloc::vec::Vec<alloc::string::String>
 pub sweep::SweepPlan::over_budget: bool
 pub sweep::SweepPlan::q_coarsenings: u32
 
-## trait impls (62 types)
+## trait impls (66 types)
 
 AomScreenTrial: TrivialClone
 AomStillTuning: TrivialClone
@@ -339,6 +340,10 @@ backend_tuner::contract::TuneHead: TrivialClone
 backend_tuner::contract::TuneLayout: TrivialClone
 backend_tuner::stub::StubTuner: TrivialClone
 backend_tuner::stub::WallTimeModel: TrivialClone
+content_branching::ChromaBranching: TrivialClone
+content_branching::ContentBranchingPlan: TrivialClone
+content_branching::ContentClass: TrivialClone
+content_branching::ContentFeatures: TrivialClone
 detect::ChromaSampling: TrivialClone
 detect::Confidence: TrivialClone
 expert::InternalParams: Clone, Debug, Default

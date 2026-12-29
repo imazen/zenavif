@@ -875,6 +875,12 @@ impl EncoderConfig {
         self
     }
 
+    /// Configured chroma subsampling format.
+    #[must_use]
+    pub const fn chroma_subsampling_value(&self) -> EncodeChromaSubsampling {
+        self.chroma_subsampling
+    }
+
     /// Set the alpha channel handling mode
     pub fn alpha_color_mode(mut self, mode: EncodeAlphaMode) -> Self {
         self.alpha_color_mode = mode;

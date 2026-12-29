@@ -443,7 +443,7 @@ audit-media-queue:
 
 # Feature combinations exercised by the landing review.
 clippy-review-backends:
-    cargo clippy --locked --features inventory,zenav1-aom,zenav1-aom-encode,encode,encode-imazen,zenav1-svt,target-quality,encode-mono --all-targets -- -D warnings
+    cargo clippy --locked --features inventory,zenav1-aom,zenav1-aom-encode,encode,encode-imazen,zenav1-svt,target-quality,encode-mono,content-analysis --all-targets -- -D warnings
 
 clippy-review-diffmap:
     cargo clippy --locked --features two-pass-butteraugli,two-pass-zensim,auto-tune,encode-mono --all-targets -- -D warnings
@@ -513,7 +513,7 @@ sibling-runtime-production:
     cargo test --workspace --lib --tests --no-fail-fast --features encode,inventory,media-encode,two-pass-butteraugli,two-pass-zensim,auto-tune,encode-mono -- --test-threads=4
 
 sibling-runtime-backends:
-    cargo test --lib --tests --no-fail-fast --features inventory,zenav1-aom,zenav1-aom-encode,encode,encode-imazen,zenav1-svt,target-quality,encode-mono -- --test-threads=4
+    cargo test --lib --tests --no-fail-fast --features inventory,zenav1-aom,zenav1-aom-encode,encode,encode-imazen,zenav1-svt,target-quality,encode-mono,content-analysis -- --test-threads=4
 
 sibling-cohort-lint:
     cargo clippy --workspace --all-targets --features encode,inventory,media-encode,two-pass-butteraugli,two-pass-zensim,auto-tune,encode-mono -- -D warnings
