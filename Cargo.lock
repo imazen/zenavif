@@ -2817,17 +2817,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zenmp4"
-version = "0.1.0"
-dependencies = [
- "zencodec",
- "zencodec-io",
- "zencodec-media",
- "zencodec-media-testkit",
- "zenpixels",
-]
-
-[[package]]
 name = "zenpixels"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

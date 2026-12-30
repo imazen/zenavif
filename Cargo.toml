@@ -21,7 +21,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zenavif_dev)'] }
 # root `exclude` does not reach a package nested inside a member directory);
 # the exclude entries below are documentation + glob-safety only.
 [workspace]
-members = ["zenavif-parse", "zenavif-serialize", "zenmp4", "crates/zenravif"]
+members = ["zenavif-parse", "zenavif-serialize", "crates/zenravif"]
 exclude = ["fuzz", "zenavif-parse/fuzz"]
 resolver = "3"
 

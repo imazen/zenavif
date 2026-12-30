@@ -36,7 +36,6 @@ jobs:
           - { target: fuzz_probe,            dir: fuzz,               dict: fuzz/avif.dict }
           - { target: fuzz_parse,            dir: zenavif-parse/fuzz, dict: zenavif-parse/fuzz/isobmff.dict }
           - { target: fuzz_parse_limited,    dir: zenavif-parse/fuzz, dict: zenavif-parse/fuzz/isobmff.dict }
-          - { target: fuzz_mp4,              dir: zenmp4/fuzz,        dict: zenavif-parse/fuzz/isobmff.dict }
     steps:
       - uses: actions/checkout@v7
         with:
