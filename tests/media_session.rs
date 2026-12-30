@@ -1386,9 +1386,12 @@ mod svt {
     fn svt_streams_decode_with_their_timing_and_key_frames() {
         for (bits, sub, kfi) in [
             (8, Subsampling::Yuv420, 1),
+            (8, Subsampling::Yuv420, 3),
             (8, Subsampling::Yuv444, 1),
             (8, Subsampling::Mono, 1),
+            (8, Subsampling::Mono, 3),
             (10, Subsampling::Yuv420, 1),
+            (10, Subsampling::Yuv420, 4),
             (10, Subsampling::Mono, 1),
         ] {
             let name = format!("{bits}-bit {sub:?} kfi {kfi}");
@@ -1488,15 +1491,47 @@ mod svt {
     }
 
     #[test]
+    fn svt_inter_repro26_decodes_and_compresses_vs_all_intra() {
+        let s_inter = svt(8, Subsampling::Yuv420, 3);
+        let s_intra = svt(8, Subsampling::Yuv420, 1);
+        let pts = [0i64, 40, 80, 120, 160, 200, 240];
+        let frames: Vec<Frame> = pts
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| smooth(&s_inter, i, t))
+            .collect();
+
+        let mut enc_inter = Av1VideoEncoder::new(s_inter, TB).unwrap();
+        let pkts_inter = encode(&mut enc_inter, &frames);
+        let mut enc_intra = Av1VideoEncoder::new(s_intra, TB).unwrap();
+        let pkts_intra = encode(&mut enc_intra, &frames);
+
+        let bytes_inter: usize = pkts_inter.iter().map(|p| p.bytes().len()).sum();
+        let bytes_intra: usize = pkts_intra.iter().map(|p| p.bytes().len()).sum();
+        assert!(
+            bytes_inter < bytes_intra,
+            "inter GOP ({bytes_inter} B) should be smaller than all-intra ({bytes_intra} B)"
+        );
+
+        let decoded = decode(&enc_inter, &pkts_inter);
+        assert_eq!(decoded.len(), frames.len());
+        for (i, f) in decoded.iter().enumerate() {
+            let q = psnr(f, &frames[i], 8);
+            assert!(q > 30.0, "inter frame {i} PSNR {q:.1} dB");
+        }
+    }
+
+    #[test]
     fn svt_refuses_what_it_cannot_code() {
         let bad = |s: Av1EncodeSettings| Av1VideoEncoder::new(s, TB).unwrap_err();
         for s in [
-            // Inter frames: imazen/zenav1-svt issue 26.
-            svt(8, Subsampling::Yuv420, 3),
-            svt(10, Subsampling::Yuv420, 4),
             svt(8, Subsampling::Yuv422, 1),
             svt(12, Subsampling::Yuv420, 1),
             svt(10, Subsampling::Yuv444, 1),
+            svt(8, Subsampling::Yuv444, 3),
+            svt(10, Subsampling::Mono, 3),
+            svt(10, Subsampling::Yuv420, 3).with_quantizer(0),
+            svt(8, Subsampling::Mono, 3).with_quantizer(0),
         ] {
             let what = format!("{s:?}");
             assert!(
