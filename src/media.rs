@@ -1893,11 +1893,11 @@ mod encode {
         #[default]
         Zenrav1e,
         /// zenav1-svt (built into `media-encode`): one packet per frame, no
-        /// lookahead, every frame a key frame (`key_frame_interval` must be 1).
-        /// Its low-delay inter frames can be corrupt (libaom and rav1d reject
-        /// them; imazen/zenav1-svt issue 26), so the session does not offer
-        /// them yet. 8-bit mono, 4:2:0 and 4:4:4; 10-bit mono, 4:2:0, and
-        /// 4:4:4 (Ratchet, speed <= 8); 4:2:2 is not ported and 12-bit is
+        /// lookahead, flat low-delay-P inter coding (`key_frame_interval >= 1`)
+        /// for 8-bit 4:2:0 (lossy and QP 0 lossless), 10-bit 4:2:0 (lossy),
+        /// and 8-bit mono (lossy). 8/10-bit 4:4:4 (10-bit Ratchet, speed <= 8),
+        /// 10-bit mono, and non-8-bit-4:2:0 lossless code all-intra only
+        /// (`key_frame_interval == 1`); 4:2:2 is not ported and 12-bit video is
         /// refused, as by SVT-AV1.
         Zenav1Svt,
     }
@@ -2570,8 +2570,23 @@ mod encode {
         use super::{Av1EncodeSettings, Borrowed, SendError, cfg_err};
         use crate::media::Av1SessionError;
 
-        /// zenav1-svt, all-intra: each frame is one temporal unit, out at
-        /// once.
+        /// Whether `zenav1-svt` supports flat low-delay-P inter frames
+        /// (`intra_period > 1`) for the given bit depth, subsampling, and
+        /// 0..=63 QP.
+        pub(super) const fn supports_inter(
+            bit_depth: u8,
+            subsampling: Subsampling,
+            qp: u8,
+        ) -> bool {
+            match (bit_depth, subsampling) {
+                (8, Subsampling::Yuv420) => true,
+                (10, Subsampling::Yuv420) | (8, Subsampling::Mono) => qp > 0,
+                _ => false,
+            }
+        }
+
+        /// zenav1-svt low-delay-P / all-intra session: one packet per frame,
+        /// emitted immediately.
         pub(super) struct SvtSession {
             pub(super) pipeline: EncodePipeline<'static>,
             subsampling: Subsampling,
@@ -2585,10 +2600,13 @@ mod encode {
             /// The session and its `av1C` record (format byte left to the
             /// caller).
             pub(super) fn new(s: &Av1EncodeSettings) -> Result<(Self, Vec<u8>), Av1SessionError> {
-                if s.key_frame_interval != 1 {
+                let qp = (s.quantizer / 4).min(63);
+                let kfi = s.key_frame_interval.max(1);
+                if kfi > 1 && !supports_inter(s.bit_depth, s.subsampling, qp) {
                     return Err(cfg_err(
-                        "zenav1-svt runs all-intra here (its inter frames can be corrupt, \
-                         imazen/zenav1-svt issue 26): key_frame_interval must be 1",
+                        "zenav1-svt low-delay inter frames require 8-bit 4:2:0, lossy 10-bit 4:2:0, \
+                         or lossy 8-bit mono; use key_frame_interval = 1 for 4:4:4, 10-bit mono, \
+                         or non-8-bit-4:2:0 lossless",
                     ));
                 }
                 let use_ratchet = match (s.bit_depth, s.subsampling) {
@@ -2614,13 +2632,13 @@ mod encode {
                 let fps = f64::from(s.frame_rate.0) / f64::from(s.frame_rate.1);
                 let rc = RcConfig {
                     mode: RcMode::Cqp,
-                    qp: (s.quantizer / 4).min(63),
+                    qp,
                     framerate: fps,
                     ..RcConfig::default()
                 };
                 let preset = svtav1::avif::NativePreset::new(s.speed.min(13) as i8)
                     .ok_or_else(|| cfg_err("zenav1-svt preset out of range"))?;
-                let intra_period = u32::try_from(s.key_frame_interval.max(1)).unwrap_or(u32::MAX);
+                let intra_period = u32::try_from(kfi).unwrap_or(u32::MAX);
                 let mut pipeline =
                     EncodePipeline::new_with_preset(s.width, s.height, preset, rc, 0, intra_period)
                         .with_image_sequence();
@@ -2942,9 +2960,6 @@ mod encode {
         #[must_use]
         pub const fn with_backend(mut self, backend: Av1VideoBackend) -> Self {
             self.backend = backend;
-            if matches!(backend, Av1VideoBackend::Zenav1Svt) {
-                self.key_frame_interval = 1;
-            }
             self
         }
 
@@ -3104,7 +3119,10 @@ mod encode {
             settings.low_latency = low_latency;
             settings.rdo_lookahead_frames = rdo_lookahead;
             if matches!(self.backend, Av1VideoBackend::Zenav1Svt) {
-                settings.key_frame_interval = 1;
+                let qp = (quantizer / 4).min(63);
+                if !svt::supports_inter(bit_depth, subsampling, qp) {
+                    settings.key_frame_interval = 1;
+                }
             } else {
                 // Validate full native zenrav1e configuration (including u16::MAX dimensions)
                 // without constructing a native encoder context.

@@ -2540,7 +2540,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zenav1-svt?rev=d172195bbad8775356d05e3d8c82674c1792fd8f#d172195bbad8775356d05e3d8c82674c1792fd8f"
+source = "git+https://github.com/imazen/zenav1-svt?rev=3562f73666b2d26e1ef845724fdff115b05dd069#3562f73666b2d26e1ef845724fdff115b05dd069"
 dependencies = [
  "almost-enough",
  "enough",
@@ -2557,7 +2557,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-dsp"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zenav1-svt?rev=d172195bbad8775356d05e3d8c82674c1792fd8f#d172195bbad8775356d05e3d8c82674c1792fd8f"
+source = "git+https://github.com/imazen/zenav1-svt?rev=3562f73666b2d26e1ef845724fdff115b05dd069#3562f73666b2d26e1ef845724fdff115b05dd069"
 dependencies = [
  "archmage",
  "magetypes",
@@ -2567,7 +2567,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-encoder"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zenav1-svt?rev=d172195bbad8775356d05e3d8c82674c1792fd8f#d172195bbad8775356d05e3d8c82674c1792fd8f"
+source = "git+https://github.com/imazen/zenav1-svt?rev=3562f73666b2d26e1ef845724fdff115b05dd069#3562f73666b2d26e1ef845724fdff115b05dd069"
 dependencies = [
  "almost-enough",
  "archmage",
@@ -2584,7 +2584,7 @@ dependencies = [
 [[package]]
 name = "zenav1-svt-types"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zenav1-svt?rev=d172195bbad8775356d05e3d8c82674c1792fd8f#d172195bbad8775356d05e3d8c82674c1792fd8f"
+source = "git+https://github.com/imazen/zenav1-svt?rev=3562f73666b2d26e1ef845724fdff115b05dd069#3562f73666b2d26e1ef845724fdff115b05dd069"
 dependencies = [
  "enough",
  "whereat",
