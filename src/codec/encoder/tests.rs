@@ -1232,7 +1232,8 @@ fn bgra8_alpha_modes_narrow_strips_and_unmapped_icc_preserved() {
         );
     }
 
-    // 3. Unrecognized active ICC on BGRX8 must be preserved in the container (not dropped to sRGB 1/13).
+    // 3. Unrecognized active ICC on BGRX8 must be preserved in the container with
+    //    unspecified CICP (2, 2) across all non-conflicting metadata combinations.
     let custom_icc = crate::codec::negotiate::profiles::UNIDENTIFIED_RGB;
     let custom_icc_arc: Arc<[u8]> = Arc::from(custom_icc);
     let icc_color = ColorSpace::icc(
@@ -1242,6 +1243,33 @@ fn bgra8_alpha_modes_narrow_strips_and_unmapped_icc_preserved() {
         RenderingIntent::RelativeColorimetric,
     );
     let bgrx_icc = PixelFormat::new(SampleLayout::BGRX8, icc_color).unwrap();
+    let assert_icc_and_unspecified_cicp = |avif: &[u8], label: &str| {
+        let parsed = zenavif_parse::AvifParser::from_bytes(avif).unwrap();
+        let got_icc = parsed.color_info().and_then(|c| match c {
+            zenavif_parse::ColorInformation::IccProfile(p) => Some(p.as_slice()),
+            _ => None,
+        });
+        assert_eq!(
+            got_icc,
+            Some(custom_icc),
+            "{label}: unmapped active ICC must be preserved"
+        );
+        let Some(zenavif_parse::ColorInformation::Nclx {
+            color_primaries,
+            transfer_characteristics,
+            ..
+        }) = parsed.nclx_color_info()
+        else {
+            panic!("{label}: expected nclx CICP signaling alongside ICC");
+        };
+        assert_eq!(
+            (*color_primaries, *transfer_characteristics),
+            (2, 2),
+            "{label}: unmapped active ICC must carry unspecified CICP (2, 2), not sRGB (1, 13)"
+        );
+    };
+
+    // 3a. No metadata
     let out_icc = AvifEncoderConfig::new()
         .with_effort_u32(10)
         .with_quality(90.0)
@@ -1251,18 +1279,71 @@ fn bgra8_alpha_modes_narrow_strips_and_unmapped_icc_preserved() {
         .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_icc).unwrap())
         .unwrap()
         .into_vec();
-    let parsed_icc = zenavif_parse::AvifParser::from_bytes(&out_icc).unwrap();
-    let got_icc = parsed_icc.color_info().and_then(|c| match c {
-        zenavif_parse::ColorInformation::IccProfile(p) => Some(p.as_slice()),
-        _ => None,
-    });
-    assert_eq!(
-        got_icc,
-        Some(custom_icc),
-        "unmapped active ICC profile must be preserved in AVIF container"
-    );
+    assert_icc_and_unspecified_cicp(&out_icc, "no metadata");
 
-    // 4. Explicit Unknown/Unknown color space must not silently become sRGB 1/13.
+    // 3b. PreserveExact with Metadata::default() (no ICC in metadata)
+    let out_preserve_empty = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .try_with_metadata_policy(
+            zencodec::Metadata::default(),
+            zencodec::MetadataPolicy::PreserveExact,
+        )
+        .unwrap()
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_icc).unwrap())
+        .unwrap()
+        .into_vec();
+    assert_icc_and_unspecified_cicp(&out_preserve_empty, "PreserveExact empty metadata");
+
+    // 3c. PreserveExact with same ICC in metadata
+    let out_preserve_same = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .try_with_metadata_policy(
+            zencodec::Metadata::default().with_icc(custom_icc.to_vec()),
+            zencodec::MetadataPolicy::PreserveExact,
+        )
+        .unwrap()
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_icc).unwrap())
+        .unwrap()
+        .into_vec();
+    assert_icc_and_unspecified_cicp(&out_preserve_same, "PreserveExact same ICC");
+
+    // 3d. Unfiltered metadata with same ICC
+    let out_unfiltered_same = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .with_unfiltered_metadata(zencodec::Metadata::default().with_icc(custom_icc.to_vec()))
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_icc).unwrap())
+        .unwrap()
+        .into_vec();
+    assert_icc_and_unspecified_cicp(&out_unfiltered_same, "unfiltered same ICC");
+
+    // 3e. Unfiltered metadata with unspecified CICP (2, 2, 0, full) alone
+    let out_unfiltered_unspec = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .with_unfiltered_metadata(
+            zencodec::Metadata::default().with_cicp(zencodec::Cicp::new(2, 2, 0, true)),
+        )
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_icc).unwrap())
+        .unwrap()
+        .into_vec();
+    assert_icc_and_unspecified_cicp(&out_unfiltered_unspec, "unfiltered CICP (2,2)");
+
+    // 4. Explicit Unknown/Unknown color space must emit unspecified CICP (2, 2), not sRGB (1, 13).
     let unknown_color = ColorSpace::rgb(
         Primaries::Unknown,
         Transfer::Unknown,
@@ -1281,16 +1362,17 @@ fn bgra8_alpha_modes_narrow_strips_and_unmapped_icc_preserved() {
         .unwrap()
         .into_vec();
     let parsed_unknown = zenavif_parse::AvifParser::from_bytes(&out_unknown).unwrap();
-    if let Some(zenavif_parse::ColorInformation::Nclx {
+    let Some(zenavif_parse::ColorInformation::Nclx {
         color_primaries,
         transfer_characteristics,
         ..
     }) = parsed_unknown.nclx_color_info()
-    {
-        assert_eq!(
-            (*color_primaries, *transfer_characteristics),
-            (2, 2),
-            "Unknown/Unknown must preserve unspecified CICP (2, 2), not sRGB (1, 13)"
-        );
-    }
+    else {
+        panic!("expected nclx CICP signaling for Unknown/Unknown BGRX8");
+    };
+    assert_eq!(
+        (*color_primaries, *transfer_characteristics),
+        (2, 2),
+        "Unknown/Unknown must preserve unspecified CICP (2, 2), not sRGB (1, 13)"
+    );
 }

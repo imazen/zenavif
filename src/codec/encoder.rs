@@ -277,49 +277,6 @@ impl AvifEncoder {
             }
         }
 
-        // If the pixel descriptor carries an active ICC profile with no
-        // equivalent CICP derivation, preserve it as the container ICC carrier
-        // (and leave CICP unspecified) rather than silently falling back to
-        // default sRGB 1/13.
-        let mut attach_unmapped_icc = false;
-        if let Some(ref icc_arc) = active_icc_arc
-            && derived_from_active_icc.is_none()
-            && !stored_srgb
-        {
-            if self.discard_icc {
-                return Err(at!(Error::UnsupportedOperation(
-                    zencodec::UnsupportedOperation::MetadataRetention
-                )));
-            }
-            if self.icc_profile.is_none() && self.caller_cicp.is_none() {
-                self.icc_profile = Some(Arc::clone(icc_arc));
-                attach_unmapped_icc = true;
-            }
-        }
-
-        // Map transfer function to CICP transfer_characteristics
-        let tc = match desc.transfer() {
-            _ if stored_srgb => Some(13),
-            Some(Transfer::Pq) => Some(16u8),
-            Some(Transfer::Hlg(_)) => Some(18),
-            Some(Transfer::Bt709) => Some(1),
-            Some(Transfer::Srgb) => Some(13),
-            Some(Transfer::Linear) => Some(8),
-            Some(Transfer::Unknown) if active_icc.is_none() => Some(2),
-            _ if attach_unmapped_icc => Some(2),
-            _ => derived_from_active_icc.map(|c| c.transfer_characteristics),
-        };
-
-        // Map color primaries to CICP color_primaries
-        let cp = match desc.primaries() {
-            Some(Primaries::Bt2020) => Some(9u8),
-            Some(Primaries::DisplayP3) => Some(12),
-            Some(Primaries::Bt709) => Some(1),
-            Some(Primaries::Unknown) if active_icc.is_none() => Some(2),
-            _ if attach_unmapped_icc => Some(2),
-            _ => derived_from_active_icc.map(|c| c.color_primaries),
-        };
-
         // Which axes did the caller's CICP already pin? An axis is "specified"
         // only if caller_cicp is present AND the code point is not the H.273
         // unspecified/reserved sentinel (primaries/transfer: 0 reserved, 2
@@ -344,6 +301,53 @@ impl AvifEncoder {
         let caller = self.caller_cicp;
         let cp_specified = caller.is_some_and(|c| !matches!(c.color_primaries, 0 | 2));
         let tc_specified = caller.is_some_and(|c| !matches!(c.transfer_characteristics, 0 | 2));
+
+        // If the pixel descriptor carries an active ICC profile with no
+        // equivalent CICP derivation, preserve it as the container ICC carrier
+        // when the caller left both axes unspecified (including explicit 2/2),
+        // and default unpinned axes to unspecified (2/2) whenever the output
+        // carries that unmapped profile rather than leaving default sRGB 1/13.
+        let unmapped_active_icc =
+            active_icc_arc.is_some() && derived_from_active_icc.is_none() && !stored_srgb;
+        if unmapped_active_icc && let Some(ref icc_arc) = active_icc_arc {
+            if self.discard_icc {
+                return Err(at!(Error::UnsupportedOperation(
+                    zencodec::UnsupportedOperation::MetadataRetention
+                )));
+            }
+            if self.icc_profile.is_none() && !cp_specified && !tc_specified {
+                self.icc_profile = Some(Arc::clone(icc_arc));
+                if let Some(ref mut req) = self.required_metadata
+                    && req.icc_profile.is_none()
+                {
+                    req.icc_profile = Some(Arc::clone(icc_arc));
+                }
+            }
+        }
+        let unmapped_icc_present = unmapped_active_icc && self.icc_profile.is_some();
+
+        // Map transfer function to CICP transfer_characteristics
+        let tc = match desc.transfer() {
+            _ if stored_srgb => Some(13),
+            Some(Transfer::Pq) => Some(16u8),
+            Some(Transfer::Hlg(_)) => Some(18),
+            Some(Transfer::Bt709) => Some(1),
+            Some(Transfer::Srgb) => Some(13),
+            Some(Transfer::Linear) => Some(8),
+            Some(Transfer::Unknown) if active_icc.is_none() => Some(2),
+            _ if unmapped_icc_present => Some(2),
+            _ => derived_from_active_icc.map(|c| c.transfer_characteristics),
+        };
+
+        // Map color primaries to CICP color_primaries
+        let cp = match desc.primaries() {
+            Some(Primaries::Bt2020) => Some(9u8),
+            Some(Primaries::DisplayP3) => Some(12),
+            Some(Primaries::Bt709) => Some(1),
+            Some(Primaries::Unknown) if active_icc.is_none() => Some(2),
+            _ if unmapped_icc_present => Some(2),
+            _ => derived_from_active_icc.map(|c| c.color_primaries),
+        };
 
         // Fill only the unspecified axes from the descriptor, so the caller's
         // CICP wins on the axes it pinned.
