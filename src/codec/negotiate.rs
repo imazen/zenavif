@@ -945,4 +945,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "../../tests/support/icc_profiles.rs"]
-mod profiles;
+pub(super) mod profiles;
