@@ -807,18 +807,12 @@ impl AvifEncoder {
             SampleLayout::RGBAF32 => self.do_encode_rgba_f32(pixels),
             SampleLayout::GRAYF32 => self.do_encode_gray_f32(pixels),
             SampleLayout::BGRA8 => {
-                // Swizzle BGRA → RGBA and encode
+                // Swizzle BGRA → RGBA in one SIMD pass and encode.
                 let w = pixels.width() as usize;
                 let h = pixels.height() as usize;
                 let cfg = self.checked_config(w, h, 4)?;
                 let stop = self.stop_token();
-                let raw = encoder_input_bytes(&pixels, &stop)?;
-                let rgba = try_collect_vec(raw.as_chunks::<4>().0.iter().map(|c| Rgba {
-                    r: c[2],
-                    g: c[1],
-                    b: c[0],
-                    a: c[3],
-                }))?;
+                let rgba = convert_4bpp_to_rgba8(&pixels, &stop)?;
                 let img = imgref::ImgVec::new(rgba, w, h);
                 let result = crate::encoder::encode_rgba8_with_pulse(
                     img.as_ref(),
@@ -829,17 +823,12 @@ impl AvifEncoder {
                 self.make_output(result.avif_file)
             }
             SampleLayout::RGBX8 => {
-                // Byte 3 is padding — strip to 3-channel RGB.
+                // Byte 3 is padding — strip to 3-channel RGB in one SIMD pass.
                 let w = pixels.width() as usize;
                 let h = pixels.height() as usize;
                 let cfg = self.checked_config(w, h, 3)?;
                 let stop = self.stop_token();
-                let raw = encoder_input_bytes(&pixels, &stop)?;
-                let rgb = try_collect_vec(raw.as_chunks::<4>().0.iter().map(|c| Rgb {
-                    r: c[0],
-                    g: c[1],
-                    b: c[2],
-                }))?;
+                let rgb = convert_4bpp_to_rgb8(&pixels, false, &stop)?;
                 let img = imgref::ImgVec::new(rgb, w, h);
                 let result = crate::encoder::encode_rgb8_with_pulse(
                     img.as_ref(),
@@ -850,17 +839,12 @@ impl AvifEncoder {
                 self.make_output(result.avif_file)
             }
             SampleLayout::BGRX8 => {
-                // BGRA layout with padding byte — swap B↔R and strip to RGB.
+                // BGRA layout with padding byte — swap B↔R and strip to RGB in one SIMD pass.
                 let w = pixels.width() as usize;
                 let h = pixels.height() as usize;
                 let cfg = self.checked_config(w, h, 3)?;
                 let stop = self.stop_token();
-                let raw = encoder_input_bytes(&pixels, &stop)?;
-                let rgb = try_collect_vec(raw.as_chunks::<4>().0.iter().map(|c| Rgb {
-                    r: c[2],
-                    g: c[1],
-                    b: c[0],
-                }))?;
+                let rgb = convert_4bpp_to_rgb8(&pixels, true, &stop)?;
                 let img = imgref::ImgVec::new(rgb, w, h);
                 let result = crate::encoder::encode_rgb8_with_pulse(
                     img.as_ref(),
@@ -931,6 +915,132 @@ fn encoder_input_bytes<'a>(
         }
     }
     Ok(Cow::Owned(raw))
+}
+
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
+fn convert_4bpp_to_rgba8(
+    pixels: &PixelView<'_>,
+    stop: &almost_enough::StopToken,
+) -> Result<Vec<Rgba<u8>>, At<Error>> {
+    use almost_enough::Stop as _;
+    use zenpixels::SignalRange;
+
+    let w = pixels.width() as usize;
+    let h = pixels.height() as usize;
+    let count = w.checked_mul(h).ok_or_else(|| at!(Error::OutOfMemory))?;
+    let mut out = bytemuck::allocation::try_zeroed_vec::<Rgba<u8>>(count)
+        .map_err(|()| at!(Error::OutOfMemory))?;
+    if w == 0 || h == 0 {
+        return Ok(out);
+    }
+    let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
+    let dst_stride = w * 4;
+    let map_err = |_: garb::SizeError| at!(Error::Unsupported("4bpp layout size mismatch"));
+
+    if pixels.format().range() == Some(SignalRange::Narrow) {
+        let raw = encoder_input_bytes(pixels, stop)?;
+        garb::bytes::bgra_to_rgba(&raw, dst).map_err(map_err)?;
+        return Ok(out);
+    }
+
+    const STRIP_ROWS: usize = 64;
+    if let Some((src, src_stride)) = pixels.as_strided() {
+        let mut y0 = 0usize;
+        while y0 < h {
+            stop.check().map_err(|e| at!(Error::from(e)))?;
+            let rows = (h - y0).min(STRIP_ROWS);
+            garb::bytes::bgra_to_rgba_strided(
+                &src[y0 * src_stride..],
+                &mut dst[y0 * dst_stride..(y0 + rows) * dst_stride],
+                w,
+                rows,
+                src_stride,
+                dst_stride,
+            )
+            .map_err(map_err)?;
+            y0 += rows;
+        }
+    } else {
+        for y in 0..h {
+            if y.is_multiple_of(STRIP_ROWS) {
+                stop.check().map_err(|e| at!(Error::from(e)))?;
+            }
+            let src_row = &pixels.row(y as u32)[..dst_stride];
+            let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+            garb::bytes::bgra_to_rgba(src_row, dst_row).map_err(map_err)?;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
+fn convert_4bpp_to_rgb8(
+    pixels: &PixelView<'_>,
+    is_bgra: bool,
+    stop: &almost_enough::StopToken,
+) -> Result<Vec<Rgb<u8>>, At<Error>> {
+    use almost_enough::Stop as _;
+    use zenpixels::SignalRange;
+
+    let w = pixels.width() as usize;
+    let h = pixels.height() as usize;
+    let count = w.checked_mul(h).ok_or_else(|| at!(Error::OutOfMemory))?;
+    let mut out = bytemuck::allocation::try_zeroed_vec::<Rgb<u8>>(count)
+        .map_err(|()| at!(Error::OutOfMemory))?;
+    if w == 0 || h == 0 {
+        return Ok(out);
+    }
+    let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
+    let src_row_bytes = w * 4;
+    let dst_stride = w * 3;
+    let map_err = |_: garb::SizeError| at!(Error::Unsupported("4bpp layout size mismatch"));
+
+    if pixels.format().range() == Some(SignalRange::Narrow) {
+        let raw = encoder_input_bytes(pixels, stop)?;
+        if is_bgra {
+            garb::bytes::bgra_to_rgb(&raw, dst).map_err(map_err)?;
+        } else {
+            garb::bytes::rgba_to_rgb(&raw, dst).map_err(map_err)?;
+        }
+        return Ok(out);
+    }
+
+    const STRIP_ROWS: usize = 64;
+    if let Some((src, src_stride)) = pixels.as_strided() {
+        let mut y0 = 0usize;
+        while y0 < h {
+            stop.check().map_err(|e| at!(Error::from(e)))?;
+            let rows = (h - y0).min(STRIP_ROWS);
+            let src_strip = &src[y0 * src_stride..];
+            let dst_strip = &mut dst[y0 * dst_stride..(y0 + rows) * dst_stride];
+            if is_bgra {
+                garb::bytes::bgra_to_rgb_strided(
+                    src_strip, dst_strip, w, rows, src_stride, dst_stride,
+                )
+            } else {
+                garb::bytes::rgba_to_rgb_strided(
+                    src_strip, dst_strip, w, rows, src_stride, dst_stride,
+                )
+            }
+            .map_err(map_err)?;
+            y0 += rows;
+        }
+    } else {
+        for y in 0..h {
+            if y.is_multiple_of(STRIP_ROWS) {
+                stop.check().map_err(|e| at!(Error::from(e)))?;
+            }
+            let src_row = &pixels.row(y as u32)[..src_row_bytes];
+            let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+            if is_bgra {
+                garb::bytes::bgra_to_rgb(src_row, dst_row)
+            } else {
+                garb::bytes::rgba_to_rgb(src_row, dst_row)
+            }
+            .map_err(map_err)?;
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]

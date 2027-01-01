@@ -1100,3 +1100,66 @@ fn encode_thread_reduction_is_recorded() {
         "note should record 8 -> 2, got: {note}"
     );
 }
+
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
+#[test]
+fn encode_strided_4bpp_dirty_padding_and_odd_widths_match_rgb_and_rgba() {
+    use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
+    use zenpixels::{PixelFormat, PixelView};
+
+    // Exercise 1px, small odd, SIMD-tail, and >64-row multi-strip heights.
+    for &(w, h) in &[(1u32, 1u32), (3, 2), (17, 5), (33, 70)] {
+        let wu = w as usize;
+        let hu = h as usize;
+        let stride3 = wu * 3 + 7;
+        let stride4 = (wu + 3) * 4 + 3;
+
+        let mut rgb = vec![0xA1u8; stride3 * hu];
+        let mut rgba = vec![0xB2u8; stride4 * hu];
+        let mut rgbx = vec![0xC3u8; stride4 * hu];
+        let mut bgra = vec![0xD4u8; stride4 * hu];
+        let mut bgrx = vec![0xE5u8; stride4 * hu];
+
+        for y in 0..hu {
+            for x in 0..wu {
+                let r = ((x * 19 + y * 11 + 7) & 0xFF) as u8;
+                let g = ((x * 7 + y * 23 + 13) & 0xFF) as u8;
+                let b = ((x * 31 + y * 17 + 3) & 0xFF) as u8;
+                let a = (((x * 13 + y * 29 + 5) & 0xFE) | 1) as u8;
+                let dirty_x = ((x ^ y).wrapping_mul(41) & 0xFE) as u8;
+
+                let o3 = y * stride3 + x * 3;
+                rgb[o3..o3 + 3].copy_from_slice(&[r, g, b]);
+
+                let o4 = y * stride4 + x * 4;
+                rgba[o4..o4 + 4].copy_from_slice(&[r, g, b, a]);
+                rgbx[o4..o4 + 4].copy_from_slice(&[r, g, b, dirty_x]);
+                bgra[o4..o4 + 4].copy_from_slice(&[b, g, r, a]);
+                bgrx[o4..o4 + 4].copy_from_slice(&[b, g, r, dirty_x ^ 0x5A]);
+            }
+        }
+
+        let encode = |buf: &[u8], stride: usize, fmt: PixelFormat| {
+            let view = PixelView::new(buf, w, h, stride, fmt).unwrap();
+            AvifEncoderConfig::new()
+                .with_effort_u32(10)
+                .with_quality(80.0)
+                .job()
+                .encoder()
+                .unwrap()
+                .encode(view)
+                .unwrap()
+                .into_vec()
+        };
+
+        let out_rgb = encode(&rgb, stride3, PixelFormat::RGB8_SRGB);
+        let out_rgbx = encode(&rgbx, stride4, PixelFormat::RGBX8_SRGB);
+        let out_bgrx = encode(&bgrx, stride4, PixelFormat::BGRX8_SRGB);
+        assert_eq!(out_rgbx, out_rgb, "strided RGBX8 != RGB8 ({w}x{h})");
+        assert_eq!(out_bgrx, out_rgb, "strided BGRX8 != RGB8 ({w}x{h})");
+
+        let out_rgba = encode(&rgba, stride4, PixelFormat::RGBA8_SRGB);
+        let out_bgra = encode(&bgra, stride4, PixelFormat::BGRA8_SRGB);
+        assert_eq!(out_bgra, out_rgba, "strided BGRA8 != RGBA8 ({w}x{h})");
+    }
+}

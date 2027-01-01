@@ -161,15 +161,9 @@ fn try_reduce(pixels: &PixelBuf, target: PixelFormat) -> Option<PixelBuf> {
         let mut out = PixelBuf::new(pixels.width(), pixels.height(), target).ok()?;
         let src = pixels.as_view();
         let mut dst = out.as_view_mut();
-        for y in 0..pixels.height() {
-            for (rgb, rgba) in src
-                .row(y)
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(dst.row_mut(y).as_chunks_mut::<4>().0)
-            {
-                *rgba = [rgb[0], rgb[1], rgb[2], 255];
+        if pixels.width() > 0 && pixels.height() > 0 {
+            for y in 0..pixels.height() {
+                garb::bytes::rgb_to_rgba(src.row(y), dst.row_mut(y)).ok()?;
             }
         }
         return Some(
@@ -191,10 +185,9 @@ fn try_reduce(pixels: &PixelBuf, target: PixelFormat) -> Option<PixelBuf> {
         let mut out = PixelBuf::new(pixels.width(), pixels.height(), spec).ok()?;
         let src = pixels.as_view();
         let mut dst = out.as_view_mut();
-        for y in 0..pixels.height() {
-            let src_row = src.row_as::<u16>(y).ok()?;
-            for (&code, byte) in src_row.iter().zip(dst.row_mut(y)) {
-                *byte = ((u32::from(code) + 128) / 257) as u8;
+        if pixels.width() > 0 && pixels.height() > 0 {
+            for y in 0..pixels.height() {
+                garb::bytes::convert_u16_to_u8(src.row(y), dst.row_mut(y)).ok()?;
             }
         }
         return Some(
@@ -249,11 +242,9 @@ fn collapse_untagged_neutral_rgb(pixels: &PixelBuf) -> Option<PixelBuf> {
         let mut dst = out.as_view_mut();
         match spec.layout() {
             SampleLayout::RGB8 => {
-                for y in 0..h {
-                    let src_row = view.row(y);
-                    let dst_row = dst.row_mut(y);
-                    for (rgb, g) in src_row.as_chunks::<3>().0.iter().zip(dst_row.iter_mut()) {
-                        *g = rgb[0];
+                if w > 0 && h > 0 {
+                    for y in 0..h {
+                        garb::bytes::rgb_to_gray_identity(view.row(y), dst.row_mut(y)).ok()?;
                     }
                 }
             }
