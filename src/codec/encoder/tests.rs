@@ -1100,3 +1100,279 @@ fn encode_thread_reduction_is_recorded() {
         "note should record 8 -> 2, got: {note}"
     );
 }
+
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
+#[test]
+fn encode_strided_4bpp_dirty_padding_and_odd_widths_match_rgb_and_rgba() {
+    use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
+    use zenpixels::{PixelFormat, PixelView};
+
+    // Exercise 1px, small odd, SIMD-tail, and >64-row multi-strip heights.
+    for &(w, h) in &[(1u32, 1u32), (3, 2), (17, 5), (33, 70)] {
+        let wu = w as usize;
+        let hu = h as usize;
+        let stride3 = wu * 3 + 7;
+        let stride4 = (wu + 3) * 4 + 3;
+
+        let mut rgb = vec![0xA1u8; stride3 * hu];
+        let mut rgba = vec![0xB2u8; stride4 * hu];
+        let mut rgbx = vec![0xC3u8; stride4 * hu];
+        let mut bgra = vec![0xD4u8; stride4 * hu];
+        let mut bgrx = vec![0xE5u8; stride4 * hu];
+
+        for y in 0..hu {
+            for x in 0..wu {
+                let r = ((x * 19 + y * 11 + 7) & 0xFF) as u8;
+                let g = ((x * 7 + y * 23 + 13) & 0xFF) as u8;
+                let b = ((x * 31 + y * 17 + 3) & 0xFF) as u8;
+                let a = (((x * 13 + y * 29 + 5) & 0xFE) | 1) as u8;
+                let dirty_x = ((x ^ y).wrapping_mul(41) & 0xFE) as u8;
+
+                let o3 = y * stride3 + x * 3;
+                rgb[o3..o3 + 3].copy_from_slice(&[r, g, b]);
+
+                let o4 = y * stride4 + x * 4;
+                rgba[o4..o4 + 4].copy_from_slice(&[r, g, b, a]);
+                rgbx[o4..o4 + 4].copy_from_slice(&[r, g, b, dirty_x]);
+                bgra[o4..o4 + 4].copy_from_slice(&[b, g, r, a]);
+                bgrx[o4..o4 + 4].copy_from_slice(&[b, g, r, dirty_x ^ 0x5A]);
+            }
+        }
+
+        let encode = |buf: &[u8], stride: usize, fmt: PixelFormat| {
+            let view = PixelView::new(buf, w, h, stride, fmt).unwrap();
+            AvifEncoderConfig::new()
+                .with_effort_u32(10)
+                .with_quality(80.0)
+                .job()
+                .encoder()
+                .unwrap()
+                .encode(view)
+                .unwrap()
+                .into_vec()
+        };
+
+        let out_rgb = encode(&rgb, stride3, PixelFormat::RGB8_SRGB);
+        let out_rgbx = encode(&rgbx, stride4, PixelFormat::RGBX8_SRGB);
+        let out_bgrx = encode(&bgrx, stride4, PixelFormat::BGRX8_SRGB);
+        assert_eq!(out_rgbx, out_rgb, "strided RGBX8 != RGB8 ({w}x{h})");
+        assert_eq!(out_bgrx, out_rgb, "strided BGRX8 != RGB8 ({w}x{h})");
+
+        let out_rgba = encode(&rgba, stride4, PixelFormat::RGBA8_SRGB);
+        let out_bgra = encode(&bgra, stride4, PixelFormat::BGRA8_SRGB);
+        assert_eq!(out_bgra, out_rgba, "strided BGRA8 != RGBA8 ({w}x{h})");
+    }
+}
+
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
+#[test]
+fn bgra8_alpha_modes_narrow_strips_and_unmapped_icc_preserved() {
+    use std::sync::Arc;
+    use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
+    use zenpixels::{
+        AlphaMode, ColorSpace, PixelFormat, PixelView, Primaries, RenderingIntent, SampleLayout,
+        SignalRange, Transfer,
+    };
+
+    let (w, h) = (16u32, 16u32);
+    let mut bgra_dirty = vec![0u8; (w * h * 4) as usize];
+    let mut rgb_ref = vec![0u8; (w * h * 3) as usize];
+    for i in 0..(w * h) as usize {
+        bgra_dirty[i * 4..i * 4 + 4].copy_from_slice(&[7, 11, 100, 0]);
+        rgb_ref[i * 3..i * 3 + 3].copy_from_slice(&[100, 11, 7]);
+    }
+
+    // 1. Premultiplied BGRA8 must be rejected.
+    let premul_bgra = PixelFormat::BGRA8_SRGB
+        .with_alpha(AlphaMode::Premultiplied)
+        .unwrap();
+    let res = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &premul_bgra).unwrap());
+    assert!(res.is_err(), "premultiplied BGRA8 must be rejected");
+
+    // 2. Opaque BGRA8 with dirty alpha=0 must match RGB8 byte-for-byte in full and narrow range.
+    for range in [SignalRange::Full, SignalRange::Narrow] {
+        let bgra_opaque = PixelFormat::BGRA8_SRGB
+            .with_alpha(AlphaMode::Opaque)
+            .unwrap()
+            .with_range(range)
+            .unwrap();
+        let rgb_fmt = PixelFormat::RGB8_SRGB.with_range(range).unwrap();
+        let out_bgra_opaque = AvifEncoderConfig::new()
+            .with_effort_u32(10)
+            .with_quality(90.0)
+            .job()
+            .encoder()
+            .unwrap()
+            .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgra_opaque).unwrap())
+            .unwrap()
+            .into_vec();
+        let out_rgb = AvifEncoderConfig::new()
+            .with_effort_u32(10)
+            .with_quality(90.0)
+            .job()
+            .encoder()
+            .unwrap()
+            .encode(PixelView::new(&rgb_ref, w, h, (w * 3) as usize, &rgb_fmt).unwrap())
+            .unwrap()
+            .into_vec();
+        assert_eq!(
+            out_bgra_opaque, out_rgb,
+            "Opaque BGRA8 must strip to RGB8 cleanly in {range:?}"
+        );
+        let parsed = zenavif_parse::AvifParser::from_bytes(&out_bgra_opaque).unwrap();
+        assert!(
+            parsed.alpha_data().is_none(),
+            "Opaque BGRA8 must not emit an alpha plane in {range:?}"
+        );
+    }
+
+    // 3. Unrecognized active ICC on BGRX8 must be preserved in the container with
+    //    unspecified CICP (2, 2) across all non-conflicting metadata combinations.
+    let custom_icc = crate::codec::negotiate::profiles::UNIDENTIFIED_RGB;
+    let custom_icc_arc: Arc<[u8]> = Arc::from(custom_icc);
+    let icc_color = ColorSpace::icc(
+        custom_icc_arc,
+        3,
+        AlphaMode::Undefined,
+        RenderingIntent::RelativeColorimetric,
+    );
+    let bgrx_icc = PixelFormat::new(SampleLayout::BGRX8, icc_color).unwrap();
+    let assert_icc_and_unspecified_cicp = |avif: &[u8], label: &str| {
+        let parsed = zenavif_parse::AvifParser::from_bytes(avif).unwrap();
+        let got_icc = parsed.color_info().and_then(|c| match c {
+            zenavif_parse::ColorInformation::IccProfile(p) => Some(p.as_slice()),
+            _ => None,
+        });
+        assert_eq!(
+            got_icc,
+            Some(custom_icc),
+            "{label}: unmapped active ICC must be preserved"
+        );
+        let Some(zenavif_parse::ColorInformation::Nclx {
+            color_primaries,
+            transfer_characteristics,
+            ..
+        }) = parsed.nclx_color_info()
+        else {
+            panic!("{label}: expected nclx CICP signaling alongside ICC");
+        };
+        assert_eq!(
+            (*color_primaries, *transfer_characteristics),
+            (2, 2),
+            "{label}: unmapped active ICC must carry unspecified CICP (2, 2), not sRGB (1, 13)"
+        );
+    };
+
+    // 3a. No metadata
+    let out_icc = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_icc).unwrap())
+        .unwrap()
+        .into_vec();
+    assert_icc_and_unspecified_cicp(&out_icc, "no metadata");
+
+    // 3b. PreserveExact with Metadata::default() (no ICC in metadata)
+    let out_preserve_empty = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .try_with_metadata_policy(
+            zencodec::Metadata::default(),
+            zencodec::MetadataPolicy::PreserveExact,
+        )
+        .unwrap()
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_icc).unwrap())
+        .unwrap()
+        .into_vec();
+    assert_icc_and_unspecified_cicp(&out_preserve_empty, "PreserveExact empty metadata");
+
+    // 3c. PreserveExact with same ICC in metadata
+    let out_preserve_same = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .try_with_metadata_policy(
+            zencodec::Metadata::default().with_icc(custom_icc.to_vec()),
+            zencodec::MetadataPolicy::PreserveExact,
+        )
+        .unwrap()
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_icc).unwrap())
+        .unwrap()
+        .into_vec();
+    assert_icc_and_unspecified_cicp(&out_preserve_same, "PreserveExact same ICC");
+
+    // 3d. Unfiltered metadata with same ICC
+    let out_unfiltered_same = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .with_unfiltered_metadata(zencodec::Metadata::default().with_icc(custom_icc.to_vec()))
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_icc).unwrap())
+        .unwrap()
+        .into_vec();
+    assert_icc_and_unspecified_cicp(&out_unfiltered_same, "unfiltered same ICC");
+
+    // 3e. Unfiltered metadata with unspecified CICP (2, 2, 0, full) alone
+    let out_unfiltered_unspec = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .with_unfiltered_metadata(
+            zencodec::Metadata::default().with_cicp(zencodec::Cicp::new(2, 2, 0, true)),
+        )
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_icc).unwrap())
+        .unwrap()
+        .into_vec();
+    assert_icc_and_unspecified_cicp(&out_unfiltered_unspec, "unfiltered CICP (2,2)");
+
+    // 4. Explicit Unknown/Unknown color space must emit unspecified CICP (2, 2), not sRGB (1, 13).
+    let unknown_color = ColorSpace::rgb(
+        Primaries::Unknown,
+        Transfer::Unknown,
+        SignalRange::Full,
+        AlphaMode::Undefined,
+        None,
+    );
+    let bgrx_unknown = PixelFormat::new(SampleLayout::BGRX8, unknown_color).unwrap();
+    let out_unknown = AvifEncoderConfig::new()
+        .with_effort_u32(10)
+        .with_quality(90.0)
+        .job()
+        .encoder()
+        .unwrap()
+        .encode(PixelView::new(&bgra_dirty, w, h, (w * 4) as usize, &bgrx_unknown).unwrap())
+        .unwrap()
+        .into_vec();
+    let parsed_unknown = zenavif_parse::AvifParser::from_bytes(&out_unknown).unwrap();
+    let Some(zenavif_parse::ColorInformation::Nclx {
+        color_primaries,
+        transfer_characteristics,
+        ..
+    }) = parsed_unknown.nclx_color_info()
+    else {
+        panic!("expected nclx CICP signaling for Unknown/Unknown BGRX8");
+    };
+    assert_eq!(
+        (*color_primaries, *transfer_characteristics),
+        (2, 2),
+        "Unknown/Unknown must preserve unspecified CICP (2, 2), not sRGB (1, 13)"
+    );
+}

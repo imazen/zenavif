@@ -2604,6 +2604,7 @@ dependencies = [
  "enough",
  "env_logger",
  "fast-ssim2",
+ "garb",
  "how-far",
  "image",
  "imgref",

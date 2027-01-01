@@ -199,10 +199,11 @@ impl AvifEncoder {
 
         let transfer = desc.transfer().unwrap_or(zenpixels::Transfer::Unknown);
         let primaries = desc.primaries().unwrap_or(zenpixels::Primaries::Unknown);
-        let active_icc = match &desc.color() {
-            zenpixels::ColorSpace::Icc { profile, .. } => Some(profile.as_ref()),
+        let active_icc_arc = match &desc.color() {
+            zenpixels::ColorSpace::Icc { profile, .. } => Some(Arc::clone(profile)),
             _ => None,
         };
+        let active_icc = active_icc_arc.as_deref();
         let derived_from_active_icc = active_icc.and_then(super::color::derived_cicp_from_icc);
 
         // f32 input that isn't PQ/HLG is stored as 8-bit sRGB
@@ -276,25 +277,6 @@ impl AvifEncoder {
             }
         }
 
-        // Map transfer function to CICP transfer_characteristics
-        let tc = match transfer {
-            _ if stored_srgb => Some(13),
-            Transfer::Pq => Some(16u8),
-            Transfer::Hlg(_) => Some(18),
-            Transfer::Bt709 => Some(1),
-            Transfer::Srgb => Some(13),
-            Transfer::Linear => Some(8),
-            _ => derived_from_active_icc.map(|c| c.transfer_characteristics),
-        };
-
-        // Map color primaries to CICP color_primaries
-        let cp = match primaries {
-            Primaries::Bt2020 => Some(9u8),
-            Primaries::DisplayP3 => Some(12),
-            Primaries::Bt709 => Some(1),
-            _ => derived_from_active_icc.map(|c| c.color_primaries),
-        };
-
         // Which axes did the caller's CICP already pin? An axis is "specified"
         // only if caller_cicp is present AND the code point is not the H.273
         // unspecified/reserved sentinel (primaries/transfer: 0 reserved, 2
@@ -319,6 +301,53 @@ impl AvifEncoder {
         let caller = self.caller_cicp;
         let cp_specified = caller.is_some_and(|c| !matches!(c.color_primaries, 0 | 2));
         let tc_specified = caller.is_some_and(|c| !matches!(c.transfer_characteristics, 0 | 2));
+
+        // If the pixel descriptor carries an active ICC profile with no
+        // equivalent CICP derivation, preserve it as the container ICC carrier
+        // when the caller left both axes unspecified (including explicit 2/2),
+        // and default unpinned axes to unspecified (2/2) whenever the output
+        // carries that unmapped profile rather than leaving default sRGB 1/13.
+        let unmapped_active_icc =
+            active_icc_arc.is_some() && derived_from_active_icc.is_none() && !stored_srgb;
+        if unmapped_active_icc && let Some(ref icc_arc) = active_icc_arc {
+            if self.discard_icc {
+                return Err(at!(Error::UnsupportedOperation(
+                    zencodec::UnsupportedOperation::MetadataRetention
+                )));
+            }
+            if self.icc_profile.is_none() && !cp_specified && !tc_specified {
+                self.icc_profile = Some(Arc::clone(icc_arc));
+                if let Some(ref mut req) = self.required_metadata
+                    && req.icc_profile.is_none()
+                {
+                    req.icc_profile = Some(Arc::clone(icc_arc));
+                }
+            }
+        }
+        let unmapped_icc_present = unmapped_active_icc && self.icc_profile.is_some();
+
+        // Map transfer function to CICP transfer_characteristics
+        let tc = match desc.transfer() {
+            _ if stored_srgb => Some(13),
+            Some(Transfer::Pq) => Some(16u8),
+            Some(Transfer::Hlg(_)) => Some(18),
+            Some(Transfer::Bt709) => Some(1),
+            Some(Transfer::Srgb) => Some(13),
+            Some(Transfer::Linear) => Some(8),
+            Some(Transfer::Unknown) if active_icc.is_none() => Some(2),
+            _ if unmapped_icc_present => Some(2),
+            _ => derived_from_active_icc.map(|c| c.transfer_characteristics),
+        };
+
+        // Map color primaries to CICP color_primaries
+        let cp = match desc.primaries() {
+            Some(Primaries::Bt2020) => Some(9u8),
+            Some(Primaries::DisplayP3) => Some(12),
+            Some(Primaries::Bt709) => Some(1),
+            Some(Primaries::Unknown) if active_icc.is_none() => Some(2),
+            _ if unmapped_icc_present => Some(2),
+            _ => derived_from_active_icc.map(|c| c.color_primaries),
+        };
 
         // Fill only the unspecified axes from the descriptor, so the caller's
         // CICP wins on the axes it pinned.
@@ -769,12 +798,15 @@ impl AvifEncoder {
             )
             .into_owned();
         }
+        let effective_has_alpha = desc.layout().order().has_alpha_slot()
+            && !(desc.layout() == SampleLayout::BGRA8
+                && desc.color().alpha() == zenpixels::AlphaMode::Opaque);
         self.controls.apply(
             &mut self.config,
             pixels.width(),
             pixels.height(),
             u64::from(pixels.width()) * u64::from(pixels.height()),
-            desc.layout().order().has_alpha_slot(),
+            effective_has_alpha,
         )?;
 
         // For f32 pixels with HDR transfer (PQ/HLG), convert to u16 and use 16-bit
@@ -807,18 +839,38 @@ impl AvifEncoder {
             SampleLayout::RGBAF32 => self.do_encode_rgba_f32(pixels),
             SampleLayout::GRAYF32 => self.do_encode_gray_f32(pixels),
             SampleLayout::BGRA8 => {
-                // Swizzle BGRA → RGBA and encode
+                // Validate alpha association before swizzling: reject
+                // premultiplied/undefined alpha, strip logically opaque BGRA8
+                // to RGB8 (ignoring unverified byte 3), and preserve straight
+                // alpha via single-pass BGRA → RGBA swizzle.
+                match desc.color().alpha() {
+                    zenpixels::AlphaMode::Premultiplied | zenpixels::AlphaMode::Undefined => {
+                        return Err(at!(Error::UnsupportedOperation(
+                            zencodec::UnsupportedOperation::PixelFormat,
+                        )));
+                    }
+                    zenpixels::AlphaMode::Opaque => {
+                        let w = pixels.width() as usize;
+                        let h = pixels.height() as usize;
+                        let cfg = self.checked_config(w, h, 3)?;
+                        let stop = self.stop_token();
+                        let rgb = convert_4bpp_to_rgb8(&pixels, true, &stop)?;
+                        let img = imgref::ImgVec::new(rgb, w, h);
+                        let result = crate::encoder::encode_rgb8_with_pulse(
+                            img.as_ref(),
+                            &cfg,
+                            stop,
+                            self.pulse.as_ref(),
+                        )?;
+                        return self.make_output(result.avif_file);
+                    }
+                    _ => {}
+                }
                 let w = pixels.width() as usize;
                 let h = pixels.height() as usize;
                 let cfg = self.checked_config(w, h, 4)?;
                 let stop = self.stop_token();
-                let raw = encoder_input_bytes(&pixels, &stop)?;
-                let rgba = try_collect_vec(raw.as_chunks::<4>().0.iter().map(|c| Rgba {
-                    r: c[2],
-                    g: c[1],
-                    b: c[0],
-                    a: c[3],
-                }))?;
+                let rgba = convert_4bpp_to_rgba8(&pixels, &stop)?;
                 let img = imgref::ImgVec::new(rgba, w, h);
                 let result = crate::encoder::encode_rgba8_with_pulse(
                     img.as_ref(),
@@ -829,17 +881,12 @@ impl AvifEncoder {
                 self.make_output(result.avif_file)
             }
             SampleLayout::RGBX8 => {
-                // Byte 3 is padding — strip to 3-channel RGB.
+                // Byte 3 is padding — strip to 3-channel RGB in one SIMD pass.
                 let w = pixels.width() as usize;
                 let h = pixels.height() as usize;
                 let cfg = self.checked_config(w, h, 3)?;
                 let stop = self.stop_token();
-                let raw = encoder_input_bytes(&pixels, &stop)?;
-                let rgb = try_collect_vec(raw.as_chunks::<4>().0.iter().map(|c| Rgb {
-                    r: c[0],
-                    g: c[1],
-                    b: c[2],
-                }))?;
+                let rgb = convert_4bpp_to_rgb8(&pixels, false, &stop)?;
                 let img = imgref::ImgVec::new(rgb, w, h);
                 let result = crate::encoder::encode_rgb8_with_pulse(
                     img.as_ref(),
@@ -850,17 +897,12 @@ impl AvifEncoder {
                 self.make_output(result.avif_file)
             }
             SampleLayout::BGRX8 => {
-                // BGRA layout with padding byte — swap B↔R and strip to RGB.
+                // BGRA layout with padding byte — swap B↔R and strip to RGB in one SIMD pass.
                 let w = pixels.width() as usize;
                 let h = pixels.height() as usize;
                 let cfg = self.checked_config(w, h, 3)?;
                 let stop = self.stop_token();
-                let raw = encoder_input_bytes(&pixels, &stop)?;
-                let rgb = try_collect_vec(raw.as_chunks::<4>().0.iter().map(|c| Rgb {
-                    r: c[2],
-                    g: c[1],
-                    b: c[0],
-                }))?;
+                let rgb = convert_4bpp_to_rgb8(&pixels, true, &stop)?;
                 let img = imgref::ImgVec::new(rgb, w, h);
                 let result = crate::encoder::encode_rgb8_with_pulse(
                     img.as_ref(),
@@ -931,6 +973,169 @@ fn encoder_input_bytes<'a>(
         }
     }
     Ok(Cow::Owned(raw))
+}
+
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
+#[inline]
+fn expand_narrow_u8_color_lanes_4bpp(row: &mut [u8]) {
+    for px in row.as_chunks_mut::<4>().0 {
+        for c in &mut px[..3] {
+            let v = u32::from(*c).saturating_sub(16).min(219);
+            *c = ((v * 255 + 109) / 219) as u8;
+        }
+    }
+}
+
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
+fn convert_4bpp_to_rgba8(
+    pixels: &PixelView<'_>,
+    stop: &almost_enough::StopToken,
+) -> Result<Vec<Rgba<u8>>, At<Error>> {
+    use almost_enough::Stop as _;
+    use zenpixels::SignalRange;
+
+    stop.check().map_err(|e| at!(Error::from(e)))?;
+    let w = pixels.width() as usize;
+    let h = pixels.height() as usize;
+    let count = w.checked_mul(h).ok_or_else(|| at!(Error::OutOfMemory))?;
+    let mut out = bytemuck::allocation::try_zeroed_vec::<Rgba<u8>>(count)
+        .map_err(|()| at!(Error::OutOfMemory))?;
+    if w == 0 || h == 0 {
+        return Ok(out);
+    }
+    let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
+    let dst_stride = w * 4;
+    let map_err = |_: garb::SizeError| at!(Error::Unsupported("4bpp layout size mismatch"));
+    const STRIP_ROWS: usize = 64;
+
+    if pixels.format().range() == Some(SignalRange::Narrow) {
+        let mut row_scratch = Vec::new();
+        row_scratch
+            .try_reserve_exact(dst_stride)
+            .map_err(|_| at!(Error::OutOfMemory))?;
+        row_scratch.resize(dst_stride, 0);
+        for y in 0..h {
+            if y.is_multiple_of(STRIP_ROWS) {
+                stop.check().map_err(|e| at!(Error::from(e)))?;
+            }
+            row_scratch.copy_from_slice(&pixels.row(y as u32)[..dst_stride]);
+            expand_narrow_u8_color_lanes_4bpp(&mut row_scratch);
+            let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+            garb::bytes::bgra_to_rgba(&row_scratch, dst_row).map_err(map_err)?;
+        }
+        return Ok(out);
+    }
+
+    if let Some((src, src_stride)) = pixels.as_strided() {
+        let mut y0 = 0usize;
+        while y0 < h {
+            stop.check().map_err(|e| at!(Error::from(e)))?;
+            let rows = (h - y0).min(STRIP_ROWS);
+            garb::bytes::bgra_to_rgba_strided(
+                &src[y0 * src_stride..],
+                &mut dst[y0 * dst_stride..(y0 + rows) * dst_stride],
+                w,
+                rows,
+                src_stride,
+                dst_stride,
+            )
+            .map_err(map_err)?;
+            y0 += rows;
+        }
+    } else {
+        for y in 0..h {
+            if y.is_multiple_of(STRIP_ROWS) {
+                stop.check().map_err(|e| at!(Error::from(e)))?;
+            }
+            let src_row = &pixels.row(y as u32)[..dst_stride];
+            let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+            garb::bytes::bgra_to_rgba(src_row, dst_row).map_err(map_err)?;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
+fn convert_4bpp_to_rgb8(
+    pixels: &PixelView<'_>,
+    is_bgra: bool,
+    stop: &almost_enough::StopToken,
+) -> Result<Vec<Rgb<u8>>, At<Error>> {
+    use almost_enough::Stop as _;
+    use zenpixels::SignalRange;
+
+    stop.check().map_err(|e| at!(Error::from(e)))?;
+    let w = pixels.width() as usize;
+    let h = pixels.height() as usize;
+    let count = w.checked_mul(h).ok_or_else(|| at!(Error::OutOfMemory))?;
+    let mut out = bytemuck::allocation::try_zeroed_vec::<Rgb<u8>>(count)
+        .map_err(|()| at!(Error::OutOfMemory))?;
+    if w == 0 || h == 0 {
+        return Ok(out);
+    }
+    let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
+    let src_row_bytes = w * 4;
+    let dst_stride = w * 3;
+    let map_err = |_: garb::SizeError| at!(Error::Unsupported("4bpp layout size mismatch"));
+    const STRIP_ROWS: usize = 64;
+
+    if pixels.format().range() == Some(SignalRange::Narrow) {
+        let mut row_scratch = Vec::new();
+        row_scratch
+            .try_reserve_exact(src_row_bytes)
+            .map_err(|_| at!(Error::OutOfMemory))?;
+        row_scratch.resize(src_row_bytes, 0);
+        for y in 0..h {
+            if y.is_multiple_of(STRIP_ROWS) {
+                stop.check().map_err(|e| at!(Error::from(e)))?;
+            }
+            row_scratch.copy_from_slice(&pixels.row(y as u32)[..src_row_bytes]);
+            expand_narrow_u8_color_lanes_4bpp(&mut row_scratch);
+            let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+            if is_bgra {
+                garb::bytes::bgra_to_rgb(&row_scratch, dst_row)
+            } else {
+                garb::bytes::rgba_to_rgb(&row_scratch, dst_row)
+            }
+            .map_err(map_err)?;
+        }
+        return Ok(out);
+    }
+    if let Some((src, src_stride)) = pixels.as_strided() {
+        let mut y0 = 0usize;
+        while y0 < h {
+            stop.check().map_err(|e| at!(Error::from(e)))?;
+            let rows = (h - y0).min(STRIP_ROWS);
+            let src_strip = &src[y0 * src_stride..];
+            let dst_strip = &mut dst[y0 * dst_stride..(y0 + rows) * dst_stride];
+            if is_bgra {
+                garb::bytes::bgra_to_rgb_strided(
+                    src_strip, dst_strip, w, rows, src_stride, dst_stride,
+                )
+            } else {
+                garb::bytes::rgba_to_rgb_strided(
+                    src_strip, dst_strip, w, rows, src_stride, dst_stride,
+                )
+            }
+            .map_err(map_err)?;
+            y0 += rows;
+        }
+    } else {
+        for y in 0..h {
+            if y.is_multiple_of(STRIP_ROWS) {
+                stop.check().map_err(|e| at!(Error::from(e)))?;
+            }
+            let src_row = &pixels.row(y as u32)[..src_row_bytes];
+            let dst_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+            if is_bgra {
+                garb::bytes::bgra_to_rgb(src_row, dst_row)
+            } else {
+                garb::bytes::rgba_to_rgb(src_row, dst_row)
+            }
+            .map_err(map_err)?;
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(any(feature = "encode-svt-only", feature = "encode-ravif"))]
