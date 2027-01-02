@@ -2389,7 +2389,7 @@ fn map_animation_pixels<S: Copy, D>(
 }
 
 #[cfg(feature = "encode-ravif")]
-fn map_animation_frames<S, D>(frames: &[S], convert: impl Fn(&S) -> Result<D>) -> Result<Vec<D>> {
+fn map_animation_frames<S, D>(frames: &[S], convert: &dyn Fn(&S) -> Result<D>) -> Result<Vec<D>> {
     let mut result = Vec::new();
     result
         .try_reserve_exact(frames.len())
@@ -2891,7 +2891,7 @@ fn encode_animation<P: AnimationPixel, F: AnimationInput<P>>(
             .map_err(|e| at!(Error::InvalidParameters(e.into())))?;
         let depth = config.coded_bit_depth_bits(P::IS_16BIT);
         if (depth > 8) != P::IS_16BIT {
-            let converted = map_animation_frames(frames, |f| {
+            let converted = map_animation_frames(frames, &|f| {
                 Ok(TimedAnimationFrame {
                     pixels: map_animation_pixels(f.pixels(), &stop, call_stop, P::to_twin)?,
                     duration_ticks: f.duration_ticks(),
@@ -2909,7 +2909,7 @@ fn encode_animation<P: AnimationPixel, F: AnimationInput<P>>(
 
         // 8-bit samples are already codes, so only 16-bit frames are staged.
         let staged = if P::IS_16BIT {
-            map_animation_frames(frames, |f| {
+            map_animation_frames(frames, &|f| {
                 map_animation_pixels(f.pixels(), &stop, call_stop, |p| p.to_codes(depth))
             })?
         } else {

@@ -1265,6 +1265,15 @@ impl<'exif_slice> Encoder<'exif_slice> {
     }
 }
 
+type PlaneFillFn<'a, P> = &'a mut (
+            dyn FnMut(
+    &mut Frame<P>,
+    Option<&CancellationToken>,
+    Option<std::time::Instant>,
+) -> core::result::Result<(), Error>
+                + Send
+        );
+
 /// Once done with config, call one of the `encode_*` functions
 impl Encoder<'_> {
     /// Pre-flight dimension guard. Rejects `width * height` greater than
@@ -1967,7 +1976,6 @@ impl Encoder<'_> {
         .at()
     }
 
-    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn encode_raw_planes_internal<P: zenrav1e::Pixel + Default>(
         &self,
@@ -1975,6 +1983,59 @@ impl Encoder<'_> {
         height: usize,
         planes: impl IntoIterator<Item = [P; 3]> + Send,
         alpha: Option<impl IntoIterator<Item = P> + Send>,
+        color_pixel_range: PixelRange,
+        matrix_coefficients: MatrixCoefficients,
+        input_pixels_bit_depth: u8,
+    ) -> Result<EncodedImage> {
+        let use_420 = self.chroma_subsampling == ChromaSubsampling::Yuv420;
+        let mut planes = Some(planes);
+        let mut fill_color =
+            move |frame: &mut Frame<P>,
+                  cancel_token: Option<&CancellationToken>,
+                  deadline: Option<std::time::Instant>| {
+                match planes.take() {
+                    Some(planes) => {
+                        if use_420 {
+                            init_frame_3_420(width, height, planes, frame, cancel_token, deadline)
+                        } else {
+                            init_frame_3(width, height, planes, frame, cancel_token, deadline)
+                        }
+                    }
+                    None => Ok(()),
+                }
+            };
+        let mut alpha_closure = alpha.map(|alpha| {
+            let mut alpha = Some(alpha);
+            move |frame: &mut Frame<P>,
+                  cancel_token: Option<&CancellationToken>,
+                  deadline: Option<std::time::Instant>| match alpha.take() {
+                Some(alpha) => init_frame_1(width, height, alpha, frame, cancel_token, deadline),
+                None => Ok(()),
+            }
+        });
+        let alpha_fill: Option<PlaneFillFn<'_, P>> = match alpha_closure.as_mut() {
+            Some(f) => Some(f),
+            None => None,
+        };
+        self.encode_raw_planes_erased(
+            width,
+            height,
+            &mut fill_color,
+            alpha_fill,
+            color_pixel_range,
+            matrix_coefficients,
+            input_pixels_bit_depth,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_raw_planes_erased<P: zenrav1e::Pixel + Default>(
+        &self,
+        width: usize,
+        height: usize,
+        fill_color: PlaneFillFn<'_, P>,
+        fill_alpha: Option<PlaneFillFn<'_, P>>,
         color_pixel_range: PixelRange,
         matrix_coefficients: MatrixCoefficients,
         input_pixels_bit_depth: u8,
@@ -2028,7 +2089,6 @@ impl Encoder<'_> {
             ChromaSubsampling::Yuv420 => ChromaSampling::Cs420,
         };
 
-        let use_420 = self.chroma_subsampling == ChromaSubsampling::Yuv420;
         let mastering_display = self.mastering_display;
         let content_light = self.content_light;
         #[cfg(feature = "imazen")]
@@ -2053,7 +2113,8 @@ impl Encoder<'_> {
         let override_fast_deblock = self.override_fast_deblock;
         #[cfg(feature = "imazen")]
         let override_sb_q_scale = self.override_sb_q_scale.clone();
-        let encode_color = move || {
+        #[allow(unused_mut)]
+        let mut encode_color = move || {
             #[cfg_attr(not(feature = "imazen"), allow(unused_mut))]
             let mut speed =
                 SpeedTweaks::from_my_preset(self.speed, self.quantizer, width.max(height));
@@ -2141,30 +2202,11 @@ impl Encoder<'_> {
                 },
                 cancel_token,
                 deadline,
-                &mut {
-                    let mut planes = Some(planes);
-                    move |frame| match planes.take() {
-                        Some(planes) => {
-                            if use_420 {
-                                init_frame_3_420(
-                                    width,
-                                    height,
-                                    planes,
-                                    frame,
-                                    cancel_token,
-                                    deadline,
-                                )
-                            } else {
-                                init_frame_3(width, height, planes, frame, cancel_token, deadline)
-                            }
-                        }
-                        None => Ok(()),
-                    }
-                },
+                &mut |frame| fill_color(frame, cancel_token, deadline),
             )
         };
         let encode_alpha = move || {
-            alpha.map(|alpha| {
+            fill_alpha.map(|fill_alpha| {
                 encode_to_av1::<P>(
                     &Av1EncodeConfig {
                         width,
@@ -2227,20 +2269,7 @@ impl Encoder<'_> {
                     },
                     cancel_token_alpha,
                     deadline,
-                    &mut {
-                        let mut alpha = Some(alpha);
-                        move |frame| match alpha.take() {
-                            Some(alpha) => init_frame_1(
-                                width,
-                                height,
-                                alpha,
-                                frame,
-                                cancel_token_alpha,
-                                deadline,
-                            ),
-                            None => Ok(()),
-                        }
-                    },
+                    &mut |frame| fill_alpha(frame, cancel_token_alpha, deadline),
                 )
             })
         };

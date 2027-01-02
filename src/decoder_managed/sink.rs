@@ -172,7 +172,7 @@ pub(crate) fn rav1d_frame_to_strip_converter(
                 props,
                 sup_fallback,
                 opts,
-                stop,
+                &stop,
             )?;
             let desc = crate::convert::descriptor_with_cicp(pixels.format(), &converted_info);
             (
