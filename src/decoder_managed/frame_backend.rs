@@ -499,10 +499,10 @@ impl Av1FrameBackend {
     ) -> Result<(PixelBuf, ImageInfo)> {
         match (primary, alpha) {
             (DecodedAv1Frame::Rav1dSafe(p), None) => {
-                convert_rav1d_to_image(p, None, props, sup, opts, stop)
+                convert_rav1d_to_image(p, None, props, sup, opts, &stop)
             }
             (DecodedAv1Frame::Rav1dSafe(p), Some(DecodedAv1Frame::Rav1dSafe(a))) => {
-                convert_rav1d_to_image(p, Some(a), props, sup, opts, stop)
+                convert_rav1d_to_image(p, Some(a), props, sup, opts, &stop)
             }
             #[cfg(feature = "zenav1-aom")]
             (DecodedAv1Frame::Zenav1Aom(p), None) => {

@@ -1,8 +1,8 @@
-//! Unified sans-I/O coroutine decode engine parameterized by [`DecodeBufStrategy`].
+//! Unified sans-I/O coroutine decode engine parameterized at runtime by [`BufStrategy`].
 //!
-//! Serves both [`super::incremental::AvifIncremental`] (`UnboundedBuf`, 64 KiB
-//! reads, optional tile-row `read_many_at` batching) and
-//! [`super::controlled::AvifControlled`] (`AdmittedBuf`, 4 KiB reads,
+//! Serves both [`super::incremental::AvifIncremental`] (`BufStrategy::Unbounded`,
+//! 64 KiB reads, optional tile-row `read_many_at` batching) and
+//! [`super::controlled::AvifControlled`] (`BufStrategy::Admitted`, 4 KiB reads,
 //! `StorageBudget`-admitted container/item/peek buffers, `Provisional`/`Final`
 //! interpretation boundaries, and strict post-adoption format/geometry invariants).
 
@@ -53,137 +53,112 @@ pub(super) const UNKNOWN_TOTAL_LEN: u64 = u64::MAX;
 /// Maximum disjoint spans bundled into one `read_many_at` call.
 const MAX_BATCH_SPANS: usize = 32;
 
-/// Buffer allocation & admission strategy parameterizing [`run_coro_decode`].
-pub(super) trait DecodeBufStrategy: Send + Sync + Sized {
-    const INPUT_CAP: usize;
-    const CONTROLLED: bool;
-    type Bytes: Send + Sync;
-    type Error: std::error::Error
-        + From<CoroutineError>
-        + From<BudgetError>
-        + From<At<Error>>
-        + Send
-        + Sync
-        + 'static;
-
-    fn alloc(&self, len: usize) -> Result<Self::Bytes, Self::Error>;
-    fn alloc_box_payload(&self, payload_len: u64) -> Result<Self::Bytes, Self::Error>;
-    fn try_alloc_cache_slice(&self, bytes: &[u8]) -> Option<Self::Bytes>;
-    fn as_slice(buf: &Self::Bytes) -> &[u8];
-    fn as_mut_slice(buf: &mut Self::Bytes) -> &mut [u8];
-    fn into_vec(buf: Self::Bytes) -> Vec<u8>;
-    fn can_batch_tile_row(&self) -> bool;
-    fn storage_budget(&self) -> Option<&StorageBudget>;
-    fn is_unexpected_eof(err: &Self::Error) -> bool;
+/// Owned byte buffer backing coroutine reads under either strategy.
+pub(super) enum CoroBytes {
+    Unbounded(Vec<u8>),
+    Admitted(OwnedStorage<u8>),
 }
 
-/// Uncontrolled incremental strategy (64 KiB reads, `AllocPref`-backed `Vec<u8>`).
-pub(super) struct UnboundedBuf {
-    pub(super) alloc_pref: AllocPref,
-}
-
-impl DecodeBufStrategy for UnboundedBuf {
-    const INPUT_CAP: usize = 64 * 1024;
-    const CONTROLLED: bool = false;
-    type Bytes = Vec<u8>;
-    type Error = CoroutineCodecError;
-
-    fn alloc(&self, len: usize) -> Result<Self::Bytes, Self::Error> {
-        alloc_zeroed::<u8>(self.alloc_pref, true, len).map_err(Into::into)
+impl CoroBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Unbounded(v) => v.as_slice(),
+            Self::Admitted(s) => s.as_slice(),
+        }
     }
 
-    fn alloc_box_payload(&self, payload_len: u64) -> Result<Self::Bytes, Self::Error> {
-        let len = usize::try_from(payload_len).map_err(|_| at!(Error::OutOfMemory))?;
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Unbounded(v) => v.as_mut_slice(),
+            Self::Admitted(s) => s.as_mut_slice(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Unbounded(v) => v,
+            Self::Admitted(s) => s.as_slice().to_vec(),
+        }
+    }
+}
+
+/// Runtime buffer allocation & admission strategy for [`run_coro_decode`].
+///
+/// Using a concrete enum instead of a generic trait avoids compiling two
+/// complete copies of the async coroutine state machine (~70 KiB each).
+pub(super) enum BufStrategy {
+    /// Uncontrolled incremental strategy (64 KiB reads, `AllocPref`-backed `Vec<u8>`).
+    Unbounded { alloc_pref: AllocPref },
+    /// Controlled strategy (4 KiB reads, `StorageBudget`-admitted `OwnedStorage<u8>`).
+    Admitted { storage: StorageBudget },
+}
+
+impl BufStrategy {
+    pub(super) const UNBOUNDED_INPUT_CAP: usize = 64 * 1024;
+    pub(super) const ADMITTED_INPUT_CAP: usize = 4096;
+
+    fn input_cap(&self) -> usize {
+        match self {
+            Self::Unbounded { .. } => Self::UNBOUNDED_INPUT_CAP,
+            Self::Admitted { .. } => Self::ADMITTED_INPUT_CAP,
+        }
+    }
+
+    fn is_controlled(&self) -> bool {
+        matches!(self, Self::Admitted { .. })
+    }
+
+    fn alloc(&self, len: usize) -> Result<CoroBytes, CoroutineCodecError> {
+        match self {
+            Self::Unbounded { alloc_pref } => alloc_zeroed::<u8>(*alloc_pref, true, len)
+                .map(CoroBytes::Unbounded)
+                .map_err(Into::into),
+            Self::Admitted { storage } => storage
+                .bytes(len)
+                .map(CoroBytes::Admitted)
+                .map_err(Into::into),
+        }
+    }
+
+    fn alloc_box_payload(&self, payload_len: u64) -> Result<CoroBytes, CoroutineCodecError> {
+        let len = match self {
+            Self::Unbounded { .. } => {
+                usize::try_from(payload_len).map_err(|_| at!(Error::OutOfMemory))?
+            }
+            Self::Admitted { .. } => {
+                usize::try_from(payload_len).map_err(|_| BudgetError::SizeOverflow)?
+            }
+        };
         self.alloc(len)
     }
 
-    fn try_alloc_cache_slice(&self, bytes: &[u8]) -> Option<Self::Bytes> {
-        Some(bytes.to_vec())
-    }
-
-    fn as_slice(buf: &Self::Bytes) -> &[u8] {
-        buf.as_slice()
-    }
-
-    fn as_mut_slice(buf: &mut Self::Bytes) -> &mut [u8] {
-        buf.as_mut_slice()
-    }
-
-    fn into_vec(buf: Self::Bytes) -> Vec<u8> {
-        buf
+    fn try_alloc_cache_slice(&self, bytes: &[u8]) -> Option<CoroBytes> {
+        match self {
+            Self::Unbounded { .. } => Some(CoroBytes::Unbounded(bytes.to_vec())),
+            Self::Admitted { storage } => storage.bytes(bytes.len()).ok().map(|mut part| {
+                part.as_mut_slice().copy_from_slice(bytes);
+                CoroBytes::Admitted(part)
+            }),
+        }
     }
 
     fn can_batch_tile_row(&self) -> bool {
-        true
+        matches!(self, Self::Unbounded { .. })
     }
 
     fn storage_budget(&self) -> Option<&StorageBudget> {
-        None
-    }
-
-    fn is_unexpected_eof(err: &Self::Error) -> bool {
-        matches!(
-            err,
-            CoroutineCodecError::Coroutine(CoroutineError::Source(
-                SourceError::UnexpectedEof { .. }
-            ))
-        )
+        match self {
+            Self::Unbounded { .. } => None,
+            Self::Admitted { storage } => Some(storage),
+        }
     }
 }
 
-/// Controlled strategy (4 KiB reads, `StorageBudget`-admitted `OwnedStorage<u8>`).
-pub(super) struct AdmittedBuf {
-    pub(super) storage: StorageBudget,
-}
-
-impl DecodeBufStrategy for AdmittedBuf {
-    const INPUT_CAP: usize = 4096;
-    const CONTROLLED: bool = true;
-    type Bytes = OwnedStorage<u8>;
-    type Error = ControlledError;
-
-    fn alloc(&self, len: usize) -> Result<Self::Bytes, Self::Error> {
-        self.storage.bytes(len).map_err(Into::into)
-    }
-
-    fn alloc_box_payload(&self, payload_len: u64) -> Result<Self::Bytes, Self::Error> {
-        let len = usize::try_from(payload_len).map_err(|_| BudgetError::SizeOverflow)?;
-        self.alloc(len)
-    }
-
-    fn try_alloc_cache_slice(&self, bytes: &[u8]) -> Option<Self::Bytes> {
-        self.storage.bytes(bytes.len()).ok().map(|mut part| {
-            part.as_mut_slice().copy_from_slice(bytes);
-            part
-        })
-    }
-
-    fn as_slice(buf: &Self::Bytes) -> &[u8] {
-        buf.as_slice()
-    }
-
-    fn as_mut_slice(buf: &mut Self::Bytes) -> &mut [u8] {
-        buf.as_mut_slice()
-    }
-
-    fn into_vec(buf: Self::Bytes) -> Vec<u8> {
-        buf.as_slice().to_vec()
-    }
-
-    fn can_batch_tile_row(&self) -> bool {
-        false
-    }
-
-    fn storage_budget(&self) -> Option<&StorageBudget> {
-        Some(&self.storage)
-    }
-
-    fn is_unexpected_eof(err: &Self::Error) -> bool {
-        matches!(
-            err,
-            ControlledError::Coroutine(CoroutineError::Source(SourceError::UnexpectedEof { .. }))
-        )
-    }
+fn is_unexpected_eof(err: &CoroutineCodecError) -> bool {
+    matches!(
+        err,
+        CoroutineCodecError::Coroutine(CoroutineError::Source(SourceError::UnexpectedEof { .. }))
+    )
 }
 
 /// Internal coroutine error bridged into `At<CodecError>` at the
@@ -374,8 +349,8 @@ impl<D> CoroSession<D> {
 
 /// Cached leading byte spans from a bounded AV1 sequence-header peek so the
 /// full item read never re-requests those bytes.
-struct PeekPrefixCache<B> {
-    spans: Vec<(u64, B)>,
+struct PeekPrefixCache {
+    spans: Vec<(u64, CoroBytes)>,
 }
 
 fn sync_known_total_len(known: &AtomicU64, total_len: &mut Option<u64>) {
@@ -387,33 +362,33 @@ fn sync_known_total_len(known: &AtomicU64, total_len: &mut Option<u64>) {
     }
 }
 
-fn decode_item_with_selection<S: DecodeBufStrategy>(
+fn decode_item_with_selection(
     av1: &mut Av1FrameBackend,
-    strategy: &S,
-    buf: S::Bytes,
+    strategy: &BufStrategy,
+    buf: CoroBytes,
     sel: crate::layer_select::LayerSelection,
     context: &'static str,
     pulse: Option<&zencodec::SharedPulse>,
-    stop: &(impl Stop + ?Sized),
-) -> Result<DecodedAv1Frame, S::Error> {
+    stop: &dyn Stop,
+) -> Result<DecodedAv1Frame, CoroutineCodecError> {
     av1.check_selection_supported(sel)?;
     if !av1.is_single_frame() && sel.is_default() {
         return av1
-            .decode_resolved_frame_with_pulse(S::as_slice(&buf), sel, &[], context, pulse, stop)
+            .decode_resolved_frame_with_pulse(buf.as_slice(), sel, &[], context, pulse, stop)
             .map_err(Into::into);
     }
     let (alloc_pref, max_memory_bytes) = av1.alloc_pref_and_budget();
     let resolved = sel
         .resolve_for_backend_with_storage(
             av1.is_single_frame(),
-            S::as_slice(&buf),
+            buf.as_slice(),
             alloc_pref,
             max_memory_bytes,
             strategy.storage_budget(),
         )
         .map_err(|e| match e {
-            crate::layer_select::LayerResolveError::Native(err) => S::Error::from(err),
-            crate::layer_select::LayerResolveError::Budget(err) => S::Error::from(err),
+            crate::layer_select::LayerResolveError::Native(err) => CoroutineCodecError::from(err),
+            crate::layer_select::LayerResolveError::Budget(err) => CoroutineCodecError::from(err),
         })?;
     let visible = resolved.visible_spatial_ids;
     match resolved.bytes {
@@ -454,16 +429,13 @@ fn check_job_pulse(pulse: Option<&zencodec::SharedPulse>) -> Result<(), At<Error
     Ok(())
 }
 
-async fn read_range_chunked<E>(
+async fn read_range_chunked(
     ctx: &mut CoroutineContext,
     offset: u64,
     out: &mut [u8],
     chunk_cap: usize,
     job_pulse: Option<&zencodec::SharedPulse>,
-) -> Result<(), E>
-where
-    E: From<CoroutineError> + From<At<Error>>,
-{
+) -> Result<(), CoroutineCodecError> {
     let mut pos = 0usize;
     while pos < out.len() {
         check_job_pulse(job_pulse)?;
@@ -477,15 +449,12 @@ where
     Ok(())
 }
 
-async fn read_box_header_coro<E>(
+async fn read_box_header_coro(
     ctx: &mut CoroutineContext,
     offset: u64,
     total_len: Option<u64>,
     job_pulse: Option<&zencodec::SharedPulse>,
-) -> Result<BoxHeader, E>
-where
-    E: From<CoroutineError> + From<At<Error>>,
-{
+) -> Result<BoxHeader, CoroutineCodecError> {
     check_job_pulse(job_pulse)?;
     let mut hdr = [0u8; 16];
     ctx.read_exact_at(offset, &mut hdr[..8]).await?;
@@ -495,14 +464,15 @@ where
             .checked_add(8)
             .ok_or_else(|| at!(Error::Malformed("box header offset overflow")))?;
         ctx.read_exact_at(ext_off, &mut hdr[8..16]).await?;
-        parse_box_header(&hdr, offset, total_len).map_err(|e| E::from(e.map_error(Error::Parse)))
+        parse_box_header(&hdr, offset, total_len)
+            .map_err(|e| CoroutineCodecError::from(e.map_error(Error::Parse)))
     } else {
         parse_box_header(&hdr[..8], offset, total_len)
-            .map_err(|e| E::from(e.map_error(Error::Parse)))
+            .map_err(|e| CoroutineCodecError::from(e.map_error(Error::Parse)))
     }
 }
 
-async fn scan_remaining_mdat_headers<S: DecodeBufStrategy>(
+async fn scan_remaining_mdat_headers(
     ctx: &mut CoroutineContext,
     mut offset: u64,
     known_total: &AtomicU64,
@@ -510,7 +480,7 @@ async fn scan_remaining_mdat_headers<S: DecodeBufStrategy>(
     mdat_ranges: &mut Vec<MdatRange>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-) -> Result<(), S::Error> {
+) -> Result<(), CoroutineCodecError> {
     loop {
         check_job_pulse(job_pulse)?;
         sync_known_total_len(known_total, total_len);
@@ -519,12 +489,11 @@ async fn scan_remaining_mdat_headers<S: DecodeBufStrategy>(
         {
             break;
         }
-        let header =
-            match read_box_header_coro::<S::Error>(ctx, offset, *total_len, job_pulse).await {
-                Ok(h) => h,
-                Err(e) if S::is_unexpected_eof(&e) => break,
-                Err(e) => return Err(e),
-            };
+        let header = match read_box_header_coro(ctx, offset, *total_len, job_pulse).await {
+            Ok(h) => h,
+            Err(e) if is_unexpected_eof(&e) => break,
+            Err(e) => return Err(e),
+        };
         sync_known_total_len(known_total, total_len);
         let payload_len = match header.payload_len(*total_len) {
             Some(l) => l,
@@ -558,13 +527,14 @@ async fn scan_remaining_mdat_headers<S: DecodeBufStrategy>(
     Ok(())
 }
 
-async fn read_slices_into_buf<S: DecodeBufStrategy>(
+async fn read_slices_into_buf(
     ctx: &mut CoroutineContext,
+    input_cap: usize,
     slices: &[PlannedExtent],
     buf: &mut [u8],
     job_pulse: Option<&zencodec::SharedPulse>,
-    mut peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
-) -> Result<(), S::Error> {
+    mut peek_cache: Option<&mut Option<PeekPrefixCache>>,
+) -> Result<(), CoroutineCodecError> {
     let mut file_slices: Vec<(u64, usize, usize)> = Vec::with_capacity(slices.len());
     for s in slices {
         let mut rem_off = s.file_offset;
@@ -575,7 +545,7 @@ async fn read_slices_into_buf<S: DecodeBufStrategy>(
             && let Some(idx) = cache.spans.iter().position(|(off, _)| *off == rem_off)
         {
             let (_, cached) = cache.spans.remove(idx);
-            let src = S::as_slice(&cached);
+            let src = cached.as_slice();
             let copy_n = src.len().min(rem_len);
             buf[rem_start..rem_start + copy_n].copy_from_slice(&src[..copy_n]);
             rem_off += copy_n as u64;
@@ -593,7 +563,7 @@ async fn read_slices_into_buf<S: DecodeBufStrategy>(
     let total_file_bytes: usize = file_slices.iter().map(|&(_, _, l)| l).sum();
     if file_slices.len() > 1
         && file_slices.len() <= MAX_BATCH_SPANS
-        && total_file_bytes <= S::INPUT_CAP
+        && total_file_bytes <= input_cap
     {
         check_job_pulse(job_pulse)?;
         let mut reqs: Vec<(u64, &mut [u8])> = Vec::with_capacity(file_slices.len());
@@ -610,14 +580,8 @@ async fn read_slices_into_buf<S: DecodeBufStrategy>(
         ctx.read_many_at(&mut reqs).await?;
     } else {
         for (off, start, len) in file_slices {
-            read_range_chunked::<S::Error>(
-                ctx,
-                off,
-                &mut buf[start..start + len],
-                S::INPUT_CAP,
-                job_pulse,
-            )
-            .await?;
+            read_range_chunked(ctx, off, &mut buf[start..start + len], input_cap, job_pulse)
+                .await?;
         }
     }
     Ok(())
@@ -625,11 +589,11 @@ async fn read_slices_into_buf<S: DecodeBufStrategy>(
 
 /// Allocate `bytes` through `strategy`, evicting any held sequence-header prefix
 /// cache if the first reservation fails under a tight `StorageBudget`.
-fn alloc_with_cache_eviction<S: DecodeBufStrategy>(
-    strategy: &S,
+fn alloc_with_cache_eviction(
+    strategy: &BufStrategy,
     bytes: usize,
-    peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
-) -> Result<S::Bytes, S::Error> {
+    peek_cache: Option<&mut Option<PeekPrefixCache>>,
+) -> Result<CoroBytes, CoroutineCodecError> {
     match strategy.alloc(bytes) {
         Ok(buf) => Ok(buf),
         Err(first_err) => {
@@ -645,9 +609,9 @@ fn alloc_with_cache_eviction<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn read_item_coro_inner<S: DecodeBufStrategy>(
+async fn read_item_coro_inner(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     loc: &ItemLocation,
     mdat_ranges: &[MdatRange],
     idat_range: Option<IdatFileRange>,
@@ -655,10 +619,10 @@ async fn read_item_coro_inner<S: DecodeBufStrategy>(
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-    mut peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
+    mut peek_cache: Option<&mut Option<PeekPrefixCache>>,
     match_spans: bool,
     max_bytes: Option<u64>,
-) -> Result<S::Bytes, S::Error> {
+) -> Result<CoroBytes, CoroutineCodecError> {
     sync_known_total_len(known_total, total_len);
     if location_needs_eof_bounds(loc) && total_len.is_none() {
         let len = ctx.len().await?;
@@ -668,10 +632,11 @@ async fn read_item_coro_inner<S: DecodeBufStrategy>(
     let plan =
         plan_item_read_with_limit(loc, mdat_ranges, idat_range, *total_len, limits, max_bytes)?;
     let mut buf = alloc_with_cache_eviction(strategy, plan.total_bytes, peek_cache.as_deref_mut())?;
-    read_slices_into_buf::<S>(
+    read_slices_into_buf(
         ctx,
+        strategy.input_cap(),
         &plan.slices,
-        S::as_mut_slice(&mut buf),
+        buf.as_mut_slice(),
         job_pulse,
         if match_spans {
             peek_cache.as_deref_mut()
@@ -687,9 +652,9 @@ async fn read_item_coro_inner<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn read_item_coro<S: DecodeBufStrategy>(
+async fn read_item_coro(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     loc: &ItemLocation,
     mdat_ranges: &[MdatRange],
     idat_range: Option<IdatFileRange>,
@@ -697,8 +662,8 @@ async fn read_item_coro<S: DecodeBufStrategy>(
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-    peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
-) -> Result<S::Bytes, S::Error> {
+    peek_cache: Option<&mut Option<PeekPrefixCache>>,
+) -> Result<CoroBytes, CoroutineCodecError> {
     read_item_coro_inner(
         ctx,
         strategy,
@@ -717,9 +682,9 @@ async fn read_item_coro<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn read_item_coro_for_layer<S: DecodeBufStrategy>(
+async fn read_item_coro_for_layer(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     loc: &ItemLocation,
     mdat_ranges: &[MdatRange],
     idat_range: Option<IdatFileRange>,
@@ -727,9 +692,9 @@ async fn read_item_coro_for_layer<S: DecodeBufStrategy>(
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-    mut peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
+    mut peek_cache: Option<&mut Option<PeekPrefixCache>>,
     sel: &crate::layer_select::LayerSelection,
-) -> Result<S::Bytes, S::Error> {
+) -> Result<CoroBytes, CoroutineCodecError> {
     let candidates = sel.a1lx_prefix_candidates()?;
     for &limit in &candidates {
         let buf = read_item_coro_limited(
@@ -746,7 +711,7 @@ async fn read_item_coro_for_layer<S: DecodeBufStrategy>(
             Some(limit),
         )
         .await?;
-        if sel.prefix_satisfies_target(S::as_slice(&buf)) {
+        if sel.prefix_satisfies_target(buf.as_slice()) {
             return Ok(buf);
         }
     }
@@ -766,9 +731,9 @@ async fn read_item_coro_for_layer<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn read_item_coro_limited<S: DecodeBufStrategy>(
+async fn read_item_coro_limited(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     loc: &ItemLocation,
     mdat_ranges: &[MdatRange],
     idat_range: Option<IdatFileRange>,
@@ -776,9 +741,9 @@ async fn read_item_coro_limited<S: DecodeBufStrategy>(
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-    peek_cache: Option<&mut Option<PeekPrefixCache<S::Bytes>>>,
+    peek_cache: Option<&mut Option<PeekPrefixCache>>,
     max_bytes: Option<u64>,
-) -> Result<S::Bytes, S::Error> {
+) -> Result<CoroBytes, CoroutineCodecError> {
     read_item_coro_inner(
         ctx,
         strategy,
@@ -797,9 +762,9 @@ async fn read_item_coro_limited<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn read_item_coro_evict_only<S: DecodeBufStrategy>(
+async fn read_item_coro_evict_only(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     loc: &ItemLocation,
     mdat_ranges: &[MdatRange],
     idat_range: Option<IdatFileRange>,
@@ -807,8 +772,8 @@ async fn read_item_coro_evict_only<S: DecodeBufStrategy>(
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-    peek_cache: &mut Option<PeekPrefixCache<S::Bytes>>,
-) -> Result<S::Bytes, S::Error> {
+    peek_cache: &mut Option<PeekPrefixCache>,
+) -> Result<CoroBytes, CoroutineCodecError> {
     read_item_coro_inner(
         ctx,
         strategy,
@@ -827,9 +792,9 @@ async fn read_item_coro_evict_only<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn read_tile_row_batched<S: DecodeBufStrategy>(
+async fn read_tile_row_batched(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     meta: &SparseAvifMeta,
     row: usize,
     cols: usize,
@@ -840,10 +805,11 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-    peek_cache: &mut Option<PeekPrefixCache<S::Bytes>>,
-) -> Result<Vec<S::Bytes>, S::Error> {
+    peek_cache: &mut Option<PeekPrefixCache>,
+) -> Result<Vec<CoroBytes>, CoroutineCodecError> {
     sync_known_total_len(known_total, total_len);
     let col_count = col_range.len();
+    let input_cap = strategy.input_cap();
     let mut single_extent_ranges: Vec<(u64, usize)> = Vec::with_capacity(col_count);
     let mut can_batch = col_count > 1 && col_count <= MAX_BATCH_SPANS && peek_cache.is_none();
     let mut batch_bytes = 0usize;
@@ -885,7 +851,7 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
                 can_batch = false;
                 break;
             };
-            if next > S::INPUT_CAP {
+            if next > input_cap {
                 can_batch = false;
                 break;
             }
@@ -897,7 +863,7 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
     if can_batch {
         check_memory_limit(limits, batch_bytes as u64)?;
         check_job_pulse(job_pulse)?;
-        let mut buffers: Vec<S::Bytes> = Vec::with_capacity(col_count);
+        let mut buffers: Vec<CoroBytes> = Vec::with_capacity(col_count);
         for &(_, len) in &single_extent_ranges {
             buffers.push(strategy.alloc(len)?);
         }
@@ -906,7 +872,7 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
                 .iter()
                 .zip(buffers.iter_mut())
                 .filter(|&(&(_, len), _)| len > 0)
-                .map(|(&(off, _), buf)| (off, S::as_mut_slice(buf)))
+                .map(|(&(off, _), buf)| (off, buf.as_mut_slice()))
                 .collect();
             if !reqs.is_empty() {
                 ctx.read_many_at(&mut reqs).await?;
@@ -916,7 +882,7 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
             let tile_idx = row * cols + col;
             let tile_sel = crate::layer_select::LayerSelection::from_sparse_tile(meta, tile_idx)?;
             if tile_sel.target_layer.is_some()
-                && !tile_sel.prefix_satisfies_target(S::as_slice(&buffers[col_off]))
+                && !tile_sel.prefix_satisfies_target(buffers[col_off].as_slice())
             {
                 let loc = meta
                     .tile_extents(tile_idx)
@@ -978,9 +944,9 @@ async fn read_tile_row_batched<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn decode_grid_tile_row_into_strip_stitcher<S: DecodeBufStrategy>(
+async fn decode_grid_tile_row_into_strip_stitcher(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     av1: &mut Av1FrameBackend,
     meta: &SparseAvifMeta,
     row: usize,
@@ -992,14 +958,14 @@ async fn decode_grid_tile_row_into_strip_stitcher<S: DecodeBufStrategy>(
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-    peek_cache: &mut Option<PeekPrefixCache<S::Bytes>>,
+    peek_cache: &mut Option<PeekPrefixCache>,
     tile_opts: FrameConvertOpts,
     expected_tile: &mut Option<(u32, u32, PixelFormat)>,
     row_stitcher: &mut GridRowStripStitcher,
     probe_native: &crate::image::ImageInfo,
     source_color: &zencodec::decode::SourceColor,
-    stop: &(impl Stop + ?Sized),
-) -> Result<(), S::Error> {
+    stop: &dyn Stop,
+) -> Result<(), CoroutineCodecError> {
     if strategy.can_batch_tile_row() {
         let tile_buffers = read_tile_row_batched(
             ctx,
@@ -1096,9 +1062,9 @@ async fn decode_grid_tile_row_into_strip_stitcher<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn decode_grid_tile_row_into_stitcher<S: DecodeBufStrategy>(
+async fn decode_grid_tile_row_into_stitcher(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     av1: &mut Av1FrameBackend,
     meta: &SparseAvifMeta,
     row: usize,
@@ -1110,11 +1076,11 @@ async fn decode_grid_tile_row_into_stitcher<S: DecodeBufStrategy>(
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-    peek_cache: &mut Option<PeekPrefixCache<S::Bytes>>,
+    peek_cache: &mut Option<PeekPrefixCache>,
     tile_opts: FrameConvertOpts,
     stitcher: &mut crate::decoder_managed::grid::GridOverlayStitcher,
-    stop: &(impl Stop + ?Sized),
-) -> Result<(), S::Error> {
+    stop: &dyn Stop,
+) -> Result<(), CoroutineCodecError> {
     if strategy.can_batch_tile_row() {
         let tile_buffers = read_tile_row_batched(
             ctx,
@@ -1208,11 +1174,11 @@ async fn decode_grid_tile_row_into_stitcher<S: DecodeBufStrategy>(
     Ok(())
 }
 
-fn cache_from_strategy<S: DecodeBufStrategy>(
+fn cache_from_strategy(
     slices: &[PlannedExtent],
-    buf: S::Bytes,
-    strategy: &S,
-) -> Option<PeekPrefixCache<S::Bytes>> {
+    buf: CoroBytes,
+    strategy: &BufStrategy,
+) -> Option<PeekPrefixCache> {
     if slices.len() == 1 {
         let off = slices[0].file_offset;
         Some(PeekPrefixCache {
@@ -1224,8 +1190,7 @@ fn cache_from_strategy<S: DecodeBufStrategy>(
         let mut spans = Vec::with_capacity(slices.len());
         let mut all_admitted = true;
         for s in slices {
-            match strategy
-                .try_alloc_cache_slice(&S::as_slice(&buf)[s.dst_start..s.dst_start + s.len])
+            match strategy.try_alloc_cache_slice(&buf.as_slice()[s.dst_start..s.dst_start + s.len])
             {
                 Some(part) => spans.push((s.file_offset, part)),
                 None => {
@@ -1244,9 +1209,9 @@ fn cache_from_strategy<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn peek_av1_seq_header_bounded_coro<S: DecodeBufStrategy>(
+async fn peek_av1_seq_header_bounded_coro(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     loc: &ItemLocation,
     mdat_ranges: &[MdatRange],
     idat_range: Option<IdatFileRange>,
@@ -1254,7 +1219,7 @@ async fn peek_av1_seq_header_bounded_coro<S: DecodeBufStrategy>(
     total_len: &mut Option<u64>,
     limits: &ResourceLimits,
     job_pulse: Option<&zencodec::SharedPulse>,
-) -> Result<(Option<AV1Metadata>, Option<PeekPrefixCache<S::Bytes>>), S::Error> {
+) -> Result<(Option<AV1Metadata>, Option<PeekPrefixCache>), CoroutineCodecError> {
     sync_known_total_len(known_total, total_len);
     if location_needs_eof_bounds(loc) && total_len.is_none() {
         let len = ctx.len().await?;
@@ -1273,15 +1238,16 @@ async fn peek_av1_seq_header_bounded_coro<S: DecodeBufStrategy>(
         return Ok((None, None));
     }
     let mut buf = strategy.alloc(initial.total_bytes)?;
-    read_slices_into_buf::<S>(
+    read_slices_into_buf(
         ctx,
+        strategy.input_cap(),
         &initial.slices,
-        S::as_mut_slice(&mut buf),
+        buf.as_mut_slice(),
         job_pulse,
         None,
     )
     .await?;
-    let parsed_initial = AV1Metadata::parse_sequence_header_prefix(S::as_slice(&buf)).ok();
+    let parsed_initial = AV1Metadata::parse_sequence_header_prefix(buf.as_slice()).ok();
     let mut cache = cache_from_strategy(&initial.slices, buf, strategy);
     if parsed_initial.is_some() || initial.total_bytes < INITIAL_SEQ_HEADER_PEEK_BYTES {
         return Ok((parsed_initial, cache));
@@ -1300,23 +1266,24 @@ async fn peek_av1_seq_header_bounded_coro<S: DecodeBufStrategy>(
         return Ok((parsed_initial, cache));
     }
     let mut ext_buf = alloc_with_cache_eviction(strategy, extended.total_bytes, Some(&mut cache))?;
-    read_slices_into_buf::<S>(
+    read_slices_into_buf(
         ctx,
+        strategy.input_cap(),
         &extended.slices,
-        S::as_mut_slice(&mut ext_buf),
+        ext_buf.as_mut_slice(),
         job_pulse,
         Some(&mut cache),
     )
     .await?;
-    let parsed = AV1Metadata::parse_sequence_header_prefix(S::as_slice(&ext_buf)).ok();
+    let parsed = AV1Metadata::parse_sequence_header_prefix(ext_buf.as_slice()).ok();
     let ext_cache = cache_from_strategy(&extended.slices, ext_buf, strategy);
     Ok((parsed, ext_cache))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn load_details_supplements_coro<S: DecodeBufStrategy>(
+async fn load_details_supplements_coro(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     job: &AvifDecodeJob,
     meta: &mut SparseAvifMeta,
     mdat_ranges: &[MdatRange],
@@ -1332,7 +1299,7 @@ async fn load_details_supplements_coro<S: DecodeBufStrategy>(
         Option<AvifGainMap>,
         Option<AvifDepthMap>,
     ),
-    S::Error,
+    CoroutineCodecError,
 > {
     let allow_exif = job.policy.as_ref().is_none_or(|p| p.resolve_exif(true));
     let allow_xmp = job.policy.as_ref().is_none_or(|p| p.resolve_xmp(true));
@@ -1351,7 +1318,7 @@ async fn load_details_supplements_coro<S: DecodeBufStrategy>(
             None,
         )
         .await?;
-        let parsed = decode_exif_lenient(S::as_slice(&raw));
+        let parsed = decode_exif_lenient(raw.as_slice());
         drop(raw);
         parsed
     } else {
@@ -1372,7 +1339,7 @@ async fn load_details_supplements_coro<S: DecodeBufStrategy>(
             None,
         )
         .await?;
-        Some(S::into_vec(raw))
+        Some(raw.into_vec())
     } else {
         None
     };
@@ -1401,8 +1368,8 @@ async fn load_details_supplements_coro<S: DecodeBufStrategy>(
                 None,
             )
             .await?;
-            meta.parse_gain_map_metadata(S::as_slice(&tmap_bytes))
-                .map_err(|e| S::Error::from(e.map_error(Error::Parse)))?;
+            meta.parse_gain_map_metadata(tmap_bytes.as_slice())
+                .map_err(|e| CoroutineCodecError::from(e.map_error(Error::Parse)))?;
             drop(tmap_bytes);
         }
         if let (Some(gm_meta), Some(gm_loc)) = (
@@ -1424,7 +1391,7 @@ async fn load_details_supplements_coro<S: DecodeBufStrategy>(
             .await?;
             Some(AvifGainMap {
                 metadata: gm_meta,
-                gain_map_data: S::into_vec(gm_buf),
+                gain_map_data: gm_buf.into_vec(),
                 alt_color_info: meta.gain_map_color_info().cloned(),
             })
         } else {
@@ -1451,7 +1418,7 @@ async fn load_details_supplements_coro<S: DecodeBufStrategy>(
         )
         .await?;
         Some(AvifDepthMap {
-            data: S::into_vec(data),
+            data: data.into_vec(),
         })
     } else {
         None
@@ -1460,14 +1427,16 @@ async fn load_details_supplements_coro<S: DecodeBufStrategy>(
     Ok((exif, xmp, gain_map, depth_map))
 }
 
-pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
+pub(super) async fn run_coro_decode(
     mut ctx: CoroutineContext,
     job: AvifDecodeJob,
     preferred: Vec<PixelFormat>,
-    strategy: S,
+    strategy: BufStrategy,
     streams_flag: Arc<AtomicU8>,
     known_total: Arc<AtomicU64>,
-) -> Result<OutputInfo, S::Error> {
+) -> Result<OutputInfo, CoroutineCodecError> {
+    let controlled = strategy.is_controlled();
+    let input_cap = strategy.input_cap();
     let job_pulse = job.pulse.clone();
     check_job_pulse(job_pulse.as_ref())?;
     let stop: &dyn Stop = match &job_pulse {
@@ -1482,8 +1451,8 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
     // 1. Minimal top-level box header walk (skipping `mdat`, `moov`, unknown payloads).
     let mut offset = 0u64;
     let mut total_len: Option<u64> = None;
-    let mut ftyp_payload: Option<S::Bytes> = None;
-    let mut meta_payload: Option<(S::Bytes, u64, u64, u64)> = None;
+    let mut ftyp_payload: Option<CoroBytes> = None;
+    let mut meta_payload: Option<(CoroBytes, u64, u64, u64)> = None;
     let mut mdat_ranges: Vec<MdatRange> = Vec::new();
     let mut needed_eof_for_header = false;
     let mut saw_moov = false;
@@ -1498,11 +1467,9 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             break;
         }
         let header =
-            match read_box_header_coro::<S::Error>(&mut ctx, offset, total_len, job_pulse.as_ref())
-                .await
-            {
+            match read_box_header_coro(&mut ctx, offset, total_len, job_pulse.as_ref()).await {
                 Ok(h) => h,
-                Err(e) if box_index > 0 && S::is_unexpected_eof(&e) => break,
+                Err(e) if box_index > 0 && is_unexpected_eof(&e) => break,
                 Err(e) => return Err(e),
             };
         sync_known_total_len(&known_total, &mut total_len);
@@ -1543,11 +1510,11 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         if header.fourcc() == *b"ftyp" {
             check_memory_limit(&job.limits, payload_len)?;
             let mut buf = strategy.alloc_box_payload(payload_len)?;
-            read_range_chunked::<S::Error>(
+            read_range_chunked(
                 &mut ctx,
                 header.payload_offset(),
-                S::as_mut_slice(&mut buf),
-                S::INPUT_CAP,
+                buf.as_mut_slice(),
+                input_cap,
                 job_pulse.as_ref(),
             )
             .await?;
@@ -1561,11 +1528,11 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             }
             check_memory_limit(&job.limits, payload_len)?;
             let mut buf = strategy.alloc_box_payload(payload_len)?;
-            read_range_chunked::<S::Error>(
+            read_range_chunked(
                 &mut ctx,
                 header.payload_offset(),
-                S::as_mut_slice(&mut buf),
-                S::INPUT_CAP,
+                buf.as_mut_slice(),
+                input_cap,
                 job_pulse.as_ref(),
             )
             .await?;
@@ -1604,13 +1571,13 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         })?;
 
     let mut meta = SparseAvifMeta::parse(
-        S::as_slice(&ftyp),
-        S::as_slice(&meta_bytes),
+        ftyp.as_slice(),
+        meta_bytes.as_slice(),
         meta_offset,
         &parse_cfg,
         stop,
     )
-    .map_err(|e| S::Error::from(e.map_error(Error::Parse)))?;
+    .map_err(|e| CoroutineCodecError::from(e.map_error(Error::Parse)))?;
     let idat_range = meta.idat_range_in_meta().map(|(s, e)| IdatFileRange {
         payload_offset: meta_payload_offset.saturating_add(s as u64),
         payload_len: (e - s) as u64,
@@ -1622,7 +1589,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
 
     if any_item_needs_mdat_bounds(&meta, true) {
         needed_eof_for_header = true;
-        scan_remaining_mdat_headers::<S>(
+        scan_remaining_mdat_headers(
             &mut ctx,
             offset,
             &known_total,
@@ -1660,8 +1627,8 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 None,
             )
             .await?;
-            meta.resolve_overlay(S::as_slice(&iovl_bytes))
-                .map_err(|e| S::Error::from(e.map_error(Error::Parse)))?;
+            meta.resolve_overlay(iovl_bytes.as_slice())
+                .map_err(|e| CoroutineCodecError::from(e.map_error(Error::Parse)))?;
             drop(iovl_bytes);
         }
         for i in 0..meta.overlay_layer_count() {
@@ -1689,8 +1656,8 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 .await?;
                 meta.overlay_layer_mut(i)
                     .ok_or_else(|| at!(Error::Malformed("overlay layer index out of bounds")))?
-                    .resolve_grid(S::as_slice(&grid_bytes))
-                    .map_err(|e| S::Error::from(e.map_error(Error::Parse)))?;
+                    .resolve_grid(grid_bytes.as_slice())
+                    .map_err(|e| CoroutineCodecError::from(e.map_error(Error::Parse)))?;
                 drop(grid_bytes);
             }
         }
@@ -1714,8 +1681,8 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 None,
             )
             .await?;
-            meta.resolve_grid(S::as_slice(&grid_bytes))
-                .map_err(|e| S::Error::from(e.map_error(Error::Parse)))?;
+            meta.resolve_grid(grid_bytes.as_slice())
+                .map_err(|e| CoroutineCodecError::from(e.map_error(Error::Parse)))?;
             drop(grid_bytes);
         }
     }
@@ -1740,18 +1707,18 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             None,
         )
         .await?;
-        meta.parse_gain_map_metadata(S::as_slice(&tmap_bytes))
-            .map_err(|e| S::Error::from(e.map_error(Error::Parse)))?;
+        meta.parse_gain_map_metadata(tmap_bytes.as_slice())
+            .map_err(|e| CoroutineCodecError::from(e.map_error(Error::Parse)))?;
         drop(tmap_bytes);
     }
 
     // 4. Bounded AV1 sequence header peek (≤ 4 KiB) ONLY if `meta` lacks `ispe`, `av1C`, or `colr`.
     //    NEVER falls back to reading the full coded `mdat` payload before `HeaderReady`/adoption!
     let mut header_announced = false;
-    let mut peek_cache: Option<PeekPrefixCache<S::Bytes>> = None;
+    let mut peek_cache: Option<PeekPrefixCache> = None;
     let mut unavailable: Option<InterpretationUnavailable> = None;
     let av1_meta = if needs_av1_seq_header_peek(&meta) {
-        if S::CONTROLLED
+        if controlled
             && let Ok(provisional_native) = build_probe_native_info(
                 &meta,
                 None,
@@ -1830,7 +1797,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         )
         .await?;
         peek_cache = cache;
-        if S::CONTROLLED && parsed.is_none() {
+        if controlled && parsed.is_none() {
             unavailable = Some(InterpretationUnavailable::IncompleteColorMetadata);
         }
         parsed
@@ -1850,7 +1817,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
     super::info::apply_decode_policy_to_native(&mut probe_native, job.policy.as_ref());
     let plan = build_decode_plan(&job, &meta, &probe_native, &preferred, stop)?;
 
-    if S::CONTROLLED {
+    if controlled {
         let output_bytes = u64::from(plan.output_width)
             .checked_mul(u64::from(plan.output_height))
             .and_then(|n| n.checked_mul(plan.output_format.layout().bytes_per_pixel() as u64))
@@ -1881,7 +1848,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
 
     let adopted_info = plan.codec_info.clone();
     let adopted_format = plan.output_format.clone();
-    if S::CONTROLLED {
+    if controlled {
         let has_icc = matches!(meta.color_info(), Some(ColorInformation::IccProfile(_)));
         if has_icc
             && job
@@ -1949,7 +1916,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 &mut peek_cache,
             )
             .await?;
-            let gm_bytes = S::into_vec(gm_buf);
+            let gm_bytes = gm_buf.into_vec();
             let gm_meta = meta
                 .gain_map_metadata()
                 .ok_or_else(|| at!(Error::Malformed("missing gain map metadata")))?
@@ -1967,7 +1934,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         // hold finalized output to that adopted format instead of rejecting post-composite
         // surprises such as monochrome layers covering a colored canvas fill.
         let effective_preferred: &[PixelFormat] =
-            if S::CONTROLLED && plan.reconstruct_headroom.is_none() {
+            if controlled && plan.reconstruct_headroom.is_none() {
                 core::slice::from_ref(&adopted_format)
             } else {
                 &preferred
@@ -2151,7 +2118,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 &sel,
             )
             .await?;
-            avif_probe = build_avif_probe(&meta, S::as_slice(&primary_buf), saw_moov);
+            avif_probe = build_avif_probe(&meta, primary_buf.as_slice(), saw_moov);
             let primary_frame = decode_item_with_selection(
                 &mut av1,
                 &strategy,
@@ -2181,7 +2148,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
                 )
                 .await?;
                 let frame = av1.decode_frame_with_pulse(
-                    S::as_slice(&alpha_buf),
+                    alpha_buf.as_slice(),
                     "Failed to decode alpha frame",
                     alpha_pulse,
                     stop,
@@ -2246,7 +2213,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         );
         let out_fmt = final_buf.format().clone();
         let (w, h) = (final_buf.width(), final_buf.height());
-        if S::CONTROLLED {
+        if controlled {
             if out_fmt != adopted_format || w != plan.output_width || h != plan.output_height {
                 return Err(at!(Error::Malformed(
                     "controlled AVIF output geometry or pixel format changed after adoption"
@@ -2286,9 +2253,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         if let Some(xmp_bytes) = xmp {
             final_info = final_info.with_xmp(xmp_bytes);
         }
-        if !S::CONTROLLED
-            && let Some((max_cll, max_fall)) = cll
-        {
+        if !controlled && let Some((max_cll, max_fall)) = cll {
             final_info = final_info.with_content_light_level(
                 zenpixels::hdr::ContentLightLevel::new(max_cll, max_fall),
             );
@@ -2462,7 +2427,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
             };
 
             let strip_h = strip.height();
-            if S::CONTROLLED {
+            if controlled {
                 if strip.format() != &adopted_format {
                     return Err(at!(Error::Malformed(
                         "controlled AVIF grid strip format changed after adoption"
@@ -2524,7 +2489,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         &sel,
     )
     .await?;
-    let avif_probe = build_avif_probe(&meta, S::as_slice(&primary_buf), saw_moov);
+    let avif_probe = build_avif_probe(&meta, primary_buf.as_slice(), saw_moov);
     let primary_frame = decode_item_with_selection(
         &mut av1,
         &strategy,
@@ -2555,7 +2520,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
         )
         .await?;
         let frame = av1.decode_frame_with_pulse(
-            S::as_slice(&alpha_buf),
+            alpha_buf.as_slice(),
             "Failed to decode alpha frame",
             alpha_pulse,
             stop,
@@ -2585,7 +2550,7 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
     let out_fmt = strip_target.clone().unwrap_or_else(|| native_desc.clone());
     let w = converter.display_width() as u32;
     let h = converter.display_height() as u32;
-    if S::CONTROLLED {
+    if controlled {
         if out_fmt != adopted_format || w != plan.output_width || h != plan.output_height {
             return Err(at!(Error::Malformed(
                 "controlled AVIF output geometry or pixel format changed after adoption"
@@ -2639,9 +2604,9 @@ pub(super) async fn run_coro_decode<S: DecodeBufStrategy>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn decode_overlay_coro<S: DecodeBufStrategy>(
+async fn decode_overlay_coro(
     ctx: &mut CoroutineContext,
-    strategy: &S,
+    strategy: &BufStrategy,
     meta: &SparseAvifMeta,
     probe_native: &crate::image::ImageInfo,
     mdat_ranges: &[MdatRange],
@@ -2656,8 +2621,8 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
     bake_outer_orient: bool,
     reconstruct_hdr: bool,
     preferred: &[PixelFormat],
-    stop: &(impl Stop + ?Sized),
-) -> Result<(PixelBuf, crate::image::ImageInfo), S::Error> {
+    stop: &dyn Stop,
+) -> Result<(PixelBuf, crate::image::ImageInfo), CoroutineCodecError> {
     use crate::decoder_managed::frame_convert::{ContainerProps, FrameSupplements};
     use crate::pixel::PixelBufExt as _;
 
@@ -2891,7 +2856,7 @@ async fn decode_overlay_coro<S: DecodeBufStrategy>(
                 )
                 .await?;
                 let frame = av1.decode_frame_with_pulse(
-                    S::as_slice(&a_buf),
+                    a_buf.as_slice(),
                     "Failed to decode overlay layer alpha",
                     item_pulse,
                     stop,

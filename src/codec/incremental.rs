@@ -16,8 +16,7 @@ use zencodec_coroutine::{BoxedCoroutineDecoder, CoroutineDecoder, CoroutineError
 use zenpixels::PixelFormat;
 
 use super::coro_decode::{
-    CoroSession, CoroutineCodecError, DecodeBufStrategy, UNKNOWN_TOTAL_LEN, UnboundedBuf,
-    run_coro_decode,
+    BufStrategy, CoroSession, CoroutineCodecError, UNKNOWN_TOTAL_LEN, run_coro_decode,
 };
 use super::decode_job::AvifDecodeJob;
 use super::seekable::validate_sparse_backend;
@@ -65,7 +64,7 @@ impl AvifIncremental {
         let job_pulse = job.pulse.clone();
         let max_input_bytes = job.limits.max_input_bytes;
         let preferred_owned = preferred.to_vec();
-        let strategy = UnboundedBuf {
+        let strategy = BufStrategy::Unbounded {
             alloc_pref: cfg.alloc_pref,
         };
         let streams_flag = Arc::new(AtomicU8::new(0));
@@ -74,7 +73,7 @@ impl AvifIncremental {
         let total_for_coro = Arc::clone(&known_total);
 
         let inner = CoroutineDecoder::boxed_with_options(
-            UnboundedBuf::INPUT_CAP,
+            BufStrategy::UNBOUNDED_INPUT_CAP,
             AccessPattern::RandomAccess,
             move |ctx| {
                 run_coro_decode(

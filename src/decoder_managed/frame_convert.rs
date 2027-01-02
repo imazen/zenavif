@@ -170,7 +170,7 @@ impl ManagedAvifDecoder {
         if matches!(source, MetadataSource::Animation) {
             opts.apply_clean_aperture = false;
         }
-        convert_rav1d_to_image(primary, alpha, props, sup, opts, stop)
+        convert_rav1d_to_image(primary, alpha, props, sup, opts, &stop)
     }
 }
 
@@ -276,13 +276,14 @@ pub(crate) fn build_rav1d_frame_info(
 }
 
 /// Convert a decoded rav1d primary (+ optional alpha) frame to a [`PixelBuf`].
+#[inline(never)]
 pub(crate) fn convert_rav1d_to_image(
     primary: Frame,
     alpha: Option<Frame>,
     props: ContainerProps<'_>,
     sup: FrameSupplements,
     opts: FrameConvertOpts,
-    stop: &(impl Stop + ?Sized),
+    stop: &dyn Stop,
 ) -> Result<(PixelBuf, ImageInfo)> {
     let mut info = build_rav1d_frame_info(&primary, alpha.is_some(), props, sup);
     let bit_depth = info.bit_depth;
@@ -336,7 +337,7 @@ fn convert_8bit(
     info: &ImageInfo,
     resolved: Option<ResolvedMatrix>,
     opts: FrameConvertOpts,
-    stop: &(impl Stop + ?Sized),
+    stop: &dyn Stop,
 ) -> Result<PixelBuf> {
     let Planes::Depth8(planes) = primary.planes() else {
         return Err(at!(Error::Decode {
@@ -424,7 +425,7 @@ fn convert_16bit(
     info: &ImageInfo,
     resolved: Option<ResolvedMatrix>,
     opts: FrameConvertOpts,
-    stop: &(impl Stop + ?Sized),
+    stop: &dyn Stop,
 ) -> Result<PixelBuf> {
     let Planes::Depth16(planes) = primary.planes() else {
         return Err(at!(Error::Decode {

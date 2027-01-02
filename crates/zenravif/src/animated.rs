@@ -254,7 +254,7 @@ impl crate::Encoder<'_> {
             &control,
             (width, height),
             frames.len(),
-            |frame_idx, rav1e_frame| {
+            &|frame_idx, rav1e_frame| {
                 let f = &frames[frame_idx];
                 fill_frame_rgb8_420(self, rav1e_frame, f.pixels, &control)?;
                 Ok(())
@@ -338,7 +338,7 @@ impl crate::Encoder<'_> {
             &control,
             (width, height),
             frames.len(),
-            |frame_idx, rav1e_frame| {
+            &|frame_idx, rav1e_frame| {
                 let f = &frames[frame_idx];
                 fill_frame_rgba8_color_420(
                     self,
@@ -362,7 +362,7 @@ impl crate::Encoder<'_> {
                     &control,
                     (width, height),
                     frames.len(),
-                    |frame_idx, rav1e_frame| {
+                    &|frame_idx, rav1e_frame| {
                         let f = &frames[frame_idx];
                         fill_frame_alpha8(rav1e_frame, width, height, f.pixels, &control)?;
                         Ok(())
@@ -449,7 +449,7 @@ impl crate::Encoder<'_> {
             &control,
             (width, height),
             frames.len(),
-            |frame_idx, rav1e_frame| {
+            &|frame_idx, rav1e_frame| {
                 let f = &frames[frame_idx];
                 fill_frame_rgb16_420(self, rav1e_frame, f.pixels, depth, &control)?;
                 Ok(())
@@ -546,7 +546,7 @@ impl crate::Encoder<'_> {
             &control,
             (width, height),
             frames.len(),
-            |frame_idx, rav1e_frame| {
+            &|frame_idx, rav1e_frame| {
                 let f = &frames[frame_idx];
                 fill_frame_rgba16_color_420(
                     self,
@@ -571,7 +571,7 @@ impl crate::Encoder<'_> {
                     &control,
                     (width, height),
                     frames.len(),
-                    |frame_idx, rav1e_frame| {
+                    &|frame_idx, rav1e_frame| {
                         let f = &frames[frame_idx];
                         fill_frame_alpha16(rav1e_frame, width, height, f.pixels, &control)?;
                         Ok(())
@@ -635,19 +635,22 @@ fn encode_sequence_av1<P: Pixel + Default>(
         control,
         dims,
         num_frames,
-        init_frame,
+        &init_frame,
         is_alpha,
         (bit_depth, Rational::new(1, 1000)),
     )
 }
 
+type FrameInitFn<'a, P> = &'a dyn Fn(usize, &mut Frame<P>) -> core::result::Result<(), Error>;
+
+#[inline(never)]
 fn encode_sequence_av1_timed<P: Pixel + Default>(
     enc: &crate::Encoder<'_>,
     control: &AnimationControl<'_>,
     (width, height): (usize, usize),
     num_frames: usize,
-    // The fill closure runs the per-pixel loop, so it stays bare `Error`.
-    init_frame: impl Fn(usize, &mut Frame<P>) -> core::result::Result<(), Error>,
+    // The fill closure runs once per frame; erasing it keeps one copy per Pixel type.
+    init_frame: FrameInitFn<'_, P>,
     is_alpha: bool,
     (bit_depth, time_base): (u8, Rational),
 ) -> Result<Vec<Vec<u8>>> {

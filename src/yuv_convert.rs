@@ -232,11 +232,14 @@ fn convert_one(y: f32, u: f32, v: f32, c: &RecipeConsts) -> (f32, f32, f32) {
 /// Input sample type the kernels read (u8 for 8-bit planes, u16 for
 /// 10/12/16-bit planes; values are native-depth).
 pub(crate) trait YuvSample: Copy {
+    /// True when the sample type can represent bit depths above 12 (u16 only).
+    const MAY_EXCEED_12: bool;
     fn to_f32(self) -> f32;
     fn to_i32(self) -> i32;
 }
 
 impl YuvSample for u8 {
+    const MAY_EXCEED_12: bool = false;
     #[inline(always)]
     fn to_f32(self) -> f32 {
         self as f32
@@ -248,6 +251,7 @@ impl YuvSample for u8 {
 }
 
 impl YuvSample for u16 {
+    const MAY_EXCEED_12: bool = true;
     #[inline(always)]
     fn to_f32(self) -> f32 {
         self as f32
@@ -605,16 +609,149 @@ impl YuvScratch {
     }
 }
 
-/// 4:2:0: bilinear chroma upsampling in both dimensions, decomposed into
-/// three vectorizable passes per output row — vertical chroma lerp
-/// (weights 0.25/0.75/clamp-0, exact in f32), horizontal interpolation
-/// ([`interp_chroma_row_h`]), then the plain per-pixel canonical-recipe
-/// loop that LLVM auto-vectorizes at full register width. Exactness of the
-/// dyadic-weight interpolation makes this bit-identical to the direct
-/// 4-term bilinear at every pixel.
-#[magetypes(v4x, v4, v3, neon, wasm128, scalar)]
-fn yuv420_strip_kernel<S: YuvSample, P: StripPixel>(
+/// Rare `bit_depth > 12` f32 fallback for 4:2:0 (AV1 only codes 8/10/12-bit).
+#[cold]
+#[inline(never)]
+fn yuv420_strip_f32<S: YuvSample, P: StripPixel>(
+    y_plane: &[S],
+    y_stride: usize,
+    u_plane: &[S],
+    u_stride: usize,
+    v_plane: &[S],
+    v_stride: usize,
+    width: usize,
+    total_height: usize,
+    y_start: usize,
+    strip_height: usize,
+    range: YuvRange,
+    matrix: YuvMatrix,
+    bit_depth: u8,
+    out: &mut [P],
+    scratch: &mut YuvScratch,
+) {
+    let (kr, kb) = matrix_coefficients(matrix);
+    let chroma_width = width.div_ceil(2);
+    let chroma_height = total_height.div_ceil(2);
+    let c = RecipeConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
+    let (uv_mid, uf, vf) = scratch.float_rows(chroma_width, width);
+
+    for row in 0..strip_height {
+        let y_pos = y_start + row;
+        let chroma_y_raw = (y_pos as f32 + 0.5) * 0.5 - 0.5;
+        let chroma_y = chroma_y_raw.max(0.0).min(chroma_height as f32 - 1.0);
+        let (cy0, fy) = floor_nonneg_idx(chroma_y);
+        let cy1 = (cy0 + 1).min(chroma_height - 1);
+        let fy1 = 1.0 - fy;
+
+        {
+            let (u_mid, v_mid) = uv_mid.split_at_mut(chroma_width);
+            let u0 = &u_plane[cy0 * u_stride..][..chroma_width];
+            let u1 = &u_plane[cy1 * u_stride..][..chroma_width];
+            let v0 = &v_plane[cy0 * v_stride..][..chroma_width];
+            let v1 = &v_plane[cy1 * v_stride..][..chroma_width];
+            for k in 0..chroma_width {
+                u_mid[k] = u0[k].to_f32() * fy1 + u1[k].to_f32() * fy;
+                v_mid[k] = v0[k].to_f32() * fy1 + v1[k].to_f32() * fy;
+            }
+            interp_chroma_row_h(u_mid, width, uf);
+            interp_chroma_row_h(v_mid, width, vf);
+        }
+
+        let y_row = &y_plane[y_pos * y_stride..][..width];
+        let out_row = &mut out[row * width..][..width];
+        for x in 0..width {
+            let (r, g, b) = convert_one(y_row[x].to_f32(), uf[x], vf[x], &c);
+            out_row[x] = P::from_rgbf(r, g, b, c.out_max);
+        }
+    }
+}
+
+/// Rare `bit_depth > 12` f32 fallback for 4:2:2 (AV1 only codes 8/10/12-bit).
+#[cold]
+#[inline(never)]
+fn yuv422_strip_f32<S: YuvSample, P: StripPixel>(
+    y_plane: &[S],
+    y_stride: usize,
+    u_plane: &[S],
+    u_stride: usize,
+    v_plane: &[S],
+    v_stride: usize,
+    width: usize,
+    y_start: usize,
+    strip_height: usize,
+    range: YuvRange,
+    matrix: YuvMatrix,
+    bit_depth: u8,
+    out: &mut [P],
+    scratch: &mut YuvScratch,
+) {
+    let (kr, kb) = matrix_coefficients(matrix);
+    let chroma_width = width.div_ceil(2);
+    let c = RecipeConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
+    let (uv_mid, uf, vf) = scratch.float_rows(chroma_width, width);
+
+    for row in 0..strip_height {
+        let y_pos = y_start + row;
+        {
+            let (u_mid, v_mid) = uv_mid.split_at_mut(chroma_width);
+            widen_row(&u_plane[y_pos * u_stride..], chroma_width, u_mid);
+            widen_row(&v_plane[y_pos * v_stride..], chroma_width, v_mid);
+            interp_chroma_row_h(u_mid, width, uf);
+            interp_chroma_row_h(v_mid, width, vf);
+        }
+        let y_row = &y_plane[y_pos * y_stride..][..width];
+        let out_row = &mut out[row * width..][..width];
+        for x in 0..width {
+            let (r, g, b) = convert_one(y_row[x].to_f32(), uf[x], vf[x], &c);
+            out_row[x] = P::from_rgbf(r, g, b, c.out_max);
+        }
+    }
+}
+
+/// Rare `bit_depth > 12` f32 fallback for 4:4:4 (AV1 only codes 8/10/12-bit).
+#[cold]
+#[inline(never)]
+fn yuv444_strip_f32<S: YuvSample, P: StripPixel>(
+    y_plane: &[S],
+    y_stride: usize,
+    u_plane: &[S],
+    u_stride: usize,
+    v_plane: &[S],
+    v_stride: usize,
+    width: usize,
+    y_start: usize,
+    strip_height: usize,
+    range: YuvRange,
+    matrix: YuvMatrix,
+    bit_depth: u8,
+    out: &mut [P],
+) {
+    let (kr, kb) = matrix_coefficients(matrix);
+    let c = RecipeConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
+    for row in 0..strip_height {
+        let y_pos = y_start + row;
+        let y_row = &y_plane[y_pos * y_stride..][..width];
+        let u_row = &u_plane[y_pos * u_stride..][..width];
+        let v_row = &v_plane[y_pos * v_stride..][..width];
+        let out_row = &mut out[row * width..][..width];
+        for x in 0..width {
+            let (r, g, b) =
+                convert_one(y_row[x].to_f32(), u_row[x].to_f32(), v_row[x].to_f32(), &c);
+            out_row[x] = P::from_rgbf(r, g, b, c.out_max);
+        }
+    }
+}
+
+/// Unified 4:2:0 / 4:2:2 fixed-point strip kernel (`is_422 = false` for 4:2:0,
+/// `true` for 4:2:2). Sharing the per-pixel fixed-point RGB conversion loop
+/// across both subsampled formats halves codegen across `(S, P, tier)` while
+/// keeping chroma upsampling and RGB conversion inside the same SIMD target
+/// feature region.
+#[inline(never)]
+#[magetypes(v4, v3, neon, wasm128, scalar)]
+fn yuv_subsampled_strip_kernel<S: YuvSample, P: StripPixel>(
     token: Token,
+    is_422: bool,
     y_plane: &[S],
     y_stride: usize,
     u_plane: &[S],
@@ -632,25 +769,73 @@ fn yuv420_strip_kernel<S: YuvSample, P: StripPixel>(
     scratch: &mut YuvScratch,
 ) {
     let _ = token;
+    if S::MAY_EXCEED_12 && bit_depth > 12 {
+        if is_422 {
+            yuv422_strip_f32(
+                y_plane,
+                y_stride,
+                u_plane,
+                u_stride,
+                v_plane,
+                v_stride,
+                width,
+                y_start,
+                strip_height,
+                range,
+                matrix,
+                bit_depth,
+                out,
+                scratch,
+            );
+        } else {
+            yuv420_strip_f32(
+                y_plane,
+                y_stride,
+                u_plane,
+                u_stride,
+                v_plane,
+                v_stride,
+                width,
+                total_height,
+                y_start,
+                strip_height,
+                range,
+                matrix,
+                bit_depth,
+                out,
+                scratch,
+            );
+        }
+        return;
+    }
+
     let (kr, kb) = matrix_coefficients(matrix);
     let chroma_width = width.div_ceil(2);
     let chroma_height = total_height.div_ceil(2);
+    let c = FixedConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
+    let (uv_mid, uf, vf) = scratch.int_rows(chroma_width, width);
 
-    if bit_depth <= 12 {
-        // Fixed-point canonical path (module docs).
-        let c = FixedConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
-        let (uv_mid, uf, vf) = scratch.int_rows(chroma_width, width);
-        for row in 0..strip_height {
-            let y_pos = y_start + row;
-            let chroma_y_raw = (y_pos as f32 + 0.5) * 0.5 - 0.5;
-            let chroma_y = chroma_y_raw.max(0.0).min(chroma_height as f32 - 1.0);
-            let (cy0, fy) = floor_nonneg_idx(chroma_y);
-            let cy1 = (cy0 + 1).min(chroma_height - 1);
-            // fy is exactly 0, 0.25 or 0.75 — dyadic; /4-unit weights.
-            let wy = (fy * 4.0) as u16;
-            let wy1 = 4 - wy;
-            {
-                let (u_mid, v_mid) = uv_mid.split_at_mut(chroma_width);
+    for row in 0..strip_height {
+        let y_pos = y_start + row;
+        {
+            let (u_mid, v_mid) = uv_mid.split_at_mut(chroma_width);
+            if is_422 {
+                let u_src = &u_plane[y_pos * u_stride..][..chroma_width];
+                let v_src = &v_plane[y_pos * v_stride..][..chroma_width];
+                for k in 0..chroma_width {
+                    u_mid[k] = u_src[k].to_i32() as u16;
+                    v_mid[k] = v_src[k].to_i32() as u16;
+                }
+                interp_row_h_int(u_mid, width, true, uf);
+                interp_row_h_int(v_mid, width, true, vf);
+            } else {
+                let chroma_y_raw = (y_pos as f32 + 0.5) * 0.5 - 0.5;
+                let chroma_y = chroma_y_raw.max(0.0).min(chroma_height as f32 - 1.0);
+                let (cy0, fy) = floor_nonneg_idx(chroma_y);
+                let cy1 = (cy0 + 1).min(chroma_height - 1);
+                // fy is exactly 0, 0.25 or 0.75 — dyadic; /4-unit weights.
+                let wy = (fy * 4.0) as u16;
+                let wy1 = 4 - wy;
                 let u0 = &u_plane[cy0 * u_stride..][..chroma_width];
                 let u1 = &u_plane[cy1 * u_stride..][..chroma_width];
                 let v0 = &v_plane[cy0 * v_stride..][..chroma_width];
@@ -662,143 +847,20 @@ fn yuv420_strip_kernel<S: YuvSample, P: StripPixel>(
                 interp_row_h_int(u_mid, width, false, uf);
                 interp_row_h_int(v_mid, width, false, vf);
             }
-            let y_row = &y_plane[y_pos * y_stride..][..width];
-            let out_row = &mut out[row * width..][..width];
-            for x in 0..width {
-                let (r, g, b) = c.convert(y_row[x].to_i32(), uf[x] as i32, vf[x] as i32);
-                out_row[x] = P::from_rgb16(r, g, b, c.max as u16);
-            }
         }
-        return;
-    }
-
-    // f32 recipe — the 16-bit API entries only (AV1 codes 8/10/12).
-    let c = RecipeConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
-
-    // Row scratch: two vertically-lerped chroma rows (chroma_width) and two
-    // width-interpolated rows.
-    let (uv_mid, uf, vf) = scratch.float_rows(chroma_width, width);
-
-    for row in 0..strip_height {
-        let y_pos = y_start + row;
-
-        // Vertical chroma position: same structure as the horizontal one
-        // (0.25/0.75 alternate, clamped at both edges — fy is dyadic).
-        let chroma_y_raw = (y_pos as f32 + 0.5) * 0.5 - 0.5;
-        let chroma_y = chroma_y_raw.max(0.0).min(chroma_height as f32 - 1.0);
-        let (cy0, fy) = floor_nonneg_idx(chroma_y);
-        let cy1 = (cy0 + 1).min(chroma_height - 1);
-        let fy1 = 1.0 - fy;
-
-        // Pass 1: vertical lerp into u/v mid-rows (exact dyadic weights).
-        {
-            let (u_mid, v_mid) = uv_mid.split_at_mut(chroma_width);
-            let u0 = &u_plane[cy0 * u_stride..][..chroma_width];
-            let u1 = &u_plane[cy1 * u_stride..][..chroma_width];
-            let v0 = &v_plane[cy0 * v_stride..][..chroma_width];
-            let v1 = &v_plane[cy1 * v_stride..][..chroma_width];
-            for k in 0..chroma_width {
-                u_mid[k] = u0[k].to_f32() * fy1 + u1[k].to_f32() * fy;
-                v_mid[k] = v0[k].to_f32() * fy1 + v1[k].to_f32() * fy;
-            }
-            // Pass 2: horizontal interpolation to full width.
-            interp_chroma_row_h(u_mid, width, uf);
-            interp_chroma_row_h(v_mid, width, vf);
-        }
-
-        // Pass 3: canonical recipe over contiguous rows (auto-vectorized).
         let y_row = &y_plane[y_pos * y_stride..][..width];
         let out_row = &mut out[row * width..][..width];
         for x in 0..width {
-            let (r, g, b) = convert_one(y_row[x].to_f32(), uf[x], vf[x], &c);
-            out_row[x] = P::from_rgbf(r, g, b, c.out_max);
-        }
-    }
-}
-
-/// 4:2:2: horizontal bilinear chroma upsampling only (full vertical
-/// chroma resolution) — widen + horizontal pass + the auto-vectorized
-/// per-pixel loop. See [`yuv420_strip_kernel`] for the exactness argument.
-#[magetypes(v4x, v4, v3, neon, wasm128, scalar)]
-fn yuv422_strip_kernel<S: YuvSample, P: StripPixel>(
-    token: Token,
-    y_plane: &[S],
-    y_stride: usize,
-    u_plane: &[S],
-    u_stride: usize,
-    v_plane: &[S],
-    v_stride: usize,
-    width: usize,
-    y_start: usize,
-    strip_height: usize,
-    range: YuvRange,
-    matrix: YuvMatrix,
-    bit_depth: u8,
-    out: &mut [P],
-    scratch: &mut YuvScratch,
-) {
-    let _ = token;
-    let (kr, kb) = matrix_coefficients(matrix);
-    let chroma_width = width.div_ceil(2);
-
-    if bit_depth <= 12 {
-        // Fixed-point canonical path (module docs).
-        let c = FixedConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
-        let (uv_mid, uf, vf) = scratch.int_rows(chroma_width, width);
-        for row in 0..strip_height {
-            let y_pos = y_start + row;
-            {
-                let (u_mid, v_mid) = uv_mid.split_at_mut(chroma_width);
-                let u_src = &u_plane[y_pos * u_stride..][..chroma_width];
-                let v_src = &v_plane[y_pos * v_stride..][..chroma_width];
-                for k in 0..chroma_width {
-                    u_mid[k] = u_src[k].to_i32() as u16;
-                    v_mid[k] = v_src[k].to_i32() as u16;
-                }
-                interp_row_h_int(u_mid, width, true, uf);
-                interp_row_h_int(v_mid, width, true, vf);
-            }
-            let y_row = &y_plane[y_pos * y_stride..][..width];
-            let out_row = &mut out[row * width..][..width];
-            for x in 0..width {
-                let (r, g, b) = c.convert(y_row[x].to_i32(), uf[x] as i32, vf[x] as i32);
-                out_row[x] = P::from_rgb16(r, g, b, c.max as u16);
-            }
-        }
-        return;
-    }
-
-    let c = RecipeConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
-    let (uv_mid, uf, vf) = scratch.float_rows(chroma_width, width);
-
-    for row in 0..strip_height {
-        let y_pos = y_start + row;
-
-        {
-            let (u_mid, v_mid) = uv_mid.split_at_mut(chroma_width);
-            widen_row(&u_plane[y_pos * u_stride..], chroma_width, u_mid);
-            widen_row(&v_plane[y_pos * v_stride..], chroma_width, v_mid);
-            interp_chroma_row_h(u_mid, width, uf);
-            interp_chroma_row_h(v_mid, width, vf);
-        }
-
-        let y_row = &y_plane[y_pos * y_stride..][..width];
-        let out_row = &mut out[row * width..][..width];
-        for x in 0..width {
-            let (r, g, b) = convert_one(y_row[x].to_f32(), uf[x], vf[x], &c);
-            out_row[x] = P::from_rgbf(r, g, b, c.out_max);
+            let (r, g, b) = c.convert(y_row[x].to_i32(), uf[x] as i32, vf[x] as i32);
+            out_row[x] = P::from_rgb16(r, g, b, c.max as u16);
         }
     }
 }
 
 /// 4:4:4: no chroma subsampling — a plain per-pixel loop over exact row
-/// slices. Inside the tier's target_feature region LLVM auto-vectorizes
-/// the canonical recipe (contiguous u8 loads -> f32, vfmadd, vroundps) at
-/// full register width — measured faster than an explicit 8-lane gather
-/// (which pays per-lane array traffic for data that is already
-/// contiguous). Byte-identity with the other kernels is structural: same
-/// elementwise IEEE ops, whatever the vector width.
-#[magetypes(v4x, v4, v3, neon, wasm128, scalar)]
+/// slices.
+#[inline(never)]
+#[magetypes(v4, v3, neon, wasm128, scalar)]
 fn yuv444_strip_kernel<S: YuvSample, P: StripPixel>(
     token: Token,
     y_plane: &[S],
@@ -816,44 +878,41 @@ fn yuv444_strip_kernel<S: YuvSample, P: StripPixel>(
     out: &mut [P],
 ) {
     let _ = token;
-    let (kr, kb) = matrix_coefficients(matrix);
-
-    if bit_depth <= 12 {
-        // Fixed-point canonical path: chroma scales straight to 1/16 units.
-        let c = FixedConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
-        for row in 0..strip_height {
-            let y_pos = y_start + row;
-            let y_row = &y_plane[y_pos * y_stride..][..width];
-            let u_row = &u_plane[y_pos * u_stride..][..width];
-            let v_row = &v_plane[y_pos * v_stride..][..width];
-            let out_row = &mut out[row * width..][..width];
-            for x in 0..width {
-                let (r, g, b) = c.convert(
-                    y_row[x].to_i32(),
-                    u_row[x].to_i32() * 16,
-                    v_row[x].to_i32() * 16,
-                );
-                out_row[x] = P::from_rgb16(r, g, b, c.max as u16);
-            }
-        }
+    if S::MAY_EXCEED_12 && bit_depth > 12 {
+        yuv444_strip_f32(
+            y_plane,
+            y_stride,
+            u_plane,
+            u_stride,
+            v_plane,
+            v_stride,
+            width,
+            y_start,
+            strip_height,
+            range,
+            matrix,
+            bit_depth,
+            out,
+        );
         return;
     }
 
-    let c = RecipeConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
-
+    let (kr, kb) = matrix_coefficients(matrix);
+    // Fixed-point canonical path: chroma scales straight to 1/16 units.
+    let c = FixedConsts::new(YuvMatrixKrKb { kr, kb }, range, bit_depth);
     for row in 0..strip_height {
         let y_pos = y_start + row;
-        // Exact-width row slices: LLVM sees the bounds and vectorizes the
-        // loop without per-element checks.
         let y_row = &y_plane[y_pos * y_stride..][..width];
         let u_row = &u_plane[y_pos * u_stride..][..width];
         let v_row = &v_plane[y_pos * v_stride..][..width];
         let out_row = &mut out[row * width..][..width];
-
         for x in 0..width {
-            let (r, g, b) =
-                convert_one(y_row[x].to_f32(), u_row[x].to_f32(), v_row[x].to_f32(), &c);
-            out_row[x] = P::from_rgbf(r, g, b, c.out_max);
+            let (r, g, b) = c.convert(
+                y_row[x].to_i32(),
+                u_row[x].to_i32() * 16,
+                v_row[x].to_i32() * 16,
+            );
+            out_row[x] = P::from_rgb16(r, g, b, c.max as u16);
         }
     }
 }
@@ -988,7 +1047,8 @@ pub(crate) fn yuv420_to_rgb8_strip_with_scratch(
     scratch: &mut YuvScratch,
 ) {
     incant!(
-        yuv420_strip_kernel::<u8, RGB8>(
+        yuv_subsampled_strip_kernel::<u8, RGB8>(
+            false,
             y_plane,
             y_stride,
             u_plane,
@@ -1005,7 +1065,7 @@ pub(crate) fn yuv420_to_rgb8_strip_with_scratch(
             out,
             scratch
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1061,7 +1121,8 @@ pub(crate) fn yuv420_to_rgba8_strip_with_scratch(
     scratch: &mut YuvScratch,
 ) {
     incant!(
-        yuv420_strip_kernel::<u8, Rgba<u8>>(
+        yuv_subsampled_strip_kernel::<u8, Rgba<u8>>(
+            false,
             y_plane,
             y_stride,
             u_plane,
@@ -1078,7 +1139,7 @@ pub(crate) fn yuv420_to_rgba8_strip_with_scratch(
             out,
             scratch
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1131,7 +1192,8 @@ pub(crate) fn yuv422_to_rgb8_strip_with_scratch(
     scratch: &mut YuvScratch,
 ) {
     incant!(
-        yuv422_strip_kernel::<u8, RGB8>(
+        yuv_subsampled_strip_kernel::<u8, RGB8>(
+            true,
             y_plane,
             y_stride,
             u_plane,
@@ -1139,6 +1201,7 @@ pub(crate) fn yuv422_to_rgb8_strip_with_scratch(
             v_plane,
             v_stride,
             width,
+            0,
             y_start,
             strip_height,
             range,
@@ -1147,7 +1210,7 @@ pub(crate) fn yuv422_to_rgb8_strip_with_scratch(
             out,
             scratch
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1200,7 +1263,8 @@ pub(crate) fn yuv422_to_rgba8_strip_with_scratch(
     scratch: &mut YuvScratch,
 ) {
     incant!(
-        yuv422_strip_kernel::<u8, Rgba<u8>>(
+        yuv_subsampled_strip_kernel::<u8, Rgba<u8>>(
+            true,
             y_plane,
             y_stride,
             u_plane,
@@ -1208,6 +1272,7 @@ pub(crate) fn yuv422_to_rgba8_strip_with_scratch(
             v_plane,
             v_stride,
             width,
+            0,
             y_start,
             strip_height,
             range,
@@ -1216,7 +1281,7 @@ pub(crate) fn yuv422_to_rgba8_strip_with_scratch(
             out,
             scratch
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1251,7 +1316,7 @@ pub fn yuv444_to_rgb8_strip(
             8,
             out
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1286,16 +1351,49 @@ pub fn yuv444_to_rgba8_strip(
             8,
             out
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
+/// Rare `bit_depth > 12` f32 fallback for monochrome (AV1 only codes 8/10/12-bit).
+#[cold]
+#[inline(never)]
+fn yuv400_strip_f32<S: YuvSample, P: StripPixel>(
+    y_plane: &[S],
+    y_stride: usize,
+    width: usize,
+    y_start: usize,
+    strip_height: usize,
+    range: YuvRange,
+    bit_depth: u8,
+    out: &mut [P],
+) {
+    let c = RecipeConsts::new(
+        YuvMatrixKrKb {
+            kr: 0.299,
+            kb: 0.114,
+        },
+        range,
+        bit_depth,
+    );
+    for row in 0..strip_height {
+        let y_pos = y_start + row;
+        let y_row = &y_plane[y_pos * y_stride..][..width];
+        let out_row = &mut out[row * width..][..width];
+        for x in 0..width {
+            let y_norm = (y_row[x].to_f32() - c.y_off) * c.y_sc;
+            let g = (y_norm * c.out_max)
+                .max(0.0)
+                .min(c.out_max)
+                .round_ties_even();
+            out_row[x] = P::from_rgbf(g, g, g, c.out_max);
+        }
+    }
+}
+
 /// Monochrome (Cs400): luma-only — replicate normalized luma to R=G=B.
-/// This is exactly the planar recipe with chroma at center (the chroma
-/// terms are fma(0, k, y_n) = y_n), so mono output is byte-identical to a
-/// 4:4:4 decode of the same luma with flat-center chroma. No matrix input:
-/// gray has no chroma to weigh.
-#[magetypes(v4x, v4, v3, neon, wasm128, scalar)]
+#[inline(never)]
+#[magetypes(v4, v3, neon, wasm128, scalar)]
 fn yuv400_strip_kernel<S: YuvSample, P: StripPixel>(
     token: Token,
     y_plane: &[S],
@@ -1308,31 +1406,21 @@ fn yuv400_strip_kernel<S: YuvSample, P: StripPixel>(
     out: &mut [P],
 ) {
     let _ = token;
-    if bit_depth <= 12 {
-        // Fixed-point canonical path: the formula with neutral chroma
-        // (mono == planar gray, exactly).
-        let c = FixedConsts::new(
-            YuvMatrixKrKb {
-                kr: 0.299,
-                kb: 0.114,
-            },
+    if S::MAY_EXCEED_12 && bit_depth > 12 {
+        yuv400_strip_f32(
+            y_plane,
+            y_stride,
+            width,
+            y_start,
+            strip_height,
             range,
             bit_depth,
+            out,
         );
-        for row in 0..strip_height {
-            let y_pos = y_start + row;
-            let y_row = &y_plane[y_pos * y_stride..][..width];
-            let out_row = &mut out[row * width..][..width];
-            for x in 0..width {
-                let (r, g, b) = c.convert(y_row[x].to_i32(), c.cen16, c.cen16);
-                out_row[x] = P::from_rgb16(r, g, b, c.max as u16);
-            }
-        }
         return;
     }
 
-    // Any matrix: with zero chroma the coefficients cancel.
-    let c = RecipeConsts::new(
+    let c = FixedConsts::new(
         YuvMatrixKrKb {
             kr: 0.299,
             kb: 0.114,
@@ -1340,18 +1428,13 @@ fn yuv400_strip_kernel<S: YuvSample, P: StripPixel>(
         range,
         bit_depth,
     );
-
     for row in 0..strip_height {
         let y_pos = y_start + row;
         let y_row = &y_plane[y_pos * y_stride..][..width];
         let out_row = &mut out[row * width..][..width];
         for x in 0..width {
-            let y_norm = (y_row[x].to_f32() - c.y_off) * c.y_sc;
-            let g = (y_norm * c.out_max)
-                .max(0.0)
-                .min(c.out_max)
-                .round_ties_even();
-            out_row[x] = P::from_rgbf(g, g, g, c.out_max);
+            let (r, g, b) = c.convert(y_row[x].to_i32(), c.cen16, c.cen16);
+            out_row[x] = P::from_rgb16(r, g, b, c.max as u16);
         }
     }
 }
@@ -1380,7 +1463,7 @@ pub(crate) fn yuv400_to_rgbx_strip<S: YuvSample, P: StripPixel>(
             bit_depth,
             out
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1410,7 +1493,8 @@ pub fn yuv420_to_rgb16_strip(
     let mut scratch = YuvScratch::default();
 
     incant!(
-        yuv420_strip_kernel::<u16, rgb::Rgb<u16>>(
+        yuv_subsampled_strip_kernel::<u16, rgb::Rgb<u16>>(
+            false,
             y_plane,
             y_stride,
             u_plane,
@@ -1427,7 +1511,7 @@ pub fn yuv420_to_rgb16_strip(
             out,
             &mut scratch
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1451,7 +1535,8 @@ pub fn yuv420_to_rgba16_strip(
     let mut scratch = YuvScratch::default();
 
     incant!(
-        yuv420_strip_kernel::<u16, Rgba<u16>>(
+        yuv_subsampled_strip_kernel::<u16, Rgba<u16>>(
+            false,
             y_plane,
             y_stride,
             u_plane,
@@ -1468,7 +1553,7 @@ pub fn yuv420_to_rgba16_strip(
             out,
             &mut scratch
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1491,7 +1576,8 @@ pub fn yuv422_to_rgb16_strip(
     let mut scratch = YuvScratch::default();
 
     incant!(
-        yuv422_strip_kernel::<u16, rgb::Rgb<u16>>(
+        yuv_subsampled_strip_kernel::<u16, rgb::Rgb<u16>>(
+            true,
             y_plane,
             y_stride,
             u_plane,
@@ -1499,6 +1585,7 @@ pub fn yuv422_to_rgb16_strip(
             v_plane,
             v_stride,
             width,
+            0,
             y_start,
             strip_height,
             range,
@@ -1507,7 +1594,7 @@ pub fn yuv422_to_rgb16_strip(
             out,
             &mut scratch
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1530,7 +1617,8 @@ pub fn yuv422_to_rgba16_strip(
     let mut scratch = YuvScratch::default();
 
     incant!(
-        yuv422_strip_kernel::<u16, Rgba<u16>>(
+        yuv_subsampled_strip_kernel::<u16, Rgba<u16>>(
+            true,
             y_plane,
             y_stride,
             u_plane,
@@ -1538,6 +1626,7 @@ pub fn yuv422_to_rgba16_strip(
             v_plane,
             v_stride,
             width,
+            0,
             y_start,
             strip_height,
             range,
@@ -1546,7 +1635,7 @@ pub fn yuv422_to_rgba16_strip(
             out,
             &mut scratch
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1582,7 +1671,7 @@ pub fn yuv444_to_rgb16_strip(
             bit_depth,
             out
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1618,7 +1707,7 @@ pub fn yuv444_to_rgba16_strip(
             bit_depth,
             out
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -1685,8 +1774,9 @@ pub(crate) fn yuv8_to_rgbx_strip_with_scratch<P: StripPixel>(
     scratch: &mut YuvScratch,
 ) {
     match sampling {
-        ChromaSubsampling::Cs420 => incant!(
-            yuv420_strip_kernel::<u8, P>(
+        ChromaSubsampling::Cs420 | ChromaSubsampling::Cs422 => incant!(
+            yuv_subsampled_strip_kernel::<u8, P>(
+                matches!(sampling, ChromaSubsampling::Cs422),
                 y_plane,
                 y_stride,
                 u_plane,
@@ -1703,26 +1793,7 @@ pub(crate) fn yuv8_to_rgbx_strip_with_scratch<P: StripPixel>(
                 out,
                 scratch
             ),
-            [v4x, v4, v3, neon, wasm128, scalar]
-        ),
-        ChromaSubsampling::Cs422 => incant!(
-            yuv422_strip_kernel::<u8, P>(
-                y_plane,
-                y_stride,
-                u_plane,
-                u_stride,
-                v_plane,
-                v_stride,
-                width,
-                y_start,
-                strip_height,
-                range,
-                matrix,
-                8,
-                out,
-                scratch
-            ),
-            [v4x, v4, v3, neon, wasm128, scalar]
+            [v4, v3, neon, wasm128, scalar]
         ),
         ChromaSubsampling::Cs444 => incant!(
             yuv444_strip_kernel::<u8, P>(
@@ -1740,7 +1811,7 @@ pub(crate) fn yuv8_to_rgbx_strip_with_scratch<P: StripPixel>(
                 8,
                 out
             ),
-            [v4x, v4, v3, neon, wasm128, scalar]
+            [v4, v3, neon, wasm128, scalar]
         ),
     }
 }
@@ -1766,8 +1837,9 @@ pub(crate) fn yuv16_to_rgbx_strip_with_scratch<P: StripPixel>(
     scratch: &mut YuvScratch,
 ) {
     match sampling {
-        ChromaSubsampling::Cs420 => incant!(
-            yuv420_strip_kernel::<u16, P>(
+        ChromaSubsampling::Cs420 | ChromaSubsampling::Cs422 => incant!(
+            yuv_subsampled_strip_kernel::<u16, P>(
+                matches!(sampling, ChromaSubsampling::Cs422),
                 y_plane,
                 y_stride,
                 u_plane,
@@ -1784,26 +1856,7 @@ pub(crate) fn yuv16_to_rgbx_strip_with_scratch<P: StripPixel>(
                 out,
                 scratch
             ),
-            [v4x, v4, v3, neon, wasm128, scalar]
-        ),
-        ChromaSubsampling::Cs422 => incant!(
-            yuv422_strip_kernel::<u16, P>(
-                y_plane,
-                y_stride,
-                u_plane,
-                u_stride,
-                v_plane,
-                v_stride,
-                width,
-                y_start,
-                strip_height,
-                range,
-                matrix,
-                bit_depth,
-                out,
-                scratch
-            ),
-            [v4x, v4, v3, neon, wasm128, scalar]
+            [v4, v3, neon, wasm128, scalar]
         ),
         ChromaSubsampling::Cs444 => incant!(
             yuv444_strip_kernel::<u16, P>(
@@ -1821,7 +1874,7 @@ pub(crate) fn yuv16_to_rgbx_strip_with_scratch<P: StripPixel>(
                 bit_depth,
                 out
             ),
-            [v4x, v4, v3, neon, wasm128, scalar]
+            [v4, v3, neon, wasm128, scalar]
         ),
     }
 }
@@ -2027,7 +2080,8 @@ pub(crate) fn rgb16_to_limited_yuv(depth: u8) -> impl Fn(Rgb<u16>) -> [u16; 3] {
 /// `ceil(width/2)` strides). The luma pass is a plain auto-vectorized
 /// loop; chroma is projected per-pixel in f32, box-averaged 2x2, then
 /// quantized.
-#[magetypes(v4x, v4, v3, neon, wasm128, scalar)]
+#[inline(never)]
+#[magetypes(v4, v3, neon, wasm128, scalar)]
 fn rgbx_to_yuv420_kernel<P: ForwardPixel>(
     token: Token,
     rgb: &[P],
@@ -2099,7 +2153,8 @@ fn rgbx_to_yuv420_kernel<P: ForwardPixel>(
 /// 10 therefore keeps the chroma-average fraction bits an 8-bit
 /// quantize-then-widen would drop. Layout as the 8-bit kernel: `rgb` is
 /// `rgb_stride`-strided in pixels; planes are tight.
-#[magetypes(v4x, v4, v3, neon, wasm128, scalar)]
+#[inline(never)]
+#[magetypes(v4, v3, neon, wasm128, scalar)]
 fn rgbx_to_yuv_subsampled_u16_kernel<P: ForwardPixel>(
     token: Token,
     rgb: &[P],
@@ -2190,7 +2245,7 @@ pub(crate) fn rgbx_to_yuv420_u16<P: ForwardPixel>(
         rgbx_to_yuv_subsampled_u16_kernel::<P>(
             rgb, rgb_stride, width, height, out_depth, 2, range, matrix, y_plane, u_plane, v_plane
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -2233,7 +2288,7 @@ pub(crate) fn rgbx_to_yuv420<P: ForwardPixel>(
         rgbx_to_yuv420_kernel::<P>(
             rgb, rgb_stride, width, height, range, matrix, y_plane, u_plane, v_plane
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -2252,7 +2307,8 @@ pub(crate) fn rgbx_to_yuv420<P: ForwardPixel>(
 /// is projected per pixel and quantized where it is computed, so 4:4:4 carries
 /// no chroma resampling error at all. Layout matches the 4:2:0 kernel — `rgb`
 /// is `rgb_stride`-strided in pixels, all three planes are tight at `width`.
-#[magetypes(v4x, v4, v3, neon, wasm128, scalar)]
+#[inline(never)]
+#[magetypes(v4, v3, neon, wasm128, scalar)]
 fn rgbx_to_yuv444_kernel<P: ForwardPixel>(
     token: Token,
     rgb: &[P],
@@ -2284,7 +2340,8 @@ fn rgbx_to_yuv444_kernel<P: ForwardPixel>(
 /// High-bit-depth twin of [`rgbx_to_yuv444_kernel`] (`u16`, `out_depth` 10 or
 /// 12). Mirrors [`rgbx_to_yuv_subsampled_u16_kernel`]'s depth handling: the source is
 /// normalized by its own full scale and quantized at the OUTPUT depth.
-#[magetypes(v4x, v4, v3, neon, wasm128, scalar)]
+#[inline(never)]
+#[magetypes(v4, v3, neon, wasm128, scalar)]
 fn rgbx_to_yuv444_u16_kernel<P: ForwardPixel>(
     token: Token,
     rgb: &[P],
@@ -2331,7 +2388,7 @@ pub(crate) fn rgbx_to_yuv444<P: ForwardPixel>(
         rgbx_to_yuv444_kernel::<P>(
             rgb, rgb_stride, width, height, range, matrix, y_plane, u_plane, v_plane
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -2353,7 +2410,7 @@ pub(crate) fn rgbx_to_yuv444_u16<P: ForwardPixel>(
         rgbx_to_yuv444_u16_kernel::<P>(
             rgb, rgb_stride, width, height, out_depth, range, matrix, y_plane, u_plane, v_plane
         ),
-        [v4x, v4, v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
 }
 
@@ -3710,7 +3767,7 @@ mod tests {
     /// So on **i686** — `target_arch = "x86"`, where the x86-64-v1..v4x tokens
     /// are stubs even though the CPU has SSE2 — the slot list is empty, the
     /// permutation count is exactly 1, and
-    /// `incant!(…, [v4x, v4, v3, neon, wasm128, scalar])` has exactly one
+    /// `incant!(…, [v4, v3, neon, wasm128, scalar])` has exactly one
     /// reachable arm: `scalar`. There is no second implementation on that
     /// target to cross-compare against, so the anti-vacuity assert below
     /// (correctly) refuses to report green. Those targets run
@@ -3764,7 +3821,7 @@ mod tests {
     /// second tier there to cross-compare, so this asserts the *premise* that
     /// makes every other test in this module scalar-tier coverage on those
     /// targets: no SIMD token is reachable at all, therefore
-    /// `incant!(…, [v4x, v4, v3, neon, wasm128, scalar])` can only select
+    /// `incant!(…, [v4, v3, neon, wasm128, scalar])` can only select
     /// `scalar`, and the battery really does run through the scalar kernels.
     ///
     /// This is deliberately NOT a skip: it fails if the premise breaks. If a
