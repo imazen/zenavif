@@ -2409,7 +2409,7 @@ impl Model {
                     .filter(|r| r.2 == primary && &r.1 == b"dimg")
                     .map(|r| (r.3, r.4))
                     .collect();
-                tiles.sort_by_key(|&(_, idx)| idx);
+                tiles.sort_by(cmp_ref_by_idx);
                 for (n, &(t, _)) in tiles.iter().enumerate() {
                     set(
                         &mut m.items,
@@ -2558,7 +2558,7 @@ impl Model {
                 .filter(|r| r.2 == tmap && &r.1 == b"dimg")
                 .map(|r| (r.3, r.4))
                 .collect();
-            inputs.sort_by_key(|&(_, idx)| idx);
+            inputs.sort_by(cmp_ref_by_idx);
             if inputs.len() >= 2
                 && inputs[0].0 == primary
                 && let Some(metadata) = parser.gain_map_metadata()
@@ -3072,6 +3072,33 @@ struct Cand {
     note_to: usize,
     /// The `idat` that must hold it (a track meta's sidecar).
     holder: Option<usize>,
+}
+
+fn cmp_ref_by_idx(a: &(u32, u16), b: &(u32, u16)) -> std::cmp::Ordering {
+    a.1.cmp(&b.1)
+}
+
+fn cmp_cand_start(a: &Cand, b: &Cand) -> std::cmp::Ordering {
+    a.range.start.cmp(&b.range.start)
+}
+
+fn cmp_cand_start_and_rank(a: &Cand, b: &Cand) -> std::cmp::Ordering {
+    a.range
+        .start
+        .cmp(&b.range.start)
+        .then_with(|| rank(b.disp).cmp(&rank(a.disp)))
+}
+
+#[inline(never)]
+fn sort_cands(slice: &mut [Cand], cmp: fn(&Cand, &Cand) -> std::cmp::Ordering) {
+    slice.sort_by(cmp);
+}
+
+fn cmp_claim_start(
+    a: &(Range<u64>, Disposition, String),
+    b: &(Range<u64>, Disposition, String),
+) -> std::cmp::Ordering {
+    a.0.start.cmp(&b.0.start)
 }
 
 impl Walker<'_> {
@@ -3597,7 +3624,7 @@ impl Walker<'_> {
             }
         }
         // Past the last box: top-level extents, in order, without overlaps.
-        top_level.sort_by_key(|c| c.range.start);
+        sort_cands(&mut top_level, cmp_cand_start);
         let mut last_end = 0u64;
         for cand in top_level {
             if cand.range.start < last_end {
@@ -3620,14 +3647,8 @@ impl Walker<'_> {
             // that share no bytes (the rest are only noted).
             let (mut first, mut second): (Vec<Cand>, Vec<Cand>) =
                 list.into_iter().partition(|c| c.disp.is_consumed());
-            let order = |a: &Cand, b: &Cand| {
-                a.range
-                    .start
-                    .cmp(&b.range.start)
-                    .then(rank(b.disp).cmp(&rank(a.disp)))
-            };
-            first.sort_by(order);
-            second.sort_by(order);
+            sort_cands(&mut first, cmp_cand_start_and_rank);
+            sort_cands(&mut second, cmp_cand_start_and_rank);
             // Listed ranges: start -> (end, who); disjoint.
             let mut taken: BTreeMap<u64, (u64, String)> = BTreeMap::new();
             let shared_with = |taken: &BTreeMap<u64, (u64, String)>, r: &Range<u64>| {
@@ -3734,7 +3755,7 @@ impl Walker<'_> {
             return Ok(());
         }
         let mut claims = std::mem::take(&mut self.shared_claims);
-        claims.sort_by_key(|c| c.0.start);
+        claims.sort_by(cmp_claim_start);
         let mut has_child = vec![false; self.nodes.len()];
         for n in &self.nodes {
             if let Some(p) = n.parent {
@@ -3763,7 +3784,7 @@ impl Walker<'_> {
             if cuts.is_empty() {
                 continue;
             }
-            cuts.sort_by_key(|c| c.0.start);
+            cuts.sort_by(cmp_claim_start);
             // Disjoint slices, first claim wins where claims overlap.
             let mut at = r.start;
             let mut slices: Vec<(Range<u64>, Option<Claim>)> = Vec::new();

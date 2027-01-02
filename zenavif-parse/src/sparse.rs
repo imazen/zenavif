@@ -311,7 +311,7 @@ impl ItemLocation {
             for &r in mdat_ranges {
                 sorted_buf.push(r).map_err(|e| at!(Error::from(e)))?;
             }
-            sorted_buf.sort_unstable_by_key(|&(start, end)| (start, end));
+            sorted_buf.sort_unstable();
             &sorted_buf
         };
         for &(anchor, req_end) in self.to_end_bounds.iter() {

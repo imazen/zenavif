@@ -138,15 +138,20 @@ pub(super) fn check_memory_limit(limits: &ResourceLimits, bytes: u64) -> Result<
         .map_err(|e| at!(Error::ResourceLimit(format!("{e}"))))
 }
 
-/// Push an `MdatRange` while preserving ascending `payload_offset` order for
-/// `O(log M)` `partition_point` lookups.
+/// Push an `MdatRange` while preserving ascending `(payload_offset, payload_len)`
+/// order for `O(log M)` `partition_point` lookups without instantiating
+/// `core::slice::sort::unstable` for `MdatRange`.
 pub(super) fn push_mdat_range(mdat_ranges: &mut Vec<MdatRange>, range: MdatRange) {
-    let needs_sort = mdat_ranges
-        .last()
-        .is_some_and(|prev| prev.payload_offset > range.payload_offset);
     mdat_ranges.push(range);
-    if needs_sort {
-        mdat_ranges.sort_unstable_by_key(|m| (m.payload_offset, m.payload_len));
+    let mut i = mdat_ranges.len() - 1;
+    while i > 0
+        && (
+            mdat_ranges[i - 1].payload_offset,
+            mdat_ranges[i - 1].payload_len,
+        ) > (mdat_ranges[i].payload_offset, mdat_ranges[i].payload_len)
+    {
+        mdat_ranges.swap(i - 1, i);
+        i -= 1;
     }
 }
 
