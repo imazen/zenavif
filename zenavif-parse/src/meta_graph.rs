@@ -447,7 +447,7 @@ impl<'a> MetaIndex<'a> {
                 .push((item.item_id, idx))
                 .map_err(|e| at!(Error::from(e)))?;
         }
-        iloc_index.sort_by_key(|&(id, idx)| (id, idx));
+        iloc_index.sort_unstable();
 
         let mut iloc_refs_index = TryVec::new();
         let mut dimg_refs_index = TryVec::new();
@@ -462,8 +462,11 @@ impl<'a> MetaIndex<'a> {
                     .map_err(|e| at!(Error::from(e)))?;
             }
         }
-        iloc_refs_index.sort_by_key(|&(from_id, ref_idx, _)| (from_id, ref_idx));
-        dimg_refs_index.sort_by_key(|&(from_id, ref_idx, _)| (from_id, ref_idx));
+        fn cmp_iref_entry(a: &(u32, u16, u32), b: &(u32, u16, u32)) -> core::cmp::Ordering {
+            (a.0, a.1).cmp(&(b.0, b.1))
+        }
+        iloc_refs_index.sort_by(cmp_iref_entry);
+        dimg_refs_index.sort_by(cmp_iref_entry);
 
         Ok(Self {
             iloc_index,

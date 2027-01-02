@@ -2267,9 +2267,7 @@ impl<R: Read + Seek> SeekableAnimationParser<R> {
                 break;
             }
         }
-        if mdat_bounds.windows(2).any(|w| w[0].offset > w[1].offset) {
-            mdat_bounds.sort_unstable_by_key(|m| (m.offset, m.length));
-        }
+        ensure_mdat_bounds_sorted(&mut mdat_bounds);
 
         let major_brand = major_brand.ok_or_else(|| at!(Error::InvalidData("'ftyp' box must occur first")))?;
         let anim = parsed_anim
@@ -2584,22 +2582,8 @@ impl<'data> AvifParser<'data> {
         config: &DecodeConfig,
         stop: &dyn Stop,
     ) -> Result<AvifParser<'static>> {
-        let buf = if let Some(limit) = config.peak_memory_limit {
-            let mut limited = reader.take(limit.saturating_add(1));
-            let mut buf = std::vec::Vec::new();
-            limited.read_to_end(&mut buf).map_err(|e| at!(Error::from(e)))?;
-            if buf.len() as u64 > limit {
-                return Err(at!(Error::ResourceLimitExceeded(
-                    "input exceeds peak_memory_limit",
-                )));
-            }
-            buf
-        } else {
-            let mut buf = std::vec::Vec::new();
-            reader.read_to_end(&mut buf).map_err(|e| at!(Error::from(e)))?;
-            buf
-        };
-        AvifParser::from_owned_with_config(buf, config, stop)
+        let mut reader = reader;
+        from_reader_with_config_dyn(&mut reader, config, stop)
     }
 
     // ========================================
@@ -2667,9 +2651,7 @@ impl<'data> AvifParser<'data> {
 
             check_parser_state(&b.head, &b.content)?;
         }
-        if mdat_bounds.windows(2).any(|w| w[0].offset > w[1].offset) {
-            mdat_bounds.sort_unstable_by_key(|m| (m.offset, m.length));
-        }
+        ensure_mdat_bounds_sorted(&mut mdat_bounds);
 
         // meta is required for still images, but pure AVIF sequences (avis brand)
         // can have only moov+mdat with no meta box.
@@ -2762,7 +2744,7 @@ impl<'data> AvifParser<'data> {
                     .map_err(|e| at!(Error::from(e)))?;
             }
         }
-        mdat_pairs.sort_unstable_by_key(|&(start, end)| (start, end));
+        mdat_pairs.sort_unstable();
         let idat_len = meta.idat.as_ref().map(|d| d.len() as u64);
         let extracted = extract_meta_items_with_bounds(
             &meta,
@@ -4216,6 +4198,18 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
     config: &DecodeConfig,
     stop: &dyn Stop,
 ) -> Result<AvifData> {
+    let mut f = f;
+    read_avif_with_config_dyn(&mut f, config, stop)
+}
+
+#[cfg(feature = "eager")]
+#[allow(deprecated)]
+#[inline(never)]
+fn read_avif_with_config_dyn(
+    f: &mut dyn Read,
+    config: &DecodeConfig,
+    stop: &dyn Stop,
+) -> Result<AvifData> {
     let mut tracker = ResourceTracker::new(config);
     let mut f = OffsetReader::new(f);
 
@@ -4295,9 +4289,7 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
         check_parser_state(&b.head, &b.content)?;
     }
 
-    if mdats.windows(2).any(|w| w[0].offset > w[1].offset) {
-        mdats.sort_unstable_by_key(|m| m.offset);
-    }
+    ensure_mdats_sorted(&mut mdats);
 
     // meta is required for still images; pure sequences can have only moov+mdat
     if meta.is_none() && animation_data.is_none() {
@@ -4336,7 +4328,7 @@ pub fn read_avif_with_config<T: Read + ?Sized>(
                 .map_err(|e| at!(Error::from(e)))?;
         }
     }
-    mdat_pairs.sort_unstable_by_key(|&(start, end)| (start, end));
+    mdat_pairs.sort_unstable();
     let idat_len = meta.idat.as_ref().map(|d| d.len() as u64);
     let extracted = extract_meta_items_with_bounds(
         &meta,
@@ -4479,7 +4471,39 @@ struct ItemDataExtractor<'a> {
     idat: Option<&'a TryVec<u8>>,
 }
 
+#[inline(never)]
+fn ensure_mdat_bounds_sorted(mdat_bounds: &mut [MdatBounds]) {
+    if mdat_bounds.windows(2).any(|w| w[0].offset > w[1].offset) {
+        mdat_bounds.sort_unstable_by_key(|m| (m.offset, m.length));
+    }
+}
+
+#[inline(never)]
+fn from_reader_with_config_dyn(
+    reader: &mut dyn Read,
+    config: &DecodeConfig,
+    stop: &dyn Stop,
+) -> Result<AvifParser<'static>> {
+    let buf = if let Some(limit) = config.peak_memory_limit {
+        let mut limited = reader.take(limit.saturating_add(1));
+        let mut buf = std::vec::Vec::new();
+        limited.read_to_end(&mut buf).map_err(|e| at!(Error::from(e)))?;
+        if buf.len() as u64 > limit {
+            return Err(at!(Error::ResourceLimitExceeded(
+                "input exceeds peak_memory_limit",
+            )));
+        }
+        buf
+    } else {
+        let mut buf = std::vec::Vec::new();
+        reader.read_to_end(&mut buf).map_err(|e| at!(Error::from(e)))?;
+        buf
+    };
+    AvifParser::from_owned_with_config(buf, config, stop)
+}
+
 #[cfg(feature = "eager")]
+#[inline(never)]
 fn ensure_mdats_sorted(mdats: &mut [MediaDataBox]) {
     if mdats.windows(2).any(|w| w[0].offset > w[1].offset) {
         mdats.sort_unstable_by_key(|m| m.offset);

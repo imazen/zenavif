@@ -590,7 +590,15 @@ pub(super) fn effort_options(config: &EncoderConfig) -> EffortSupport {
                 );
             }
         }
-        steps.sort_unstable_by_key(|step| std::cmp::Reverse(step.native_effort()));
+        // Small list (<= 16 effort steps): insertion sort avoids instantiating
+        // `core::slice::sort::unstable` for `EffortStep`.
+        for i in 1..steps.len() {
+            let mut j = i;
+            while j > 0 && steps[j - 1].native_effort() < steps[j].native_effort() {
+                steps.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         return EffortSupport::new(steps)
             .with_max_fixed(Some(1.0))
             .with_adaptive(true)
